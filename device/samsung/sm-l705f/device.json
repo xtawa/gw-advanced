@@ -1,0 +1,147 @@
+{
+  "device": {
+    "model": "SM-L705F",
+    "codename": "projectx2ul",
+    "product": "projectx2ulxx",
+    "board_name": "SRPXC18C003",
+    "platform": "erd5535",
+    "soc": "s5e5535",
+    "soc_marketing_name": "Samsung Exynos W1000",
+    "region": "TGY",
+    "firmware": "L705FXXS3BZF4",
+    "android_release": "16",
+    "sdk": 36,
+    "board_api_level": 202504,
+    "kernel_release": "6.1.134-android14-11",
+    "kernel_arch": "arm64",
+    "userspace_abi": [
+      "armeabi-v7a",
+      "armeabi"
+    ],
+    "display": {
+      "width": 480,
+      "height": 480,
+      "shape": "round",
+      "density_dpi": 340,
+      "driver": "exynos-drm",
+      "panel": "lx83806_sdc_x2_large"
+    },
+    "touch": {
+      "controller": "zinitix_ztm730",
+      "module": "zinitix_ts_ztm730.ko",
+      "firmware": "vendor/firmware/ztm730_projectx2.bin"
+    },
+    "wifi": {
+      "chip": "scsc_mx140",
+      "modules": [
+        "system/lib/modules/rfkill.ko",
+        "lib/modules/cfg80211.ko",
+        "lib/modules/scsc_wlan.ko"
+      ],
+      "interface": "wlan0",
+      "ap_fallback_interface": "wlan1"
+    },
+    "power": {
+      "pmic": "s2mpw05",
+      "wireless_ic": "cps4019",
+      "supplies": [
+        "battery",
+        "wireless",
+        "wpc",
+        "s2mpw05-charger",
+        "s2mpw05-fuelgauge"
+      ],
+      "tx_off_high_temp_decideg_c": 480
+    },
+    "buttons": {
+      "upper_power": {
+        "driver": "s2mpw05-keys",
+        "code": 116,
+        "hex": "0x74",
+        "name": "KEY_POWER",
+        "verified": "static_dtbo"
+      },
+      "lower_back": {
+        "driver": "gpio-keys",
+        "code": 580,
+        "hex": "0x244",
+        "name": "KEY_APPSELECT",
+        "verified": "static_dtbo"
+      },
+      "quick_button": {
+        "driver": "unknown",
+        "candidate_codes": [
+          622,
+          172,
+          572,
+          115,
+          114
+        ],
+        "verified": "pending_device"
+      }
+    }
+  },
+  "partitions": {
+    "recovery": {
+      "pit_id": 21,
+      "size_bytes": 117440512,
+      "header_version": 2,
+      "page_size": 2048,
+      "header_size": 1660,
+      "stock_sha256": "fa2ddaf70b1728d0afa0e01f4f75dcb308d73d87ebbd9509ad4c78b80eeb1dc9"
+    },
+    "boot": {
+      "pit_id": 18,
+      "size_bytes": 67108864,
+      "header_version": 4,
+      "page_size": 4096,
+      "stock_sha256": "83e5475b49eb4357f90413bfff8b64fd79f2789f7fc3c69596397fc0d5fc0a66"
+    },
+    "init_boot": {
+      "pit_id": 19,
+      "size_bytes": 16777216,
+      "header_version": 4,
+      "page_size": 4096,
+      "stock_sha256": "e156e35cf331d2860cee3b7374dae43354c237994caa65d81fa7fdb7d12d26b6"
+    },
+    "vendor_boot": {
+      "pit_id": 20,
+      "size_bytes": 67108864,
+      "header_version": 4,
+      "page_size": 4096,
+      "stock_sha256": "9f6dc6b8983d97c5a801d603efb53cc4fb06bca32ab0a18a42ab0b19f77c002b"
+    },
+    "dtbo": {
+      "pit_id": 22,
+      "size_bytes": 8388608,
+      "stock_sha256": "805690c2dc24434b82cb96d057cad9653cc5aa7b5f168f597336f992db92faa8"
+    },
+    "vbmeta": {
+      "pit_id": 25,
+      "size_bytes": 524288,
+      "stock_file_bytes": 9168,
+      "stock_sha256": "c992dec4cd2a3f9f66d699afe9ab9e712dbedcd1fef6c956a1df6d3c611b4c8f"
+    },
+    "vbmeta_system": {
+      "pit_id": 26,
+      "size_bytes": 524288,
+      "stock_file_bytes": 4432,
+      "stock_sha256": "c3533febb3e01f342f039145d9b3bc5f126dd54beab286abf5e995fae1c7185a"
+    }
+  },
+  "recovery_stock_sections": {
+    "kernel_size": 37702144,
+    "kernel_sha256": "e1e515a99330340a379cf4fccc67c6aa48cef2052e88300c3ac80119c773b75f",
+    "ramdisk_packed_size": 31189895,
+    "ramdisk_packed_sha256": "6f62e7cbf64cbbbf79bd50625f5dfe7bee96d6d8bbafc299c699bc4adb22b66d",
+    "recovery_dtbo_size": 653780,
+    "recovery_dtbo_sha256": "37bfe18c5b1c4de2873915531f2cc117334c0857414bf0a5082f1e69065c5d42",
+    "dtb_size": 119904,
+    "dtb_sha256": "7c56204eed8bb1705aa8256d3620f99b1dd770a429275ea0b051699c76373014"
+  },
+  "root_boot_reference": {
+    "method": "BakaSU (KSU kernel-level root)",
+    "signed_sha256": "041c918e54ed6a836ab2a6ab8c9941e6d16ee7f26097a4ed5219f21775c18c25",
+    "unsigned_sha256": "80a9938f399eadcf4601bdd3de9da57adab20dfefa37645e18b54d336dde09fd"
+  }
+}
