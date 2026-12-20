@@ -91,7 +91,14 @@ sed -i \
     -e 's/^ro\.debuggable=0/ro.debuggable=1/' \
     "$WORK/prop.default.patched"
 if [[ "$INSECURE_ADB" == "1" ]]; then
+    echo "  WARN: stock SM-L705F adbd defaults auth_required=1 in binary; --insecure-adb-lab-only may NOT disable key auth."
     sed -i -e 's/^ro\.adb\.secure=1/ro.adb.secure=0/' "$WORK/prop.default.patched"
+fi
+
+if [[ -z "$KERNEL_OVERRIDE" ]]; then
+    echo "  NOTE (P1-1 DEFEX): stock kernel has CONFIG_SECURITY_DEFEX=y and stock dpolicy is preserved."
+    echo "        On first real-device boot, check 'dmesg | grep -i defex'; if custom binaries are blocked,"
+    echo "        rebuild with --kernel <defex-free-6.1.134-Image>."
 fi
 
 # Patch SELinux binary policy offline
@@ -114,11 +121,13 @@ ops = [
     {"op": "add", "dst": "system/bin/gw_powerd.sh", "src": f"{root}/recovery/power/gw_powerd.sh", "mode": "0755"},
     {"op": "add", "dst": "system/bin/gw_ui", "src": gw_ui, "mode": "0755"},
     {"op": "add", "dst": "vendor/etc/wifi/gw_ap.conf", "src": f"{root}/recovery/wifi/gw_ap.conf", "mode": "0644"},
+    {"op": "add", "dst": "vendor/etc/wifi/gw_dhcpd.conf", "src": f"{root}/recovery/wifi/gw_dhcpd.conf", "mode": "0644"},
     {"op": "add", "dst": "prop.default", "src": f"{work}/prop.default.patched", "mode": "0644"},
     {"op": "add", "dst": "sepolicy", "src": f"{work}/sepolicy.patched", "mode": "0644"},
 ]
 if adb_key and os.path.isfile(adb_key):
-    ops.append({"op": "add", "dst": "vendor/etc/gw-recovery/adb_keys", "src": adb_key, "mode": "0644"})
+    # P0-2: Place build-time key directly at /product/etc/security/adb_keys (symlink target of /adb_keys)
+    ops.append({"op": "add", "dst": "product/etc/security/adb_keys", "src": adb_key, "mode": "0644"})
 open(f"{work}/cpio_ops.json", "w").write(json.dumps(ops, indent=2))
 PY
 

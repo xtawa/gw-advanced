@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
 """
-V0.2-V0.4 Offline Test Suite:
-1. Shell syntax checks (gw_wifiadb.sh, gw_udhcp.sh, gw_adb_backup.sh)
+V0.2-V0.4 Offline Test Suite (hardened after P0/P1 audit):
+1. Shell syntax checks + toybox toolset audit (verifies NO awk dependency)
 2. Init RC static validation (gw_recovery.rc)
-3. Wireless Download / NetOdin non-interference tests (ro.boot.wirelessd, pidof, misc BCB, cmdline)
-4. STA & AP failover + ADB key authentication security posture tests (mocked PATH)
-5. Offline libsepol SELinux patching of REAL SM-L705F stock sepolicy + seinfo/sesearch checks
+3. Wireless Download / NetOdin non-interference tests (ro.boot.wirelessd, pidof, NUL-padded 1024B misc BCB, cmdline)
+4. STA key blocking (BLOCKED_NO_KEY), STA key auth, AP fallback, and mock /proc/net/tcp client counting
+5. Offline libsepol SELinux patching of REAL SM-L705F stock sepolicy + P0-1/P0-2/P0-3/P1-1 sesearch assertions
 """
 
 import os
-import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -28,17 +26,26 @@ def make_mock_bin(bindir: str, name: str, body: str):
     os.chmod(p, 0o755)
 
 
-def test_shell_syntax():
-    print("[1/5] Checking shell syntax...")
+def test_shell_syntax_and_toybox():
+    print("[1/5] Checking shell syntax and toybox compatibility (no awk)...")
     for rel in [
         "recovery/wifi/gw_wifiadb.sh",
         "recovery/wifi/gw_udhcp.sh",
         "recovery/wifi/gw_adb_backup.sh",
+        "recovery/power/gw_powerd.sh",
     ]:
         p = os.path.join(ROOT, rel)
         cmd = ["bash", "-n", p] if rel.endswith("backup.sh") else ["sh", "-n", p]
         subprocess.run(cmd, check=True)
-    print("  PASS: all recovery shell scripts pass syntax check")
+        if not rel.endswith("backup.sh"):
+            src = open(p).read()
+            # Ensure on-device scripts never invoke `awk` (absent from SM-L705F recovery toybox)
+            for line in src.splitlines():
+                s = line.strip()
+                if s.startswith("#"):
+                    continue
+                assert "awk " not in s and "\tawk" not in s, f"Disallowed awk call in {rel}: {s}"
+    print("  PASS: all recovery shell scripts pass syntax check with zero awk dependencies")
 
 
 def test_init_rc():
@@ -53,14 +60,13 @@ def test_init_rc():
         "seclabel u:r:recovery:s0",
     ]:
         assert token in rc, f"Missing expected RC line: {token}"
-    # Ensure stock services are NOT overwritten
     assert "service recovery " not in rc
     assert "service wirelessd " not in rc
     print("  PASS: gw_recovery.rc defines isolated services without altering stock recovery/wirelessd")
 
 
 def run_wifiadb_scenario(name: str, extra_env: dict, mock_overrides: dict,
-                         misc_bytes: bytes = b"\x00" * 128,
+                         misc_bytes: bytes = b"\x00" * 1024,
                          cmdline: str = "bootconfig androidboot.serialconsole=0"):
     with tempfile.TemporaryDirectory() as td:
         bindir = os.path.join(td, "bin")
@@ -71,13 +77,20 @@ def run_wifiadb_scenario(name: str, extra_env: dict, mock_overrides: dict,
         open(misc, "wb").write(misc_bytes)
         cmdf = os.path.join(td, "cmdline")
         open(cmdf, "w").write(cmdline)
+        tcpf = os.path.join(td, "proc_tcp")
+        open(tcpf, "w").write(
+            "  sl  local_address rem_address   st tx_queue rx_queue\n"
+            "   0: 2A0AA8C0:15B3 010AA8C0:C123 01 00000000:00000000\n"
+            "   1: 00000000:15B3 00000000:0000 0A 00000000:00000000\n"
+        )
         props_log = os.path.join(td, "setprop.log")
         state_file = os.path.join(td, "gw_net.state")
         log_file = os.path.join(td, "gw_wifiadb.log")
         gw_tmp = os.path.join(td, "gw-tmp")
         os.makedirs(gw_tmp)
+        prod_keys = os.path.join(td, "prod_adb_keys")
+        data_keys = os.path.join(td, "data_adb_keys")
 
-        # Default mocks
         defaults = {
             "getprop": 'echo ""',
             "setprop": f'echo "$*" >> "{props_log}"',
@@ -91,6 +104,9 @@ def run_wifiadb_scenario(name: str, extra_env: dict, mock_overrides: dict,
             "dhcpd": "exit 0",
             "lsmod": "echo 'scsc_wlan 12345 0'",
             "sleep": "exit 0",
+            "usleep": "exit 0",
+            # Explicitly block awk in mock PATH to verify zero awk usage
+            "awk": 'echo "FORBIDDEN: awk is absent in SM-L705F recovery" >&2; exit 127',
         }
         defaults.update(mock_overrides)
         for k, v in defaults.items():
@@ -105,12 +121,16 @@ def run_wifiadb_scenario(name: str, extra_env: dict, mock_overrides: dict,
             "GW_BOOT_DELAY": "0",
             "GW_MISC_DEV": misc,
             "GW_PROC_CMDLINE": cmdf,
+            "GW_PROC_TCP": tcpf,
             "GW_SYS_NET": sysnet,
+            "GW_AP_CONF_BASE": os.path.join(ROOT, "recovery/wifi/gw_ap.conf"),
+            "GW_DHCPD_CONF_BASE": os.path.join(ROOT, "recovery/wifi/gw_dhcpd.conf"),
+            "GW_ADB_KEYS_PROD": prod_keys,
+            "GW_ADB_KEYS_DATA": data_keys,
             "GW_ONCE": "1",
         })
         env.update(extra_env)
 
-        # Stage optional files in GW_TMP if requested
         for fname, content in extra_env.get("_STAGE_FILES", []):
             open(os.path.join(gw_tmp, fname), "w").write(content)
         env.pop("_STAGE_FILES", None)
@@ -131,44 +151,37 @@ def run_wifiadb_scenario(name: str, extra_env: dict, mock_overrides: dict,
 
 def test_netodin_preservation():
     print("[3/5] Testing Wireless Download / NetOdin non-interference guards...")
-    # Case A: ro.boot.wirelessd=1
     rc, st, props, _ = run_wifiadb_scenario("prop", {}, {"getprop": '[ "$1" = "ro.boot.wirelessd" ] && echo 1'})
     assert rc == 0 and st.get("STATE") == "WIRELESS_DOWNLOAD" and "ctl.stop recovery" not in props
 
-    # Case B: wirelessd process running
     rc, st, props, _ = run_wifiadb_scenario("pidof", {}, {"pidof": '[ "$1" = "wirelessd" ] && echo 420'})
     assert rc == 0 and st.get("STATE") == "WIRELESS_DOWNLOAD" and "ctl.stop recovery" not in props
 
-    # Case C: misc BCB contains wireless
-    rc, st, props, _ = run_wifiadb_scenario("bcb", {}, {}, misc_bytes=b"boot-recovery\x00--wireless_download\x00".ljust(128, b"\x00"))
+    # BCB with recovery args placed after offset 64 + NUL bytes (tests P1-2 fix!)
+    bcb = (b"boot-recovery" + b"\x00" * 70 + b"recovery\n--wireless_download\n").ljust(1024, b"\x00")
+    rc, st, props, _ = run_wifiadb_scenario("bcb_offset", {}, {}, misc_bytes=bcb)
     assert rc == 0 and st.get("STATE") == "WIRELESS_DOWNLOAD" and "ctl.stop recovery" not in props
 
-    # Case D: kernel cmdline androidboot.wirelessd=2
     rc, st, props, _ = run_wifiadb_scenario("cmdline", {}, {}, cmdline="bootconfig androidboot.wirelessd=2")
     assert rc == 0 and st.get("STATE") == "WIRELESS_DOWNLOAD" and "ctl.stop recovery" not in props
-    print("  PASS: all 4 Wireless Download / NetOdin trigger paths cleanly yield without touching recovery or wlan0")
+    print("  PASS: all 4 Wireless Download trigger paths (incl. >64B NUL-padded BCB) cleanly yield")
 
 
 def test_wifi_and_adb_security():
-    print("[4/5] Testing Wi-Fi STA/AP failover and ADB authentication posture...")
-    # STA mode WITHOUT adb_keys -> must NOT silently open unauthenticated ADB on LAN
-    with tempfile.TemporaryDirectory() as td:
-        # Provide fake vendor/etc/wifi/gw_ap.conf in mock? STA won't need it.
-        pass
+    print("[4/5] Testing STA key blocking, STA key auth, AP fallback, and client count...")
+    # P0-4: STA mode WITHOUT adb_keys MUST block TCP 5555!
     rc, st, props, _ = run_wifiadb_scenario(
         "sta_no_key",
         {"_STAGE_FILES": [("wpa.conf", 'network={\n  ssid="LabWiFi"\n  psk="secretpass"\n}\n')]},
         {},
     )
     assert rc == 0
-    assert st.get("MODE") == "STA"
-    assert st.get("STATE") == "CONNECTED"
-    assert st.get("IP") == "192.168.1.55"
-    assert st.get("ADB_AUTH") == "KEY_REQUIRED"
-    assert st.get("ADB_STATE") == "AUTH_WAIT"
-    assert "service.adb.tcp.port 5555" in props
+    assert st.get("MODE") == "STA" and st.get("STATE") == "CONNECTED"
+    assert st.get("ADB_STATE") == "BLOCKED_NO_KEY"
+    assert "service.adb.tcp.port 5555" not in props, "STA without key must NOT open TCP 5555!"
+    assert "ctl.stop adbd" in props
 
-    # STA mode WITH adb_keys -> KEY_AUTH READY
+    # STA mode WITH adb_keys -> KEY_AUTH READY + TCP 5555 enabled
     rc, st, props, _ = run_wifiadb_scenario(
         "sta_with_key",
         {"_STAGE_FILES": [
@@ -178,13 +191,21 @@ def test_wifi_and_adb_security():
         {},
     )
     assert rc == 0
-    assert st.get("ADB_AUTH") == "KEY_AUTH"
-    assert st.get("ADB_STATE") == "READY"
-    print("  PASS: STA bring-up and ADB key-auth enforcement verified")
+    assert st.get("ADB_AUTH") == "KEY_AUTH" and st.get("ADB_STATE") == "READY"
+    assert "service.adb.tcp.port 5555" in props
+
+    # AP fallback mode (no wpa.conf) -> AP_ACTIVE with GWULTRA-REC-XXXX & 192.168.49.1
+    rc, st, props, _ = run_wifiadb_scenario("ap_fallback", {}, {})
+    assert rc == 0
+    assert st.get("MODE") == "AP" and st.get("STATE") == "AP_ACTIVE"
+    assert st.get("IP") == "192.168.49.1"
+    assert st.get("SSID", "").startswith("GWULTRA-REC-")
+    assert st.get("ADB_STATE") == "AUTH_WAIT"
+    print("  PASS: STA key blocking, STA key auth, and AP fallback verified with awk disabled")
 
 
 def test_offline_sepolicy():
-    print("[5/5] Testing offline libsepol SELinux patching on SM-L705F stock sepolicy...")
+    print("[5/5] Testing offline libsepol SELinux patching + P0/P1 rule assertions...")
     with tempfile.TemporaryDirectory() as td:
         bin_path = os.path.join(td, "sepolicy_patch")
         subprocess.run(
@@ -204,20 +225,28 @@ def test_offline_sepolicy():
         )
         print(" ", r.stdout.strip())
 
-        # Verify patched binary parses cleanly with seinfo and has 0 permissive domains in enforcing mode
         info = subprocess.check_output(["seinfo", out_pol], text=True)
         assert "Policy Version:             30" in info
         assert "Permissives:           0" in info
 
-        # Verify exact critical entrypoint rules exist
-        s1 = subprocess.check_output(["sesearch", "-A", "-s", "recovery", "-t", "shell_exec", "-c", "file", "-p", "entrypoint", out_pol], text=True)
-        assert "allow recovery shell_exec:file" in s1 and "entrypoint" in s1
-        s2 = subprocess.check_output(["sesearch", "-A", "-s", "recovery", "-t", "system_file", "-c", "file", "-p", "entrypoint", out_pol], text=True)
-        assert "allow recovery system_file:file" in s2 and "entrypoint" in s2
-        s3 = subprocess.check_output(["sesearch", "-A", "-s", "init", "-t", "recovery", "-c", "process", "-p", "noatsecure", out_pol], text=True)
-        assert "allow init recovery:process" in s3 and "noatsecure" in s3
-        s4 = subprocess.check_output(["sesearch", "-A", "-s", "adbd", "-t", "su", "-c", "process", "-p", "transition", out_pol], text=True)
-        assert "allow adbd su:process" in s4 and "transition" in s4
+        # Verify P0-1, P0-2, P0-3, P1-1 critical rules via sesearch
+        checks = [
+            ("recovery", "shell_exec", "file", "entrypoint"),
+            ("recovery", "system_file", "file", "entrypoint"),
+            ("init", "recovery", "process", "noatsecure"),
+            ("recovery", "adbd_config_prop", "property_service", "set"),     # P0-1
+            ("recovery", "rootfs", "file", "write"),                          # P0-2
+            ("recovery", "adb_keys_file", "file", "write"),                   # P0-2
+            ("adbd", "su", "process", "transition"),                          # P0-3
+            ("su", "recovery_block_device", "blk_file", "write"),             # P0-3
+            ("su", "tmpfs", "file", "write"),                                 # P0-3
+            ("su", "system_file", "file", "execute_no_trans"),                # P0-3
+            ("recovery", "proc_modules", "file", "read"),                     # P1-1
+            ("recovery", "shell_data_file", "file", "write"),                 # P1-1
+        ]
+        for s, t, c, p in checks:
+            out = subprocess.check_output(["sesearch", "-A", "-s", s, "-t", t, "-c", c, "-p", p, out_pol], text=True)
+            assert p in out, f"Missing SELinux allow rule: {s} -> {t}:{c} {p}"
 
         # Also test optional diag-permissive ruleset
         out_diag = os.path.join(td, "sepolicy.diag")
@@ -227,11 +256,11 @@ def test_offline_sepolicy():
         )
         info_diag = subprocess.check_output(["seinfo", out_diag], text=True)
         assert "Permissives:           4" in info_diag
-        print("  PASS: offline libsepol patch verified via seinfo & sesearch (strict enforcing + optional diag)")
+        print(f"  PASS: all {len(checks)} P0/P1 SELinux rules verified via seinfo & sesearch")
 
 
 def main():
-    test_shell_syntax()
+    test_shell_syntax_and_toybox()
     test_init_rc()
     test_netodin_preservation()
     test_wifi_and_adb_security()

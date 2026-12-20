@@ -167,12 +167,12 @@ poll_once() {
         fi
     fi
 
-    # Safe-to-flash advisory gate: capacity >= 25% OR actively charging (and not overheated)
+    # Safe-to-flash advisory gate: capacity >= 25%, OR (>= 15% AND actively charging), and not overheated
     FLASH_SAFE="UNKNOWN"
     if [ "$TEMP_ALERT" = "HIGH" ]; then
         FLASH_SAFE="BLOCK_TEMP"
     elif is_int "$CAPACITY"; then
-        if [ "$CAPACITY" -ge 25 ] || [ "$CHARGER_ONLINE" = "1" ]; then
+        if [ "$CAPACITY" -ge 25 ] || { [ "$CHARGER_ONLINE" = "1" ] && [ "$CAPACITY" -ge 15 ]; }; then
             FLASH_SAFE="OK"
         else
             FLASH_SAFE="LOW_BATT"

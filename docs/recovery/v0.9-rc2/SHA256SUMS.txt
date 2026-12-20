@@ -1,0 +1,3 @@
+70b85b9209192980b2e45e643e4cf493c103a8a7f4c6cfbad74cef87899e9e86  recovery-sm-l705f-v0.9-rc2-avb-testkey.img
+7c4090ab7c155f78acddf010867538ab9cf75d1002b139d12df3622a04252008  recovery-sm-l705f-v0.9-rc2-unsigned.img
+c1e2df490b8f596a52b1ea2803c22e863d4d29ca9bcfef520093d7c182322bc7  AP_recovery-sm-l705f-v0.9-rc2-avb.tar.md5

@@ -825,8 +825,24 @@ int main(int argc, char **argv)
 
 #else /* Target SM-L705F DRM + fbdev runtime */
 
+static void drm_destroy_buffer(struct drm_buf *b)
+{
+    if (b->map && b->map != MAP_FAILED && b->size > 0) {
+        munmap(b->map, (size_t)b->size);
+    }
+    if (d.drm_fd >= 0 && b->fb_id) {
+        ioctl(d.drm_fd, DRM_IOCTL_MODE_RMFB, &b->fb_id);
+    }
+    if (d.drm_fd >= 0 && b->handle) {
+        struct drm_mode_destroy_dumb dd = {.handle = b->handle};
+        ioctl(d.drm_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+    }
+    memset(b, 0, sizeof(*b));
+}
+
 static int drm_create_buffer(struct drm_buf *b)
 {
+    memset(b, 0, sizeof(*b));
     struct drm_mode_create_dumb c = {.width = d.w, .height = d.h, .bpp = 32};
     if (ioctl(d.drm_fd, DRM_IOCTL_MODE_CREATE_DUMB, &c) < 0)
         return -1;
@@ -834,34 +850,51 @@ static int drm_create_buffer(struct drm_buf *b)
     b->pitch = c.pitch;
     b->size = c.size;
 
+    if (b->pitch < d.w * 4 || b->size < (uint64_t)b->pitch * d.h) {
+        drm_destroy_buffer(b);
+        return -1;
+    }
+
     struct drm_mode_fb_cmd f = {.width = d.w, .height = d.h, .pitch = c.pitch,
                                 .bpp = 32, .depth = 24, .handle = c.handle};
-    if (ioctl(d.drm_fd, DRM_IOCTL_MODE_ADDFB, &f) < 0)
+    if (ioctl(d.drm_fd, DRM_IOCTL_MODE_ADDFB, &f) < 0) {
+        drm_destroy_buffer(b);
         return -1;
+    }
     b->fb_id = f.fb_id;
 
     struct drm_mode_map_dumb m = {.handle = c.handle};
-    if (ioctl(d.drm_fd, DRM_IOCTL_MODE_MAP_DUMB, &m) < 0)
+    if (ioctl(d.drm_fd, DRM_IOCTL_MODE_MAP_DUMB, &m) < 0) {
+        drm_destroy_buffer(b);
         return -1;
-    b->map = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, d.drm_fd, m.offset);
-    if (b->map == MAP_FAILED)
+    }
+    b->map = mmap(NULL, (size_t)b->size, PROT_READ | PROT_WRITE, MAP_SHARED, d.drm_fd, (off_t)m.offset);
+    if (b->map == MAP_FAILED) {
+        b->map = NULL;
+        drm_destroy_buffer(b);
         return -1;
-    memset(b->map, 0, b->size);
+    }
+    memset(b->map, 0, (size_t)b->size);
     return 0;
 }
 
-static int drm_open(void)
+static int drm_open_card(const char *path)
 {
-    d.drm_fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    d.drm_fd = open(path, O_RDWR | O_CLOEXEC);
     if (d.drm_fd < 0)
         return -1;
-    ioctl(d.drm_fd, DRM_IOCTL_SET_MASTER, 0);
+    if (ioctl(d.drm_fd, DRM_IOCTL_SET_MASTER, 0) < 0) {
+        logmsg("drm: SET_MASTER failed on %s: %s", path, strerror(errno));
+        return -1;
+    }
 
     struct drm_mode_card_res res = {0};
     if (ioctl(d.drm_fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0)
         return -1;
     uint32_t conns[16], crtcs[16], encs[16];
-    if (res.count_connectors > 16 || res.count_crtcs > 16 || res.count_encoders > 16)
+    if (res.count_connectors == 0 || res.count_connectors > 16 ||
+        res.count_crtcs == 0 || res.count_crtcs > 16 ||
+        res.count_encoders > 16)
         return -1;
     res.connector_id_ptr = (uintptr_t)conns;
     res.crtc_id_ptr = (uintptr_t)crtcs;
@@ -870,6 +903,8 @@ static int drm_open(void)
     if (ioctl(d.drm_fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0)
         return -1;
 
+    d.conn_id = 0;
+    d.crtc_id = 0;
     for (uint32_t i = 0; i < res.count_connectors; i++) {
         struct drm_mode_get_connector c = {.connector_id = conns[i]};
         if (ioctl(d.drm_fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) < 0)
@@ -887,18 +922,32 @@ static int drm_open(void)
             continue;
         d.conn_id = conns[i];
         d.mode = modes[0];
+
         uint32_t crtc = 0;
         if (c.encoder_id) {
             struct drm_mode_get_encoder e = {.encoder_id = c.encoder_id};
             if (ioctl(d.drm_fd, DRM_IOCTL_MODE_GETENCODER, &e) == 0)
                 crtc = e.crtc_id;
         }
-        if (!crtc && res.count_crtcs)
+        if (!crtc && c.count_encoders) {
+            for (uint32_t j = 0; j < c.count_encoders && !crtc; j++) {
+                struct drm_mode_get_encoder e = {.encoder_id = ce[j]};
+                if (ioctl(d.drm_fd, DRM_IOCTL_MODE_GETENCODER, &e) == 0) {
+                    for (uint32_t k = 0; k < res.count_crtcs; k++) {
+                        if (e.possible_crtcs & (1u << k)) {
+                            crtc = crtcs[k];
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!crtc)
             crtc = crtcs[0];
         d.crtc_id = crtc;
         break;
     }
-    if (!d.conn_id || !d.crtc_id)
+    if (!d.conn_id || !d.crtc_id || d.mode.hdisplay == 0 || d.mode.vdisplay == 0)
         return -1;
 
     d.w = d.mode.hdisplay;
@@ -909,8 +958,22 @@ static int drm_open(void)
     d.pitch = d.buf[1].pitch;
     d.draw = d.buf[1].map;
     d.bgr = 0;
-    logmsg("drm: %ux%u conn=%u crtc=%u", d.w, d.h, d.conn_id, d.crtc_id);
+    logmsg("drm: %s %ux%u conn=%u crtc=%u", path, d.w, d.h, d.conn_id, d.crtc_id);
     return 0;
+}
+
+static void display_close(void);
+
+static int drm_open(void)
+{
+    char path[32];
+    for (int idx = 0; idx < 4; idx++) {
+        snprintf(path, sizeof(path), "/dev/dri/card%d", idx);
+        if (drm_open_card(path) == 0)
+            return 0;
+        display_close();
+    }
+    return -1;
 }
 
 static int fb_open(void)
@@ -921,79 +984,117 @@ static int fb_open(void)
     if (d.fb_fd < 0)
         return -1;
     if (ioctl(d.fb_fd, FBIOGET_VSCREENINFO, &d.var) < 0 ||
-        ioctl(d.fb_fd, FBIOGET_FSCREENINFO, &d.fix) < 0 || d.var.bits_per_pixel != 32)
+        ioctl(d.fb_fd, FBIOGET_FSCREENINFO, &d.fix) < 0 ||
+        d.var.bits_per_pixel != 32 || d.var.xres == 0 || d.var.yres == 0)
         return -1;
     d.w = d.var.xres;
     d.h = d.var.yres;
     d.pitch = d.fix.line_length;
-    d.fb_map = mmap(NULL, d.fix.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, d.fb_fd, 0);
-    if (d.fb_map == MAP_FAILED)
+    if (d.pitch < d.w * 4 || d.fix.smem_len < (size_t)d.pitch * d.h) {
+        logmsg("fbdev: invalid smem_len=%u for %ux%u pitch=%u", d.fix.smem_len, d.w, d.h, d.pitch);
         return -1;
+    }
+    d.fb_map = mmap(NULL, d.fix.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, d.fb_fd, 0);
+    if (d.fb_map == MAP_FAILED) {
+        d.fb_map = NULL;
+        return -1;
+    }
     d.draw = d.fb_map;
     d.bgr = (d.var.blue.offset == 0);
     ioctl(d.fb_fd, FBIOBLANK, FB_BLANK_UNBLANK);
-    logmsg("fbdev: %ux%u bgr=%d", d.w, d.h, d.bgr);
+    logmsg("fbdev: %ux%u pitch=%u bgr=%d", d.w, d.h, d.pitch, d.bgr);
     return 0;
 }
 
-static void present(void)
+static int present(void)
 {
     if (d.drm_fd >= 0) {
         int back = !d.front;
         struct drm_mode_crtc c = {.crtc_id = d.crtc_id, .fb_id = d.buf[back].fb_id,
                                   .set_connectors_ptr = (uintptr_t)&d.conn_id,
                                   .count_connectors = 1, .mode = d.mode, .mode_valid = 1};
-        ioctl(d.drm_fd, DRM_IOCTL_MODE_SETCRTC, &c);
+        if (ioctl(d.drm_fd, DRM_IOCTL_MODE_SETCRTC, &c) < 0) {
+            logmsg("drm: SETCRTC failed: %s", strerror(errno));
+            return -1;
+        }
         struct drm_mode_fb_dirty_cmd dirty = {.fb_id = d.buf[back].fb_id};
-        ioctl(d.drm_fd, DRM_IOCTL_MODE_DIRTYFB, &dirty);
+        if (ioctl(d.drm_fd, DRM_IOCTL_MODE_DIRTYFB, &dirty) < 0 && errno != ENOSYS && errno != EINVAL) {
+            logmsg("drm: DIRTYFB warn: %s", strerror(errno));
+        }
         d.front = back;
         d.draw = d.buf[!d.front].map;
         d.pitch = d.buf[!d.front].pitch;
+        return 0;
     } else if (d.fb_fd >= 0) {
         d.var.yoffset = 0;
-        ioctl(d.fb_fd, FBIOPAN_DISPLAY, &d.var);
+        if (ioctl(d.fb_fd, FBIOPAN_DISPLAY, &d.var) < 0) {
+            logmsg("fbdev: FBIOPAN_DISPLAY warn: %s", strerror(errno));
+        }
+        return 0;
     }
+    return -1;
 }
 
 static void display_close(void)
 {
     if (d.drm_fd >= 0) {
+        drm_destroy_buffer(&d.buf[0]);
+        drm_destroy_buffer(&d.buf[1]);
         ioctl(d.drm_fd, DRM_IOCTL_DROP_MASTER, 0);
         close(d.drm_fd);
         d.drm_fd = -1;
+        d.conn_id = 0;
+        d.crtc_id = 0;
+    }
+    if (d.fb_map && d.fb_map != MAP_FAILED && d.fix.smem_len > 0) {
+        munmap(d.fb_map, d.fix.smem_len);
+        d.fb_map = NULL;
     }
     if (d.fb_fd >= 0) {
         close(d.fb_fd);
         d.fb_fd = -1;
     }
+    d.draw = NULL;
 }
 
-static void set_brightness(int on)
+/* Returns number of backlight sysfs nodes updated; caller handles OLED black-frame fallback */
+static int set_brightness(int on)
 {
+    int updated = 0;
     DIR *dir = opendir("/sys/class/backlight");
-    if (!dir)
-        return;
-    struct dirent *e;
-    while ((e = readdir(dir))) {
-        if (e->d_name[0] == '.') continue;
-        char path[256], buf[32];
-        int maxv = 255;
-        snprintf(path, sizeof(path), "/sys/class/backlight/%s/max_brightness", e->d_name);
-        int fd = open(path, O_RDONLY);
-        if (fd >= 0) {
-            ssize_t n = read(fd, buf, sizeof(buf) - 1);
-            if (n > 0) { buf[n] = '\0'; maxv = atoi(buf); }
-            close(fd);
+    if (dir) {
+        struct dirent *e;
+        while ((e = readdir(dir))) {
+            if (e->d_name[0] == '.') continue;
+            char path[320], buf[32];
+            int maxv = 255;
+            snprintf(path, sizeof(path), "/sys/class/backlight/%s/max_brightness", e->d_name);
+            int fd = open(path, O_RDONLY);
+            if (fd >= 0) {
+                ssize_t n = read(fd, buf, sizeof(buf) - 1);
+                if (n > 0) { buf[n] = '\0'; int v = atoi(buf); if (v > 0) maxv = v; }
+                close(fd);
+            }
+            snprintf(path, sizeof(path), "/sys/class/backlight/%s/brightness", e->d_name);
+            fd = open(path, O_WRONLY);
+            if (fd >= 0) {
+                int len = snprintf(buf, sizeof(buf), "%d", on ? (maxv * 2 / 3) : 0);
+                if (write(fd, buf, (size_t)len) > 0)
+                    updated++;
+                close(fd);
+            }
         }
-        snprintf(path, sizeof(path), "/sys/class/backlight/%s/brightness", e->d_name);
-        fd = open(path, O_WRONLY);
-        if (fd >= 0) {
-            int len = snprintf(buf, sizeof(buf), "%d", on ? (maxv * 2 / 3) : 0);
-            (void)!write(fd, buf, (size_t)len);
-            close(fd);
-        }
+        closedir(dir);
     }
-    closedir(dir);
+    if (d.fb_fd >= 0) {
+        ioctl(d.fb_fd, FBIOBLANK, on ? FB_BLANK_UNBLANK : FB_BLANK_POWERDOWN);
+    }
+    if (!on && updated == 0 && d.draw) {
+        /* OLED fallback when no backlight sysfs exists: push pure black frame */
+        clear_screen();
+        present();
+    }
+    return updated;
 }
 
 static void run_cmd(const char *const argv[])
@@ -1003,8 +1104,12 @@ static void run_cmd(const char *const argv[])
         execv(argv[0], (char *const *)argv);
         _exit(127);
     }
-    if (p > 0)
-        waitpid(p, NULL, 0);
+    if (p > 0) {
+        int status = 0;
+        waitpid(p, &status, 0);
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            logmsg("cmd %s exited status=%d", argv[0], status);
+    }
 }
 
 static void setprop_val(const char *k, const char *v)
@@ -1020,6 +1125,94 @@ static long now_ms(void)
     return (long)t.tv_sec * 1000L + t.tv_nsec / 1000000L;
 }
 
+/* ---------- Input Device Management (EVIOCGABS + SYN_REPORT + Event Queue) ---------- */
+
+typedef struct {
+    int fd;
+    char path[64];
+    int has_abs_y;
+    int abs_y_min;
+    int abs_y_max;
+    int cur_y_scaled;
+    int touch_pressed;
+    int touch_pending_syn;
+} input_dev_t;
+
+typedef struct {
+    int code;
+    int is_long_pwr;
+    int touch_y;
+} queued_ev_t;
+
+static input_dev_t g_inputs[MAX_INPUTS];
+static int g_ninputs = 0;
+
+static void close_all_inputs(void)
+{
+    for (int i = 0; i < g_ninputs; i++) {
+        if (g_inputs[i].fd >= 0)
+            close(g_inputs[i].fd);
+        g_inputs[i].fd = -1;
+    }
+    g_ninputs = 0;
+}
+
+static int input_already_open(const char *path)
+{
+    for (int i = 0; i < g_ninputs; i++) {
+        if (g_inputs[i].fd >= 0 && strcmp(g_inputs[i].path, path) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static void scan_inputs(void)
+{
+    DIR *dir = opendir("/dev/input");
+    if (!dir)
+        return;
+    struct dirent *e;
+    while ((e = readdir(dir)) && g_ninputs < MAX_INPUTS) {
+        if (strncmp(e->d_name, "event", 5) != 0) continue;
+        char path[64];
+        snprintf(path, sizeof(path), "/dev/input/%.48s", e->d_name);
+        if (input_already_open(path)) continue;
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+
+        input_dev_t *dev = &g_inputs[g_ninputs++];
+        memset(dev, 0, sizeof(*dev));
+        dev->fd = fd;
+        snprintf(dev->path, sizeof(dev->path), "%s", path);
+        dev->cur_y_scaled = (int)d.h / 2;
+
+        struct input_absinfo absinfo;
+        if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &absinfo) == 0 && absinfo.maximum > absinfo.minimum) {
+            dev->has_abs_y = 1;
+            dev->abs_y_min = absinfo.minimum;
+            dev->abs_y_max = absinfo.maximum;
+            logmsg("input: %s MT_Y=[%d..%d]", path, dev->abs_y_min, dev->abs_y_max);
+        } else if (ioctl(fd, EVIOCGABS(ABS_Y), &absinfo) == 0 && absinfo.maximum > absinfo.minimum) {
+            dev->has_abs_y = 1;
+            dev->abs_y_min = absinfo.minimum;
+            dev->abs_y_max = absinfo.maximum;
+            logmsg("input: %s ABS_Y=[%d..%d]", path, dev->abs_y_min, dev->abs_y_max);
+        }
+    }
+    closedir(dir);
+}
+
+static int scale_touch_y(const input_dev_t *dev, int raw_y)
+{
+    if (!dev->has_abs_y || dev->abs_y_max <= dev->abs_y_min)
+        return raw_y;
+    long span = (long)dev->abs_y_max - (long)dev->abs_y_min;
+    long norm = (long)raw_y - (long)dev->abs_y_min;
+    if (norm < 0) norm = 0;
+    if (norm > span) norm = span;
+    return (int)(norm * (long)d.h / span);
+}
+
 static int execute_action(menu_action_t act, ui_state_t *st)
 {
     switch (act) {
@@ -1031,6 +1224,7 @@ static int execute_action(menu_action_t act, ui_state_t *st)
     case ACT_VIEW_LOGS:      st->page = PAGE_LOGS; return 0;
     case ACT_STOCK_RECOVERY:
         logmsg("action: handing off display to stock recovery");
+        close_all_inputs();
         display_close();
         setprop_val("ctl.start", "recovery");
         return 1; /* exit gw_ui */
@@ -1078,89 +1272,142 @@ int main(void)
         return 1;
     }
     set_brightness(1);
+    scan_inputs();
 
-    struct pollfd fds[MAX_INPUTS];
-    int nfds = 0;
-    DIR *dir = opendir("/dev/input");
-    struct dirent *e;
-    while (dir && (e = readdir(dir)) && nfds < MAX_INPUTS) {
-        if (strncmp(e->d_name, "event", 5) != 0) continue;
-        char path[64];
-        snprintf(path, sizeof(path), "/dev/input/%s", e->d_name);
-        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd >= 0) {
-            fds[nfds].fd = fd;
-            fds[nfds].events = POLLIN;
-            nfds++;
-        }
-    }
-    if (dir) closedir(dir);
-
-    ui_state_t st;
+    ui_state_t st, prev_st;
     memset(&st, 0, sizeof(st));
     st.page = PAGE_HOME;
 
     long last_input = now_ms();
+    long last_scan = last_input;
     long pwr_down_ms = 0;
-    int last_touch_y = (int)d.h / 2;
 
-    net_state_t ns;
-    power_state_t ps;
+    net_state_t ns, prev_ns;
+    power_state_t ps, prev_ps;
     load_net_state(&ns);
     load_power_state(&ps);
     render_ui(&st, &ns, &ps);
-    present();
+    if (present() < 0 && d.drm_fd >= 0) {
+        logmsg("drm initial present failed, trying fbdev fallback");
+        display_close();
+        if (fb_open() == 0) {
+            render_ui(&st, &ns, &ps);
+            present();
+        }
+    }
+    prev_st = st;
+    prev_ns = ns;
+    prev_ps = ps;
 
     for (;;) {
-        int r = poll(fds, (nfds_t)nfds, 1000);
-        int event_code = -1;
-        int is_long_pwr = 0;
+        long tnow = now_ms();
+        if (tnow - last_scan >= 5000L) {
+            scan_inputs();
+            last_scan = tnow;
+        }
 
-        for (int i = 0; r > 0 && i < nfds; i++) {
-            if (!(fds[i].revents & POLLIN)) continue;
+        struct pollfd pfds[MAX_INPUTS];
+        int map_idx[MAX_INPUTS];
+        int np = 0;
+        for (int i = 0; i < g_ninputs; i++) {
+            if (g_inputs[i].fd >= 0) {
+                pfds[np].fd = g_inputs[i].fd;
+                pfds[np].events = POLLIN;
+                pfds[np].revents = 0;
+                map_idx[np] = i;
+                np++;
+            }
+        }
+
+        int r = poll(pfds, (nfds_t)np, 1000);
+        queued_ev_t queue[32];
+        int qlen = 0;
+
+        for (int i = 0; r > 0 && i < np; i++) {
+            input_dev_t *dev = &g_inputs[map_idx[i]];
+            if (pfds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                logmsg("input: closing %s on revents=0x%x", dev->path, pfds[i].revents);
+                close(dev->fd);
+                dev->fd = -1;
+                continue;
+            }
+            if (!(pfds[i].revents & POLLIN)) continue;
+
             struct input_event ev;
-            while (read(fds[i].fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+            while (read(dev->fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
                 if (ev.type == EV_ABS && (ev.code == ABS_MT_POSITION_Y || ev.code == ABS_Y)) {
-                    last_touch_y = ev.value;
+                    dev->cur_y_scaled = scale_touch_y(dev, ev.value);
+                } else if (ev.type == EV_ABS && ev.code == ABS_MT_TRACKING_ID) {
+                    if (ev.value >= 0 && !dev->touch_pressed) {
+                        dev->touch_pressed = 1;
+                        dev->touch_pending_syn = 1;
+                    } else if (ev.value < 0) {
+                        dev->touch_pressed = 0;
+                    }
                 } else if (ev.type == EV_KEY) {
-                    if (ev.code == KEY_POWER) {
+                    if (ev.code == BTN_TOUCH) {
+                        if (ev.value == 1 && !dev->touch_pressed) {
+                            dev->touch_pressed = 1;
+                            dev->touch_pending_syn = 1;
+                        } else if (ev.value == 0) {
+                            dev->touch_pressed = 0;
+                        }
+                    } else if (ev.code == KEY_POWER) {
                         if (ev.value == 1) pwr_down_ms = now_ms();
                         else if (ev.value == 0 && pwr_down_ms > 0) {
                             long dur = now_ms() - pwr_down_ms;
                             pwr_down_ms = 0;
-                            if (dur >= LONG_PRESS_MS) is_long_pwr = 1;
-                            event_code = KEY_POWER;
+                            if (qlen < 32) {
+                                queue[qlen].code = KEY_POWER;
+                                queue[qlen].is_long_pwr = (dur >= LONG_PRESS_MS);
+                                queue[qlen].touch_y = dev->cur_y_scaled;
+                                qlen++;
+                            }
                             logmsg("key KEY_POWER dur=%ldms", dur);
                         }
-                    } else if (ev.value == 1) {
-                        event_code = ev.code;
-                        logmsg("key code=%d (0x%x) touch_y=%d", ev.code, ev.code, last_touch_y);
+                    } else if (ev.value == 1 && qlen < 32) {
+                        queue[qlen].code = ev.code;
+                        queue[qlen].is_long_pwr = 0;
+                        queue[qlen].touch_y = dev->cur_y_scaled;
+                        qlen++;
+                        logmsg("key code=%d (0x%x)", ev.code, ev.code);
                     }
+                } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
+                    /* Commit touch event only after full coordinate frame arrives */
+                    if (dev->touch_pending_syn && qlen < 32) {
+                        queue[qlen].code = BTN_TOUCH;
+                        queue[qlen].is_long_pwr = 0;
+                        queue[qlen].touch_y = dev->cur_y_scaled;
+                        qlen++;
+                        logmsg("touch tap scaled_y=%d (h=%u)", dev->cur_y_scaled, d.h);
+                    }
+                    dev->touch_pending_syn = 0;
                 }
             }
         }
 
-        if (event_code >= 0) {
+        int force_redraw = 0;
+        for (int qi = 0; qi < qlen; qi++) {
+            int event_code = queue[qi].code;
+            int is_long_pwr = queue[qi].is_long_pwr;
+            int touch_y = queue[qi].touch_y;
+
             last_input = now_ms();
             if (st.blank) {
                 st.blank = 0;
                 set_brightness(1);
-                load_net_state(&ns);
-                load_power_state(&ps);
-                render_ui(&st, &ns, &ps);
-                present();
+                force_redraw = 1;
                 continue;
             }
 
-            /* Translate touch vertical zones into navigation actions */
             int act_confirm = (event_code == KEY_POWER && !is_long_pwr);
             int act_back    = (event_code == KEY_POWER && is_long_pwr);
             int act_next    = (event_code == KEY_APPSELECT || event_code == KEY_BACK || event_code == KEY_VOLUMEDOWN);
             int act_prev    = (event_code == KEY_WINK || event_code == KEY_HOMEPAGE ||
                                event_code == KEY_STEM_PRIMARY || event_code == KEY_VOLUMEUP);
             if (event_code == BTN_TOUCH) {
-                if (last_touch_y < (int)d.h / 3) act_prev = 1;
-                else if (last_touch_y > (int)d.h * 2 / 3) act_next = 1;
+                if (touch_y < (int)d.h / 3) act_prev = 1;
+                else if (touch_y > (int)d.h * 2 / 3) act_next = 1;
                 else act_confirm = 1;
             }
 
@@ -1197,11 +1444,12 @@ int main(void)
                     st.page = PAGE_MENU;
                 }
             } else {
-                /* Info / Logs sub-pages */
                 if (act_confirm || act_back || act_next || act_prev)
                     st.page = PAGE_MENU;
             }
-        } else if (!st.blank && (now_ms() - last_input > IDLE_BLANK_MS)) {
+        }
+
+        if (qlen == 0 && !st.blank && (now_ms() - last_input > IDLE_BLANK_MS)) {
             st.blank = 1;
             set_brightness(0);
             continue;
@@ -1210,8 +1458,17 @@ int main(void)
         if (!st.blank) {
             load_net_state(&ns);
             load_power_state(&ps);
-            render_ui(&st, &ns, &ps);
-            present();
+            int dirty = force_redraw ||
+                        (memcmp(&st, &prev_st, sizeof(st)) != 0) ||
+                        (memcmp(&ns, &prev_ns, sizeof(ns)) != 0) ||
+                        (memcmp(&ps, &prev_ps, sizeof(ps)) != 0);
+            if (dirty) {
+                render_ui(&st, &ns, &ps);
+                present();
+                prev_st = st;
+                prev_ns = ns;
+                prev_ps = ps;
+            }
         }
     }
 }

@@ -5,17 +5,21 @@
 # Samsung Recovery. Supports both STA mode (/cache/gw-recovery/wpa.conf) and
 # persistent WPA2-PSK fallback AP (GWULTRA-REC-XXXX).
 #
-# Testability: Paths and commands can be overridden via GW_* environment
-# variables for offline host/mock testing without modifying script logic.
+# Verified against SM-L705F stock recovery toybox toolset (NO awk dependency).
 
 GW_TMP="${GW_TMP:-/tmp/gw-recovery}"
 GW_LOG="${GW_LOG:-/tmp/gw_wifiadb.log}"
 GW_NET_STATE="${GW_NET_STATE:-/tmp/gw_net.state}"
-GW_BOOT_DELAY="${GW_BOOT_DELAY:-6}"
+GW_BOOT_DELAY="${GW_BOOT_DELAY:-8}"
 GW_CACHE_DEV="${GW_CACHE_DEV:-/dev/block/by-name/cache}"
 GW_MISC_DEV="${GW_MISC_DEV:-/dev/block/by-name/misc}"
 GW_PROC_CMDLINE="${GW_PROC_CMDLINE:-/proc/cmdline}"
+GW_PROC_TCP="${GW_PROC_TCP:-/proc/net/tcp}"
 GW_SYS_NET="${GW_SYS_NET:-/sys/class/net}"
+GW_AP_CONF_BASE="${GW_AP_CONF_BASE:-/vendor/etc/wifi/gw_ap.conf}"
+GW_DHCPD_CONF_BASE="${GW_DHCPD_CONF_BASE:-/vendor/etc/wifi/gw_dhcpd.conf}"
+GW_ADB_KEYS_PROD="${GW_ADB_KEYS_PROD:-/product/etc/security/adb_keys}"
+GW_ADB_KEYS_DATA="${GW_ADB_KEYS_DATA:-/data/misc/adb/adb_keys}"
 GW_ADB_PORT="${GW_ADB_PORT:-5555}"
 GW_ONCE="${GW_ONCE:-0}"
 
@@ -40,7 +44,7 @@ ADB_CLIENTS=$ADB_CLIENTS
 NOTE=$NET_NOTE
 EOF
     mv "${GW_NET_STATE}.new" "$GW_NET_STATE"
-    echo "gw_wifiadb: state=$NET_STATE mode=$NET_MODE iface=$NET_IFACE ip=$NET_IP adb=$ADB_STATE($ADB_AUTH) note=$NET_NOTE"
+    echo "gw_wifiadb: state=$NET_STATE mode=$NET_MODE iface=$NET_IFACE ip=$NET_IP adb=$ADB_STATE($ADB_AUTH) clients=$ADB_CLIENTS note=$NET_NOTE"
 }
 
 NET_STATE="INIT"
@@ -66,8 +70,9 @@ check_wireless_download() {
         echo "gw_wifiadb: wirelessd process running; yielding to Wireless Download"
         return 0
     fi
+    # Read 1024 bytes of misc BCB and strip NUL bytes so binary data never fools grep
     if [ -r "$GW_MISC_DEV" ]; then
-        if head -c 128 "$GW_MISC_DEV" 2>/dev/null | grep -qiE 'wireless|download'; then
+        if head -c 1024 "$GW_MISC_DEV" 2>/dev/null | tr -d '\0' | grep -qiE 'wireless|download'; then
             echo "gw_wifiadb: misc BCB requests wireless/download; yielding"
             return 0
         fi
@@ -81,7 +86,7 @@ check_wireless_download() {
     return 1
 }
 
-# Give stock recovery time to evaluate BCB / ro.boot.wirelessd and spawn wirelessd.
+# Give stock recovery time (8s) to evaluate BCB / ro.boot.wirelessd and spawn wirelessd.
 if [ "$GW_BOOT_DELAY" -gt 0 ] 2>/dev/null; then
     sleep "$GW_BOOT_DELAY"
 fi
@@ -95,22 +100,28 @@ fi
 
 # ---------- Switch from Stock Recovery UI to GW-Advanced Services ----------
 NET_STATE="STARTING"
-NET_NOTE="Starting power monitor & UI"
+NET_NOTE="Stopping stock UI, starting services"
 write_net_state
 
-setprop ctl.stop recovery 2>/dev/null
-sleep 1
-setprop ctl.start gw_powerd 2>/dev/null
-setprop ctl.start gw_ui 2>/dev/null
+if ! setprop ctl.stop recovery; then
+    echo "gw_wifiadb: WARN setprop ctl.stop recovery returned $?"
+fi
+# Wait up to 3s for stock recovery to release DRM master cleanly
+w=0
+while pidof recovery >/dev/null 2>&1 && [ $w -lt 6 ]; do
+    usleep 500000 2>/dev/null || sleep 1
+    w=$((w + 1))
+done
+setprop ctl.start gw_powerd || echo "gw_wifiadb: WARN failed starting gw_powerd"
+setprop ctl.start gw_ui || echo "gw_wifiadb: WARN failed starting gw_ui"
 
-# ---------- Stage Optional Configs & Authorized ADB Keys from /cache ----------
+# ---------- Stage Optional Configs & Authorized ADB Keys ----------
 HAS_WPA_CONF=0
 HAS_HOSTAPD_OVERRIDE=0
 HAS_ADB_KEYS=0
-ALLOW_AP_UNAUTH=0
 
 if mount -t ext4 -o ro "$GW_CACHE_DEV" /tmp/gw-cache 2>/dev/null; then
-    for f in wpa.conf hostapd.conf adb_keys allow_ap_only_unauth; do
+    for f in wpa.conf hostapd.conf adb_keys; do
         if [ -f "/tmp/gw-cache/gw-recovery/$f" ]; then
             cp "/tmp/gw-cache/gw-recovery/$f" "$GW_TMP/$f" 2>/dev/null
         fi
@@ -122,33 +133,44 @@ if mount -t ext4 -o ro "$GW_CACHE_DEV" /tmp/gw-cache 2>/dev/null; then
     umount /tmp/gw-cache 2>/dev/null
 fi
 
-# Also honor build-time provisioned ADB keys in /vendor/etc/gw-recovery/adb_keys
-if [ ! -s "$GW_TMP/adb_keys" ] && [ -s /vendor/etc/gw-recovery/adb_keys ]; then
-    cp /vendor/etc/gw-recovery/adb_keys "$GW_TMP/adb_keys" 2>/dev/null
+# 1. Check build-time provisioned key already at /product/etc/security/adb_keys
+if [ -s "$GW_ADB_KEYS_PROD" ]; then
+    HAS_ADB_KEYS=1
+    echo "gw_wifiadb: build-time ADB keys present at $GW_ADB_KEYS_PROD"
 fi
 
+# 2. If runtime /cache/gw-recovery/adb_keys was provided, stage to both adbd key paths
 if [ -s "$GW_TMP/adb_keys" ]; then
-    HAS_ADB_KEYS=1
-    mkdir -p /data/misc/adb 2>/dev/null
-    cp "$GW_TMP/adb_keys" /data/misc/adb/adb_keys 2>/dev/null
-    chmod 0640 /data/misc/adb/adb_keys 2>/dev/null
-    # Ensure /adb_keys symlink target or direct file resolves
-    mkdir -p /product/etc/security 2>/dev/null
-    cp "$GW_TMP/adb_keys" /product/etc/security/adb_keys 2>/dev/null
-    chmod 0644 /product/etc/security/adb_keys 2>/dev/null
+    staged=0
+    mkdir -p "$(dirname "$GW_ADB_KEYS_PROD")" 2>/dev/null
+    if cp "$GW_TMP/adb_keys" "$GW_ADB_KEYS_PROD" && chmod 0644 "$GW_ADB_KEYS_PROD"; then
+        staged=1
+    else
+        echo "gw_wifiadb: ERROR failed staging adb_keys to $GW_ADB_KEYS_PROD"
+    fi
+    mkdir -p "$(dirname "$GW_ADB_KEYS_DATA")" 2>/dev/null
+    if cp "$GW_TMP/adb_keys" "$GW_ADB_KEYS_DATA" && chmod 0640 "$GW_ADB_KEYS_DATA"; then
+        staged=1
+    else
+        echo "gw_wifiadb: WARN failed staging adb_keys to $GW_ADB_KEYS_DATA"
+    fi
+    if [ "$staged" = "1" ]; then
+        HAS_ADB_KEYS=1
+        echo "gw_wifiadb: staged runtime ADB keys from /cache"
+    fi
 fi
+
 [ -f "$GW_TMP/wpa.conf" ] && HAS_WPA_CONF=1
 [ -f "$GW_TMP/hostapd.conf" ] && HAS_HOSTAPD_OVERRIDE=1
-[ -f "$GW_TMP/allow_ap_only_unauth" ] && ALLOW_AP_UNAUTH=1
 
 # ---------- Ensure SCSC Wi-Fi Modules Loaded (rfkill -> cfg80211 -> scsc_wlan) ----------
 ensure_wifi_modules() {
     if [ ! -d "$GW_SYS_NET/wlan0" ]; then
         if ! lsmod 2>/dev/null | grep -q '^scsc_wlan'; then
-            echo "gw_wifiadb: scsc_wlan not present in lsmod; attempting stock module load order"
-            [ -f /system/lib/modules/rfkill.ko ] && insmod /system/lib/modules/rfkill.ko 2>/dev/null
-            [ -f /lib/modules/cfg80211.ko ] && insmod /lib/modules/cfg80211.ko 2>/dev/null
-            [ -f /lib/modules/scsc_wlan.ko ] && insmod /lib/modules/scsc_wlan.ko 2>/dev/null
+            echo "gw_wifiadb: scsc_wlan not present in lsmod; loading stock modules"
+            [ -f /system/lib/modules/rfkill.ko ] && insmod /system/lib/modules/rfkill.ko 2>&1
+            [ -f /lib/modules/cfg80211.ko ] && insmod /lib/modules/cfg80211.ko 2>&1
+            [ -f /lib/modules/scsc_wlan.ko ] && insmod /lib/modules/scsc_wlan.ko 2>&1
         fi
     fi
 }
@@ -169,7 +191,38 @@ if [ ! -d "$GW_SYS_NET/wlan0" ]; then
     while :; do sleep 10; done
 fi
 
-ip link set wlan0 up 2>/dev/null
+ip link set wlan0 up 2>&1
+
+# ---------- Process Cleanup Helpers ----------
+kill_pidfile() {
+    pf="$1"
+    if [ -f "$pf" ]; then
+        pid="$(cat "$pf" 2>/dev/null)"
+        if [ -n "$pid" ]; then
+            kill "$pid" 2>/dev/null
+            t=0
+            while kill -0 "$pid" 2>/dev/null && [ $t -lt 4 ]; do
+                usleep 500000 2>/dev/null || sleep 1
+                t=$((t + 1))
+            done
+            kill -9 "$pid" 2>/dev/null
+        fi
+        rm -f "$pf"
+    fi
+}
+
+stop_sta() {
+    kill_pidfile /tmp/wpa/pid
+    rm -f /tmp/wpa/wlan0
+    ip addr flush dev wlan0 2>/dev/null
+}
+
+stop_ap() {
+    kill_pidfile /tmp/hostapd/pid
+    kill_pidfile /tmp/gw_dhcpd.pid
+    rm -f "/tmp/hostapd/$NET_IFACE"
+    ip addr flush dev "$NET_IFACE" 2>/dev/null
+}
 
 # ---------- Random Safe Passphrase Helper (no look-alike 0/o/1/l/i) ----------
 rand_chars() {
@@ -203,43 +256,57 @@ ap_identity() {
     fi
 }
 
-# ---------- ADB Start with Security Posture Enforcement ----------
+# ---------- ADB Start with Real Security Enforcement ----------
 start_adb() {
     mode="$1"
-    # Never expose unauthenticated ADB on a joined LAN (STA mode).
+    # Never open TCP 5555 on a joined LAN (STA) without provisioned authorized keys
+    if [ "$HAS_ADB_KEYS" != "1" ] && [ "$mode" = "STA" ]; then
+        ADB_AUTH="KEY_REQUIRED"
+        ADB_STATE="BLOCKED_NO_KEY"
+        setprop ctl.stop adbd 2>&1
+        echo "gw_wifiadb: REFUSING Wi-Fi ADB on STA without adb_keys (provision /cache/gw-recovery/adb_keys)"
+        return 0
+    fi
+
+    if ! setprop service.adb.tcp.port "$GW_ADB_PORT"; then
+        echo "gw_wifiadb: ERROR setprop service.adb.tcp.port=$GW_ADB_PORT failed (check SELinux adbd_config_prop)"
+        ADB_STATE="PORT_ERR"
+        return 1
+    fi
+    if ! setprop ctl.restart adbd; then
+        echo "gw_wifiadb: ERROR setprop ctl.restart adbd failed"
+        ADB_STATE="START_ERR"
+        return 1
+    fi
+
     if [ "$HAS_ADB_KEYS" = "1" ]; then
         ADB_AUTH="KEY_AUTH"
-        setprop service.adb.tcp.port "$GW_ADB_PORT" 2>/dev/null
-        setprop ctl.restart adbd 2>/dev/null
-        ADB_STATE="READY"
-    elif [ "$mode" = "AP" ] && [ "$ALLOW_AP_UNAUTH" = "1" ]; then
-        ADB_AUTH="AP_WPA2_OPTIN"
-        setprop service.adb.tcp.port "$GW_ADB_PORT" 2>/dev/null
-        setprop ctl.restart adbd 2>/dev/null
         ADB_STATE="READY"
     else
-        # Keep adbd requiring RSA key verification; inform user to provision adb_keys
+        # AP-only WPA2-protected network; stock adbd still requires RSA key authorization
         ADB_AUTH="KEY_REQUIRED"
-        setprop service.adb.tcp.port "$GW_ADB_PORT" 2>/dev/null
-        setprop ctl.restart adbd 2>/dev/null
         ADB_STATE="AUTH_WAIT"
     fi
+    return 0
 }
 
 get_ipv4() {
     ip -4 addr show "$1" 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -n 1
 }
 
+# Pure toybox-compatible TCP 5555 (0x15B3) ESTABLISHED (01) counter (NO awk!)
 count_adb_clients() {
-    # Port 5555 = 0x15B3, state 01 = ESTABLISHED
-    if [ -r /proc/net/tcp ]; then
-        awk 'NR>1 && $2 ~ /:15B3$/ && $4 == "01" { c++ } END { print c+0 }' /proc/net/tcp 2>/dev/null
+    if [ -r "$GW_PROC_TCP" ]; then
+        cnt="$(grep -cE '^[[:space:]]*[0-9]+:[[:space:]]+[0-9A-Fa-f]+:15B3[[:space:]]+[0-9A-Fa-f]+:[0-9A-Fa-f]+[[:space:]]+01[[:space:]]' "$GW_PROC_TCP" 2>/dev/null)"
+        echo "${cnt:-0}"
     else
-        echo 0
+        echo "0"
     fi
 }
 
 start_sta() {
+    stop_ap
+    stop_sta
     NET_MODE="STA"
     NET_IFACE="wlan0"
     NET_SSID="$(sed -n 's/^[[:space:]]*ssid="\(.*\)"/\1/p' "$GW_TMP/wpa.conf" | head -n 1)"
@@ -248,7 +315,7 @@ start_sta() {
     NET_NOTE="Joining Wi-Fi..."
     write_net_state
 
-    # Ensure ctrl_interface=/tmp/wpa exists in runtime wpa config
+    # Ensure ctrl_interface=/tmp/wpa exists in runtime copy
     if grep -q '^ctrl_interface=' "$GW_TMP/wpa.conf" 2>/dev/null; then
         cp "$GW_TMP/wpa.conf" "$GW_TMP/wpa.run.conf"
     else
@@ -256,7 +323,7 @@ start_sta() {
     fi
     chmod 600 "$GW_TMP/wpa.run.conf"
 
-    mf_supplicant -B -i wlan0 -D nl80211 -c "$GW_TMP/wpa.run.conf" -P /tmp/wpa/pid 2>&1
+    mf_supplicant -B -i wlan0 -D nl80211 -c "$GW_TMP/wpa.run.conf" -P /tmp/wpa/pid -f /tmp/wpa/mf_supplicant.log 2>&1
     NET_NOTE="Waiting DHCP..."
     write_net_state
 
@@ -274,45 +341,48 @@ start_sta() {
     fi
 
     echo "gw_wifiadb: STA connection failed"
-    [ -f /tmp/wpa/pid ] && kill "$(cat /tmp/wpa/pid)" 2>/dev/null
-    rm -f /tmp/wpa/pid
+    stop_sta
     return 1
 }
 
 start_ap() {
+    stop_sta
+    stop_ap
     NET_MODE="AP"
     NET_STATE="STARTING_AP"
     NET_NOTE="Starting WPA2 AP..."
     write_net_state
 
+    AP_RUN="$GW_TMP/ap.run.conf"
     if [ "$HAS_HOSTAPD_OVERRIDE" = "1" ]; then
-        AP_CONF="$GW_TMP/hostapd.conf"
-        NET_IFACE="$(sed -n 's/^interface=//p' "$AP_CONF" | head -n 1)"
+        cp "$GW_TMP/hostapd.conf" "$AP_RUN"
+        chmod 600 "$AP_RUN"
+        NET_IFACE="$(sed -n 's/^interface=//p' "$AP_RUN" | head -n 1)"
         [ -z "$NET_IFACE" ] && NET_IFACE="wlan0"
     else
         ap_identity
-        AP_CONF="$GW_TMP/ap.conf"
         NET_IFACE="wlan0"
         (
             umask 077
-            cat /vendor/etc/wifi/gw_ap.conf
+            cat "$GW_AP_CONF_BASE"
             echo "ssid=GWULTRA-REC-$AP_ID"
             echo "wpa_passphrase=$AP_PASS"
-        ) > "$AP_CONF"
+        ) > "$AP_RUN"
     fi
 
-    NET_SSID="$(sed -n 's/^ssid=//p' "$AP_CONF" | head -n 1)"
-    NET_AP_PASS="$(sed -n 's/^wpa_passphrase=//p' "$AP_CONF" | head -n 1)"
+    NET_SSID="$(sed -n 's/^ssid=//p' "$AP_RUN" | head -n 1)"
+    NET_AP_PASS="$(sed -n 's/^wpa_passphrase=//p' "$AP_RUN" | head -n 1)"
 
-    hostapd -B -P /tmp/hostapd/pid "$AP_CONF"
+    hostapd -B -P /tmp/hostapd/pid "$AP_RUN"
     rc=$?
     # Fallback for SCSC driver if CONFIG_SCSC_AP_INTERFACE_NAME="wlan1" is required
     if [ $rc -ne 0 ] && [ "$NET_IFACE" = "wlan0" ] && [ -d "$GW_SYS_NET/wlan1" ]; then
-        echo "gw_wifiadb: hostapd failed on wlan0, retrying on wlan1"
+        echo "gw_wifiadb: hostapd failed on wlan0 (rc=$rc), retrying on wlan1"
         NET_IFACE="wlan1"
-        sed -i 's/^interface=wlan0/interface=wlan1/' "$AP_CONF"
-        ip link set wlan1 up 2>/dev/null
-        hostapd -B -P /tmp/hostapd/pid "$AP_CONF"
+        sed 's/^interface=wlan0/interface=wlan1/' "$AP_RUN" > "${AP_RUN}.tmp" && mv "${AP_RUN}.tmp" "$AP_RUN"
+        chmod 600 "$AP_RUN"
+        ip link set wlan1 up 2>&1
+        hostapd -B -P /tmp/hostapd/pid "$AP_RUN"
         rc=$?
     fi
 
@@ -328,12 +398,14 @@ start_ap() {
     ip addr add 192.168.49.1/24 brd 192.168.49.255 dev "$NET_IFACE"
     NET_IP="192.168.49.1"
 
-    DHCPD_CONF="/vendor/etc/wifi/dhcpd.conf"
-    if [ "$NET_IFACE" != "wlan0" ]; then
-        sed "s/interface[[:space:]]*wlan0/interface\t$NET_IFACE/" "$DHCPD_CONF" > "$GW_TMP/dhcpd.conf"
-        DHCPD_CONF="$GW_TMP/dhcpd.conf"
+    DHCPD_RUN="$GW_TMP/dhcpd.run.conf"
+    if [ -r "$GW_DHCPD_CONF_BASE" ]; then
+        sed "s/^interface[[:space:]].*/interface $NET_IFACE/" "$GW_DHCPD_CONF_BASE" > "$DHCPD_RUN"
+    else
+        sed "s/^interface[[:space:]].*/interface $NET_IFACE/" /vendor/etc/wifi/dhcpd.conf > "$DHCPD_RUN"
     fi
-    dhcpd "$DHCPD_CONF" 2>&1
+    dhcpd -f -S "$DHCPD_RUN" >/tmp/gw_dhcpd.log 2>&1 &
+    echo "$!" > /tmp/gw_dhcpd.pid
 
     start_adb "AP"
     NET_STATE="AP_ACTIVE"
@@ -372,7 +444,6 @@ while :; do
             write_net_state
             if [ $STA_FAILS -ge 3 ]; then
                 echo "gw_wifiadb: STA lost permanently; failing over to AP"
-                [ -f /tmp/wpa/pid ] && kill "$(cat /tmp/wpa/pid)" 2>/dev/null
                 start_ap
                 STA_FAILS=0
             else
@@ -383,12 +454,24 @@ while :; do
             NET_IP="$CUR_IP"
             NET_STATE="CONNECTED"
         fi
+    elif [ "$NET_MODE" = "AP" ]; then
+        # Monitor hostapd & dhcpd liveness in AP mode
+        if [ ! -f /tmp/hostapd/pid ] || ! kill -0 "$(cat /tmp/hostapd/pid 2>/dev/null)" 2>/dev/null; then
+            echo "gw_wifiadb: hostapd died, restarting AP"
+            start_ap
+        elif [ ! -f /tmp/gw_dhcpd.pid ] || ! kill -0 "$(cat /tmp/gw_dhcpd.pid 2>/dev/null)" 2>/dev/null; then
+            echo "gw_wifiadb: dhcpd died, restarting dhcpd"
+            dhcpd -f -S "$GW_TMP/dhcpd.run.conf" >/tmp/gw_dhcpd.log 2>&1 &
+            echo "$!" > /tmp/gw_dhcpd.pid
+        fi
     fi
 
-    # Monitor adbd liveness & active client count
-    if ! pidof adbd >/dev/null 2>&1; then
-        echo "gw_wifiadb: adbd not running, restarting"
-        setprop ctl.restart adbd 2>/dev/null
+    # Monitor adbd liveness only when ADB is supposed to be running
+    if [ "$ADB_STATE" != "BLOCKED_NO_KEY" ] && [ "$ADB_STATE" != "STOPPED" ]; then
+        if ! pidof adbd >/dev/null 2>&1; then
+            echo "gw_wifiadb: adbd not running, restarting"
+            setprop ctl.restart adbd || echo "gw_wifiadb: WARN failed restarting adbd"
+        fi
     fi
     ADB_CLIENTS="$(count_adb_clients)"
     write_net_state

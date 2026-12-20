@@ -68,6 +68,7 @@ def main():
             "system/bin/gw_powerd.sh",
             "system/bin/gw_ui",
             "vendor/etc/wifi/gw_ap.conf",
+            "vendor/etc/wifi/gw_dhcpd.conf",
             "system/bin/wirelessd",
             "system/bin/recovery",
             "system/bin/udhcp_script.mf",
@@ -82,7 +83,7 @@ def main():
         assert "ro.debuggable=1" in prop_txt
         assert "ro.adb.secure=1" in prop_txt
 
-        # Verify embedded sepolicy inside candidate image
+        # Verify embedded sepolicy inside candidate image (incl. P0-1 & P0-3 rules)
         sepol_p = os.path.join(td, "embedded_sepolicy")
         open(sepol_p, "wb").write(entries["sepolicy"].data)
         info = subprocess.check_output(["seinfo", sepol_p], text=True)
@@ -90,7 +91,11 @@ def main():
         assert "Permissives:           0" in info
         s1 = subprocess.check_output(["sesearch", "-A", "-s", "recovery", "-t", "shell_exec", "-c", "file", "-p", "entrypoint", sepol_p], text=True)
         assert "entrypoint" in s1
-        print("  PASS: embedded ramdisk files, ro.adb.secure=1, stock wirelessd, and SELinux policy verified")
+        s2 = subprocess.check_output(["sesearch", "-A", "-s", "recovery", "-t", "adbd_config_prop", "-c", "property_service", "-p", "set", sepol_p], text=True)
+        assert "set" in s2
+        s3 = subprocess.check_output(["sesearch", "-A", "-s", "su", "-t", "recovery_block_device", "-c", "blk_file", "-p", "write", sepol_p], text=True)
+        assert "write" in s3
+        print("  PASS: embedded ramdisk files, ro.adb.secure=1, stock wirelessd, and P0/P1 SELinux policy verified")
 
         print("[3/4] Verifying AVB signature on candidate image...")
         avb_info = avb_tool.parse_avb_image(avb_img)
