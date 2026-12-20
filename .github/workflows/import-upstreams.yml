@@ -1,0 +1,58 @@
+name: Import upstream research snapshots
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/import-upstreams.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout destination
+        uses: actions/checkout@v4
+      - name: Import exact upstream trees
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp="$(mktemp -d)"
+          trap 'rm -rf "$temp"' EXIT
+          mkdir -p upstream kernel-branches
+          printf '# Upstream snapshot manifest\n\n| Repository | Branch | Commit | Destination |\n|---|---|---|---|\n' > UPSTREAMS.md
+          import_tree() {
+            local repo="$1" branch="$2" dest="$3" sha="$4" src
+            src="$(mktemp -d "$temp/src.XXXXXX")"
+            git -c core.autocrlf=false clone --depth 1 --single-branch --branch "$branch" "https://github.com/NoszonyLab/$repo.git" "$src"
+            if [[ "$(git -C "$src" rev-parse HEAD)" != "$sha" ]]; then
+              git -C "$src" fetch --depth=1 origin "$sha"
+              git -C "$src" checkout --detach "$sha"
+            fi
+            mkdir -p "$dest"
+            rsync -a --delete --exclude='.git' "$src/" "$dest/"
+            printf '| [%s](https://github.com/NoszonyLab/%s) | %s | [%s](https://github.com/NoszonyLab/%s/commit/%s) | %s |\n' "$repo" "$repo" "$branch" "$sha" "$repo" "$sha" "$dest" >> UPSTREAMS.md
+            if [[ -f "$src/.gitmodules" ]]; then
+              echo "::warning::Submodule pointers found in $repo/$branch; upstream external submodules are not fetched."
+            fi
+            rm -rf "$src"
+          }
+          import_tree meta-fresh main upstream/meta-fresh e08db1c60978800679e90b7e6e8b536cec256096
+          import_tree galaxy-watch-wifi-recovery main upstream/galaxy-watch-wifi-recovery 22bb9be4273e2774533b540909c505479760b6df
+          import_tree gw4-oneui6-downgrade main upstream/gw4-oneui6-downgrade 02a81dae857c545ea920e3dc48d7d3f06ccccbc9
+          import_tree gw4-kernel-4.19 main upstream/gw4-kernel-4.19 b29f620268bef39c1d72ea4844f266c9c6ab8d05
+          import_tree gw4-boot-menu main upstream/gw4-boot-menu 1f2908be38cc5828918cbbe265df7942fe8f72d9
+          import_tree galaxy-watch-wireless-root main upstream/galaxy-watch-wireless-root 09c94ea14da76221bfd492691254d75a02168e38
+          import_tree gw4-kernel-4.19 feature/systemd-lxc kernel-branches/feature-systemd-lxc cf5c486db9f4545234cedc34ca3041ac9490cba7
+          import_tree gw4-kernel-4.19 r860-android-bl2 kernel-branches/r860-android-bl2 32b6c9ae172b6889748d542897b96376615f8bdf
+          import_tree gw4-kernel-4.19 r870-android-bl2 kernel-branches/r870-android-bl2 dab7d44ec241556a9a20b897c0bd81ed0c4efd9b
+          import_tree gw4-kernel-4.19 r870-asteroid-bl2 kernel-branches/r870-asteroid-bl2 783a34c97f521483adcf297fa8487c61a7184035
+          printf '\nThese are pinned source snapshots, not git submodules or full git histories. Original licenses are preserved. Watch4 code is reference material, not confirmed compatible with W1000.\n' >> UPSTREAMS.md
+          git add -f upstream kernel-branches UPSTREAMS.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git diff --cached --quiet || git commit -m "Import six NoszonyLab repositories and kernel branch snapshots"
+          git push origin HEAD:main
