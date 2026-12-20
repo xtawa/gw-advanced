@@ -1,0 +1,51 @@
+name: SM-L705F Recovery Offline CI
+
+on:
+  push:
+    branches: [main, 'feat/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  offline-build-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install toolchain & verification dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            gcc g++ lz4 cpio device-tree-compiler \
+            gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf \
+            qemu-user-static libsepol-dev setools \
+            python3-pil python3-cryptography fonts-dejavu-core
+
+      - name: Verify upstream archive integrity (read-only check)
+        run: |
+          test -d upstream/galaxy-watch-wifi-recovery
+          test -d upstream/meta-fresh
+          test -f UPSTREAMS.md
+
+      - name: Run Python syntax & tool self-checks
+        run: |
+          python3 -m py_compile tools/bootimg_v2.py tools/avb_tool.py tools/gen_font.py
+          bash -n scripts/build_recovery.sh
+          bash -n tests/run_all.sh
+
+      - name: Run V0.2-V0.4 Wi-Fi, ADB, NetOdin & SELinux patcher tests
+        run: python3 tests/test_v02_v04_wifi_sepolicy.py
+
+      - name: Run V0.5-V0.6 Power monitor, ARMv7 cross-compile, QEMU & UI preview tests
+        run: python3 tests/test_v05_v06_power_ui.py
+
+      - name: Upload 480x480 Recovery UI Preview PNGs & ARMv7 binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm-l705f-ui-previews-and-binary
+          path: |
+            docs/recovery/ui_previews/*.png
+            recovery/ui/build/gw_ui

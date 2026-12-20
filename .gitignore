@@ -1,0 +1,14 @@
+# Build outputs & binary artifacts (store large images in Google Drive, not GitHub)
+recovery/ui/build/
+out/
+dist/
+*.img
+*.img.lz4
+*.tar
+*.tar.md5
+*.cpio
+*.pem
+*.key
+__pycache__/
+*.pyc
+.DS_Store

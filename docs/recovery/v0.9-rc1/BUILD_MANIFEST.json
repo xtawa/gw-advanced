@@ -1,0 +1,44 @@
+{
+  "project": "GW-Advanced SM-L705F Wi-Fi Recovery",
+  "version": "v0.9-rc1",
+  "git_commit": "48ac8b5e4",
+  "device_verified": false,
+  "status": "OFFLINE_CANDIDATE_UNVERIFIED_ON_HARDWARE",
+  "build_env": {
+    "os": "Linux-6.18.65-x86_64-with-glibc2.39",
+    "python": "3.12.16",
+    "gcc": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+    "arm_gcc": "arm-linux-gnueabihf-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+    "lz4": "*** LZ4 command line interface 64-bits v1.9.4, by Yann Collet ***"
+  },
+  "options": {
+    "sepolicy_mode": "enforcing",
+    "adb_secure": true,
+    "avb_key_kind": "ephemeral_test_key"
+  },
+  "artifacts": {
+    "unsigned_img": {
+      "file": "recovery-sm-l705f-v0.9-rc1-unsigned.img",
+      "bytes": 117440512,
+      "sha256": "cb00dfee1720b7579d903f431916f7597a6704f2377b109313304fc93d9299bd"
+    },
+    "avb_img": {
+      "file": "recovery-sm-l705f-v0.9-rc1-avb-testkey.img",
+      "bytes": 117440512,
+      "sha256": "0155d5ee54e5bf805e066a7e5517a2a6d0bdfe4f9549733d594f94ba1d573eff"
+    },
+    "odin_tar_md5": {
+      "file": "AP_recovery-sm-l705f-v0.9-rc1-avb.tar.md5",
+      "bytes": 53125192,
+      "sha256": "2c986301a8727a26b4eb4d5033dab12d47c55b5e81cd3654c1ce777710f403ee",
+      "odin_md5": "2a81547a75bf4f709b6509465ac9ae24"
+    }
+  },
+  "invariants": {
+    "kernel_identical_to_stock": true,
+    "dtb_identical_to_stock": true,
+    "recovery_dtbo_identical_to_stock": true,
+    "free_headroom_mib": 45.29,
+    "ramdisk_delta_bytes": 275539
+  }
+}

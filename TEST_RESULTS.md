@@ -1,13 +1,12 @@
 # GW-Advanced Offline Test Results (`SM-L705F`)
 
-> **Important**: Offline Linux / QEMU / mock-sysfs tests validate binary format, ABI, policy validity, UI rendering, power-state logic, and build reproducibility. They do **NOT** prove real Exynos W1000 (`s5e5535`) hardware boot, display, wireless charging, or bootloader signature acceptance.
+> **Important**: All offline tests below ran on Ubuntu 24.04 x86_64 with `arm-linux-gnueabihf-gcc`, `qemu-arm-static`, `libsepol`, `seinfo`/`sesearch`, and mocked sysfs/commands. Offline tests **do NOT** prove Exynos W1000 (`s5e5535`) real hardware boot, SBOOT AVB/SVB acceptance, DEFEX exemption, DRM panel output, Quick Button evdev code, or CPS4019 wireless net charging.
 
-| Suite | Scope | Status | Evidence / Log |
+| Suite | Scope | Status | Verified Evidence |
 |---|---|---|---|
-| V0.0 Static Firmware & Colab Audit | PIT, Boot v4 / Recovery v2 headers, DTB/DTBO, AVB, ELF ABI, SELinux v30, BakaSU diff | **PASS (Static)** | `FINDINGS.md`, `ARCHITECTURE.md` |
-| V0.1 Unmodified Recovery Round-Trip | Unpack + repack stock `recovery.img`, header & kernel/DTB/DTBO byte-identity, 112 MiB cap | *Pending V0.1* | — |
-| V0.2–V0.4 Wi-Fi / ADB / SELinux / Init RC | Shell syntax, `gw_wifiadb.sh` NetOdin guard tests, offline `libsepol` patch + `seinfo`/`sesearch` checks | *Pending V0.2–V0.4* | — |
-| V0.5 Battery & Wireless Charging Sim | Mock `/sys/class/power_supply` tests (`online` vs `present`, thermal alerts, missing nodes) | *Pending V0.5* | — |
-| V0.6 Recovery UI Host + ARMv7 QEMU | 480×480 PNG visual regression suite + `arm-linux-gnueabihf` static binary ELF & QEMU check | *Pending V0.6* | — |
-| V0.8 Full Candidate Build & Reproducibility | Two independent builds produce identical candidate SHA256; AVB metadata & diff reports verified | *Pending V0.8* | — |
-| V1.0 Real-Device Validation | Physical SM-L705F boot, Wi-Fi ADB, NetOdin, DRM display, keys, CPS4019 wireless charge | **NOT RUN (No Device)** | `docs/recovery/DEVICE_TEST_PLAN.md` |
+| **V0.0 Static Firmware & Colab Audit** | PIT (42 entries), Boot v4 / Recovery v2 headers, DTB/DTBO (7 overlays), AVB (17 images), ELF ABI (`armeabi-v7a`), SELinux v30, BakaSU root boot diff | **PASS (Static)** | `PROJECT_INDEX.md`, `ARCHITECTURE.md`, `FINDINGS.md`, `device/samsung/sm-l705f/device.json` |
+| **V0.1 Stock Recovery Round-Trip & AVB** (`tests/test_v01_roundtrip.py`) | Stock `recovery.img` AVB verify; byte-exact unmodified repack (`SHA256=fa2ddaf7...`); deterministic 677-entry CPIO round-trip (0 diffs, 45.55 MiB headroom); ephemeral RSA-4096 AVB sign & verify | **PASS (Offline)** | Exact SHA256 match + AVB Hash & VBMeta verified |
+| **V0.2–V0.4 Wi-Fi, ADB, NetOdin & SELinux** (`tests/test_v02_v04_wifi_sepolicy.py`) | Shell syntax; `gw_recovery.rc` isolation; 4-way Wireless Download yield tests (`ro.boot.wirelessd`, `pidof`, `misc` BCB, `cmdline`); STA + ADB key-auth enforcement; offline `libsepol` strict patch on real SM-L705F `sepolicy` (`allow_added=7, allow_updated=11, permissive=0`) verified with `seinfo`/`sesearch` | **PASS (Offline)** | 0 permissive domains in enforcing mode; 4/4 NetOdin triggers yielded cleanly |
+| **V0.5–V0.6 Power Monitor, ARMv7 QEMU & UI** (`tests/test_v05_v06_power_ui.py`) | 6 mock sysfs scenarios (`wireless/online` vs `present`, Full, Low Batt, 46.8 °C High Temp, unreadable `N/A`); ARMv7 EABI5 static `gw_ui` (382,244 B) compiled & executed under `qemu-arm-static`; 8 circular 480×480 PNG previews rendered & visually inspected | **PASS (Offline)** | `docs/recovery/ui_previews/01..08.png` |
+| **V0.8 Integrated Build & Reproducibility** (`tests/test_v08_integration.py`) | Two independent `scripts/build_recovery.sh` builds produce 100% bit-for-bit identical unsigned (`cb00dfee...`), AVB-signed, and Odin `.tar.md5` outputs; kernel/DTB/DTBO byte-identical to stock; 0 stock files removed; embedded `sepolicy`, `ro.adb.secure=1`, AVB signature & Odin MD5 verified | **PASS (Offline)** | `docs/recovery/v0.9-rc1/DIFF_REPORT.md`, `BUILD_MANIFEST.json`, `SHA256SUMS.txt` |
+| **V1.0 Real-Device Validation** | Physical SM-L705F boot, SBOOT AVB/SVB & DEFEX behavior, Wi-Fi STA/AP, ADB auth, NetOdin, DRM display, 3 buttons + Quick Button code, CPS4019 wireless charging & thermal curve | **NOT RUN (No Device)** | `docs/recovery/DEVICE_TEST_PLAN.md` |

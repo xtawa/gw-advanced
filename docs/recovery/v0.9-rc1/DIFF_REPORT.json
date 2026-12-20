@@ -1,0 +1,63 @@
+{
+  "stock_sha256": "fa2ddaf70b1728d0afa0e01f4f75dcb308d73d87ebbd9509ad4c78b80eeb1dc9",
+  "mod_sha256": "cb00dfee1720b7579d903f431916f7597a6704f2377b109313304fc93d9299bd",
+  "size_match": true,
+  "kernel_identical": true,
+  "dtb_identical": true,
+  "recovery_dtbo_identical": true,
+  "header_version_match": true,
+  "page_size_match": true,
+  "stock_ramdisk_lz4_bytes": 31189895,
+  "mod_ramdisk_lz4_bytes": 31465434,
+  "ramdisk_delta_bytes": 275539,
+  "mod_free_headroom_bytes": 47493120,
+  "ramdisk_added": [
+    {
+      "path": "system/bin/gw_powerd.sh",
+      "mode": "0o100755",
+      "size": 6985
+    },
+    {
+      "path": "system/bin/gw_udhcp.sh",
+      "mode": "0o100755",
+      "size": 1326
+    },
+    {
+      "path": "system/bin/gw_ui",
+      "mode": "0o100755",
+      "size": 382244
+    },
+    {
+      "path": "system/bin/gw_wifiadb.sh",
+      "mode": "0o100755",
+      "size": 13207
+    },
+    {
+      "path": "system/etc/init/gw_recovery.rc",
+      "mode": "0o100644",
+      "size": 723
+    },
+    {
+      "path": "vendor/etc/wifi/gw_ap.conf",
+      "mode": "0o100644",
+      "size": 324
+    }
+  ],
+  "ramdisk_removed": [],
+  "ramdisk_modified": [
+    {
+      "path": "prop.default",
+      "stock_size": 28746,
+      "mod_size": 28746,
+      "stock_mode": "0o100644",
+      "mod_mode": "0o100644"
+    },
+    {
+      "path": "sepolicy",
+      "stock_size": 1558232,
+      "mod_size": 1558316,
+      "stock_mode": "0o100644",
+      "mod_mode": "0o100644"
+    }
+  ]
+}
