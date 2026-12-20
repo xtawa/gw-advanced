@@ -1,0 +1,44 @@
+From: Jakub Mendyka <jkmendyka@gmail.com>
+Subject: [PATCH] QHrmSensor: its private is one of QSensor
+
+QHrmSensorPrivate was a class of its own and never made: d_func() took the QSensorPrivate of the base for
+one. setStatus() then wrote the status over the pointer to its virtual functions, and the end of the sensor
+jumped to what was there.
+
+Upstream-Status: Pending
+---
+diff --git a/src/sensors/qhrmsensor.cpp b/src/sensors/qhrmsensor.cpp
+index 8cd0c11f..0a0bf244 100644
+--- a/src/sensors/qhrmsensor.cpp
++++ b/src/sensors/qhrmsensor.cpp
+@@ -94,7 +94,7 @@ char const * const QHrmSensor::sensorType("QHrmSensor");
+     Construct the sensor as a child of \a parent.
+ */
+ QHrmSensor::QHrmSensor(QObject *parent)
+-    : QSensor(QHrmSensor::sensorType, parent)
++    : QSensor(QHrmSensor::sensorType, *new QHrmSensorPrivate, parent)
+ {
+ }
+ 
+diff --git a/src/sensors/qhrmsensor_p.h b/src/sensors/qhrmsensor_p.h
+index 11cf72c9..bf4e6dc5 100644
+--- a/src/sensors/qhrmsensor_p.h
++++ b/src/sensors/qhrmsensor_p.h
+@@ -14,7 +14,7 @@
+ // We mean it.
+ //
+ 
+-#include <QtCore/private/qglobal_p.h>
++#include "qsensor_p.h"
+ 
+ QT_BEGIN_NAMESPACE
+ 
+@@ -29,7 +29,7 @@ public:
+     int bpm;
+ };
+ 
+-class QHrmSensorPrivate
++class QHrmSensorPrivate : public QSensorPrivate
+ {
+ public:
+     QHrmSensorPrivate()

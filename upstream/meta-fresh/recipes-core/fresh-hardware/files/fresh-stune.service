@@ -1,0 +1,15 @@
+[Unit]
+Description=Scheduler groups with a CPU frequency boost (schedtune)
+DefaultDependencies=no
+ConditionPathIsDirectory=!/dev/stune/audio
+After=systemd-tmpfiles-setup-dev.service
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/fresh-stune.sh
+
+[Install]
+WantedBy=sysinit.target

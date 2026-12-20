@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jakub Mendyka <jkmendyka@gmail.com>
+Date: Sun, 29 Nov 2026 20:26:34 +0100
+Subject: [PATCH] lipstick: don't redraw the ambient screen on every resume
+
+TFD_TIMER_CANCEL_ON_SET also cancels the alarm on each resume from suspend, so
+whatever woke the watch cost a frame. Redraw only when the minute changed.
+
+Upstream-Status: Pending
+---
+ lipstick/src/compositor/lipstickcompositor.cpp | 9 ++++++++-
+ lipstick/src/compositor/lipstickcompositor.h   | 1 +
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/lipstick/src/compositor/lipstickcompositor.cpp b/lipstick/src/compositor/lipstickcompositor.cpp
+index 29d76a5..d8ad09a 100644
+--- a/lipstick/src/compositor/lipstickcompositor.cpp
++++ b/lipstick/src/compositor/lipstickcompositor.cpp
+@@ -69,6 +69,7 @@ LipstickCompositor::LipstickCompositor()
+     , m_ambientModeEnabled(false)
+     , m_ambientAlarmFd(-1)
+     , m_ambientAlarmNotifier(nullptr)
++    , m_ambientMinute(0)
+ {
+     m_window = new QQuickWindow();
+     m_window->setColor(Qt::black);
+@@ -692,6 +693,7 @@ void LipstickCompositor::scheduleAmbientUpdate()
+     }
+ 
+     time_t now = time(nullptr);
++    m_ambientMinute = now / 60;
+     struct tm tmv;
+     localtime_r(&now, &tmv);
+     tmv.tm_sec = 0;
+@@ -726,7 +728,12 @@ void LipstickCompositor::ambientAlarmFired()
+     // An unread fd keeps the notifier firing
+     uint64_t expirations = 0;
+     ssize_t n = read(m_ambientAlarmFd, &expirations, sizeof(expirations));
+-    Q_UNUSED(n);
++    // Every resume from suspend cancels the timer as a change of the clock does:
++    // what is on the screen may still be right.
++    if (n < 0 && errno == ECANCELED && time(nullptr) / 60 == m_ambientMinute) {
++        scheduleAmbientUpdate();
++        return;
++    }
+ 
+     m_ambientWakeupTimeout.start();
+     if (m_currentDisplayState == QMceDisplay::DisplayOn || !ambientEnabled()) {
+diff --git a/lipstick/src/compositor/lipstickcompositor.h b/lipstick/src/compositor/lipstickcompositor.h
+index 4b3b101..7ee2fb9 100644
+--- a/lipstick/src/compositor/lipstickcompositor.h
++++ b/lipstick/src/compositor/lipstickcompositor.h
+@@ -232,6 +232,7 @@ private:
+     bool m_ambientModeEnabled;
+     int m_ambientAlarmFd;
+     QSocketNotifier *m_ambientAlarmNotifier;
++    time_t m_ambientMinute;
+     int m_ambientWakeupFd = -1;
+     QTimer m_ambientWakeupTimeout;
+ };

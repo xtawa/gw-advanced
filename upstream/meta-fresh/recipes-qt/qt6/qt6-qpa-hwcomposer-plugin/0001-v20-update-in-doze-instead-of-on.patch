@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jakub Mendyka <jkmendyka@gmail.com>
+Date: Sun, 29 Nov 2026 20:09:33 +0100
+Subject: [PATCH] v20: update in doze instead of on
+
+QPA_HWC2_FORCE_DOZE_UPDATE=doze keeps the panel in its low power mode for an
+ambient update: DOZE for the frame, DOZE_SUSPEND when it is on the panel.
+
+Upstream-Status: Pending
+---
+ hwcomposer/hwcomposer_backend_v20.cpp | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/hwcomposer/hwcomposer_backend_v20.cpp b/hwcomposer/hwcomposer_backend_v20.cpp
+index db25e02..1867c8d 100644
+--- a/hwcomposer/hwcomposer_backend_v20.cpp
++++ b/hwcomposer/hwcomposer_backend_v20.cpp
+@@ -119,6 +119,7 @@ class HWC2Window : public HWComposerNativeWindow
+         bool m_syncBeforeSet;
+         HwComposerBackend_v20 *m_backend;
+         bool m_dozeWorkaround;
++        bool m_updateInDoze;
+     protected:
+         void present(HWComposerNativeWindowBuffer *buffer);
+ 
+@@ -145,6 +146,7 @@ HWC2Window::HWC2Window(unsigned int width, unsigned int height,
+     setBufferCount(bufferCount);
+     m_syncBeforeSet = qEnvironmentVariableIsSet("QPA_HWC_SYNC_BEFORE_SET");
+     m_dozeWorkaround = qEnvironmentVariableIsSet("QPA_HWC2_FORCE_DOZE_UPDATE");
++    m_updateInDoze = qgetenv("QPA_HWC2_FORCE_DOZE_UPDATE") == "doze";
+ }
+ 
+ HWC2Window::~HWC2Window()
+@@ -174,9 +176,11 @@ void HWC2Window::present(HWComposerNativeWindowBuffer *buffer)
+     }
+ 
+     // Some devices don't support updating the display while it's in doze mode,
+-    // transition the display temporarily on to update it.
++    // transition the display temporarily on to update it. Where the panel takes
++    // updates in doze ("doze" in the variable) it stays in its low power mode.
+     if (m_dozeWorkaround && m_backend->isDozing()) {
+-        hwc2_compat_display_set_power_mode(hwcDisplay, HWC2_POWER_MODE_ON);
++        hwc2_compat_display_set_power_mode(hwcDisplay, m_updateInDoze
++                ? HWC2_POWER_MODE_DOZE : HWC2_POWER_MODE_ON);
+     }
+ 
+     error = hwc2_compat_display_validate(hwcDisplay, &numTypes,
+@@ -223,6 +227,10 @@ void HWC2Window::present(HWComposerNativeWindowBuffer *buffer)
+     setFenceBufferFd(buffer, presentFence);
+ 
+     if (m_dozeWorkaround && m_backend->isDozing()) {
++        // the frame has to reach the panel before the display is suspended
++        if (m_updateInDoze && lastPresentFence != -1) {
++            sync_wait(lastPresentFence, 200);
++        }
+         hwc2_compat_display_set_power_mode(hwcDisplay, HWC2_POWER_MODE_DOZE_SUSPEND);
+     }
+ }

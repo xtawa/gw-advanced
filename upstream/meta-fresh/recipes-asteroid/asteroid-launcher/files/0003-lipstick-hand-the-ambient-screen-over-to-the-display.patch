@@ -1,0 +1,1528 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jakub Mendyka <jkmendyka@gmail.com>
+Date: Sun, 29 Nov 2026 21:12:39 +0100
+Subject: [PATCH] lipstick: hand the ambient screen over to the display offload
+
+With AOD_OFFLOAD=1 and libaodoffload the hardware shows the time in ambient mode,
+and the launcher wakes up every ten minutes instead of every minute: to move the
+clock, and to follow the time zone. Whenever the hardware does not take over, the
+minute updates go on as without it.
+
+A face may have an ambient picture for the hardware, <face>/ambient.json: a background
+and up to two digital clocks, for the values of its options. It is read as untrusted
+input, as a whole or not at all. With a library that knows pictures, the hardware shows
+it; if it cannot, the face draws itself every minute. Without a file, or with an older
+library, the library draws its own digits.
+
+Upstream-Status: Inappropriate [device specific]
+---
+ lipstick/CMakeLists.txt                       |   2 +
+ lipstick/src/compositor/ambientchange.h       |  44 ++
+ lipstick/src/compositor/ambientoffload.cpp    | 261 ++++++++
+ lipstick/src/compositor/ambientoffload.h      |  93 +++
+ lipstick/src/compositor/ambientpicture.cpp    | 603 ++++++++++++++++++
+ lipstick/src/compositor/ambientpicture.h      | 116 ++++
+ .../src/compositor/lipstickcompositor.cpp     | 142 ++++-
+ lipstick/src/compositor/lipstickcompositor.h  |  21 +
+ src/qml/MainScreen.qml                        |   8 +
+ 9 files changed, 1284 insertions(+), 6 deletions(-)
+ create mode 100644 lipstick/src/compositor/ambientchange.h
+ create mode 100644 lipstick/src/compositor/ambientoffload.cpp
+ create mode 100644 lipstick/src/compositor/ambientoffload.h
+ create mode 100644 lipstick/src/compositor/ambientpicture.cpp
+ create mode 100644 lipstick/src/compositor/ambientpicture.h
+
+diff --git a/lipstick/CMakeLists.txt b/lipstick/CMakeLists.txt
+index 6977f3f..7657ac9 100644
+--- a/lipstick/CMakeLists.txt
++++ b/lipstick/CMakeLists.txt
+@@ -9,6 +9,8 @@ set(LIPSTICK_SRC
+ 	src/components/launchermodel.cpp
+ 	src/components/launchermonitor.cpp
+ 	src/components/launcherdbus.cpp
++	src/compositor/ambientoffload.cpp
++	src/compositor/ambientpicture.cpp
+ 	src/compositor/lipstickcompositor.cpp
+ 	src/compositor/lipstickcompositorwindow.cpp
+ 	src/compositor/asteroidgesturesextension.cpp
+diff --git a/lipstick/src/compositor/ambientchange.h b/lipstick/src/compositor/ambientchange.h
+new file mode 100644
+index 0000000..957e190
+--- /dev/null
++++ b/lipstick/src/compositor/ambientchange.h
+@@ -0,0 +1,44 @@
++/***************************************************************************
++**
++** This file is part of lipstick.
++**
++** This library is free software; you can redistribute it and/or
++** modify it under the terms of the GNU Lesser General Public
++** License version 2.1 as published by the Free Software Foundation
++** and appearing in the file LICENSE.LGPL included in the packaging
++** of this file.
++**
++****************************************************************************/
++
++#ifndef AMBIENTCHANGE_H
++#define AMBIENTCHANGE_H
++
++#include <ctime>
++
++// When a change of the picture is shown: at once, but not more often than every minute,
++// because the face itself may be what changes it
++class AmbientChange
++{
++public:
++    // False if the next update, at deadline, is early enough
++    bool request(time_t now, time_t deadline)
++    {
++        // Further ahead than that only if the clock was set back
++        const time_t at = m_last + 60 > now && m_last <= now + 60 ? m_last + 60 : now;
++        if (at >= deadline) {
++            return false;
++        }
++        m_at = m_last = at;
++        return true;
++    }
++    // The time of an update, with the one that was asked for
++    time_t limit(time_t update) const { return m_at && m_at < update ? m_at : update; }
++    // Everything up to now is shown
++    void done() { m_at = 0; }
++
++private:
++    time_t m_at = 0;
++    time_t m_last = 0;
++};
++
++#endif // AMBIENTCHANGE_H
+diff --git a/lipstick/src/compositor/ambientoffload.cpp b/lipstick/src/compositor/ambientoffload.cpp
+new file mode 100644
+index 0000000..46972de
+--- /dev/null
++++ b/lipstick/src/compositor/ambientoffload.cpp
+@@ -0,0 +1,261 @@
++/***************************************************************************
++**
++** This file is part of lipstick.
++**
++** This library is free software; you can redistribute it and/or
++** modify it under the terms of the GNU Lesser General Public
++** License version 2.1 as published by the Free Software Foundation
++** and appearing in the file LICENSE.LGPL included in the packaging
++** of this file.
++**
++****************************************************************************/
++
++#include "ambientoffload.h"
++
++#include <MDConfItem>
++#include <QDebug>
++#include <QLocale>
++
++#include <algorithm>
++#include <cerrno>
++#include <cstring>
++
++// The structures of libaodoffload, version 2 of its interface
++struct AmbientOffload::Clock {
++    uint32_t size;
++    uint32_t digits;
++    int32_t x[AmbientPicture::Digits];
++    int32_t y[AmbientPicture::Digits];
++    uint32_t hours;
++    uint32_t leadingZero;
++    uint32_t cellWidth, cellHeight;
++    uint32_t stride;
++    const uint8_t *cells;
++};
++
++struct AmbientOffload::Picture {
++    uint32_t size;
++    uint32_t width, height;
++    uint32_t shift;
++    uint32_t stride;
++    uint32_t clockCount;
++    const uint8_t *background;
++    const Clock *clocks[2];
++};
++
++AmbientOffload::AmbientOffload(QObject *parent)
++    : QObject(parent)
++    , m_hour12(new MDConfItem("/org/asteroidos/settings/use-12h-format", this))
++    , m_level(new MDConfItem("/org/asteroidos/settings/burn-in-protection-level", this))
++{
++}
++
++AmbientOffload::~AmbientOffload()
++{
++}
++
++AmbientOffload *AmbientOffload::create(QObject *parent)
++{
++    if (qgetenv("AOD_OFFLOAD") != "1") {
++        return nullptr;
++    }
++    AmbientOffload *o = new AmbientOffload(parent);
++    if (!o->load()) {
++        delete o;
++        return nullptr;
++    }
++    return o;
++}
++
++bool AmbientOffload::load()
++{
++    m_library.setFileNameAndVersion("aodoffload", 0);
++    m_init = reinterpret_cast<int (*)()>(m_library.resolve("aod_offload_init"));
++    m_arm = reinterpret_cast<int (*)(int)>(m_library.resolve("aod_offload_arm"));
++    m_running = reinterpret_cast<int (*)()>(m_library.resolve("aod_offload_running"));
++    m_failed = reinterpret_cast<void (*)()>(m_library.resolve("aod_offload_failed"));
++    m_disarm = reinterpret_cast<void (*)()>(m_library.resolve("aod_offload_disarm"));
++    int e = -ENOSYS;
++    if (!m_init || !m_arm || !m_running || !m_failed || !m_disarm || (e = m_init()) != 0) {
++        qWarning() << "ambient: no offload:" << m_library.errorString() << strerror(-e);
++        return false;
++    }
++    m_api = reinterpret_cast<unsigned (*)()>(m_library.resolve("aod_offload_api"));
++    m_check = reinterpret_cast<int (*)(const Picture *)>(m_library.resolve("aod_offload_check"));
++    m_armPicture = reinterpret_cast<int (*)(const Picture *)>(m_library.resolve("aod_offload_arm_picture"));
++    if (!m_api || !m_check || !m_armPicture || m_api() < 2) {
++        qWarning() << "ambient: an offload without the pictures of faces";
++        m_armPicture = nullptr;
++        return true;
++    }
++    connect(m_hour12, &MDConfItem::valueChanged, this, &AmbientOffload::changed);
++    return true;
++}
++
++void AmbientOffload::setFace(const QString &face)
++{
++    if (face == m_face) {
++        return;
++    }
++    m_face = face;
++    if (m_armPicture) {
++        read();
++        emit changed();
++    }
++}
++
++bool AmbientOffload::refresh()
++{
++    if (!m_armPicture) {
++        return false;
++    }
++    if (m_picture.changed()) {
++        read();
++        return true;
++    }
++    if (m_known && !(m_files == m_picture.files(m_index))) {
++        m_known = false;
++        return true;
++    }
++    return false;
++}
++
++void AmbientOffload::read()
++{
++    m_known = false;
++    m_decoded = AmbientPicture::Decoded();
++    // One of them may be what calls
++    for (MDConfItem *item : std::as_const(m_items)) {
++        item->disconnect(this);
++        item->deleteLater();
++    }
++    m_items.clear();
++    m_picture = AmbientPicture::read(m_face);
++    const QStringList keys = m_picture.keys();
++    for (const QString &key : keys) {
++        MDConfItem *item = new MDConfItem(key, this);
++        connect(item, &MDConfItem::valueChanged, this, &AmbientOffload::changed);
++        m_items += item;
++    }
++}
++
++bool AmbientOffload::refuse(const QString &why)
++{
++    const QString line = m_face + ": " + why;
++    if (line != m_logged) {
++        m_logged = line;
++        qWarning().noquote() << "ambient: not for the offload:" << line;
++    }
++    return false;
++}
++
++bool AmbientOffload::arm(const QSize &screen)
++{
++    const bool hour12 = m_hour12->value(false).toBool();
++    int index = -1;
++    bool armed;
++
++    // It may have been in the middle of being written
++    if (m_picture.state() == AmbientPicture::Broken || (m_known && m_refused)) {
++        refresh();
++    }
++    if (m_armPicture && m_picture.state() == AmbientPicture::Read) {
++        QHash<QString, QString> values;
++        for (const MDConfItem *item : std::as_const(m_items)) {
++            const QVariant value = item->value();
++            if (value.isValid()) {
++                // Not null, which is an option that was never set
++                values[item->key()] = QString("") + value.toString();
++            }
++        }
++        index = m_picture.choose(values, QLocale().name(), hour12);
++    }
++    if (m_armPicture && m_picture.state() == AmbientPicture::Broken) {
++        armed = refuse(m_picture.error());
++    } else if (index >= 0) {
++        armed = armPicture(index, screen, hour12);
++    } else {
++        armed = m_arm(hour12) == 0;
++    }
++    // What was armed before would come up instead
++    if (!armed && m_armed) {
++        m_disarm();
++    }
++    m_armed = armed;
++    return armed;
++}
++
++bool AmbientOffload::armPicture(int index, const QSize &screen, bool hour12)
++{
++    Clock clocks[2] = {};
++    Picture picture = {};
++    const bool known = m_known && index == m_index && screen == m_screen;
++
++    if (known && m_refused) {
++        return false;
++    }
++    if (!known) {
++        QString error;
++        m_known = true;
++        m_index = index;
++        m_screen = screen;
++        m_decoded = AmbientPicture::Decoded();
++        // Before: what is written meanwhile shows as a change
++        m_files = m_picture.files(index);
++        m_refused = !m_picture.decode(index, screen, &m_decoded, &error);
++        if (m_refused) {
++            return refuse(error);
++        }
++    }
++    picture.size = sizeof(picture);
++    picture.width = m_decoded.background.width();
++    picture.height = m_decoded.background.height();
++    picture.shift = qBound(0, qRound(m_decoded.shift * qBound(0.0, m_level->value(1.0).toDouble(), 1.0)), m_decoded.shift);
++    picture.stride = m_decoded.background.bytesPerLine();
++    picture.background = m_decoded.background.constBits();
++    picture.clockCount = std::min<qsizetype>(m_decoded.clocks.size(), 2);
++    for (uint32_t i = 0; i < picture.clockCount; i++) {
++        const AmbientPicture::Decoded::Clock &from = std::as_const(m_decoded.clocks)[i];
++        Clock &to = clocks[i];
++        to.size = sizeof(to);
++        for (int d = 0; d < AmbientPicture::Digits; d++) {
++            if (from.shown[d]) {
++                to.digits |= 1u << d;
++                to.x[d] = from.at[d].x();
++                to.y[d] = from.at[d].y();
++            }
++        }
++        to.hours = from.hours == AmbientPicture::Twelve || (from.hours == AmbientPicture::System && hour12);
++        to.leadingZero = from.leadingZero;
++        to.cellWidth = from.cell.width();
++        to.cellHeight = from.cell.height();
++        to.stride = from.cells.bytesPerLine();
++        to.cells = from.cells.constBits();
++        picture.clocks[i] = &to;
++    }
++    int e = known ? 0 : m_check(&picture);
++    if (e) {
++        m_refused = true;
++        m_decoded = AmbientPicture::Decoded();
++    } else {
++        e = m_armPicture(&picture);
++    }
++    return e ? refuse(QString::fromLocal8Bit(strerror(-e))) : true;
++}
++
++bool AmbientOffload::running()
++{
++    return m_running();
++}
++
++void AmbientOffload::failed()
++{
++    m_armed = false;
++    m_failed();
++}
++
++void AmbientOffload::disarm()
++{
++    m_armed = false;
++    m_disarm();
++}
+diff --git a/lipstick/src/compositor/ambientoffload.h b/lipstick/src/compositor/ambientoffload.h
+new file mode 100644
+index 0000000..62f6cfb
+--- /dev/null
++++ b/lipstick/src/compositor/ambientoffload.h
+@@ -0,0 +1,93 @@
++/***************************************************************************
++**
++** This file is part of lipstick.
++**
++** This library is free software; you can redistribute it and/or
++** modify it under the terms of the GNU Lesser General Public
++** License version 2.1 as published by the Free Software Foundation
++** and appearing in the file LICENSE.LGPL included in the packaging
++** of this file.
++**
++****************************************************************************/
++
++#ifndef AMBIENTOFFLOAD_H
++#define AMBIENTOFFLOAD_H
++
++#include <QHash>
++#include <QLibrary>
++#include <QObject>
++#include <QSize>
++#include <QString>
++
++#include "ambientpicture.h"
++
++class MDConfItem;
++
++// Hardware that shows the time while everything else sleeps, with AOD_OFFLOAD=1 in
++// the environment and libaodoffload on the system. The display goes to it at the
++// end of an ambient update and comes back by itself with the next power mode.
++//
++// A face that has an ambient picture is shown with it, or draws itself if the hardware
++// cannot. Without one, the library draws its own digits.
++class AmbientOffload : public QObject
++{
++    Q_OBJECT
++
++public:
++    // Null without any
++    static AmbientOffload *create(QObject *parent);
++    ~AmbientOffload() override;
++
++    // The face that is shown, as the settings have it
++    void setFace(const QString &face);
++    // Looks whether its files are other ones by now. True if they are.
++    bool refresh();
++
++    // While the hardware is not drawing. False: nothing is armed, the face draws itself.
++    bool arm(const QSize &screen);
++    bool running();
++    void failed();
++    void disarm();
++
++signals:
++    // The picture may be another one
++    void changed();
++
++private:
++    struct Clock;
++    struct Picture;
++
++    explicit AmbientOffload(QObject *parent);
++    bool load();
++    void read();
++    bool armPicture(int index, const QSize &screen, bool hour12);
++    bool refuse(const QString &why);
++
++    QLibrary m_library;
++    int (*m_init)() = nullptr;
++    int (*m_arm)(int hour12) = nullptr;
++    int (*m_running)() = nullptr;
++    void (*m_failed)() = nullptr;
++    void (*m_disarm)() = nullptr;
++    unsigned (*m_api)() = nullptr;
++    int (*m_check)(const Picture *) = nullptr;
++    int (*m_armPicture)(const Picture *) = nullptr;
++
++    bool m_armed = false;
++    QString m_face;
++    AmbientPicture m_picture;
++    QList<MDConfItem *> m_items;
++    MDConfItem *m_hour12;
++    MDConfItem *m_level;
++
++    // What was decoded last, or refused
++    int m_index = -1;
++    QSize m_screen;
++    bool m_refused = false;
++    bool m_known = false;
++    QList<AmbientPicture::Stamp> m_files;
++    AmbientPicture::Decoded m_decoded;
++    QString m_logged;
++};
++
++#endif // AMBIENTOFFLOAD_H
+diff --git a/lipstick/src/compositor/ambientpicture.cpp b/lipstick/src/compositor/ambientpicture.cpp
+new file mode 100644
+index 0000000..171b72c
+--- /dev/null
++++ b/lipstick/src/compositor/ambientpicture.cpp
+@@ -0,0 +1,603 @@
++/***************************************************************************
++**
++** This file is part of lipstick.
++**
++** This library is free software; you can redistribute it and/or
++** modify it under the terms of the GNU Lesser General Public
++** License version 2.1 as published by the Free Software Foundation
++** and appearing in the file LICENSE.LGPL included in the packaging
++** of this file.
++**
++****************************************************************************/
++
++#include "ambientpicture.h"
++
++#include <QFile>
++#include <QFileInfo>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QPainter>
++#include <QRegularExpression>
++#include <QUrl>
++#include <QtMath>
++#include <QtEndian>
++
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <cerrno>
++#include <cstring>
++
++namespace {
++
++const qint64 MaxJson = 64 * 1024;
++const qint64 MaxPng = 1024 * 1024;
++const int MaxShift = 10;
++const int MinCell = 8, MaxCell = 200;
++const int MinSize = 200, MaxSize = 1024;
++const int MaxPictures = 32, MaxWhen = 8, MaxOptions = 8, MaxValues = 32, MaxText = 256;
++const double MaxLuminance = 0.25;
++static_assert((MaxSize * MaxSize + 2 * 10 * MaxCell * MaxCell) * 4 <= 8 * 1024 * 1024, "of one picture");
++const char *const DigitNames[AmbientPicture::Digits] = { "h10", "h1", "m10", "m1" };
++const QLatin1StringView Option("option:");
++
++// Fails for everything that is not expected, and says what it was
++class Reader
++{
++public:
++    QString error;
++
++    bool fail(const QString &what)
++    {
++        if (error.isEmpty()) {
++            error = what;
++        }
++        return false;
++    }
++    bool only(const QJsonObject &object, const QStringList &known)
++    {
++        for (const QString &key : object.keys()) {
++            if (!known.contains(key)) {
++                return fail("unknown key");
++            }
++        }
++        return true;
++    }
++    bool integer(const QJsonValue &value, int low, int high, int *to)
++    {
++        const double d = value.toDouble(-1e9);
++        if (!value.isDouble() || !(d >= low && d <= high) || d != int(d)) {
++            return fail("number");
++        }
++        *to = int(d);
++        return true;
++    }
++    bool pair(const QJsonValue &value, int low, int high, int *first, int *second)
++    {
++        const QJsonArray array = value.toArray();
++        return (value.isArray() && array.size() == 2) ? integer(array[0], low, high, first) && integer(array[1], low, high, second)
++                                                     : fail("pair of numbers");
++    }
++    bool size(const QJsonValue &value, int low, int high, QSize *to)
++    {
++        int w, h;
++        if (!pair(value, low, high, &w, &h)) {
++            return false;
++        }
++        *to = QSize(w, h);
++        return true;
++    }
++    bool text(const QJsonValue &value, QString *to)
++    {
++        *to = value.toString();
++        return value.isString() && to->size() <= MaxText ? true : fail("text");
++    }
++    bool boolean(const QJsonValue &value, bool *to)
++    {
++        *to = value.toBool();
++        return value.isBool() ? true : fail("boolean");
++    }
++    bool file(const QJsonValue &value, QString *to)
++    {
++        static const QRegularExpression name("\\A[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*){0,4}\\z");
++        return text(value, to) && to->endsWith(".png") && name.match(*to).hasMatch() ? true : fail("file name");
++    }
++    bool option(const QString &id)
++    {
++        static const QRegularExpression name("\\A[A-Za-z0-9_-]{1,64}(/[A-Za-z0-9_-]{1,64}){0,2}\\z");
++        return name.match(id).hasMatch() ? true : fail("name of an option");
++    }
++};
++
++bool within(const QPoint &at, const QSize &cell, int shift, const QSize &size)
++{
++    return at.x() >= shift && at.y() >= shift
++        && at.x() + cell.width() + shift <= size.width() && at.y() + cell.height() + shift <= size.height();
++}
++
++struct Descriptor
++{
++    int fd;
++    explicit Descriptor(int f) : fd(f) { }
++    Descriptor(const Descriptor &) = delete;
++    Descriptor &operator=(const Descriptor &) = delete;
++    ~Descriptor() { if (fd >= 0) ::close(fd); }
++};
++
++} // namespace
++
++bool AmbientPicture::fail(const QString &what)
++{
++    m_state = Broken;
++    m_error = what;
++    m_pictures.clear();
++    return false;
++}
++
++// A regular file below the directory, with no symbolic link on the way
++QByteArray AmbientPicture::open(const QString &directory, const QString &file, qint64 limit, QString *error, Stamp *stamp)
++{
++    int fd = ::open(QFile::encodeName(directory).constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++    if (fd < 0) {
++        // No directory: a file or a link of that name is none either
++        const bool none = errno == ENOENT || errno == ENOTDIR || errno == ELOOP;
++        *error = none ? QString("missing") : QString::fromLocal8Bit(strerror(errno));
++        return QByteArray();
++    }
++    const QStringList parts = file.split('/');
++    for (int i = 0; fd >= 0 && i < parts.size(); i++) {
++        const Descriptor parent(fd);
++        const int flags = i + 1 < parts.size() ? O_DIRECTORY : O_NONBLOCK | O_NOCTTY;
++        fd = ::openat(parent.fd, QFile::encodeName(parts[i]).constData(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | flags);
++    }
++    const Descriptor f(fd);
++    struct stat st;
++    if (f.fd < 0) {
++        *error = errno == ENOENT ? QString("missing") : QString::fromLocal8Bit(strerror(errno));
++        return QByteArray();
++    }
++    if (fstat(f.fd, &st) || !S_ISREG(st.st_mode)) {
++        *error = "no regular file";
++        return QByteArray();
++    }
++    if (stamp) {
++        *stamp = { st.st_ino, st.st_size, st.st_mtim.tv_sec, st.st_mtim.tv_nsec, st.st_ctim.tv_sec, st.st_ctim.tv_nsec };
++    }
++    QByteArray content(limit + 1, Qt::Uninitialized);
++    qint64 size = 0;
++    while (size <= limit) {
++        const ssize_t n = ::read(f.fd, content.data() + size, limit + 1 - size);
++        if (n < 0 && errno == EINTR) {
++            continue;
++        }
++        if (n < 0) {
++            *error = QString::fromLocal8Bit(strerror(errno));
++            return QByteArray();
++        }
++        if (n == 0) {
++            break;
++        }
++        size += n;
++    }
++    if (size > limit) {
++        *error = "too large";
++        return QByteArray();
++    }
++    content.truncate(size);
++    return content;
++}
++
++AmbientPicture AmbientPicture::read(const QString &face)
++{
++    static const QRegularExpression name("\\A[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}\\z");
++    AmbientPicture picture;
++    const QUrl url(face);
++    const QFileInfo file(url.isLocalFile() ? url.toLocalFile() : face);
++    picture.m_name = file.completeBaseName();
++    if (!file.isAbsolute() || file.suffix() != "qml" || !name.match(picture.m_name).hasMatch()
++            || file.filePath().contains(QChar(0))) {
++        return picture;
++    }
++    picture.m_directory = file.absolutePath() + '/' + picture.m_name;
++    QString error;
++    const QByteArray json = open(picture.m_directory, "ambient.json", MaxJson, &error, &picture.m_stamp);
++    if (error == "missing") {
++        return picture;
++    }
++    if (!error.isEmpty()) {
++        picture.fail(error);
++        return picture;
++    }
++    picture.parse(json);
++    return picture;
++}
++
++bool AmbientPicture::changed() const
++{
++    if (m_directory.isEmpty()) {
++        return false;
++    }
++    return !(m_stamp == stamp(m_directory + "/ambient.json"));
++}
++
++AmbientPicture::Stamp AmbientPicture::stamp(const QString &path)
++{
++    struct stat st;
++    if (lstat(QFile::encodeName(path).constData(), &st)) {
++        return Stamp();
++    }
++    return { st.st_ino, st.st_size, st.st_mtim.tv_sec, st.st_mtim.tv_nsec, st.st_ctim.tv_sec, st.st_ctim.tv_nsec };
++}
++
++QList<AmbientPicture::Stamp> AmbientPicture::files(int index) const
++{
++    QList<Stamp> stamps;
++    if (index >= 0 && index < m_pictures.size()) {
++        const Picture &picture = m_pictures[index];
++        if (!picture.background.isEmpty()) {
++            stamps += stamp(m_directory + '/' + picture.background);
++        }
++        for (const Clock &clock : picture.clocks) {
++            stamps += stamp(m_directory + '/' + clock.cells);
++        }
++    }
++    return stamps;
++}
++
++bool AmbientPicture::parse(const QByteArray &json)
++{
++    QJsonParseError parsed;
++    const QJsonDocument document = QJsonDocument::fromJson(json, &parsed);
++    if (!document.isObject()) {
++        return fail("no JSON object: " + parsed.errorString());
++    }
++    const QJsonObject root = document.object();
++    // Before anything else: what other versions have is not known here
++    if (!root["version"].isDouble()) {
++        return fail("version");
++    }
++    if (root["version"].toDouble() != 1) {
++        m_state = Absent;
++        return true;
++    }
++
++    Reader r;
++    if (!r.only(root, { "version", "size", "shift", "defaults", "pictures" })
++            || !r.size(root["size"], MinSize, MaxSize, &m_size)
++            || (root.contains("shift") && !r.integer(root["shift"], 0, MaxShift, &m_shift))) {
++        return fail(r.error);
++    }
++    if (root.contains("defaults") && !root["defaults"].isObject()) {
++        return fail("defaults");
++    }
++    const QJsonObject defaults = root["defaults"].toObject();
++    if (defaults.size() > MaxOptions) {
++        return fail("too many defaults");
++    }
++    for (const QString &id : defaults.keys()) {
++        QString value;
++        if (!r.option(id) || !r.text(defaults[id], &value)) {
++            return fail("defaults: " + r.error);
++        }
++        m_defaults[id] = value;
++    }
++    const QJsonArray pictures = root["pictures"].toArray();
++    if (!root["pictures"].isArray() || pictures.isEmpty() || pictures.size() > MaxPictures) {
++        return fail("number of pictures");
++    }
++    for (const QJsonValue &value : pictures) {
++        Picture picture;
++        const QJsonObject p = value.toObject();
++        if (!value.isObject() || !r.only(p, { "when", "background", "clocks" })) {
++            return fail("picture: " + r.error);
++        }
++        const QJsonObject when = p["when"].toObject();
++        if ((p.contains("when") && !p["when"].isObject()) || when.size() > MaxWhen) {
++            return fail("when");
++        }
++        for (const QString &key : when.keys()) {
++            if (key != "language" && key != "hours" && !(key.startsWith(Option) && r.option(key.mid(Option.size())))) {
++                return fail("when: unknown key");
++            }
++            const QJsonValue wanted = when[key];
++            QStringList values;
++            const QJsonArray alternatives = wanted.isArray() ? wanted.toArray() : QJsonArray { wanted };
++            if (alternatives.isEmpty() || alternatives.size() > MaxValues) {
++                return fail("when: number of values");
++            }
++            for (const QJsonValue &alternative : alternatives) {
++                QString text;
++                if (!r.text(alternative, &text)) {
++                    return fail("when: " + r.error);
++                }
++                if (key == "hours" && text != "12" && text != "24") {
++                    return fail("when: hours");
++                }
++                values += text;
++            }
++            picture.when[key] = values;
++        }
++        if (p.contains("background")) {
++            static const QRegularExpression color("\\A#[0-9A-Fa-f]{6}\\z");
++            const QString background = p["background"].toString();
++            if (color.match(background).hasMatch()) {
++                picture.color = 0xff000000 | background.mid(1).toUInt(nullptr, 16);
++            } else if (!r.file(p["background"], &picture.background)) {
++                return fail("background: " + r.error);
++            }
++        }
++        const QJsonArray clocks = p["clocks"].toArray();
++        if (clocks.isEmpty() || clocks.size() > 2) {
++            return fail("number of clocks");
++        }
++        for (const QJsonValue &c : clocks) {
++            const QJsonObject o = c.toObject();
++            Clock clock;
++            QString hours;
++            if (!c.isObject() || !r.only(o, { "hours", "leadingZero", "cells", "cell", "h10", "h1", "m10", "m1" })
++                    || !r.text(o["hours"], &hours) || !r.boolean(o["leadingZero"], &clock.leadingZero)
++                    || !r.file(o["cells"], &clock.cells) || !r.size(o["cell"], MinCell, MaxCell, &clock.cell)) {
++                return fail("clock: " + r.error);
++            }
++            if (hours != "12" && hours != "24" && hours != "system") {
++                return fail("clock: hours");
++            }
++            clock.hours = hours == "12" ? Twelve : hours == "24" ? TwentyFour : System;
++            bool any = false;
++            for (int d = 0; d < Digits; d++) {
++                if (!o.contains(QLatin1StringView(DigitNames[d]))) {
++                    continue;
++                }
++                int x, y;
++                if (!r.pair(o[QLatin1StringView(DigitNames[d])], 0, MaxSize, &x, &y)) {
++                    return fail("clock: " + r.error);
++                }
++                clock.shown[d] = any = true;
++                clock.at[d] = QPoint(x, y);
++                if (!within(clock.at[d], clock.cell, m_shift, m_size)) {
++                    return fail("clock: a digit outside");
++                }
++            }
++            if (!any) {
++                return fail("clock: no digits");
++            }
++            picture.clocks += clock;
++        }
++        m_pictures += picture;
++    }
++    if (keys().size() > MaxOptions) {
++        return fail("too many options");
++    }
++    m_state = Read;
++    return true;
++}
++
++QStringList AmbientPicture::keys() const
++{
++    QStringList keys;
++    for (const Picture &picture : m_pictures) {
++        for (const QString &key : picture.when.keys()) {
++            const QString id = key.mid(Option.size());
++            if (key.startsWith(Option) && !keys.contains("/org/asteroidos/watchfaces/" + m_name + '/' + id)) {
++                keys += "/org/asteroidos/watchfaces/" + m_name + '/' + id;
++            }
++        }
++    }
++    return keys;
++}
++
++int AmbientPicture::choose(const QHash<QString, QString> &values, const QString &language, bool hour12) const
++{
++    for (int i = 0; m_state == Read && i < m_pictures.size(); i++) {
++        const QMap<QString, QStringList> &when = m_pictures[i].when;
++        bool holds = true;
++        for (auto it = when.begin(); holds && it != when.end(); ++it) {
++            if (it.key() == "language") {
++                holds = it.value().contains(language) || it.value().contains(language.section('_', 0, 0));
++            } else if (it.key() == "hours") {
++                holds = it.value().contains(hour12 ? "12" : "24");
++            } else {
++                const QString id = it.key().mid(Option.size());
++                QString value = values.value("/org/asteroidos/watchfaces/" + m_name + '/' + id);
++                if (value.isNull()) {
++                    value = m_defaults.value(id);
++                }
++                holds = !value.isNull() && it.value().contains(value);
++            }
++        }
++        if (holds) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++// Only what is needed for the pixels, and only if it is what was announced: the decoder
++// sees neither other chunks nor another size
++QByteArray AmbientPicture::cleanPng(const QByteArray &file, const QSize &size, QString *error)
++{
++    static const char signature[] = "\x89PNG\r\n\x1a\n";
++    QByteArray clean;
++    qsizetype at = 8;
++    bool data = false;
++
++    const auto bad = [error](const char *what) {
++        *error = QString::fromLatin1(what);
++        return QByteArray();
++    };
++    if (!file.startsWith(QByteArray(signature, 8))) {
++        return bad("no PNG");
++    }
++    clean.reserve(file.size());
++    clean += file.left(8);
++    while (file.size() - at >= 12) {
++        const quint32 length = qFromBigEndian<quint32>(file.constData() + at);
++        if (length > quint64(file.size() - at - 12)) {
++            return bad("PNG cut short");
++        }
++        const QByteArray type = file.mid(at + 4, 4);
++        if ((at == 8) != (type == "IHDR")) {
++            return bad("PNG header");
++        }
++        if (type == "IHDR") {
++            if (length != 13) {
++                return bad("PNG header");
++            }
++            const uchar *h = reinterpret_cast<const uchar *>(file.constData() + at + 8);
++            if (qFromBigEndian<quint32>(h) != quint32(size.width()) || qFromBigEndian<quint32>(h + 4) != quint32(size.height())) {
++                return bad("size of the PNG");
++            }
++            const int depth = h[8], color = h[9];
++            const bool rgb = (color == 2 || color == 6) && depth == 8;
++            const bool palette = color == 3 && (depth == 1 || depth == 2 || depth == 4 || depth == 8);
++            if ((!rgb && !palette) || h[10] || h[11] || h[12]) {
++                return bad("kind of PNG");
++            }
++        } else if (type == "acTL" || type == "fcTL" || type == "fdAT") {
++            return bad("animated PNG");
++        }
++        if (type == "IHDR" || type == "PLTE" || type == "tRNS" || type == "IDAT" || type == "IEND") {
++            data |= type == "IDAT";
++            clean += file.mid(at, qsizetype(length) + 12);
++        } else if (!(uchar(type[0]) & 0x20)) {
++            return bad("unknown part of the PNG");
++        }
++        at += qsizetype(length) + 12;
++        if (type == "IEND") {
++            return data ? clean : bad("PNG without data");
++        }
++    }
++    return bad("PNG cut short");
++}
++
++double AmbientPicture::luminance(const Decoded &picture)
++{
++    QImage all = picture.background.convertToFormat(QImage::Format_RGB32);
++    if (all.isNull()) {
++        return 1;
++    }
++    QPainter painter(&all);
++    for (const Decoded::Clock &clock : picture.clocks) {
++        for (int d = 0; d < Digits; d++) {
++            if (clock.shown[d]) {
++                painter.drawImage(clock.at[d], clock.cells, QRect(QPoint(8 * clock.cell.width(), 0), clock.cell));
++            }
++        }
++    }
++    painter.end();
++    quint64 sum = 0;
++    for (int y = 0; y < all.height(); y++) {
++        const QRgb *line = reinterpret_cast<const QRgb *>(all.constScanLine(y));
++        for (int x = 0; x < all.width(); x++) {
++            sum += qRed(line[x]) + qGreen(line[x]) + qBlue(line[x]);
++        }
++    }
++    return double(sum) / (765.0 * all.width() * all.height());
++}
++
++bool AmbientPicture::decode(int index, const QSize &screen, Decoded *to, QString *error) const
++{
++    if (m_state != Read || index < 0 || index >= m_pictures.size()) {
++        *error = "no picture";
++        return false;
++    }
++    if (screen.width() < MinSize || screen.height() < MinSize || screen.width() > MaxSize || screen.height() > MaxSize) {
++        *error = "size of the screen";
++        return false;
++    }
++    const Picture &picture = m_pictures[index];
++
++    const auto load = [&](const QString &file, const QSize &size) {
++        const QByteArray png = open(m_directory, file, MaxPng, error);
++        const QByteArray clean = error->isEmpty() ? cleanPng(png, size, error) : QByteArray();
++        if (!error->isEmpty()) {
++            return QImage();
++        }
++        const QImage image = QImage::fromData(clean, "PNG");
++        if (image.size() != size) {
++            *error = "PNG";
++            return QImage();
++        }
++        return image.convertToFormat(QImage::Format_ARGB32);
++    };
++
++    // The same for the whole picture, so that nothing in it moves apart
++    const double factor = qMin(double(screen.width()) / m_size.width(), double(screen.height()) / m_size.height());
++    const QSize scaled(qMin(screen.width(), qRound(m_size.width() * factor)), qMin(screen.height(), qRound(m_size.height() * factor)));
++    const QPoint origin((screen.width() - scaled.width()) / 2, (screen.height() - scaled.height()) / 2);
++
++    error->clear();
++    Decoded out;
++    out.shift = m_shift;
++    out.background = QImage(screen, QImage::Format_ARGB32);
++    if (out.background.isNull()) {
++        *error = "memory";
++        return false;
++    }
++    out.background.fill(qRgb(0, 0, 0));
++    if (picture.background.isEmpty()) {
++        out.background.fill(picture.color);
++    } else {
++        QImage image = load(picture.background, m_size);
++        if (!error->isEmpty()) {
++            return false;
++        }
++        if (scaled != m_size) {
++            image = image.scaled(scaled, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
++        }
++        QPainter painter(&out.background);
++        painter.drawImage(origin, image);
++    }
++    for (const Clock &clock : picture.clocks) {
++        Decoded::Clock c;
++        c.hours = clock.hours;
++        c.leadingZero = clock.leadingZero;
++        c.cell = clock.cell;
++        c.cells = load(clock.cells, QSize(10 * clock.cell.width(), clock.cell.height()));
++        if (!error->isEmpty()) {
++            return false;
++        }
++        if (scaled != m_size) {
++            c.cell = QSize(qCeil(clock.cell.width() * factor), qCeil(clock.cell.height() * factor));
++            if (c.cell.width() < MinCell || c.cell.height() < MinCell || c.cell.width() > MaxCell || c.cell.height() > MaxCell) {
++                *error = "size of the digits on this screen";
++                return false;
++            }
++            QImage cells(10 * c.cell.width(), c.cell.height(), QImage::Format_ARGB32);
++            cells.fill(Qt::transparent);
++            QPainter painter(&cells);
++            painter.setCompositionMode(QPainter::CompositionMode_Source);
++            for (int i = 0; i < 10; i++) {
++                const QImage one = c.cells.copy(QRect(QPoint(i * clock.cell.width(), 0), clock.cell));
++                painter.drawImage(i * c.cell.width(), 0, one.scaled(c.cell, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
++                                                                 .convertToFormat(QImage::Format_ARGB32));
++            }
++            painter.end();
++            c.cells = cells;
++        }
++        for (int d = 0; d < Digits; d++) {
++            c.shown[d] = clock.shown[d];
++            if (!c.shown[d]) {
++                c.at[d] = QPoint();
++                continue;
++            }
++            c.at[d] = origin + QPoint(int(clock.at[d].x() * factor), int(clock.at[d].y() * factor));
++            // Rounding on a smaller screen may leave less room to move
++            while (out.shift > 0 && !within(c.at[d], c.cell, out.shift, screen)) {
++                out.shift--;
++            }
++            if (!within(c.at[d], c.cell, out.shift, screen)) {
++                *error = "a digit outside of this screen";
++                return false;
++            }
++        }
++        out.clocks += c;
++    }
++    if (luminance(out) > MaxLuminance) {
++        *error = "too bright";
++        return false;
++    }
++    *to = out;
++    return true;
++}
+diff --git a/lipstick/src/compositor/ambientpicture.h b/lipstick/src/compositor/ambientpicture.h
+new file mode 100644
+index 0000000..3bc0fb9
+--- /dev/null
++++ b/lipstick/src/compositor/ambientpicture.h
+@@ -0,0 +1,116 @@
++/***************************************************************************
++**
++** This file is part of lipstick.
++**
++** This library is free software; you can redistribute it and/or
++** modify it under the terms of the GNU Lesser General Public
++** License version 2.1 as published by the Free Software Foundation
++** and appearing in the file LICENSE.LGPL included in the packaging
++** of this file.
++**
++****************************************************************************/
++
++#ifndef AMBIENTPICTURE_H
++#define AMBIENTPICTURE_H
++
++#include <QByteArray>
++#include <QHash>
++#include <QImage>
++#include <QList>
++#include <QMap>
++#include <QPoint>
++#include <QSize>
++#include <QString>
++#include <QStringList>
++
++// What a watch face wants the display hardware to show in ambient mode, from the file
++// <face>/ambient.json beside <face>.qml. The file may come from anywhere: it is read as a
++// whole or not at all, and what is not known makes it broken.
++//
++// Nothing here refers to the face that is shown, and no pixels are shared with it.
++class AmbientPicture
++{
++public:
++    enum Digit { H10, H1, M10, M1, Digits };
++    enum Hours { System, TwentyFour, Twelve };
++
++    struct Clock {
++        Hours hours = System;
++        bool leadingZero = true;
++        QString cells;
++        QSize cell;
++        bool shown[Digits] = {};
++        QPoint at[Digits];
++    };
++    struct Picture {
++        QMap<QString, QStringList> when;
++        QString background;     // a file, or
++        QRgb color = 0xff000000;
++        QList<Clock> clocks;
++    };
++    // What a file was when it was read
++    struct Stamp {
++        quint64 inode = 0;
++        qint64 size = -1, seconds = 0, nanoseconds = 0, changed = 0, changedNanoseconds = 0;
++        bool operator==(const Stamp &o) const
++        {
++            return inode == o.inode && size == o.size && seconds == o.seconds && nanoseconds == o.nanoseconds
++                && changed == o.changed && changedNanoseconds == o.changedNanoseconds;
++        }
++    };
++    // Ready for the hardware: of the size of the screen, not premultiplied
++    struct Decoded {
++        QImage background;
++        struct Clock {
++            Hours hours;
++            bool leadingZero;
++            QImage cells;
++            QSize cell;
++            bool shown[Digits];
++            QPoint at[Digits];
++        };
++        QList<Clock> clocks;
++        int shift = 0;
++    };
++
++    enum State { Absent, Broken, Read };
++
++    // The face as the settings have it: a file URL or a path
++    static AmbientPicture read(const QString &face);
++
++    State state() const { return m_state; }
++    QString error() const { return m_error; }
++    // The options of the face that the pictures depend on, as keys of dconf
++    QStringList keys() const;
++    // Index of the first picture for these values of the keys (a null string for one that
++    // was never set), or -1
++    int choose(const QHash<QString, QString> &values, const QString &language, bool hour12) const;
++    // False, with the reason in error, if its files are not as they should be
++    bool decode(int index, const QSize &screen, Decoded *to, QString *error) const;
++    // The files that decode looks at, as they are now
++    QList<Stamp> files(int index) const;
++
++    // Whether the file is another one by now
++    bool changed() const;
++
++    // Exposed for tests
++    static QByteArray cleanPng(const QByteArray &file, const QSize &size, QString *error);
++    static double luminance(const Decoded &picture);
++
++private:
++    static Stamp stamp(const QString &path);
++    static QByteArray open(const QString &directory, const QString &file, qint64 limit, QString *error, Stamp *stamp = nullptr);
++    bool parse(const QByteArray &json);
++    bool fail(const QString &what);
++
++    State m_state = Absent;
++    QString m_error;
++    QString m_directory, m_name;
++    Stamp m_stamp;
++    QSize m_size;
++    int m_shift = 10;
++    QMap<QString, QString> m_defaults;
++    QList<Picture> m_pictures;
++};
++
++#endif // AMBIENTPICTURE_H
+diff --git a/lipstick/src/compositor/lipstickcompositor.cpp b/lipstick/src/compositor/lipstickcompositor.cpp
+index d8ad09a..7a81aa7 100644
+--- a/lipstick/src/compositor/lipstickcompositor.cpp
++++ b/lipstick/src/compositor/lipstickcompositor.cpp
+@@ -24,6 +24,7 @@
+ #include "lipstickcompositorwindow.h"
+ #include "lipstickcompositoradaptor.h"
+ #include "lipsticksettings.h"
++#include "ambientoffload.h"
+ #include "asteroidgesturesextension.h"
+ #include <qpa/qwindowsysteminterface.h>
+ #include <private/qguiapplication_p.h>
+@@ -33,6 +34,7 @@
+ #include <mce/dbus-names.h>
+ #include <mce/mode-names.h>
+ 
++#include <QScreen>
+ #include <QSocketNotifier>
+ #include <sys/epoll.h>
+ #include <sys/timerfd.h>
+@@ -48,6 +50,15 @@
+ 
+ LipstickCompositor *LipstickCompositor::m_instance = 0;
+ 
++// What the clock was set by shows in the difference to one that nobody sets.
++static time_t clockOffset()
++{
++    struct timespec realtime, boottime;
++    clock_gettime(CLOCK_REALTIME, &realtime);
++    clock_gettime(CLOCK_BOOTTIME, &boottime);
++    return realtime.tv_sec - boottime.tv_sec;
++}
++
+ LipstickCompositor::LipstickCompositor()
+     : m_totalWindowCount(0)
+     , m_nextWindowId(1)
+@@ -70,6 +81,11 @@ LipstickCompositor::LipstickCompositor()
+     , m_ambientAlarmFd(-1)
+     , m_ambientAlarmNotifier(nullptr)
+     , m_ambientMinute(0)
++    , m_ambientOffload(AmbientOffload::create(this))
++    , m_ambientOffloaded(false)
++    , m_ambientUpdating(false)
++    , m_ambientDeadline(0)
++    , m_ambientClockOffset(0)
+ {
+     m_window = new QQuickWindow();
+     m_window->setColor(Qt::black);
+@@ -668,6 +684,15 @@ void LipstickCompositor::initializeAmbientAlarm()
+     m_ambientWakeupTimeout.setInterval(2000);
+     connect(&m_ambientWakeupTimeout, &QTimer::timeout, this, &LipstickCompositor::releaseAmbientWakeup);
+ 
++    m_ambientUpdateTimeout.setSingleShot(true);
++    m_ambientUpdateTimeout.setInterval(3000);
++    connect(&m_ambientUpdateTimeout, &QTimer::timeout, this, [this]() { setAmbientUpdatesEnabled(false); });
++    if (m_ambientOffload) {
++        // Later: what is changed may belong to the face
++        connect(m_ambientOffload, &AmbientOffload::changed, this, &LipstickCompositor::ambientPictureChanged,
++                Qt::QueuedConnection);
++    }
++
+     // Requires CAP_WAKE_ALARM
+     m_ambientAlarmFd = timerfd_create(CLOCK_REALTIME_ALARM, TFD_CLOEXEC | TFD_NONBLOCK);
+     if (m_ambientAlarmFd < 0) {
+@@ -698,17 +723,19 @@ void LipstickCompositor::scheduleAmbientUpdate()
+     localtime_r(&now, &tmv);
+     tmv.tm_sec = 0;
+     time_t wakeupTime = mktime(&tmv) + 60;
+-
+-    struct itimerspec its = {};
+-    its.it_value.tv_sec = wakeupTime;
+-    if (timerfd_settime(m_ambientAlarmFd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &its, nullptr) < 0) {
+-        qWarning() << "ambient: timerfd_settime failed:" << strerror(errno);
++    if (m_ambientOffloaded) {
++        // The minutes pass without us: only move the clock against burn-in and
++        // follow the time zone, for which any offset change is at such a minute.
++        wakeupTime += (9 - tmv.tm_min % 10) * 60;
++        m_ambientClockOffset = clockOffset();
+     }
++    setAmbientAlarm(wakeupTime);
+     releaseAmbientWakeup();
+ }
+ 
+ void LipstickCompositor::cancelAmbientUpdates()
+ {
++    m_ambientChange.done();
+     if (m_ambientAlarmFd >= 0) {
+         struct itimerspec its = {};
+         timerfd_settime(m_ambientAlarmFd, 0, &its, nullptr);
+@@ -716,6 +743,90 @@ void LipstickCompositor::cancelAmbientUpdates()
+     releaseAmbientWakeup();
+ }
+ 
++void LipstickCompositor::setAmbientFace(const QString &face)
++{
++    if (face == m_ambientFace) {
++        return;
++    }
++    m_ambientFace = face;
++    if (m_ambientOffload) {
++        m_ambientOffload->setFace(face);
++    }
++    emit ambientFaceChanged();
++}
++
++void LipstickCompositor::ambientPictureChanged()
++{
++    // On the way to the display being on, and during an update, whose end looks at it anyway
++    if (!displayAmbient() || m_updatesEnabled || m_ambientUpdating || m_ambientAlarmFd < 0) {
++        return;
++    }
++    // By the alarm, which keeps the watch awake for it and is off as soon as the display goes on
++    if (m_ambientChange.request(time(nullptr), m_ambientDeadline)) {
++        setAmbientAlarm(m_ambientDeadline);
++    }
++}
++
++void LipstickCompositor::reloadAmbientFace()
++{
++    if (m_ambientOffload && m_ambientOffload->refresh()) {
++        ambientPictureChanged();
++    }
++}
++
++void LipstickCompositor::setAmbientAlarm(time_t wakeupTime)
++{
++    m_ambientDeadline = m_ambientChange.limit(wakeupTime);
++
++    struct itimerspec its = {};
++    its.it_value.tv_sec = m_ambientDeadline;
++    if (timerfd_settime(m_ambientAlarmFd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &its, nullptr) < 0) {
++        qWarning() << "ambient: timerfd_settime failed:" << strerror(errno);
++    }
++}
++
++void LipstickCompositor::beginAmbientUpdate()
++{
++    if (!m_ambientOffload) {
++        return;
++    }
++    m_ambientUpdating = QGuiApplication::platformNativeInterface()->nativeResourceForIntegration("AmbientUpdateBegin");
++    if (m_ambientUpdating) {
++        // The display stays in doze until the end: there has to be one.
++        m_ambientUpdateTimeout.start();
++    }
++}
++
++// True if the hardware shows the time from now on
++bool LipstickCompositor::endAmbientUpdate()
++{
++    if (!m_ambientUpdating) {
++        return m_ambientOffloaded;
++    }
++    m_ambientUpdating = false;
++    m_ambientUpdateTimeout.stop();
++
++    // Nothing was presented and the hardware still has the display: no change
++    bool running = m_ambientOffload->running();
++    QScreen *screen = QGuiApplication::primaryScreen();
++    bool armed = !running && m_ambientOffload->arm(screen ? screen->size() * screen->devicePixelRatio() : QSize());
++    bool suspended = QGuiApplication::platformNativeInterface()->nativeResourceForIntegration("AmbientUpdateEnd");
++    if (!suspended) {
++        if (armed) {
++            m_ambientOffload->disarm();
++        }
++        return running;
++    }
++    if (armed && m_ambientOffload->running()) {
++        return true;
++    }
++    if (armed) {
++        qWarning() << "ambient: the offload did not start, not trying again";
++        m_ambientOffload->failed();
++    }
++    return false;
++}
++
+ void LipstickCompositor::releaseAmbientWakeup()
+ {
+     m_ambientWakeupTimeout.stop();
+@@ -728,9 +839,16 @@ void LipstickCompositor::ambientAlarmFired()
+     // An unread fd keeps the notifier firing
+     uint64_t expirations = 0;
+     ssize_t n = read(m_ambientAlarmFd, &expirations, sizeof(expirations));
++    // Cancelled meanwhile, or the display is on its way to be on
++    if ((n < 0 && errno == EAGAIN) || m_updatesEnabled) {
++        releaseAmbientWakeup();
++        return;
++    }
+     // Every resume from suspend cancels the timer as a change of the clock does:
+     // what is on the screen may still be right.
+-    if (n < 0 && errno == ECANCELED && time(nullptr) / 60 == m_ambientMinute) {
++    if (n < 0 && errno == ECANCELED && (m_ambientOffloaded
++            ? time(nullptr) < m_ambientDeadline && qAbs(clockOffset() - m_ambientClockOffset) <= 2
++            : time(nullptr) / 60 == m_ambientMinute)) {
+         scheduleAmbientUpdate();
+         return;
+     }
+@@ -752,6 +870,7 @@ void LipstickCompositor::setAmbientUpdatesEnabled(bool enabled)
+         if (!ambientEnabled()) {
+             return;
+         }
++        beginAmbientUpdate();
+     }
+     setUpdatesEnabled(enabled, true);;
+     if (enabled) {
+@@ -766,6 +885,9 @@ void LipstickCompositor::setUpdatesEnabled(bool enabled, bool inAmbientMode)
+             m_updatesEnabled = enabled;
+         }
+         if (!enabled) {
++            if (!inAmbientMode && m_ambientOffload) {
++                m_ambientOffload->refresh();
++            }
+             emit displayAboutToBeOff();
+             LipstickCompositorWindow *topmostWindow = qobject_cast<LipstickCompositorWindow *>(windowForId(topmostWindowId()));
+             if (topmostWindow != 0 && topmostWindow->hasFocus()) {
+@@ -779,6 +901,8 @@ void LipstickCompositor::setUpdatesEnabled(bool enabled, bool inAmbientMode)
+             // trigger frame callbacks which are pending already at this time
+             surfaceCommitted();
+ 
++            m_ambientOffloaded = inAmbientMode && endAmbientUpdate();
++            m_ambientChange.done();
+             scheduleAmbientUpdate();
+         } else {
+             if (!inAmbientMode) {
+@@ -787,6 +911,12 @@ void LipstickCompositor::setUpdatesEnabled(bool enabled, bool inAmbientMode)
+             if (m_window->handle() && !inAmbientMode) {
+                 QGuiApplication::platformNativeInterface()->nativeResourceForIntegration("DisplayOn");
+             }
++            if (!inAmbientMode && m_ambientOffload) {
++                m_ambientUpdating = false;
++                m_ambientUpdateTimeout.stop();
++                m_ambientOffloaded = false;
++                m_ambientOffload->disarm();
++            }
+             emit displayAboutToBeOn();
+             m_window->showFullScreen();
+             if (m_onUpdatesDisabledUnfocusedWindowId > 0) {
+diff --git a/lipstick/src/compositor/lipstickcompositor.h b/lipstick/src/compositor/lipstickcompositor.h
+index 7ee2fb9..c13d482 100644
+--- a/lipstick/src/compositor/lipstickcompositor.h
++++ b/lipstick/src/compositor/lipstickcompositor.h
+@@ -28,9 +28,11 @@
+ #include <QTimer>
+ #include <MDConfItem>
+ #include <qmcedisplay.h>
++#include "ambientchange.h"
+ 
+ class LipstickCompositorWindow;
+ class AsteroidGesturesManager;
++class AmbientOffload;
+ class QSocketNotifier;
+ 
+ class LipstickCompositor : public QWaylandQuickCompositor
+@@ -54,6 +56,8 @@ class LipstickCompositor : public QWaylandQuickCompositor
+     Q_PROPERTY(bool ambientSupported READ ambientSupported CONSTANT)
+     Q_PROPERTY(bool ambientEnabled READ ambientEnabled WRITE setAmbientEnabled NOTIFY ambientEnabledChanged)
+     Q_PROPERTY(bool displayAmbient READ displayAmbient NOTIFY displayAmbientChanged)
++    // Source of the watch face, for what is to be shown without it
++    Q_PROPERTY(QString ambientFace READ ambientFace WRITE setAmbientFace NOTIFY ambientFaceChanged)
+ 
+ public:
+     LipstickCompositor();
+@@ -106,6 +110,10 @@ public:
+     bool completed();
+ 
+     bool ambientSupported() const;
++    QString ambientFace() const { return m_ambientFace; }
++    void setAmbientFace(const QString &face);
++    // Its files may be other ones
++    Q_INVOKABLE void reloadAmbientFace();
+     void setAmbientEnabled(bool enabled);
+     bool ambientEnabled() const { return m_ambientModeEnabled; }
+     Q_INVOKABLE void setAmbientUpdatesEnabled(bool enabled);
+@@ -154,6 +162,7 @@ signals:
+     void displayAboutToBeOff();
+ 
+     void ambientEnabledChanged();
++    void ambientFaceChanged();
+ 
+     void completedChanged();
+ 
+@@ -197,6 +206,10 @@ private:
+     void cancelAmbientUpdates();
+     void ambientAlarmFired();
+     void releaseAmbientWakeup();
++    void ambientPictureChanged();
++    void setAmbientAlarm(time_t wakeupTime);
++    void beginAmbientUpdate();
++    bool endAmbientUpdate();
+ 
+     static LipstickCompositor *m_instance;
+ 
+@@ -233,6 +246,14 @@ private:
+     int m_ambientAlarmFd;
+     QSocketNotifier *m_ambientAlarmNotifier;
+     time_t m_ambientMinute;
++    AmbientOffload *m_ambientOffload;
++    bool m_ambientOffloaded;
++    bool m_ambientUpdating;
++    time_t m_ambientDeadline;
++    time_t m_ambientClockOffset;
++    AmbientChange m_ambientChange;
++    QString m_ambientFace;
++    QTimer m_ambientUpdateTimeout;
+     int m_ambientWakeupFd = -1;
+     QTimer m_ambientWakeupTimeout;
+ };
+diff --git a/src/qml/MainScreen.qml b/src/qml/MainScreen.qml
+index 0b0eaa0..e20c33e 100644
+--- a/src/qml/MainScreen.qml
++++ b/src/qml/MainScreen.qml
+@@ -370,6 +370,7 @@ Item {
+         // directory and pick the new face up live.
+         function onReloadNeeded() {
+             desktop.watchfaceReloadRequested()
++            Lipstick.compositor.reloadAmbientFace()
+         }
+     }
+ 
+@@ -380,6 +381,13 @@ Item {
+         id: centerPanel;
+         Item {
+             property bool nightstandWatchfaceActive: nightstandMode.active && nightstandUseCustomWatchface.value && watchfaceNightstandSource.value != watchFaceSource.value
++            // For the ambient picture of the face, where the hardware shows one
++            Binding {
++                target: Lipstick.compositor
++                property: "ambientFace"
++                value: nightstandWatchfaceActive ? watchfaceNightstandSource.value : watchFaceSource.value
++                restoreMode: Binding.RestoreNone
++            }
+             Loader {
+                 id: nightstandWatchfaceLoader
+                 opacity: nightstandWatchfaceActive ? 1.0 : 0.0

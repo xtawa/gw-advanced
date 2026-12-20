@@ -1,0 +1,14 @@
+[Unit]
+Description=Swap in compressed memory
+DefaultDependencies=no
+ConditionPathExists=/sys/block/zram0/disksize
+After=systemd-sysctl.service local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/fresh-zram.sh start
+ExecStop=/usr/libexec/fresh-zram.sh stop
+
+[Install]
+WantedBy=swap.target

@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jakub Mendyka <jkmendyka@gmail.com>
+Date: Sun, 29 Nov 2026 14:02:19 +0100
+Subject: [PATCH] hooks: hook __ctype_get_mb_cur_max
+
+Upstream-Status: Pending
+---
+ hybris/common/hooks.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/hybris/common/hooks.c b/hybris/common/hooks.c
+index 67bbf31..42895ca 100644
+--- a/hybris/common/hooks.c
++++ b/hybris/common/hooks.c
+@@ -3314,6 +3314,9 @@ static struct _hook hooks_mm[] = {
+     HOOK_DIRECT(uselocale),
+     HOOK_DIRECT(localeconv),
+     HOOK_DIRECT(setlocale),
++    /* bionic reads the current locale from its own TLS here, which does
++     * not exist on glibc threads; MB_CUR_MAX in libc++ ends up calling it */
++    HOOK_DIRECT_NO_DEBUG(__ctype_get_mb_cur_max),
+     /* sys/mman.h */
+ #if defined(LP64)
+     HOOK_DIRECT(mmap),
+-- 
+2.56.1
+

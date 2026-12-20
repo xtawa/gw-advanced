@@ -1,0 +1,4 @@
+sink-input-by-media-role:x-notification -9.3
+sink-input-by-media-role:x-assistant -5.8
+sink-input-by-media-role:x-alarm -5.8
+sink-input-by-media-role:x-system -9.3

@@ -1,0 +1,702 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jakub Mendyka <jkmendyka@gmail.com>
+Date: Sun, 29 Nov 2026 14:02:39 +0100
+Subject: [PATCH] hwc2, ui: implement the compat layers in process
+
+libhwc2 drives the vendor's HWC2 module itself and libui allocates through
+AHardwareBuffer, so neither compat library has to be built with an Android
+tree.
+Upstream-Status: Inappropriate [replaces the compat wrappers]
+---
+ hybris/hwc2/hwc2.c | 356 +++++++++++++++++++++++++++++++++------------
+ hybris/ui/ui.c     | 285 +++++++++++++++++++++++++++---------
+ 2 files changed, 480 insertions(+), 161 deletions(-)
+
+diff --git a/hybris/hwc2/hwc2.c b/hybris/hwc2/hwc2.c
+index 28344ae..e2b6ae2 100644
+--- a/hybris/hwc2/hwc2.c
++++ b/hybris/hwc2/hwc2.c
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright (C) 2018 TheKit <nekit1000@gmail.com>
++ * Copyright (C) 2026 Jakub Mendyka
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -14,106 +14,272 @@
+  * limitations under the License.
+  */
+ 
++/* The hwc2_compat API on the vendor's HWC2 module, loaded into this process,
++ * instead of libhwc2_compat_layer.so and the composer service: needs no
++ * Android build of the compat layer. The module owns the display, so the
++ * composer service must not run. */
++
+ #if HAS_HWCOMPOSER2_HEADERS
+ 
+ #include <dlfcn.h>
+-#include <stddef.h>
+-
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
+ #include <android-config.h>
+-
++#include <hardware/hardware.h>
++#include <hardware/hwcomposer2.h>
+ #include <hybris/common/binding.h>
+ #include <hybris/hwc2/hwc2_compatibility_layer.h>
+ 
+-#define COMPAT_LIBRARY_PATH		"libhwc2_compat_layer.so"
+-
+-HYBRIS_LIBRARY_INITIALIZE(hwc2, COMPAT_LIBRARY_PATH);
+-
+-HYBRIS_IMPLEMENT_FUNCTION1(hwc2, hwc2_compat_device_t*, hwc2_compat_device_new,
+-                           bool);
+-
+-HYBRIS_IMPLEMENT_VOID_FUNCTION3(hwc2, hwc2_compat_device_register_callback,
+-                                hwc2_compat_device_t*, HWC2EventListener*, int);
+-
+-HYBRIS_IMPLEMENT_VOID_FUNCTION3(hwc2, hwc2_compat_device_on_hotplug,
+-                                hwc2_compat_device_t*, hwc2_display_t, bool);
+-
+-HYBRIS_IMPLEMENT_FUNCTION2(hwc2, hwc2_compat_display_t*,
+-                           hwc2_compat_device_get_display_by_id,
+-                           hwc2_compat_device_t*,
+-                           hwc2_display_t);
+-
+-HYBRIS_IMPLEMENT_VOID_FUNCTION2(hwc2, hwc2_compat_device_destroy_display,
+-                                hwc2_compat_device_t*, hwc2_compat_display_t*);
+-
+-HYBRIS_IMPLEMENT_FUNCTION1(hwc2, HWC2DisplayConfig*,
+-                           hwc2_compat_display_get_active_config,
+-                           hwc2_compat_display_t*);
+-
+-HYBRIS_IMPLEMENT_FUNCTION1(hwc2, hwc2_error_t,
+-                           hwc2_compat_display_accept_changes,
+-                           hwc2_compat_display_t*);
+-
+-HYBRIS_IMPLEMENT_FUNCTION1(hwc2, hwc2_compat_layer_t*,
+-                           hwc2_compat_display_create_layer,
+-                           hwc2_compat_display_t*);
+-
+-HYBRIS_IMPLEMENT_VOID_FUNCTION2(hwc2, hwc2_compat_display_destroy_layer,
+-                                hwc2_compat_display_t*, hwc2_compat_layer_t*);
+-
+-HYBRIS_IMPLEMENT_FUNCTION2(hwc2, hwc2_error_t,
+-                           hwc2_compat_display_get_release_fences,
+-                           hwc2_compat_display_t*, hwc2_compat_out_fences_t**);
+-
+-HYBRIS_IMPLEMENT_FUNCTION2(hwc2, hwc2_error_t, hwc2_compat_display_present,
+-                           hwc2_compat_display_t*, int32_t*);
+-
+-HYBRIS_IMPLEMENT_FUNCTION5(hwc2, hwc2_error_t, hwc2_compat_display_set_client_target,
+-                           hwc2_compat_display_t*, uint32_t,
+-                           ANativeWindowBuffer_t*, int32_t,
+-                           android_dataspace_t);
+-
+-HYBRIS_IMPLEMENT_FUNCTION2(hwc2, hwc2_error_t, hwc2_compat_display_set_power_mode,
+-                           hwc2_compat_display_t*, int);
+-HYBRIS_IMPLEMENT_FUNCTION2(hwc2, hwc2_error_t, hwc2_compat_display_set_vsync_enabled,
+-                           hwc2_compat_display_t*, int);
+-
+-HYBRIS_IMPLEMENT_FUNCTION3(hwc2, hwc2_error_t, hwc2_compat_display_validate,
+-                           hwc2_compat_display_t*, uint32_t*, uint32_t*);
+-
+-HYBRIS_IMPLEMENT_FUNCTION5(hwc2, hwc2_error_t, hwc2_compat_display_present_or_validate,
+-                           hwc2_compat_display_t*, uint32_t*, uint32_t*,
+-                           int32_t*, uint32_t*);
+-
+-HYBRIS_IMPLEMENT_FUNCTION4(hwc2, hwc2_error_t, hwc2_compat_layer_set_buffer,
+-                           hwc2_compat_layer_t*, uint32_t,
+-                           ANativeWindowBuffer_t*, int32_t);
+-HYBRIS_IMPLEMENT_FUNCTION2(hwc2, hwc2_error_t, hwc2_compat_layer_set_blend_mode,
+-                           hwc2_compat_layer_t*, int);
+-HYBRIS_IMPLEMENT_FUNCTION2(hwc2, hwc2_error_t, hwc2_compat_layer_set_color,
+-                           hwc2_compat_layer_t*, hwc_color_t);
+-HYBRIS_IMPLEMENT_FUNCTION2(hwc2, hwc2_error_t, hwc2_compat_layer_set_composition_type,
+-                           hwc2_compat_layer_t*, int);
+-HYBRIS_IMPLEMENT_FUNCTION2(hwc2, hwc2_error_t, hwc2_compat_layer_set_dataspace,
+-                           hwc2_compat_layer_t*, android_dataspace_t);
+-HYBRIS_IMPLEMENT_FUNCTION5(hwc2, hwc2_error_t, hwc2_compat_layer_set_display_frame,
+-                           hwc2_compat_layer_t*, int32_t, int32_t,
+-                           int32_t, int32_t);
+-HYBRIS_IMPLEMENT_FUNCTION2(hwc2, hwc2_error_t, hwc2_compat_layer_set_plane_alpha,
+-                           hwc2_compat_layer_t*, float);
+-HYBRIS_IMPLEMENT_FUNCTION2(hwc2, hwc2_error_t, hwc2_compat_layer_set_sideband_stream,
+-                           hwc2_compat_layer_t*, native_handle_t*);
+-HYBRIS_IMPLEMENT_FUNCTION5(hwc2, hwc2_error_t, hwc2_compat_layer_set_source_crop,
+-                           hwc2_compat_layer_t*, float, float, float, float);
+-HYBRIS_IMPLEMENT_FUNCTION2(hwc2, hwc2_error_t, hwc2_compat_layer_set_transform,
+-                           hwc2_compat_layer_t*, int);
+-HYBRIS_IMPLEMENT_FUNCTION5(hwc2, hwc2_error_t, hwc2_compat_layer_set_visible_region,
+-                           hwc2_compat_layer_t*, int32_t, int32_t,
+-                           int32_t, int32_t);
+-
+-HYBRIS_IMPLEMENT_FUNCTION2(hwc2, int32_t, hwc2_compat_out_fences_get_fence,
+-                           hwc2_compat_out_fences_t*, hwc2_compat_layer_t*);
+-HYBRIS_IMPLEMENT_VOID_FUNCTION1(hwc2, hwc2_compat_out_fences_destroy,
+-                                hwc2_compat_out_fences_t*);
++#define MAX_DISPLAYS 4
++// Like the composer service, remember the buffer of each slot: callers pass it
++// once and then only the slot.
++#define MAX_SLOTS 64
+ 
+-#endif
++// The module is softfp: prototypes with floats need FP_ATTRIB.
++typedef int32_t (*set_plane_alpha_fn)(hwc2_device_t *, hwc2_display_t, hwc2_layer_t, float) FP_ATTRIB;
++typedef int32_t (*set_source_crop_fn)(hwc2_device_t *, hwc2_display_t, hwc2_layer_t, hwc_frect_t) FP_ATTRIB;
++
++struct hwc2_compat_device {
++    hwc2_device_t *hal;
++    HWC2EventListener *listener;
++    pthread_mutex_t lock;
++    hwc2_display_t displays[MAX_DISPLAYS];
++    int n;
++#define FUNCS(X) \
++    X(REGISTER_CALLBACK, register_callback) X(CREATE_LAYER, create_layer) X(DESTROY_LAYER, destroy_layer) \
++    X(ACCEPT_DISPLAY_CHANGES, accept_changes) X(GET_ACTIVE_CONFIG, get_active_config) \
++    X(GET_DISPLAY_ATTRIBUTE, get_attribute) X(GET_RELEASE_FENCES, get_release_fences) X(PRESENT_DISPLAY, present) \
++    X(SET_CLIENT_TARGET, set_client_target) X(SET_POWER_MODE, set_power_mode) X(SET_VSYNC_ENABLED, set_vsync) \
++    X(VALIDATE_DISPLAY, validate) X(SET_LAYER_BUFFER, layer_buffer) X(SET_LAYER_BLEND_MODE, layer_blend) \
++    X(SET_LAYER_COLOR, layer_color) X(SET_LAYER_COMPOSITION_TYPE, layer_type) X(SET_LAYER_DATASPACE, layer_dataspace) \
++    X(SET_LAYER_DISPLAY_FRAME, layer_frame) X(SET_LAYER_PLANE_ALPHA, layer_alpha) \
++    X(SET_LAYER_SOURCE_CROP, layer_crop) X(SET_LAYER_TRANSFORM, layer_transform) \
++    X(SET_LAYER_VISIBLE_REGION, layer_region)
++#define X(ID, name) HWC2_PFN_##ID name;
++    FUNCS(X)
++#undef X
++    HWC2_PFN_SET_LAYER_SIDEBAND_STREAM layer_sideband; // optional
++};
++struct hwc2_compat_out_fences { uint32_t n; hwc2_layer_t *layers; int32_t *fences; };
++// released: the release fences of the last present. Somebody has to take them
++// from the module after every frame, whether the caller asks for them or not.
++struct hwc2_compat_display { hwc2_compat_device_t *dev; hwc2_display_t id; buffer_handle_t slots[MAX_SLOTS]; hwc2_compat_out_fences_t *released; };
++struct hwc2_compat_layer { hwc2_compat_device_t *dev; hwc2_display_t display; hwc2_layer_t id; buffer_handle_t slots[MAX_SLOTS]; };
++
++static buffer_handle_t slot_buffer(buffer_handle_t *slots, uint32_t slot, struct ANativeWindowBuffer *b)
++{
++    if (slot >= MAX_SLOTS)
++        return b ? b->handle : NULL;
++    if (b)
++        slots[slot] = b->handle;
++    return slots[slot];
++}
++
++hwc2_compat_device_t *hwc2_compat_device_new(bool vr)
++{
++    (void)vr;
++    void *lib = android_dlopen("libhardware.so", RTLD_NOW);
++    int (*get)(const char *, const struct hw_module_t **) = lib ? (void *)android_dlsym(lib, "hw_get_module") : NULL;
++    const hw_module_t *mod = NULL;
++    if (!get || get(HWC_HARDWARE_MODULE_ID, &mod)) {
++        fprintf(stderr, "hwc2_compat: no hwcomposer module\n");
++        return NULL;
++    }
++    hwc2_compat_device_t *d = calloc(1, sizeof(*d));
++    pthread_mutex_init(&d->lock, NULL);
++    if (mod->methods->open(mod, HWC_HARDWARE_COMPOSER, (hw_device_t **)&d->hal)) {
++        fprintf(stderr, "hwc2_compat: cannot open the hwcomposer device\n");
++        free(d);
++        return NULL;
++    }
++#define X(ID, name) \
++    d->name = (HWC2_PFN_##ID)d->hal->getFunction(d->hal, HWC2_FUNCTION_##ID); \
++    if (!d->name) { fprintf(stderr, "hwc2_compat: the module has no " #ID "\n"); free(d); return NULL; }
++    FUNCS(X)
++#undef X
++    d->layer_sideband = (HWC2_PFN_SET_LAYER_SIDEBAND_STREAM)d->hal->getFunction(d->hal, HWC2_FUNCTION_SET_LAYER_SIDEBAND_STREAM);
++    return d;
++}
++
++void hwc2_compat_device_on_hotplug(hwc2_compat_device_t *d, hwc2_display_t id, bool connected)
++{
++    pthread_mutex_lock(&d->lock);
++    int i;
++    for (i = 0; i < d->n && d->displays[i] != id; i++);
++    if (connected && i == d->n && d->n < MAX_DISPLAYS) d->displays[d->n++] = id;
++    if (!connected && i < d->n) d->displays[i] = d->displays[--d->n];
++    pthread_mutex_unlock(&d->lock);
++}
++
++static void on_hotplug(hwc2_callback_data_t data, hwc2_display_t id, int32_t c)
++{
++    hwc2_compat_device_t *d = data;
++    hwc2_compat_device_on_hotplug(d, id, c == HWC2_CONNECTION_CONNECTED);
++    if (d->listener && d->listener->on_hotplug_received)
++        d->listener->on_hotplug_received(d->listener, 0, id, c == HWC2_CONNECTION_CONNECTED, true);
++}
++static void on_refresh(hwc2_callback_data_t data, hwc2_display_t id)
++{
++    hwc2_compat_device_t *d = data;
++    if (d->listener && d->listener->on_refresh_received) d->listener->on_refresh_received(d->listener, 0, id);
++}
++static void on_vsync(hwc2_callback_data_t data, hwc2_display_t id, int64_t t)
++{
++    hwc2_compat_device_t *d = data;
++    if (d->listener && d->listener->on_vsync_received) d->listener->on_vsync_received(d->listener, 0, id, t);
++}
++
++void hwc2_compat_device_register_callback(hwc2_compat_device_t *d, HWC2EventListener *l, int seq)
++{
++    (void)seq;
++    d->listener = l;
++    d->register_callback(d->hal, HWC2_CALLBACK_REFRESH, d, (hwc2_function_pointer_t)on_refresh);
++    d->register_callback(d->hal, HWC2_CALLBACK_VSYNC, d, (hwc2_function_pointer_t)on_vsync);
++    d->register_callback(d->hal, HWC2_CALLBACK_HOTPLUG, d, (hwc2_function_pointer_t)on_hotplug);
++}
++
++hwc2_compat_display_t *hwc2_compat_device_get_display_by_id(hwc2_compat_device_t *d, hwc2_display_t id)
++{
++    hwc2_compat_display_t *r = NULL;
++    pthread_mutex_lock(&d->lock);
++    for (int i = 0; i < d->n; i++) {
++        if (d->displays[i] != id) continue;
++        if ((r = calloc(1, sizeof(*r)))) { r->dev = d; r->id = id; }
++        break;
++    }
++    pthread_mutex_unlock(&d->lock);
++    return r;
++}
+ 
++void hwc2_compat_device_destroy_display(hwc2_compat_device_t *d, hwc2_compat_display_t *p)
++{
++    hwc2_compat_device_on_hotplug(d, p->id, false);
++    hwc2_compat_out_fences_destroy(p->released);
++    free(p);
++}
++
++HWC2DisplayConfig *hwc2_compat_display_get_active_config(hwc2_compat_display_t *p)
++{
++    hwc2_compat_device_t *d = p->dev;
++    hwc2_config_t cfg = 0;
++    int32_t v = 0;
++    if (d->get_active_config(d->hal, p->id, &cfg)) return NULL;
++    HWC2DisplayConfig *c = calloc(1, sizeof(*c));
++    c->id = cfg;
++    c->display = p->id;
++    if (d->get_attribute(d->hal, p->id, cfg, HWC2_ATTRIBUTE_WIDTH, &c->width) ||
++        d->get_attribute(d->hal, p->id, cfg, HWC2_ATTRIBUTE_HEIGHT, &c->height)) {
++        free(c);
++        return NULL;
++    }
++    if (!d->get_attribute(d->hal, p->id, cfg, HWC2_ATTRIBUTE_VSYNC_PERIOD, &v)) c->vsyncPeriod = v;
++    if (!d->get_attribute(d->hal, p->id, cfg, HWC2_ATTRIBUTE_DPI_X, &v)) c->dpiX = v / 1000.0f;
++    if (!d->get_attribute(d->hal, p->id, cfg, HWC2_ATTRIBUTE_DPI_Y, &v)) c->dpiY = v / 1000.0f;
++    return c;
++}
++
++hwc2_error_t hwc2_compat_display_accept_changes(hwc2_compat_display_t *p) { return p->dev->accept_changes(p->dev->hal, p->id); }
++
++hwc2_compat_layer_t *hwc2_compat_display_create_layer(hwc2_compat_display_t *p)
++{
++    hwc2_layer_t id;
++    if (p->dev->create_layer(p->dev->hal, p->id, &id)) return NULL;
++    hwc2_compat_layer_t *l = calloc(1, sizeof(*l));
++    if (l) { l->dev = p->dev; l->display = p->id; l->id = id; }
++    return l;
++}
++void hwc2_compat_display_destroy_layer(hwc2_compat_display_t *p, hwc2_compat_layer_t *l)
++{
++    if (!l) return;
++    p->dev->destroy_layer(p->dev->hal, p->id, l->id);
++    free(l);
++}
++
++void hwc2_compat_out_fences_destroy(hwc2_compat_out_fences_t *f)
++{
++    if (!f) return;
++    for (uint32_t i = 0; i < f->n; i++) if (f->fences[i] >= 0) close(f->fences[i]);
++    free(f->layers); free(f->fences); free(f);
++}
++
++static hwc2_compat_out_fences_t *fences_new(uint32_t n)
++{
++    hwc2_compat_out_fences_t *f = calloc(1, sizeof(*f));
++    f->layers = calloc(n + 1, sizeof(*f->layers));
++    f->fences = calloc(n + 1, sizeof(*f->fences));
++    f->n = n;
++    for (uint32_t i = 0; i < n; i++) f->fences[i] = -1;
++    return f;
++}
++
++static void take_release_fences(hwc2_compat_display_t *p)
++{
++    uint32_t n = 0;
++    hwc2_compat_out_fences_t *f = NULL;
++    if (!p->dev->get_release_fences(p->dev->hal, p->id, &n, NULL, NULL) && n) {
++        f = fences_new(n);
++        if (p->dev->get_release_fences(p->dev->hal, p->id, &n, f->layers, f->fences)) n = 0;
++        if (n < f->n) f->n = n;
++    }
++    hwc2_compat_out_fences_destroy(p->released);
++    p->released = f;
++}
++
++hwc2_error_t hwc2_compat_display_get_release_fences(hwc2_compat_display_t *p, hwc2_compat_out_fences_t **out)
++{
++    uint32_t n = p->released ? p->released->n : 0;
++    hwc2_compat_out_fences_t *f = fences_new(n);
++    for (uint32_t i = 0; i < n; i++) {
++        f->layers[i] = p->released->layers[i];
++        f->fences[i] = p->released->fences[i] < 0 ? -1 : dup(p->released->fences[i]);
++    }
++    *out = f;
++    return HWC2_ERROR_NONE;
++}
++int32_t hwc2_compat_out_fences_get_fence(hwc2_compat_out_fences_t *f, hwc2_compat_layer_t *l)
++{
++    for (uint32_t i = 0; i < f->n; i++)
++        if (f->layers[i] == l->id) return f->fences[i] < 0 ? -1 : dup(f->fences[i]);
++    return -1;
++}
++hwc2_error_t hwc2_compat_display_present(hwc2_compat_display_t *p, int32_t *fence)
++{
++    *fence = -1;
++    int32_t r = p->dev->present(p->dev->hal, p->id, fence);
++    take_release_fences(p);
++    return r;
++}
++hwc2_error_t hwc2_compat_display_set_client_target(hwc2_compat_display_t *p, uint32_t slot, struct ANativeWindowBuffer *b, const int32_t fence, android_dataspace_t ds)
++{
++    (void)ds; // as in the original: the dataspace of the target is not used
++    hwc_region_t none = { 0, NULL };
++    return p->dev->set_client_target(p->dev->hal, p->id, slot_buffer(p->slots, slot, b), fence, 0, none);
++}
++hwc2_error_t hwc2_compat_display_set_power_mode(hwc2_compat_display_t *p, int mode) { return p->dev->set_power_mode(p->dev->hal, p->id, mode); }
++hwc2_error_t hwc2_compat_display_set_vsync_enabled(hwc2_compat_display_t *p, int on) { return p->dev->set_vsync(p->dev->hal, p->id, on); }
++hwc2_error_t hwc2_compat_display_validate(hwc2_compat_display_t *p, uint32_t *t, uint32_t *r) { return p->dev->validate(p->dev->hal, p->id, t, r); }
++hwc2_error_t hwc2_compat_display_present_or_validate(hwc2_compat_display_t *p, uint32_t *t, uint32_t *r, int32_t *fence, uint32_t *state)
++{
++    *fence = -1;
++    *state = 0; // validated, not presented
++    return p->dev->validate(p->dev->hal, p->id, t, r);
++}
++
++#define L l->dev->hal, l->display, l->id
++hwc2_error_t hwc2_compat_layer_set_buffer(hwc2_compat_layer_t *l, uint32_t slot, struct ANativeWindowBuffer *b, const int32_t fence) { return l->dev->layer_buffer(L, slot_buffer(l->slots, slot, b), fence); }
++hwc2_error_t hwc2_compat_layer_set_blend_mode(hwc2_compat_layer_t *l, int m) { return l->dev->layer_blend(L, m); }
++hwc2_error_t hwc2_compat_layer_set_color(hwc2_compat_layer_t *l, hwc_color_t c) { return l->dev->layer_color(L, c); }
++hwc2_error_t hwc2_compat_layer_set_composition_type(hwc2_compat_layer_t *l, int t) { return l->dev->layer_type(L, t); }
++hwc2_error_t hwc2_compat_layer_set_dataspace(hwc2_compat_layer_t *l, android_dataspace_t ds) { return l->dev->layer_dataspace(L, ds); }
++hwc2_error_t hwc2_compat_layer_set_display_frame(hwc2_compat_layer_t *l, int32_t x0, int32_t y0, int32_t x1, int32_t y1) { hwc_rect_t r = { x0, y0, x1, y1 }; return l->dev->layer_frame(L, r); }
++hwc2_error_t hwc2_compat_layer_set_plane_alpha(hwc2_compat_layer_t *l, float a) { return ((set_plane_alpha_fn)l->dev->layer_alpha)(L, a); }
++hwc2_error_t hwc2_compat_layer_set_sideband_stream(hwc2_compat_layer_t *l, native_handle_t *s) { return l->dev->layer_sideband ? l->dev->layer_sideband(L, s) : HWC2_ERROR_UNSUPPORTED; }
++hwc2_error_t hwc2_compat_layer_set_source_crop(hwc2_compat_layer_t *l, float x0, float y0, float x1, float y1) { hwc_frect_t r = { x0, y0, x1, y1 }; return ((set_source_crop_fn)l->dev->layer_crop)(L, r); }
++hwc2_error_t hwc2_compat_layer_set_transform(hwc2_compat_layer_t *l, int t) { return l->dev->layer_transform(L, t); }
++hwc2_error_t hwc2_compat_layer_set_visible_region(hwc2_compat_layer_t *l, int32_t x0, int32_t y0, int32_t x1, int32_t y1) { hwc_rect_t r = { x0, y0, x1, y1 }; hwc_region_t g = { 1, &r }; return l->dev->layer_region(L, g); }
++
++#endif
+diff --git a/hybris/ui/ui.c b/hybris/ui/ui.c
+index 5e7458e..e728882 100644
+--- a/hybris/ui/ui.c
++++ b/hybris/ui/ui.c
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright (C) 2013 Simon Busch <morphis@gravedo.de>
++ * Copyright (C) 2026 Jakub Mendyka
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -14,80 +14,233 @@
+  * limitations under the License.
+  */
+ 
+-#include <dlfcn.h>
+-#include <stddef.h>
++/* The graphic_buffer API on AHardwareBuffer (libnativewindow.so) instead of
++ * libui_compat_layer.so: needs no Android build of the compat layer. Buffers
++ * come from the vendor's allocator service and mapper. */
+ 
++#include <dlfcn.h>
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
+ #include <android-config.h>
+-
+-#if ANDROID_VERSION_MAJOR>=10
+-#include <android/rect.h>
+-#include <cutils/native_handle.h>
+-#endif
+-
++#include <system/window.h>
+ #include <hybris/common/binding.h>
+ #include <hybris/ui/ui.h>
+ 
+-#define COMPAT_LIBRARY_PATH		"libui_compat_layer.so"
++typedef struct { uint32_t width, height, layers, format; uint64_t usage; uint32_t stride, rfu0; uint64_t rfu1; } Desc;
++#define CPU_MASK 0xffull
++enum { CLONE = 3 };
++
++static int (*ahb_allocate)(const Desc *, void **);
++static void (*ahb_acquire)(void *);
++static void (*ahb_release)(void *);
++static void (*ahb_describe)(const void *, Desc *);
++static int (*ahb_lock_info)(void *, uint64_t, int32_t, const ARect *, void **, int32_t *, int32_t *);
++static int (*ahb_unlock)(void *, int32_t *);
++static const native_handle_t *(*ahb_handle)(const void *);
++static int (*ahb_from_handle)(const Desc *, const native_handle_t *, int32_t, void **);
++
++// GraphicBufferMapper of libui, for buffers of other processes without a size.
++// The methods take the object first.
++static void *mapper;
++static int (*gbm_import)(void *, buffer_handle_t, buffer_handle_t *);
++static int (*gbm_free)(void *, buffer_handle_t);
++static int (*gbm_lock)(void *, buffer_handle_t, uint32_t, const ARect *, void **);
++static int (*gbm_unlock)(void *, buffer_handle_t, void *);
+ 
+-HYBRIS_LIBRARY_INITIALIZE(ui, COMPAT_LIBRARY_PATH);
+-HYBRIS_LIRBARY_CHECK_SYMBOL(ui);
++// handle -> buffer, with the number of references the caller holds; ahb is NULL
++// for a buffer imported through the mapper
++struct entry { struct entry *next; buffer_handle_t handle; void *ahb; unsigned refs; };
++static struct entry *entries;
++static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_once_t once = PTHREAD_ONCE_INIT;
++static bool ready;
+ 
+-HYBRIS_IMPLEMENT_FUNCTION0(ui, struct graphic_buffer*, graphic_buffer_new);
+-HYBRIS_IMPLEMENT_FUNCTION4(ui, struct graphic_buffer*,
+-	graphic_buffer_new_sized, uint32_t, uint32_t, int32_t, uint32_t);
+-HYBRIS_IMPLEMENT_FUNCTION7(ui, struct graphic_buffer*, graphic_buffer_new_existing,
+-	uint32_t, uint32_t, int32_t, uint32_t, uint32_t, void*, bool);
+-HYBRIS_IMPLEMENT_VOID_FUNCTION1(ui, graphic_buffer_free, struct graphic_buffer*);
+-HYBRIS_IMPLEMENT_FUNCTION1(ui, uint32_t, graphic_buffer_get_width,
+-	struct graphic_buffer*);
+-HYBRIS_IMPLEMENT_FUNCTION1(ui, uint32_t, graphic_buffer_get_height,
+-	struct graphic_buffer*);
+-HYBRIS_IMPLEMENT_FUNCTION1(ui, uint32_t, graphic_buffer_get_stride,
+-	struct graphic_buffer*);
+-HYBRIS_IMPLEMENT_FUNCTION1(ui, uint32_t, graphic_buffer_get_usage,
+-	struct graphic_buffer*);
+-HYBRIS_IMPLEMENT_FUNCTION1(ui, int32_t, graphic_buffer_get_pixel_format,
+-	struct graphic_buffer*);
+-HYBRIS_IMPLEMENT_FUNCTION5(ui, uint32_t, graphic_buffer_reallocate,
+-	struct graphic_buffer*, uint32_t, uint32_t, int32_t, uint32_t);
+-HYBRIS_IMPLEMENT_FUNCTION3(ui, uint32_t, graphic_buffer_lock,
+-	struct graphic_buffer*, uint32_t, void**);
+-HYBRIS_IMPLEMENT_FUNCTION1(ui, uint32_t, graphic_buffer_unlock,
+-	struct graphic_buffer*);
+-HYBRIS_IMPLEMENT_FUNCTION1(ui, void*, graphic_buffer_get_native_buffer,
+-	struct graphic_buffer*);
+-#if ANDROID_VERSION_MAJOR==4 && ANDROID_VERSION_MINOR<=3
+-HYBRIS_IMPLEMENT_VOID_FUNCTION2(ui, graphic_buffer_set_index,
+-	struct graphic_buffer*, int);
+-HYBRIS_IMPLEMENT_FUNCTION1(ui, int, graphic_buffer_get_index,
+-	struct graphic_buffer*);
+-#endif
+-HYBRIS_IMPLEMENT_FUNCTION1(ui, int, graphic_buffer_init_check,
+-	struct graphic_buffer*);
++static void init(void)
++{
++    void *l = android_dlopen("libnativewindow.so", RTLD_NOW);
++    if (!l) { fprintf(stderr, "ui_compat: libnativewindow: %s\n", android_dlerror()); return; }
++    ahb_allocate = (void *)android_dlsym(l, "AHardwareBuffer_allocate");
++    ahb_acquire = (void *)android_dlsym(l, "AHardwareBuffer_acquire");
++    ahb_release = (void *)android_dlsym(l, "AHardwareBuffer_release");
++    ahb_describe = (void *)android_dlsym(l, "AHardwareBuffer_describe");
++    ahb_lock_info = (void *)android_dlsym(l, "AHardwareBuffer_lockAndGetInfo");
++    ahb_unlock = (void *)android_dlsym(l, "AHardwareBuffer_unlock");
++    ahb_handle = (void *)android_dlsym(l, "AHardwareBuffer_getNativeHandle");
++    ahb_from_handle = (void *)android_dlsym(l, "AHardwareBuffer_createFromHandle");
++    ready = ahb_allocate && ahb_acquire && ahb_release && ahb_describe && ahb_lock_info && ahb_unlock && ahb_handle;
++    if (!ready || !ahb_from_handle) fprintf(stderr, "ui_compat: symbols missing in libnativewindow\n");
+ 
+-#if ANDROID_VERSION_MAJOR>=10
+-HYBRIS_IMPLEMENT_FUNCTION9(ui, status_t, graphic_buffer_allocator_allocate,
+-                           uint32_t, uint32_t,
+-                           PixelFormat, uint32_t, uint64_t,
+-                           buffer_handle_t*, uint32_t*,
+-                           uint64_t, const char*);
+-HYBRIS_IMPLEMENT_FUNCTION1(ui, status_t, graphic_buffer_allocator_free,
+-                           buffer_handle_t);
++    if (!(l = android_dlopen("libui.so", RTLD_NOW))) { fprintf(stderr, "ui_compat: libui: %s\n", android_dlerror()); return; }
++    void *(*construct)(void *) = (void *)android_dlsym(l, "_ZN7android19GraphicBufferMapperC1Ev");
++    gbm_import = (void *)android_dlsym(l, "_ZN7android19GraphicBufferMapper22importBufferNoValidateEPK13native_handlePS3_");
++    gbm_free = (void *)android_dlsym(l, "_ZN7android19GraphicBufferMapper10freeBufferEPK13native_handle");
++    gbm_lock = (void *)android_dlsym(l, "_ZN7android19GraphicBufferMapper4lockEPK13native_handlejRKNS_4RectEPPv");
++    gbm_unlock = (void *)android_dlsym(l, "_ZN7android19GraphicBufferMapper6unlockEPK13native_handlePNS_4base14unique_fd_implINS4_13DefaultCloserEEE");
++    if (!construct || !gbm_import || !gbm_free || !gbm_lock || !gbm_unlock) { fprintf(stderr, "ui_compat: symbols missing in libui\n"); return; }
++    void *m = calloc(1, 1024); // larger than the object
++    if (m) construct(m);
++    mapper = m;
++}
++static int start(void) { pthread_once(&once, init); return ready ? 0 : -38; }
+ 
+-HYBRIS_IMPLEMENT_FUNCTION8(ui, status_t, graphic_buffer_mapper_import_buffer,
+-                           buffer_handle_t, uint32_t, uint32_t, uint32_t,
+-                           PixelFormat, uint64_t, uint32_t,
+-                           buffer_handle_t*);
++void hybris_ui_initialize(void) { pthread_once(&once, init); }
++bool hybris_ui_check_for_symbol(const char *sym) { return start() == 0 && !strncmp(sym, "graphic_buffer_", 15); }
+ 
+-HYBRIS_IMPLEMENT_FUNCTION2(ui, status_t, graphic_buffer_mapper_import_buffer_no_size,
+-                           buffer_handle_t, buffer_handle_t*);
++static void release(void *ahb, buffer_handle_t h)
++{
++    if (ahb) ahb_release(ahb);
++    else gbm_free(mapper, h);
++}
++static int add(void *ahb, buffer_handle_t h, buffer_handle_t *out)
++{
++    struct entry *e = malloc(sizeof(*e));
++    if (!e) { release(ahb, h); return -12; }
++    e->ahb = ahb; e->handle = h; e->refs = 1;
++    pthread_mutex_lock(&lock);
++    e->next = entries; entries = e;
++    pthread_mutex_unlock(&lock);
++    *out = e->handle;
++    return 0;
++}
++static bool find(buffer_handle_t h, void **ahb)
++{
++    bool r = false;
++    pthread_mutex_lock(&lock);
++    for (struct entry *e = entries; e; e = e->next) if (e->handle == h) { *ahb = e->ahb; r = true; break; }
++    pthread_mutex_unlock(&lock);
++    return r;
++}
++static int drop(buffer_handle_t h)
++{
++    void *ahb = NULL;
++    bool last = false;
++    int r = -22;
++    pthread_mutex_lock(&lock);
++    for (struct entry **p = &entries; *p; p = &(*p)->next) {
++        struct entry *e = *p;
++        if (e->handle != h) continue;
++        r = 0;
++        if (--e->refs == 0) { *p = e->next; ahb = e->ahb; last = true; free(e); }
++        break;
++    }
++    pthread_mutex_unlock(&lock);
++    if (last) release(ahb, h);
++    return r;
++}
++static int allocate(uint32_t w, uint32_t h, int32_t format, uint32_t layers, uint64_t usage, void **ahb)
++{
++    Desc d = { w, h, layers ? layers : 1, (uint32_t)format, usage, 0, 0, 0 };
++    int r = ahb_allocate(&d, ahb);
++    if (r) { d.usage &= ~(1ull << 12); r = ahb_allocate(&d, ahb); } // COMPOSER_CLIENT_TARGET is no AHardwareBuffer usage
++    if (r) fprintf(stderr, "ui_compat: allocate %ux%u format %d usage %llx: %d\n", w, h, format, (unsigned long long)usage, r);
++    return r;
++}
+ 
+-HYBRIS_IMPLEMENT_FUNCTION1(ui, status_t, graphic_buffer_mapper_free_buffer,
+-                           buffer_handle_t);
++int32_t graphic_buffer_allocator_allocate(uint32_t w, uint32_t h, int32_t format, uint32_t layers, uint64_t usage, buffer_handle_t *handle, uint32_t *stride, uint64_t id, const char *name)
++{
++    (void)id; (void)name;
++    void *ahb;
++    Desc d;
++    int r = start();
++    if (r || (r = allocate(w, h, format, layers, usage, &ahb))) return r;
++    ahb_describe(ahb, &d);
++    *stride = d.stride;
++    return add(ahb, ahb_handle(ahb), handle);
++}
++int32_t graphic_buffer_allocator_free(buffer_handle_t h) { return start() ?: drop(h); }
++int32_t graphic_buffer_mapper_import_buffer(buffer_handle_t raw, uint32_t w, uint32_t h, uint32_t layers, int32_t format, uint64_t usage, uint32_t stride, buffer_handle_t *out)
++{
++    int r = start();
++    if (r) return r;
++    if (!ahb_from_handle) return -38;
++    Desc d = { w, h, layers ? layers : 1, (uint32_t)format, usage, stride, 0, 0 };
++    void *ahb;
++    r = ahb_from_handle(&d, raw, CLONE, &ahb);
++    if (r) { d.usage &= ~(1ull << 12); r = ahb_from_handle(&d, raw, CLONE, &ahb); }
++    if (r) { fprintf(stderr, "ui_compat: import %ux%u format %d: %d\n", w, h, format, r); return r; }
++    return add(ahb, ahb_handle(ahb), out);
++}
++// A buffer of this process is only another reference.
++int32_t graphic_buffer_mapper_import_buffer_no_size(buffer_handle_t raw, buffer_handle_t *out)
++{
++    int r = -22;
++    pthread_mutex_lock(&lock);
++    for (struct entry *e = entries; e; e = e->next) if (e->handle == raw) { e->refs++; *out = raw; r = 0; break; }
++    pthread_mutex_unlock(&lock);
++    if (r == 0) return 0;
++    if ((r = start())) return r;
++    if (!mapper) return -38;
++    buffer_handle_t h = NULL;
++    r = gbm_import(mapper, raw, &h);
++    if (r) { fprintf(stderr, "ui_compat: import: %d\n", r); return r; }
++    return add(NULL, h, out);
++}
++int32_t graphic_buffer_mapper_free_buffer(buffer_handle_t h) { return start() ?: drop(h); }
++int32_t graphic_buffer_mapper_lock(buffer_handle_t h, uint32_t usage, const ARect *b, void **va, int32_t *bpp, int32_t *bps)
++{
++    void *ahb;
++    int32_t x, y;
++    if (start() || !find(h, &ahb)) return -22;
++    if (ahb) return ahb_lock_info(ahb, usage & CPU_MASK, -1, b, va, bpp ? bpp : &x, bps ? bps : &y);
++    if (bpp) *bpp = -1;
++    if (bps) *bps = -1;
++    return gbm_lock(mapper, h, usage & CPU_MASK, b, va);
++}
++int32_t graphic_buffer_mapper_unlock(buffer_handle_t h)
++{
++    void *ahb;
++    if (start() || !find(h, &ahb)) return -22;
++    return ahb ? ahb_unlock(ahb, NULL) : gbm_unlock(mapper, h, NULL);
++}
+ 
+-HYBRIS_IMPLEMENT_FUNCTION6(ui, status_t, graphic_buffer_mapper_lock,
+-                           buffer_handle_t, uint32_t, const ARect*,
+-                           void**, int32_t*, int32_t*);
+-HYBRIS_IMPLEMENT_FUNCTION1(ui, status_t, graphic_buffer_mapper_unlock,
+-                           buffer_handle_t);
+-#endif
++struct graphic_buffer { void *ahb; Desc d; };
++static struct graphic_buffer *wrap(void *ahb)
++{
++    struct graphic_buffer *g = calloc(1, sizeof(*g));
++    g->ahb = ahb;
++    if (ahb) ahb_describe(ahb, &g->d);
++    return g;
++}
++struct graphic_buffer *graphic_buffer_new(void) { return wrap(NULL); }
++struct graphic_buffer *graphic_buffer_new_sized(uint32_t w, uint32_t h, int32_t f, uint32_t usage)
++{
++    void *ahb;
++    return start() || allocate(w, h, f, 1, usage, &ahb) ? NULL : wrap(ahb);
++}
++struct graphic_buffer *graphic_buffer_new_existing(uint32_t w, uint32_t h, int32_t f, uint32_t usage, uint32_t stride, void *handle, bool keep)
++{
++    (void)keep;
++    void *ahb;
++    Desc d = { w, h, 1, (uint32_t)f, usage, stride, 0, 0 };
++    return start() || !ahb_from_handle || ahb_from_handle(&d, handle, CLONE, &ahb) ? NULL : wrap(ahb);
++}
++void graphic_buffer_free(struct graphic_buffer *g) { if (!g) return; if (g->ahb) ahb_release(g->ahb); free(g); }
++uint32_t graphic_buffer_get_width(struct graphic_buffer *g) { return g->d.width; }
++uint32_t graphic_buffer_get_height(struct graphic_buffer *g) { return g->d.height; }
++uint32_t graphic_buffer_get_stride(struct graphic_buffer *g) { return g->d.stride; }
++uint32_t graphic_buffer_get_usage(struct graphic_buffer *g) { return (uint32_t)g->d.usage; }
++int32_t graphic_buffer_get_pixel_format(struct graphic_buffer *g) { return (int32_t)g->d.format; }
++uint32_t graphic_buffer_reallocate(struct graphic_buffer *g, uint32_t w, uint32_t h, int32_t f, uint32_t usage)
++{
++    void *ahb;
++    int r = start() ?: allocate(w, h, f, 1, usage, &ahb);
++    if (r) return (uint32_t)r;
++    if (g->ahb) ahb_release(g->ahb);
++    g->ahb = ahb;
++    ahb_describe(ahb, &g->d);
++    return 0;
++}
++uint32_t graphic_buffer_lock(struct graphic_buffer *g, uint32_t usage, void **va) { int32_t x, y; return (uint32_t)ahb_lock_info(g->ahb, usage & CPU_MASK, -1, NULL, va, &x, &y); }
++uint32_t graphic_buffer_unlock(struct graphic_buffer *g) { return (uint32_t)ahb_unlock(g->ahb, NULL); }
++// The ANativeWindowBuffer inside the GraphicBuffer that an AHardwareBuffer is: found by its magic "_bfr".
++void *graphic_buffer_get_native_buffer(struct graphic_buffer *g)
++{
++    uint32_t *w = g->ahb;
++    for (int i = 0; w && i < 16; i++) if (w[i] == 0x5f626672) return w + i;
++    return NULL;
++}
++int graphic_buffer_init_check(struct graphic_buffer *g) { return g && g->ahb ? 0 : -19; }

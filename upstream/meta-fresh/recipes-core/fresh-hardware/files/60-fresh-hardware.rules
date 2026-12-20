@@ -1,0 +1,9 @@
+# Stable names for the launcher's input plugins
+SUBSYSTEM=="input", KERNEL=="event[0-9]*", ATTRS{name}=="detent_bezel", SYMLINK+="input/fresh-bezel"
+SUBSYSTEM=="input", KERNEL=="event[0-9]*", ATTRS{name}=="gpio_keys", SYMLINK+="input/fresh-lower-key"
+# The audio DSP's firmware and topology are asked for before /vendor is there;
+# without an answer to each the sound card comes a minute later
+ACTION=="add", SUBSYSTEM=="firmware", ENV{FIRMWARE}=="calliope_[ds]ram.bin|abox_tplg.bin", RUN+="/usr/libexec/fresh-firmware.sh"
+# PulseAudio may have started before the sound card. The card's change event
+# comes when udev is done with its nodes.
+ACTION=="change", SUBSYSTEM=="sound", KERNEL=="card0", TAG+="systemd", ENV{SYSTEMD_USER_WANTS}+="fresh-pulse-card.service"

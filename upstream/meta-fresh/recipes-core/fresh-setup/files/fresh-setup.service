@@ -1,0 +1,13 @@
+[Unit]
+Description=SSH keys, Wi-Fi driver and known networks
+After=local-fs.target
+Before=connman.service network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/fresh-setup.sh
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,32 @@
+From: meta-fresh
+Subject: [PATCH] battery-udev: present is no charger when there is online
+
+The power supply "wireless" of Samsung's battery driver has both PRESENT
+and ONLINE. PRESENT is always 1, it means that the device has a receiver.
+mce took that for a charger: charger_state was "on", of type wireless, with
+the battery discharging.
+
+Upstream-Status: Pending
+---
+diff --git a/modules/battery-udev.c b/modules/battery-udev.c
+index 0c2d280..cbd00a6 100644
+--- a/modules/battery-udev.c
++++ b/modules/battery-udev.c
+@@ -1594,12 +1594,12 @@ udevdevice_evaluate_charger(udevdevice_t *self, mcebat_t *mcebat)
+ 
+     /* Device is a charger.
+      *
+-     * Whatever the meaning of present / online properties
+-     * is supposed to be, the best guess we can make is that
+-     * we ought to be able to charge when either one gets
+-     * non-zero value ... */
++     * If there is an online property, it tells whether we
++     * can charge. Present is used only in lack of it: Samsung's
++     * "wireless" supply is always present, and means the
++     * receiver by that. */
+ 
+-    bool active = (present == 1 || online == 1);
++    bool active = (online != -1) ? (online == 1) : (present == 1);
+ 
+     if( active ) {
+         mcebat->charger_state = CHARGER_STATE_ON;

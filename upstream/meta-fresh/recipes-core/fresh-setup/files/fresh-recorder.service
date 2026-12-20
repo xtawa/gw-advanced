@@ -1,0 +1,12 @@
+[Unit]
+Description=Kernel log to /cache, synchronously (a panic leaves no other trace)
+DefaultDependencies=no
+Conflicts=shutdown.target
+
+[Service]
+ExecStartPre=/bin/mkdir -p /cache/asteroid
+ExecStart=/usr/libexec/fresh-recorder /cache/asteroid/kmsg.txt
+Restart=no
+
+[Install]
+WantedBy=sysinit.target

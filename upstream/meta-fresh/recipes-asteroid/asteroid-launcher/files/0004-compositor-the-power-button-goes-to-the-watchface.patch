@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jakub Mendyka <jkmendyka@gmail.com>
+Date: Mon, 30 Nov 2026 15:30:24 +0100
+Subject: [PATCH] compositor: the power button goes to the watchface first
+
+mce asks before a short press blanks the display: an application is ended as by
+a swipe down and a panel is left for the watchface; on the watchface, and below
+the pairing dialog, the shutdown screen and the first run, the display is
+blanked.
+
+A panel that still moves by a swipe no longer comes to rest half way after
+moveTo().
+
+Upstream-Status: Pending
+---
+ lipstick/src/compositor/compositor.xml        |  3 ++
+ .../src/compositor/lipstickcompositor.cpp     | 14 +++++++
+ lipstick/src/compositor/lipstickcompositor.h  | 12 ++++++
+ src/CMakeLists.txt                            |  2 +
+ src/qml/compositor/compositor.qml             | 38 ++++++++++++++++---
+ src/qml/misc/PanelsGrid.qml                   |  1 +
+ src/qml/misc/home.js                          | 18 +++++++++
+ 7 files changed, 82 insertions(+), 6 deletions(-)
+ create mode 100644 src/qml/misc/home.js
+
+diff --git a/lipstick/src/compositor/compositor.xml b/lipstick/src/compositor/compositor.xml
+index 754c150..64e3170 100644
+--- a/lipstick/src/compositor/compositor.xml
++++ b/lipstick/src/compositor/compositor.xml
+@@ -13,6 +13,9 @@
+     <method name="setUpdatesEnabled">
+       <arg name="enabled" type="b" direction="in"/>
+     </method>
++    <method name="goHome">
++      <arg name="done" type="b" direction="out"/>
++    </method>
+     <method name="privateTopmostWindowProcessId">
+       <arg name="pid" type="i" direction="out"/>
+     </method>
+diff --git a/lipstick/src/compositor/lipstickcompositor.cpp b/lipstick/src/compositor/lipstickcompositor.cpp
+index ff57176..0ee3030 100644
+--- a/lipstick/src/compositor/lipstickcompositor.cpp
++++ b/lipstick/src/compositor/lipstickcompositor.cpp
+@@ -34,6 +34,7 @@
+ #include <mce/mode-names.h>
+ 
+ #include <QScreen>
++#include <QQmlEngine>
+ #include <QSocketNotifier>
+ #include <sys/epoll.h>
+ #include <sys/timerfd.h>
+@@ -388,6 +389,19 @@ void LipstickCompositor::setTopmostWindowId(int id)
+     }
+ }
+ 
++// Asked by mce before a press of the power key blanks the display: false if it
++// should go ahead.
++bool LipstickCompositor::goHome()
++{
++    if (m_currentDisplayState == QMceDisplay::DisplayOff || !m_updatesEnabled) {
++        return false;
++    }
++    HomeRequest request;
++    QQmlEngine::setObjectOwnership(&request, QQmlEngine::CppOwnership);
++    emit homeRequested(&request);
++    return request.accepted;
++}
++
+ LipstickCompositorWindow *LipstickCompositor::createView(QWaylandSurface *surface)
+ {
+     int id = m_nextWindowId++;
+diff --git a/lipstick/src/compositor/lipstickcompositor.h b/lipstick/src/compositor/lipstickcompositor.h
+index 48ae059..59d6467 100644
+--- a/lipstick/src/compositor/lipstickcompositor.h
++++ b/lipstick/src/compositor/lipstickcompositor.h
+@@ -34,6 +34,16 @@ class AsteroidGesturesManager;
+ class AmbientOffload;
+ class QSocketNotifier;
+ 
++// Accepted by the one that leaves for the home screen
++class HomeRequest : public QObject
++{
++    Q_OBJECT
++    Q_PROPERTY(bool accepted MEMBER accepted)
++
++public:
++    bool accepted = false;
++};
++
+ class LipstickCompositor : public QWaylandQuickCompositor
+ {
+     Q_OBJECT
+@@ -77,6 +87,7 @@ public:
+ 
+     int topmostWindowId() const { return m_topmostWindowId; }
+     void setTopmostWindowId(int id);
++    bool goHome();
+     int privateTopmostWindowProcessId() const { return m_topmostWindowProcessId; }
+ 
+     Qt::ScreenOrientation topmostWindowOrientation() const { return m_topmostWindowOrientation; }
+@@ -151,6 +162,7 @@ signals:
+ 
+     void displayOn();
+     void displayOff();
++    void homeRequested(HomeRequest *request);
+     void displayAboutToBeOn();
+     void displayAboutToBeOff();
+ 
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index acb586b..9fb2b10 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -30,6 +30,7 @@ set(QML_FILES
+ 	qml/misc/ShutdownScreen.qml
+ 	qml/misc/BluetoothAgent.qml
+ 	qml/misc/desktop.js
++	qml/misc/home.js
+ 	qml/notifications/NotificationActions.qml
+ 	qml/notifications/NotificationButton.qml
+ 	qml/notifications/NotificationIndicator.qml
+@@ -54,6 +55,7 @@ set_source_files_properties(qml/misc/PanelsGrid.qml                  PROPERTIES
+ set_source_files_properties(qml/misc/ShutdownScreen.qml              PROPERTIES QT_RESOURCE_ALIAS system/ShutdownScreen.qml)
+ set_source_files_properties(qml/misc/BluetoothAgent.qml              PROPERTIES QT_RESOURCE_ALIAS connectivity/BluetoothAgent.qml)
+ set_source_files_properties(qml/misc/desktop.js                      PROPERTIES QT_RESOURCE_ALIAS desktop.js)
++set_source_files_properties(qml/misc/home.js                         PROPERTIES QT_RESOURCE_ALIAS home.js)
+ set_source_files_properties(qml/notifications/NotificationActions.qml   PROPERTIES QT_RESOURCE_ALIAS NotificationActions.qml)
+ set_source_files_properties(qml/notifications/NotificationButton.qml    PROPERTIES QT_RESOURCE_ALIAS NotificationButton.qml)
+ set_source_files_properties(qml/notifications/NotificationIndicator.qml PROPERTIES QT_RESOURCE_ALIAS NotificationIndicator.qml)
+diff --git a/src/qml/compositor/compositor.qml b/src/qml/compositor/compositor.qml
+index 03b626d..b73a8d3 100644
+--- a/src/qml/compositor/compositor.qml
++++ b/src/qml/compositor/compositor.qml
+@@ -36,6 +36,7 @@ import org.nemomobile.lipstick
+ import org.asteroid.controls
+ import org.asteroid.utils
+ import "desktop.js" as Desktop
++import "home.js" as Home
+ import "compositor"
+ 
+ Item {
+@@ -111,12 +112,7 @@ Item {
+             } else if (comp.topmostWindowRequestsGesturesDisabled) {
+                 comp.topmostWindow.window.swipeRight()
+             } else {
+-                gestureArea.gestureStarted("right")
+-                gestureArea.gesture = "right"
+-                gestureArea.max = gestureArea.width
+-                gestureArea.value = gestureArea.width * 0.2
+-                gestureArea.gestureFinished("right")
+-                gestureArea.reset()
++                gestureArea.perform("right")
+             }
+         }
+     }
+@@ -131,6 +127,16 @@ Item {
+ 
+         property real swipeThreshold: 0.15
+ 
++        // The whole gesture at once, for a button
++        function perform(name) {
++            gestureStarted(name)
++            gesture = name
++            max = horizontal ? width : height
++            value = max * 0.2
++            gestureFinished(name)
++            reset()
++        }
++
+         onGestureStarted: (gesture) => {
+             swipeAnimation.stop()
+             if (gesture == "down") {
+@@ -248,6 +254,26 @@ Item {
+             }
+         }
+ 
++        // The power button. What is not left is blanked by mce.
++        onHomeRequested: (request) => {
++            var panels = Desktop.panelsGrid
++            switch (Home.wayFrom({
++                modal: shutdownScreen.windowVisible || bluetoothAgent.windowVisible || firstRun.isFirstRun(),
++                app: appActive,
++                horizontalPos: panels != null ? panels.currentHorizontalPos : 0,
++                verticalPos: panels != null ? panels.currentVerticalPos : 0
++            })) {
++            case Home.CloseApp:
++                gestureArea.perform("down")
++                request.accepted = true
++                break
++            case Home.ShowWatchface:
++                panels.moveTo(0, 0)
++                request.accepted = true
++                break
++            }
++        }
++
+         onDisplayOff: delayTimer.start()
+         onDisplayAboutToBeOn: delayTimer.stop()
+ 
+diff --git a/src/qml/misc/PanelsGrid.qml b/src/qml/misc/PanelsGrid.qml
+index 79e9927..c45dda7 100644
+--- a/src/qml/misc/PanelsGrid.qml
++++ b/src/qml/misc/PanelsGrid.qml
+@@ -107,6 +107,7 @@ GestureFilterArea {
+     }
+ 
+     function moveTo(posX, posY) {
++        contentAnim.stop()
+         content.x = -panelWidth*posX
+         content.y = -panelHeight*posY
+         currentHorizontalPos = posX
+diff --git a/src/qml/misc/home.js b/src/qml/misc/home.js
+new file mode 100644
+index 0000000..898a9ef
+--- /dev/null
++++ b/src/qml/misc/home.js
+@@ -0,0 +1,18 @@
++.pragma library
++
++// The way to the watchface, for a button that blanks the display where there is none
++
++var Stay = 0
++var CloseApp = 1
++var ShowWatchface = 2
++
++function wayFrom(state) {
++    // Something above all pages, which has its own buttons
++    if (state.modal)
++        return Stay
++    if (state.app)
++        return CloseApp
++    if (state.horizontalPos !== 0 || state.verticalPos !== 0)
++        return ShowWatchface
++    return Stay
++}

@@ -1,0 +1,314 @@
+From: meta-fresh
+Subject: [PATCH] powerkey: let the home screen come before blanking
+
+With HomeFirst=true in PowerKey, a short press with the display on asks the
+compositor first. It answers true if it left something for the home screen, and
+the display stays on; otherwise, without an answer within a second, or with the
+next press, the display is blanked as without it. A double press ends as before.
+
+Upstream-Status: Pending
+---
+diff --git a/mce-dbus.h b/mce-dbus.h
+index 828ffb5..d087467 100644
+--- a/mce-dbus.h
++++ b/mce-dbus.h
+@@ -101,6 +101,9 @@
+ /* Enabling/disabling display updates via compositor service */
+ # define COMPOSITOR_SET_UPDATES_ENABLED           "setUpdatesEnabled"
+ 
++/* Leaving for the home screen: false if that is where we are */
++# define COMPOSITOR_GO_HOME                       "goHome"
++
+ #define COMPOSITOR_SET_AMBIENT_UPDATES_ENABLED "setAmbientUpdatesEnabled"
+ #define COMPOSITOR_SET_AMBIENT_MODE_ENABLED "setAmbientEnabled"
+ #define MCE_DISPLAY_LPM_SET_SUPPORTED "set_lpm_supported"
+diff --git a/powerkey.c b/powerkey.c
+index 9c73be7..67322e0 100644
+--- a/powerkey.c
++++ b/powerkey.c
+@@ -32,6 +32,7 @@
+ 
+ #include "mce-log.h"
+ #include "mce-lib.h"
++#include "mce-conf.h"
+ #include "mce-setting.h"
+ #include "mce-common.h"
+ #include "mce-dbus.h"
+@@ -359,6 +360,34 @@ static bool pwrkey_actions_use_double_press(void);
+ 
+ static void pwrkey_actions_select          (bool display_is_on);
+ 
++/* ------------------------------------------------------------------------- *
++ * HOME_FIRST
++ *
++ * giving the home screen the chance to act before a press blanks the display
++ * ------------------------------------------------------------------------- */
++
++/** How long the compositor has to answer before the display gets blanked [ms] */
++#define PWRKEY_HOME_TIMEOUT 1000
++
++/** [config] Ask the compositor before blanking */
++static bool             pwrkey_home_first = false;
++
++/** Press that is being handled is a palm on the touchscreen */
++static bool             pwrkey_home_palm  = false;
++
++/** Question without an answer yet */
++static DBusPendingCall *pwrkey_home_pc    = 0;
++
++/** Actions not executed because of the question */
++static uint32_t         pwrkey_home_mask  = 0;
++
++static bool     pwrkey_home_display_is_on (void);
++static bool     pwrkey_home_applicable    (uint32_t mask);
++static bool     pwrkey_home_cancel        (void);
++static uint32_t pwrkey_home_take_mask     (void);
++static void     pwrkey_home_reply_cb      (DBusPendingCall *pc, void *aptr);
++static void     pwrkey_home_execute       (uint32_t mask);
++
+ /* ------------------------------------------------------------------------- *
+  * LONG_PRESS_TIMEOUT
+  *
+@@ -1460,14 +1489,14 @@ static void
+ pwrkey_actions_do_common(void)
+ {
+     pwrkey_unblank_set_predicate(PWRKEY_UNBLANK_PREDICATE_POWERKEY);
+-    pwrkey_mask_execute(pwrkey_actions_now->mask_common);
++    pwrkey_home_execute(pwrkey_actions_now->mask_common);
+ }
+ 
+ static void
+ pwrkey_actions_do_single_press(void)
+ {
+     pwrkey_unblank_set_predicate(PWRKEY_UNBLANK_PREDICATE_POWERKEY);
+-    pwrkey_mask_execute(pwrkey_actions_now->mask_single);
++    pwrkey_home_execute(pwrkey_actions_now->mask_single);
+ }
+ 
+ static bool
+@@ -1480,7 +1509,9 @@ static void
+ pwrkey_actions_do_double_press(void)
+ {
+     pwrkey_unblank_set_predicate(PWRKEY_UNBLANK_PREDICATE_POWERKEY);
+-    pwrkey_mask_execute(pwrkey_actions_now->mask_double);
++    /* Includes what the 1st press left undone */
++    pwrkey_mask_execute(pwrkey_actions_now->mask_double |
++                        pwrkey_home_take_mask());
+ }
+ 
+ static void
+@@ -1575,6 +1606,130 @@ static void pwrkey_actions_select(bool display_is_on)
+         pwrkey_actions_now = &pwrkey_actions_from_display_off;
+ }
+ 
++/* ========================================================================= *
++ * HOME_FIRST
++ * ========================================================================= */
++
++static bool
++pwrkey_home_display_is_on(void)
++{
++    return (display_state_next == MCE_DISPLAY_ON ||
++            display_state_next == MCE_DISPLAY_DIM);
++}
++
++/** Predicate for: The compositor should be asked before executing actions
++ */
++static bool
++pwrkey_home_applicable(uint32_t mask)
++{
++    return (pwrkey_home_first &&
++            !pwrkey_home_palm &&
++            system_state == MCE_SYSTEM_STATE_USER &&
++            pwrkey_actions_now == &pwrkey_actions_from_display_on &&
++            pwrkey_home_display_is_on() &&
++            (mask & pwrkey_mask_from_name("blank")));
++}
++
++/** Forget about unanswered question
++ *
++ * @return true if there was one, false otherwise
++ */
++static bool
++pwrkey_home_cancel(void)
++{
++    if( !pwrkey_home_pc )
++        return false;
++
++    dbus_pending_call_cancel(pwrkey_home_pc);
++    dbus_pending_call_unref(pwrkey_home_pc),
++        pwrkey_home_pc = 0;
++    return true;
++}
++
++/** Take over the actions that were not executed
++ */
++static uint32_t
++pwrkey_home_take_mask(void)
++{
++    uint32_t mask = pwrkey_home_mask;
++
++    pwrkey_home_cancel();
++    pwrkey_home_mask = 0;
++    return mask;
++}
++
++/** Handle answer from compositor - or the lack of it
++ */
++static void
++pwrkey_home_reply_cb(DBusPendingCall *pc, void *aptr)
++{
++    (void)aptr;
++
++    DBusMessage *rsp  = 0;
++    DBusError    err  = DBUS_ERROR_INIT;
++    dbus_bool_t  done = FALSE;
++
++    if( !pwrkey_home_pc || pwrkey_home_pc != pc )
++        goto EXIT;
++
++    dbus_pending_call_unref(pwrkey_home_pc),
++        pwrkey_home_pc = 0;
++
++    if( !(rsp = dbus_pending_call_steal_reply(pc)) ) {
++        mce_log(LL_WARN, "no reply from compositor");
++    }
++    else if( dbus_set_error_from_message(&err, rsp) ||
++             !dbus_message_get_args(rsp, &err,
++                                    DBUS_TYPE_BOOLEAN, &done,
++                                    DBUS_TYPE_INVALID) ) {
++        mce_log(LL_WARN, "%s: %s", err.name, err.message);
++        done = FALSE;
++    }
++
++    mce_log(LL_DEBUG, "home screen: %s", done ? "entered" : "blank");
++
++    if( done ) {
++        /* Undim and restart blanking timers */
++        mce_datapipe_generate_activity();
++    }
++    else {
++        pwrkey_mask_execute(pwrkey_home_take_mask());
++    }
++
++EXIT:
++    if( rsp )
++        dbus_message_unref(rsp);
++    dbus_error_free(&err);
++}
++
++/** Execute actions, unless compositor makes something else out of the press
++ */
++static void
++pwrkey_home_execute(uint32_t mask)
++{
++    if( !pwrkey_home_applicable(mask) ) {
++        pwrkey_mask_execute(mask);
++    }
++    else if( pwrkey_home_cancel() ) {
++        /* Previous press is still waiting for an answer */
++        mce_log(LL_WARN, "compositor does not answer");
++        pwrkey_home_mask = 0;
++        pwrkey_mask_execute(mask);
++    }
++    else {
++        pwrkey_home_mask = mask;
++        if( !dbus_send_ex2(COMPOSITOR_SERVICE,
++                           COMPOSITOR_PATH,
++                           COMPOSITOR_IFACE,
++                           COMPOSITOR_GO_HOME,
++                           pwrkey_home_reply_cb,
++                           PWRKEY_HOME_TIMEOUT, 0, 0,
++                           &pwrkey_home_pc,
++                           DBUS_TYPE_INVALID) )
++            pwrkey_mask_execute(pwrkey_home_take_mask());
++    }
++}
++
+ /* ========================================================================= *
+  * LONG_PRESS_TIMEOUT
+  * ========================================================================= */
+@@ -2019,6 +2174,10 @@ static void pwrkey_stm_store_initial_state(void)
+ 
+     pwrkey_stm_display_state = display_state_curr;
+ 
++    /* This is not the second half of a double press */
++    if( !pwrkey_home_pc )
++        pwrkey_home_mask = 0;
++
+     /* MCE_DISPLAY_OFF requests must be queued only
+      * from fully powered up display states.
+      * Otherwise we create a situation where multiple
+@@ -2362,6 +2521,7 @@ static gboolean pwrkey_dbus_trigger_event_cb(DBusMessage *const req)
+     pwrkey_stm_terminate();
+ 
+     /* Choose actions based on display state */
++    pwrkey_home_palm = false;
+     pwrkey_stm_store_initial_state();
+ 
+     if( pwrkey_stm_ignore_action() )
+@@ -3095,6 +3255,11 @@ static void pwrkey_datapipe_display_state_next_cb(gconstpointer data)
+ 
+     homekey_stm_eval_state();
+ 
++    /* A question does not outlive the display it is about: the answer
++     * must not blank a display that has been woken up since. */
++    if( !pwrkey_home_display_is_on() && pwrkey_home_cancel() )
++        pwrkey_home_mask = 0;
++
+ EXIT:
+     return;
+ 
+@@ -3211,6 +3376,7 @@ pwrkey_datapipe_touchscreen_cb(gconstpointer const data)
+                     pwrkey_ps_override_evaluate();
+ 
+                     /* Power key pressed */
++                    pwrkey_home_palm = true;
+                     pwrkey_stm_powerkey_pressed();
+ 
+                     /* Some devices report both power key press and release
+@@ -3308,6 +3474,7 @@ pwrkey_datapipe_keypress_event_cb(gconstpointer const data)
+                     pwrkey_ps_override_evaluate();
+ 
+                     /* Power key pressed */
++                    pwrkey_home_palm = false;
+                     pwrkey_stm_powerkey_pressed();
+ 
+                     /* Some devices report both power key press and release
+@@ -3695,6 +3862,10 @@ xngf_quit(void)
+  */
+ gboolean mce_powerkey_init(void)
+ {
++    pwrkey_home_first = mce_conf_get_bool(MCE_CONF_POWERKEY_GROUP,
++                                          MCE_CONF_POWERKEY_HOME_FIRST,
++                                          FALSE);
++
+     pwrkey_datapipe_init();
+ 
+     pwrkey_dbus_init();
+@@ -3724,6 +3895,8 @@ void mce_powerkey_exit(void)
+     /* Remove all timer sources & release wakelock */
+     pwrkey_stm_terminate();
+ 
++    pwrkey_home_take_mask();
++
+     common_on_proximity_cancel(MODULE_NAME, 0, 0);
+ 
+     return;
+diff --git a/powerkey.h b/powerkey.h
+index 4c342a0..02d3466 100644
+--- a/powerkey.h
++++ b/powerkey.h
+@@ -29,6 +29,12 @@
+  * Settings
+  * ========================================================================= */
+ 
++/** Group and keys in the static configuration */
++# define MCE_CONF_POWERKEY_GROUP                   "PowerKey"
++
++/** A press that would blank the display goes to the home screen first */
++# define MCE_CONF_POWERKEY_HOME_FIRST              "HomeFirst"
++
+ /** Prefix for powerkey setting keys */
+ # define MCE_SETTING_POWERKEY_PATH                 "/system/osso/dsm/powerkey"
+ 

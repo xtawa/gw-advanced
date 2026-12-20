@@ -1,0 +1,15 @@
+[Unit]
+Description=Sensor hub: ready, with the factory calibration
+ConditionPathExists=/sys/class/sensors/ssp_sensor/set_cal_data
+Before=sensorfwd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# the driver reads /efs/FactoryApp itself; efs is mounted for it alone
+PrivateMounts=yes
+ExecStart=/usr/libexec/fresh-sensors-calibration.sh
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

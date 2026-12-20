@@ -1,0 +1,5 @@
+module Nemo.Mce
+MceBatteryLevel 1.0 MceBatteryLevel.qml
+MceBatteryState 1.0 MceBatteryState.qml
+MceChargerType 1.0 MceChargerType.qml
+DisplaySettings 1.0 DisplaySettings.qml

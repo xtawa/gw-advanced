@@ -1,0 +1,5 @@
+^(music|video|game|media|a11y|production|test)$ replace "x-maemo"
+^(notification|ringtone)$ replace "x-notification"
+^assistant$ replace "x-assistant"
+^alarm$ replace "x-alarm"
+^(event|animation)$ replace "x-system"

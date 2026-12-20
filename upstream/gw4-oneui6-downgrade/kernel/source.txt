@@ -1,0 +1,9 @@
+# Kernel source for each model: gw4-kernel-4.19, the Samsung 4.19.151
+# source (R860XXU1IXK1 + IYI1) merged with CIP v4.19.325-cip137, with the
+# bootloader rev2 patches and multigenerational LRU, and the device tree and
+# defconfig of each model on its -android-bl2 branch. `build.sh source`
+# fetches the pinned commit.
+#
+# Fields: model, repository, branch (for reference), commit.
+R870 https://github.com/NoszonyLab/gw4-kernel-4.19.git r870-android-bl2 64259d4812dc6eb88abeb9cfc59f872a52eb635d
+R860 https://github.com/NoszonyLab/gw4-kernel-4.19.git r860-android-bl2 c019dbccef16425312ff92fef0abd762517491bd

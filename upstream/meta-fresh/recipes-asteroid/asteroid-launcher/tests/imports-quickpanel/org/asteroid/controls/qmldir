@@ -1,0 +1,7 @@
+module org.asteroid.controls
+singleton Dims 1.0 Dims.qml
+Icon 1.0 Icon.qml
+Label 1.0 Label.qml
+PageDot 1.0 PageDot.qml
+ValueMeter 1.0 ValueMeter.qml
+RemorseTimer 1.0 RemorseTimer.qml

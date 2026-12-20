@@ -1,0 +1,2 @@
+module Qt5Compat.GraphicalEffects
+OpacityMask 1.0 OpacityMask.qml

@@ -1,0 +1,28 @@
+From e64b35842bf62fa63af3063eaa3bcf046d41a763 Mon Sep 17 00:00:00 2001
+From: Jakub Mendyka <jkmendyka@gmail.com>
+Date: Mon, 30 Nov 2026 20:14:45 +0100
+Subject: [PATCH] compositor: an app stays when the display comes back at once
+
+The application on top is closed five seconds after the display went off, unless
+displayAboutToBeOn() comes before. It does not when the display goes on again from
+ambient mode while updates are still enabled: the application was closed although
+it was in use.
+
+Upstream-Status: Pending
+---
+ src/qml/compositor/compositor.qml | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/qml/compositor/compositor.qml b/src/qml/compositor/compositor.qml
+index b73a8d3..358da4f 100644
+--- a/src/qml/compositor/compositor.qml
++++ b/src/qml/compositor/compositor.qml
+@@ -276,6 +276,8 @@ Item {
+ 
+         onDisplayOff: delayTimer.start()
+         onDisplayAboutToBeOn: delayTimer.stop()
++        // Not told before when the display comes back from ambient mode at once
++        onDisplayOn: delayTimer.stop()
+ 
+         onWindowAdded: (window) => {
+             // The launcher's own UI (home screen + overlays) are plain items,

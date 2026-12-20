@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=org.fresh.Gnss
+Exec=/bin/false
+User=root
+SystemdService=fresh-gnss.service

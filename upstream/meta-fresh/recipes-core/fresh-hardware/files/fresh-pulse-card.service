@@ -1,0 +1,9 @@
+[Unit]
+Description=PulseAudio takes the sound card
+After=pulseaudio.service
+ConditionUser=!root
+
+[Service]
+Type=oneshot
+TimeoutStartSec=30
+ExecStart=/usr/libexec/fresh-pulse-card.sh

@@ -1,0 +1,12 @@
+[Unit]
+Description=Android container is ready
+Requires=fresh-android.service
+After=fresh-android.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/fresh-android/android-ready.sh
+
+[Install]
+WantedBy=multi-user.target

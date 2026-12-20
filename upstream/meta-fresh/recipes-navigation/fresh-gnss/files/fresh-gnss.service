@@ -1,0 +1,17 @@
+[Unit]
+Description=GNSS positions on D-Bus (starts with its first client)
+Requisite=fresh-android.service
+After=fresh-android.service fresh-android-ready.service
+
+[Service]
+Type=dbus
+BusName=org.fresh.Gnss
+ExecStart=/usr/libexec/fresh-gnss/fresh-gnss
+# also after a crash: no process, no power and no wake lock stays behind
+ExecStopPost=-/usr/libexec/fresh-gnss/android stop
+ExecStopPost=-/bin/sh -c 'echo fresh-gnss > /sys/power/wake_unlock'
+TimeoutStopSec=60
+StateDirectory=fresh-gnss
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectHome=yes

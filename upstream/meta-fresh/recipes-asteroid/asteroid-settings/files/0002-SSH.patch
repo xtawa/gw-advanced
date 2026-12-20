@@ -1,0 +1,1497 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jakub Mendyka <jkmendyka@gmail.com>
+Date: Mon, 30 Nov 2026 22:24:16 +0100
+Subject: [PATCH] Pages for SSH
+
+On and off, login with the password of the user, that password, and the keys, behind
+org.asteroidos.Ssh1.
+
+Upstream-Status: Pending
+---
+ i18n/asteroid-settings.en_GB.ts | 156 ++++++++++++++++++++++++
+ i18n/asteroid-settings.pl.ts    | 156 ++++++++++++++++++++++++
+ src/CMakeLists.txt              |   7 ++
+ src/main.cpp                    |   3 +
+ src/qml/SshAddKeyPage.qml       | 206 ++++++++++++++++++++++++++++++++
+ src/qml/SshKeysPage.qml         | 111 +++++++++++++++++
+ src/qml/SshPage.qml             | 197 ++++++++++++++++++++++++++++++
+ src/qml/SshPasswordPage.qml     | 143 ++++++++++++++++++++++
+ src/qml/SshQuestion.qml         |  92 ++++++++++++++
+ src/qml/main.qml                |   9 ++
+ src/sshsettings.cpp             | 167 ++++++++++++++++++++++++++
+ src/sshsettings.h               |  94 +++++++++++++++
+ 12 files changed, 1341 insertions(+)
+ create mode 100644 src/qml/SshAddKeyPage.qml
+ create mode 100644 src/qml/SshKeysPage.qml
+ create mode 100644 src/qml/SshPage.qml
+ create mode 100644 src/qml/SshPasswordPage.qml
+ create mode 100644 src/qml/SshQuestion.qml
+ create mode 100644 src/sshsettings.cpp
+ create mode 100644 src/sshsettings.h
+
+diff --git a/i18n/asteroid-settings.en_GB.ts b/i18n/asteroid-settings.en_GB.ts
+index d65e4c5..025cf5c 100644
+--- a/i18n/asteroid-settings.en_GB.ts
++++ b/i18n/asteroid-settings.en_GB.ts
+@@ -3,6 +3,162 @@
+ <TS version="2.1" language="en_GB">
+ <context>
+     <name></name>
++    <message id="id-ssh-account">
++        <source>For</source>
++        <translation>For</translation>
++    </message>
++    <message id="id-ssh-ask-login">
++        <source>Allow login with the password of ceres? Keys go on working.</source>
++        <translation>Allow login with the password of ceres? Keys go on working.</translation>
++    </message>
++    <message id="id-ssh-ask-login-open">
++        <source>No password is set. Anyone on the same network can log in without one and take full control of the watch, with your messages and accounts.</source>
++        <translation>No password is set. Anyone on the same network can log in without one and take full control of the watch, with your messages and accounts.</translation>
++    </message>
++    <message id="id-ssh-ask-off">
++        <source>Switch SSH off? You can switch it on again here.</source>
++        <translation>Switch SSH off? You can switch it on again here.</translation>
++    </message>
++    <message id="id-ssh-ask-off-sessions">
++        <source>Switch SSH off? Open connections will end: %1. You can switch it on again here.</source>
++        <translation>Switch SSH off? Open connections will end: %1. You can switch it on again here.</translation>
++    </message>
++    <message id="id-ssh-ask-remove-key">
++        <source>Remove the key %1?</source>
++        <translation>Remove the key %1?</translation>
++    </message>
++    <message id="id-ssh-ask-remove-password">
++        <source>Remove the password of ceres? Password login goes off with it.</source>
++        <translation>Remove the password of ceres? Password login goes off with it.</translation>
++    </message>
++    <message id="id-ssh-cancel">
++        <source>Cancel</source>
++        <translation>Cancel</translation>
++    </message>
++    <message id="id-ssh-failed">
++        <source>That did not work.</source>
++        <translation>That did not work.</translation>
++    </message>
++    <message id="id-ssh-github">
++        <source>Name on GitHub</source>
++        <translation>Name on GitHub</translation>
++    </message>
++    <message id="id-ssh-github-compare">
++        <source>Compare the fingerprints: a wrong letter in the name is somebody else.</source>
++        <translation>Compare the fingerprints: a wrong letter in the name is somebody else.</translation>
++    </message>
++    <message id="id-ssh-github-name">
++        <source>Not a name on GitHub</source>
++        <translation>Not a name on GitHub</translation>
++    </message>
++    <message id="id-ssh-github-network">
++        <source>GitHub could not be reached.</source>
++        <translation>GitHub could not be reached.</translation>
++    </message>
++    <message id="id-ssh-github-none">
++        <source>No keys found.</source>
++        <translation>No keys found.</translation>
++    </message>
++    <message id="id-ssh-github-search">
++        <source>Search</source>
++        <translation>Search</translation>
++    </message>
++    <message id="id-ssh-host-key">
++        <source>Host key</source>
++        <translation>Host key</translation>
++    </message>
++    <message id="id-ssh-key-add">
++        <source>Add key</source>
++        <translation>Add key</translation>
++    </message>
++    <message id="id-ssh-key-exists">
++        <source>This key is there already.</source>
++        <translation>This key is there already.</translation>
++    </message>
++    <message id="id-ssh-key-fixed">
++        <source>Service key, cannot be removed here</source>
++        <translation>Service key, cannot be removed here</translation>
++    </message>
++    <message id="id-ssh-key-full">
++        <source>Too many keys.</source>
++        <translation>Too many keys.</translation>
++    </message>
++    <message id="id-ssh-key-weak">
++        <source>This key is too weak, or of a type that is not taken.</source>
++        <translation>This key is too weak, or of a type that is not taken.</translation>
++    </message>
++    <message id="id-ssh-keys">
++        <source>Keys</source>
++        <translation>Keys</translation>
++    </message>
++    <message id="id-ssh-last-key">
++        <source>Nobody will get in over SSH.</source>
++        <translation>Nobody will get in over SSH.</translation>
++    </message>
++    <message id="id-ssh-login">
++        <source>Password login</source>
++        <translation>Password login</translation>
++    </message>
++    <message id="id-ssh-login-open">
++        <source>On, without a password!</source>
++        <translation>On, without a password!</translation>
++    </message>
++    <message id="id-ssh-login-user">
++        <source>As the user ceres</source>
++        <translation>As the user ceres</translation>
++    </message>
++    <message id="id-ssh-page">
++        <source>SSH</source>
++        <translation>SSH</translation>
++    </message>
++    <message id="id-ssh-password">
++        <source>Password</source>
++        <translation>Password</translation>
++    </message>
++    <message id="id-ssh-password-again">
++        <source>Repeat the password</source>
++        <translation>Repeat the password</translation>
++    </message>
++    <message id="id-ssh-password-change">
++        <source>Change password</source>
++        <translation>Change password</translation>
++    </message>
++    <message id="id-ssh-password-differ">
++        <source>The passwords differ.</source>
++        <translation>The passwords differ.</translation>
++    </message>
++    <message id="id-ssh-password-is-set">
++        <source>Set</source>
++        <translation>Set</translation>
++    </message>
++    <message id="id-ssh-password-not-set">
++        <source>Not set</source>
++        <translation>Not set</translation>
++    </message>
++    <message id="id-ssh-password-remove">
++        <source>Remove password</source>
++        <translation>Remove password</translation>
++    </message>
++    <message id="id-ssh-password-rules">
++        <source>8 to 64 letters, digits and signs, without accents, no space at the ends</source>
++        <translation>8 to 64 letters, digits and signs, without accents, no space at the ends</translation>
++    </message>
++    <message id="id-ssh-password-set">
++        <source>Set password</source>
++        <translation>Set password</translation>
++    </message>
++    <message id="id-ssh-remove">
++        <source>Remove</source>
++        <translation>Remove</translation>
++    </message>
++    <message id="id-ssh-switch-off">
++        <source>Switch off</source>
++        <translation>Switch off</translation>
++    </message>
++    <message id="id-ssh-switch-on">
++        <source>Switch on</source>
++        <translation>Switch on</translation>
++    </message>
+     <message id="id-bluetooth-on">
+         <location filename="../src/qml/BluetoothPage.qml" line="30"/>
+         <source>Bluetooth on</source>
+diff --git a/i18n/asteroid-settings.pl.ts b/i18n/asteroid-settings.pl.ts
+index ebed7d4..740440e 100644
+--- a/i18n/asteroid-settings.pl.ts
++++ b/i18n/asteroid-settings.pl.ts
+@@ -3,6 +3,162 @@
+ <TS version="2.1" language="pl">
+ <context>
+     <name></name>
++    <message id="id-ssh-account">
++        <source>For</source>
++        <translation>Dla</translation>
++    </message>
++    <message id="id-ssh-ask-login">
++        <source>Allow login with the password of ceres? Keys go on working.</source>
++        <translation>Zezwolić na logowanie hasłem użytkownika ceres? Klucze działają dalej.</translation>
++    </message>
++    <message id="id-ssh-ask-login-open">
++        <source>No password is set. Anyone on the same network can log in without one and take full control of the watch, with your messages and accounts.</source>
++        <translation>Hasło nie jest ustawione. Każdy w tej samej sieci zaloguje się bez hasła i przejmie pełną kontrolę nad zegarkiem, razem z twoimi wiadomościami i kontami.</translation>
++    </message>
++    <message id="id-ssh-ask-off">
++        <source>Switch SSH off? You can switch it on again here.</source>
++        <translation>Wyłączyć SSH? Włączysz je ponownie w tym miejscu.</translation>
++    </message>
++    <message id="id-ssh-ask-off-sessions">
++        <source>Switch SSH off? Open connections will end: %1. You can switch it on again here.</source>
++        <translation>Wyłączyć SSH? Otwarte połączenia zostaną zakończone: %1. Włączysz je ponownie w tym miejscu.</translation>
++    </message>
++    <message id="id-ssh-ask-remove-key">
++        <source>Remove the key %1?</source>
++        <translation>Usunąć klucz %1?</translation>
++    </message>
++    <message id="id-ssh-ask-remove-password">
++        <source>Remove the password of ceres? Password login goes off with it.</source>
++        <translation>Usunąć hasło użytkownika ceres? Logowanie hasłem zostanie wyłączone.</translation>
++    </message>
++    <message id="id-ssh-cancel">
++        <source>Cancel</source>
++        <translation>Anuluj</translation>
++    </message>
++    <message id="id-ssh-failed">
++        <source>That did not work.</source>
++        <translation>Nie udało się.</translation>
++    </message>
++    <message id="id-ssh-github">
++        <source>Name on GitHub</source>
++        <translation>Nazwa na GitHubie</translation>
++    </message>
++    <message id="id-ssh-github-compare">
++        <source>Compare the fingerprints: a wrong letter in the name is somebody else.</source>
++        <translation>Porównaj odciski: błędna litera w nazwie to ktoś inny.</translation>
++    </message>
++    <message id="id-ssh-github-name">
++        <source>Not a name on GitHub</source>
++        <translation>To nie jest nazwa na GitHubie</translation>
++    </message>
++    <message id="id-ssh-github-network">
++        <source>GitHub could not be reached.</source>
++        <translation>Nie można połączyć się z GitHubem.</translation>
++    </message>
++    <message id="id-ssh-github-none">
++        <source>No keys found.</source>
++        <translation>Nie znaleziono kluczy.</translation>
++    </message>
++    <message id="id-ssh-github-search">
++        <source>Search</source>
++        <translation>Szukaj</translation>
++    </message>
++    <message id="id-ssh-host-key">
++        <source>Host key</source>
++        <translation>Klucz hosta</translation>
++    </message>
++    <message id="id-ssh-key-add">
++        <source>Add key</source>
++        <translation>Dodaj klucz</translation>
++    </message>
++    <message id="id-ssh-key-exists">
++        <source>This key is there already.</source>
++        <translation>Ten klucz już tu jest.</translation>
++    </message>
++    <message id="id-ssh-key-fixed">
++        <source>Service key, cannot be removed here</source>
++        <translation>Klucz serwisowy, nie można go tu usunąć</translation>
++    </message>
++    <message id="id-ssh-key-full">
++        <source>Too many keys.</source>
++        <translation>Za dużo kluczy.</translation>
++    </message>
++    <message id="id-ssh-key-weak">
++        <source>This key is too weak, or of a type that is not taken.</source>
++        <translation>Ten klucz jest za słaby albo ma nieobsługiwany typ.</translation>
++    </message>
++    <message id="id-ssh-keys">
++        <source>Keys</source>
++        <translation>Klucze</translation>
++    </message>
++    <message id="id-ssh-last-key">
++        <source>Nobody will get in over SSH.</source>
++        <translation>Nikt nie zaloguje się przez SSH.</translation>
++    </message>
++    <message id="id-ssh-login">
++        <source>Password login</source>
++        <translation>Logowanie hasłem</translation>
++    </message>
++    <message id="id-ssh-login-open">
++        <source>On, without a password!</source>
++        <translation>Włączone, bez hasła!</translation>
++    </message>
++    <message id="id-ssh-login-user">
++        <source>As the user ceres</source>
++        <translation>Jako użytkownik ceres</translation>
++    </message>
++    <message id="id-ssh-page">
++        <source>SSH</source>
++        <translation>SSH</translation>
++    </message>
++    <message id="id-ssh-password">
++        <source>Password</source>
++        <translation>Hasło</translation>
++    </message>
++    <message id="id-ssh-password-again">
++        <source>Repeat the password</source>
++        <translation>Powtórz hasło</translation>
++    </message>
++    <message id="id-ssh-password-change">
++        <source>Change password</source>
++        <translation>Zmień hasło</translation>
++    </message>
++    <message id="id-ssh-password-differ">
++        <source>The passwords differ.</source>
++        <translation>Hasła się różnią.</translation>
++    </message>
++    <message id="id-ssh-password-is-set">
++        <source>Set</source>
++        <translation>Ustawione</translation>
++    </message>
++    <message id="id-ssh-password-not-set">
++        <source>Not set</source>
++        <translation>Brak</translation>
++    </message>
++    <message id="id-ssh-password-remove">
++        <source>Remove password</source>
++        <translation>Usuń hasło</translation>
++    </message>
++    <message id="id-ssh-password-rules">
++        <source>8 to 64 letters, digits and signs, without accents, no space at the ends</source>
++        <translation>Od 8 do 64 liter, cyfr i znaków, bez polskich liter i bez spacji na końcach</translation>
++    </message>
++    <message id="id-ssh-password-set">
++        <source>Set password</source>
++        <translation>Ustaw hasło</translation>
++    </message>
++    <message id="id-ssh-remove">
++        <source>Remove</source>
++        <translation>Usuń</translation>
++    </message>
++    <message id="id-ssh-switch-off">
++        <source>Switch off</source>
++        <translation>Wyłącz</translation>
++    </message>
++    <message id="id-ssh-switch-on">
++        <source>Switch on</source>
++        <translation>Włącz</translation>
++    </message>
+     <message id="id-bluetooth-on">
+         <location filename="../src/qml/BluetoothPage.qml" line="30"/>
+         <source>Bluetooth on</source>
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 127b351..6809a5c 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -18,6 +18,7 @@ set(
+ 	volumecontrol.cpp
+ 	watchfacecatalog.cpp
+ 	watchfacehelper.cpp
++	sshsettings.cpp
+ 	watchfaceinstaller.cpp
+ 	watchfacepreviews.cpp
+ 	watchfaceqmlprobe.cpp
+@@ -32,6 +33,7 @@ set(
+ 	volumecontrol.h
+ 	watchfacecatalog.h
+ 	watchfacehelper.h
++	sshsettings.h
+ 	watchfaceinstaller.h
+ 	watchfacepreviews.h
+ 	watchfaceqmlprobe.h
+@@ -48,6 +50,11 @@ asteroid_app_qml_module(asteroid-settings
+ 	qml/BluetoothPage.qml
+ 	qml/DisplayPage.qml
+ 	qml/SoundPage.qml
++	qml/SshPage.qml
++	qml/SshPasswordPage.qml
++	qml/SshKeysPage.qml
++	qml/SshAddKeyPage.qml
++	qml/SshQuestion.qml
+ 	qml/NightstandPage.qml
+ 	qml/NightstandWatchfacePage.qml
+ 	qml/UnitsPage.qml
+diff --git a/src/main.cpp b/src/main.cpp
+index 69f1fcc..f8ae8ec 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -23,6 +23,8 @@
+ 
+ #include <asteroidapp.h>
+ 
++#include "sshsettings.h"
++
+ #include "volumecontrol.h"
+ #include "tilttowake.h"
+ #include "taptowake.h"
+@@ -54,6 +56,7 @@ int main(int argc, char *argv[])
+         });
+     qmlRegisterSingletonInstance("org.asteroid.settings", 1, 0, "WatchfaceHelper",
+                                  WatchfaceHelper::instance());
++    qmlRegisterType<SshSettings>("org.asteroid.settings", 1, 0, "SshSettings");
+     view->setSource(QUrl("qrc:/Settings/qml/main.qml"));
+     view->rootContext()->setContextProperty("qtVersion", QString(qVersion()));
+     view->rootContext()->setContextProperty("kernelVersion", QString(buf.release));
+diff --git a/src/qml/SshAddKeyPage.qml b/src/qml/SshAddKeyPage.qml
+new file mode 100644
+index 0000000..3dba796
+--- /dev/null
++++ b/src/qml/SshAddKeyPage.qml
+@@ -0,0 +1,206 @@
++/*
++ * Copyright (C) 2026 - Jakub Mendyka <jkmendyka@gmail.com>
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++import QtQuick
++import org.asteroid.controls
++
++Item {
++    id: root
++
++    property int depth
++    property var pop
++    property var ssh
++
++    property string account: "root"
++    property bool searching: false
++    property var candidates: []
++    property var chosen: ({})
++    property var queue: []
++    property string message: ""
++
++    function errorText(error) {
++        switch (error) {
++        case "Exists":
++            //% "This key is there already."
++            return qsTrId("id-ssh-key-exists")
++        case "WeakKey":
++            //% "This key is too weak, or of a type that is not taken."
++            return qsTrId("id-ssh-key-weak")
++        case "Full":
++            //% "Too many keys."
++            return qsTrId("id-ssh-key-full")
++        case "name":
++            //% "Not a name on GitHub"
++            return qsTrId("id-ssh-github-name")
++        case "none":
++            //% "No keys found."
++            return qsTrId("id-ssh-github-none")
++        case "network":
++            //% "GitHub could not be reached."
++            return qsTrId("id-ssh-github-network")
++        }
++        return qsTrId("id-ssh-failed")
++    }
++
++    function next() {
++        if (queue.length === 0)
++            return
++        ssh.addKey(queue[0].account, queue[0].line, queue[0].name)
++    }
++
++    Connections {
++        target: ssh
++        function onFound(asked, keys, error) {
++            if (!searching || asked !== name.text.trim())
++                return
++            searching = false
++            chosen = {}
++            candidates = keys
++            message = error === "" ? "" : errorText(error)
++        }
++        function onDone(method, error) {
++            if (method !== "AddKey")
++                return
++            if (error !== "")
++                message = errorText(error)
++            queue = queue.slice(1)
++            if (queue.length > 0)
++                next()
++            else if (message === "")
++                root.pop()
++        }
++    }
++
++    Flickable {
++        anchors.fill: parent
++        contentHeight: column.implicitHeight
++
++        Column {
++            id: column
++            width: parent.width
++            spacing: Dims.h(2)
++
++            Item { width: parent.width; height: pageHeader.height }
++
++            TextField {
++                id: name
++                width: Dims.w(70)
++                anchors.horizontalCenter: parent.horizontalCenter
++                //% "Name on GitHub"
++                previewText: qsTrId("id-ssh-github")
++                inputMethodHints: Qt.ImhNoPredictiveText | Qt.ImhNoAutoUppercase
++                // Keys of another name must not stay below it
++                onTextChanged: { root.searching = false; root.candidates = []; root.chosen = {}; root.message = "" }
++                readOnly: root.queue.length > 0
++            }
++
++            OptionCycler {
++                width: parent.width
++                height: Dims.h(22)
++                //% "For"
++                text: qsTrId("id-ssh-account")
++                enabled: root.queue.length === 0
++                valueArray: ["root", "ceres"]
++                currentValue: root.account
++                onValueChanged: (value) => root.account = value
++            }
++
++            LabeledActionButton {
++                width: parent.width
++                height: Dims.h(22)
++                enabled: name.text.trim() !== "" && !root.searching && !ssh.busy
++                opacity: enabled ? 1.0 : 0.6
++                icon: "ios-search-outline"
++                //% "Search"
++                text: qsTrId("id-ssh-github-search")
++                onClicked: {
++                    root.candidates = []
++                    root.message = ""
++                    root.searching = true
++                    ssh.find(name.text.trim())
++                }
++            }
++
++            Label {
++                visible: text !== ""
++                width: parent.width
++                leftPadding: Dims.w(15)
++                rightPadding: Dims.w(15)
++                font.pixelSize: Dims.l(5)
++                wrapMode: Text.Wrap
++                horizontalAlignment: Text.AlignHCenter
++                text: root.message
++            }
++
++            Label {
++                visible: root.candidates.length > 0
++                width: parent.width
++                leftPadding: Dims.w(15)
++                rightPadding: Dims.w(15)
++                font.pixelSize: Dims.l(5)
++                wrapMode: Text.Wrap
++                horizontalAlignment: Text.AlignHCenter
++                //% "Compare the fingerprints: a wrong letter in the name is somebody else."
++                text: qsTrId("id-ssh-github-compare")
++            }
++
++            Repeater {
++                model: root.candidates
++
++                LabeledSwitch {
++                    required property var modelData
++                    required property int index
++
++                    width: column.width
++                    height: Dims.h(32)
++                    labelFontSize: Dims.l(5)
++                    enabled: !ssh.busy
++                    text: modelData.type + "<br><font size='2'>" + modelData.id.slice(0, 23) + " " + modelData.id.slice(23) + "</font>"
++                    onCheckedChanged: {
++                        var all = Object.assign({}, root.chosen)
++                        all[index] = checked
++                        root.chosen = all
++                    }
++                }
++            }
++
++            LabeledActionButton {
++                id: add
++                visible: root.candidates.length > 0
++                width: parent.width
++                height: Dims.h(22)
++                enabled: !ssh.busy && Object.values(root.chosen).some(on => on)
++                opacity: enabled ? 1.0 : 0.6
++                icon: "ios-add-circle-outline"
++                text: qsTrId("id-ssh-key-add")
++                onClicked: {
++                    root.message = ""
++                    root.queue = root.candidates.filter((key, i) => root.chosen[i])
++                        .map(key => ({ account: root.account, line: key.line, name: name.text.trim() + "@github" }))
++                    root.next()
++                }
++            }
++
++            Item { width: parent.width; height: Dims.h(20) }
++        }
++    }
++
++    PageHeader {
++        id: pageHeader
++        text: qsTrId("id-ssh-key-add")
++    }
++}
+diff --git a/src/qml/SshKeysPage.qml b/src/qml/SshKeysPage.qml
+new file mode 100644
+index 0000000..545a3ae
+--- /dev/null
++++ b/src/qml/SshKeysPage.qml
+@@ -0,0 +1,111 @@
++/*
++ * Copyright (C) 2026 - Jakub Mendyka <jkmendyka@gmail.com>
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++import QtQuick
++import org.asteroid.controls
++
++Item {
++    id: root
++
++    property int depth
++    property var pop
++    property var ssh
++
++    Component { id: addLayer; SshAddKeyPage { } }
++
++    Connections {
++        target: ssh
++        function onDone(method, error) {
++            if (method === "RemoveKey")
++                failed.visible = error !== ""
++        }
++    }
++
++    function lastOne() {
++        return !ssh.passwordLogin && ssh.keys.length === 1
++    }
++
++    // Here and not in the row: the rows are made again when the keys change
++    function askRemove(account, id, name) {
++        //% "Remove the key %1?"
++        question.ask(() => qsTrId("id-ssh-ask-remove-key").arg(name)
++            //% "Nobody will get in over SSH."
++            + (root.lastOne() ? " " + qsTrId("id-ssh-last-key") : ""),
++            //% "Remove"
++            qsTrId("id-ssh-remove"), () => ssh.removeKey(account, id))
++    }
++
++    Flickable {
++        anchors.fill: parent
++        contentHeight: column.implicitHeight
++
++        Column {
++            id: column
++            width: parent.width
++
++            Item { width: parent.width; height: pageHeader.height }
++
++            LabeledActionButton {
++                width: parent.width
++                height: Dims.h(22)
++                icon: "ios-add-circle-outline"
++                //% "Add key"
++                text: qsTrId("id-ssh-key-add")
++                onClicked: layerStack.push(addLayer, { "ssh": ssh })
++            }
++
++            Label {
++                id: failed
++                visible: false
++                width: parent.width
++                horizontalAlignment: Text.AlignHCenter
++                wrapMode: Text.Wrap
++                font.pixelSize: Dims.l(5)
++                text: qsTrId("id-ssh-failed")
++            }
++
++            Repeater {
++                model: ssh.keys
++
++                LabeledActionButton {
++                    required property var modelData
++
++                    width: column.width
++                    height: Dims.h(38)
++                    labelFontSize: Dims.l(5)
++                    enabled: !modelData.fixed && !ssh.busy
++                    icon: modelData.fixed ? "" : "ios-trash-outline"
++                    text: (modelData.name || modelData.type).replace(/&/g, "&amp;").replace(/</g, "&lt;") + " (" + modelData.account + ")"
++                          + "<br><font size='2'>" + modelData.type
++                          //% "Service key, cannot be removed here"
++                          + (modelData.fixed ? "<br>" + qsTrId("id-ssh-key-fixed") : "")
++                          + "<br>" + modelData.id.slice(0, 23) + " " + modelData.id.slice(23) + "</font>"
++                    onClicked: root.askRemove(modelData.account, modelData.id, modelData.name || modelData.id)
++                }
++            }
++
++            Item { width: parent.width; height: Dims.h(20) }
++        }
++    }
++
++    PageHeader {
++        id: pageHeader
++        text: qsTrId("id-ssh-keys")
++    }
++
++    SshQuestion { id: question }
++}
+diff --git a/src/qml/SshPage.qml b/src/qml/SshPage.qml
+new file mode 100644
+index 0000000..cba880c
+--- /dev/null
++++ b/src/qml/SshPage.qml
+@@ -0,0 +1,197 @@
++/*
++ * Copyright (C) 2026 - Jakub Mendyka <jkmendyka@gmail.com>
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++import QtQuick
++import org.asteroid.controls
++import org.asteroid.utils
++import org.asteroid.settings
++
++Item {
++    id: root
++
++    property int depth
++    property var pop
++    property string rowHeight: Dims.h(25)
++    readonly property bool open: ssh.passwordLogin && !ssh.passwordSet
++
++    Component.onCompleted: ssh.query()
++
++    SshSettings { id: ssh }
++
++    Component { id: passwordLayer; SshPasswordPage { } }
++    Component { id: keysLayer;     SshKeysPage     { } }
++
++    // Again when the password is another one than the question was about
++    function askLogin(yes) {
++        var set = ssh.passwordSet
++        question.ask(() => set
++            //% "Allow login with the password of ceres? Keys go on working."
++            ? qsTrId("id-ssh-ask-login")
++            //% "No password is set. Anyone on the same network can log in without one and take full control of the watch, with your messages and accounts."
++            : qsTrId("id-ssh-ask-login-open"),
++            //% "Switch on"
++            qsTrId("id-ssh-switch-on"), () => {
++                if (ssh.passwordSet !== set)
++                    askLogin(yes)
++                else
++                    yes()
++            })
++    }
++
++    function small(text) { return "<br><font size='2'>" + text + "</font>" }
++
++    Connections {
++        target: ssh
++        function onDone(method, error) {
++            if (method === "SetEnabled" || method === "SetPasswordLogin")
++                failed.visible = error !== ""
++        }
++    }
++
++    Flickable {
++        anchors.fill: parent
++        contentHeight: column.implicitHeight
++
++        Column {
++            id: column
++            width: parent.width
++
++            Item { width: parent.width; height: pageHeader.height }
++
++            Label {
++                id: failed
++                visible: false
++                width: parent.width
++                leftPadding: Dims.w(15)
++                rightPadding: Dims.w(15)
++                horizontalAlignment: Text.AlignHCenter
++                wrapMode: Text.Wrap
++                font.pixelSize: Dims.l(5)
++                //% "That did not work."
++                text: qsTrId("id-ssh-failed")
++            }
++
++            LabeledSwitch {
++                id: enabledSwitch
++                width: parent.width
++                height: rowHeight
++                enabled: ssh.running && !ssh.busy
++                opacity: enabled ? 1.0 : 0.6
++                //% "SSH"
++                text: qsTrId("id-ssh-page")
++                checked: ssh.enabled
++                onClicked: {
++                    // shows what there is, not what it was asked for
++                    checked = Qt.binding(() => ssh.enabled)
++                    if (ssh.enabled) {
++                        // Connections come and go without a signal
++                        ssh.query()
++                        question.ask(() => ssh.sessions > 0
++                            //% "Switch SSH off? Open connections will end: %1. You can switch it on again here."
++                            ? qsTrId("id-ssh-ask-off-sessions").arg(ssh.sessions)
++                            //% "Switch SSH off? You can switch it on again here."
++                            : qsTrId("id-ssh-ask-off"),
++                            //% "Switch off"
++                            qsTrId("id-ssh-switch-off"), () => ssh.setEnabled(false))
++                    } else if (root.open) {
++                        // It comes with it
++                        root.askLogin(() => ssh.setEnabled(true))
++                    } else {
++                        ssh.setEnabled(true)
++                    }
++                }
++            }
++
++            RowSeparator { }
++
++            LabeledSwitch {
++                id: loginSwitch
++                width: parent.width
++                height: Dims.h(30)
++                enabled: ssh.running && !ssh.busy && ssh.enabled
++                opacity: enabled ? 1.0 : 0.6
++                //% "Password login"
++                text: qsTrId("id-ssh-login") + (root.open
++                    //% "On, without a password!"
++                    ? small(qsTrId("id-ssh-login-open"))
++                    //% "As the user ceres"
++                    : small(qsTrId("id-ssh-login-user")))
++                checked: ssh.passwordLogin
++                onClicked: {
++                    checked = Qt.binding(() => ssh.passwordLogin)
++                    if (ssh.passwordLogin)
++                        ssh.setPasswordLogin(false)
++                    else
++                        root.askLogin(() => ssh.setPasswordLogin(true))
++                }
++            }
++
++            RowSeparator { }
++
++            LabeledActionButton {
++                width: parent.width
++                height: rowHeight
++                enabled: ssh.running
++                opacity: enabled ? 1.0 : 0.6
++                icon: "ios-arrow-dropright"
++                //% "Password"
++                text: qsTrId("id-ssh-password") + small(ssh.passwordSet
++                    //% "Set"
++                    ? qsTrId("id-ssh-password-is-set")
++                    //% "Not set"
++                    : qsTrId("id-ssh-password-not-set"))
++                onClicked: layerStack.push(passwordLayer, { "ssh": ssh })
++            }
++
++            RowSeparator { }
++
++            LabeledActionButton {
++                width: parent.width
++                height: rowHeight
++                enabled: ssh.running
++                opacity: enabled ? 1.0 : 0.6
++                icon: "ios-arrow-dropright"
++                //% "Keys"
++                text: qsTrId("id-ssh-keys") + small(ssh.keys.length)
++                onClicked: layerStack.push(keysLayer, { "ssh": ssh })
++            }
++
++            RowSeparator { }
++
++            Label {
++                width: parent.width
++                topPadding: Dims.h(4)
++                leftPadding: Dims.w(15)
++                rightPadding: Dims.w(15)
++                font.pixelSize: Dims.l(5)
++                wrapMode: Text.WrapAnywhere
++                horizontalAlignment: Text.AlignHCenter
++                //% "Host key"
++                text: (ssh.address ? ssh.address + "<br>" : "") + qsTrId("id-ssh-host-key") + "<br>" + ssh.hostKey
++            }
++
++            Item { width: parent.width; height: Dims.h(20) }
++        }
++    }
++
++    PageHeader {
++        id: pageHeader
++        text: qsTrId("id-ssh-page")
++    }
++
++    SshQuestion { id: question }
++}
+diff --git a/src/qml/SshPasswordPage.qml b/src/qml/SshPasswordPage.qml
+new file mode 100644
+index 0000000..956c08f
+--- /dev/null
++++ b/src/qml/SshPasswordPage.qml
+@@ -0,0 +1,143 @@
++/*
++ * Copyright (C) 2026 - Jakub Mendyka <jkmendyka@gmail.com>
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++import QtQuick
++import org.asteroid.controls
++
++Item {
++    id: root
++
++    property int depth
++    property var pop
++    property var ssh
++
++    // As the service wants it; it looks itself
++    readonly property bool valid: /^[\x21-\x7e][\x20-\x7e]{6,62}[\x21-\x7e]$/.test(first.text)
++    readonly property bool same: first.text === second.text
++
++    Component.onDestruction: { first.text = ""; second.text = "" }
++
++    Connections {
++        target: ssh
++        function onDone(method, error) {
++            if (method !== "SetPassword" && method !== "RemovePassword")
++                return
++            failed.visible = error !== ""
++            if (error === "") {
++                first.text = ""
++                second.text = ""
++                root.pop()
++            }
++        }
++    }
++
++    Flickable {
++        anchors.fill: parent
++        contentHeight: column.implicitHeight
++
++        Column {
++            id: column
++            width: parent.width
++            spacing: Dims.h(3)
++
++            Item { width: parent.width; height: pageHeader.height }
++
++            TextField {
++                id: first
++                width: Dims.w(70)
++                anchors.horizontalCenter: parent.horizontalCenter
++                //% "Password"
++                previewText: qsTrId("id-ssh-password")
++                echoMode: TextInput.Password
++                passwordMaskDelay: 0
++                inputMethodHints: Qt.ImhHiddenText | Qt.ImhSensitiveData | Qt.ImhNoPredictiveText | Qt.ImhNoAutoUppercase
++            }
++
++            TextField {
++                id: second
++                width: Dims.w(70)
++                anchors.horizontalCenter: parent.horizontalCenter
++                //% "Repeat the password"
++                previewText: qsTrId("id-ssh-password-again")
++                echoMode: TextInput.Password
++                passwordMaskDelay: 0
++                inputMethodHints: first.inputMethodHints
++            }
++
++            Label {
++                id: hint
++                width: parent.width
++                leftPadding: Dims.w(15)
++                rightPadding: Dims.w(15)
++                font.pixelSize: Dims.l(5)
++                wrapMode: Text.Wrap
++                horizontalAlignment: Text.AlignHCenter
++                text: root.valid
++                      //% "The passwords differ."
++                      ? (root.same ? "" : qsTrId("id-ssh-password-differ"))
++                      //% "8 to 64 letters, digits and signs, without accents, no space at the ends"
++                      : qsTrId("id-ssh-password-rules")
++            }
++
++            Label {
++                id: failed
++                visible: false
++                width: parent.width
++                horizontalAlignment: Text.AlignHCenter
++                wrapMode: Text.Wrap
++                font.pixelSize: Dims.l(5)
++                text: qsTrId("id-ssh-failed")
++            }
++
++            LabeledActionButton {
++                id: save
++                width: parent.width
++                height: Dims.h(22)
++                enabled: root.valid && root.same && !ssh.busy
++                opacity: enabled ? 1.0 : 0.6
++                icon: "ios-checkmark-circle-outline"
++                //% "Change password"
++                text: ssh.passwordSet ? qsTrId("id-ssh-password-change")
++                      //% "Set password"
++                      : qsTrId("id-ssh-password-set")
++                onClicked: ssh.setPassword(first.text)
++            }
++
++            LabeledActionButton {
++                id: remove
++                visible: ssh.passwordSet
++                width: parent.width
++                height: Dims.h(22)
++                enabled: !ssh.busy
++                icon: "ios-trash-outline"
++                //% "Remove password"
++                text: qsTrId("id-ssh-password-remove")
++                //% "Remove the password of ceres? Password login goes off with it."
++                onClicked: question.ask(() => qsTrId("id-ssh-ask-remove-password"), qsTrId("id-ssh-remove"), () => ssh.removePassword())
++            }
++
++            Item { width: parent.width; height: Dims.h(20) }
++        }
++    }
++
++    PageHeader {
++        id: pageHeader
++        text: qsTrId("id-ssh-password")
++    }
++
++    SshQuestion { id: question }
++}
+diff --git a/src/qml/SshQuestion.qml b/src/qml/SshQuestion.qml
+new file mode 100644
+index 0000000..d1f9f11
+--- /dev/null
++++ b/src/qml/SshQuestion.qml
+@@ -0,0 +1,92 @@
++/*
++ * Copyright (C) 2026 - Jakub Mendyka <jkmendyka@gmail.com>
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++import QtQuick
++import org.asteroid.controls
++
++/* Over the page, until it is answered */
++Rectangle {
++    id: root
++
++    property var yes
++
++    // The text is a function: it follows what it says
++    function ask(text, button, then) {
++        question.text = Qt.binding(text)
++        accept.text = button
++        yes = then
++        flickable.contentY = 0
++        visible = true
++    }
++
++    anchors.fill: parent
++    z: 100
++    visible: false
++    color: "#000000"
++
++    // Nothing of the page below
++    MouseArea { anchors.fill: parent }
++
++    Flickable {
++        id: flickable
++        anchors.fill: parent
++        contentHeight: column.implicitHeight
++
++        Column {
++            id: column
++            width: parent.width
++
++            Label {
++                id: question
++                textFormat: Text.PlainText
++                width: parent.width
++                topPadding: Dims.h(18)
++                bottomPadding: Dims.h(4)
++                leftPadding: Dims.w(13)
++                rightPadding: Dims.w(13)
++                font.pixelSize: Dims.l(6)
++                wrapMode: Text.Wrap
++                horizontalAlignment: Text.AlignHCenter
++            }
++
++            LabeledActionButton {
++                id: accept
++                width: parent.width
++                height: Dims.h(22)
++                icon: "ios-checkmark-circle-outline"
++                onClicked: {
++                    var yes = root.yes
++                    root.visible = false
++                    yes()
++                }
++            }
++
++            RowSeparator { }
++
++            LabeledActionButton {
++                width: parent.width
++                height: Dims.h(22)
++                icon: "ios-close-circle-outline"
++                //% "Cancel"
++                text: qsTrId("id-ssh-cancel")
++                onClicked: root.visible = false
++            }
++
++            Item { width: parent.width; height: Dims.h(14) }
++        }
++    }
++}
+diff --git a/src/qml/main.qml b/src/qml/main.qml
+index 23791bc..3ba40db 100644
+--- a/src/qml/main.qml
++++ b/src/qml/main.qml
+@@ -39,6 +39,8 @@ Application {
+         }
+     }
+ 
++    SshSettings { id: sshSettings }
++    Component { id: sshLayer;                   SshPage        { } }
+     Component { id: quickPanelLayer;         QuickPanelPage { } }
+     Component { id: timeLayer;                  TimePage       { } }
+     Component { id: dateLayer;                  DatePage       { } }
+@@ -173,6 +175,13 @@ Application {
+                     iconName: "ios-usb"
+                     onClicked: layerStack.push(usbLayer)
+                 }
++                ListItem {
++                    //% "SSH"
++                    title: qsTrId("id-ssh-page")
++                    iconName: "ios-key-outline"
++                    onClicked: layerStack.push(sshLayer)
++                    visible: sshSettings.installed
++                }
+                 ListItem {
+                     //% "Power"
+                     title: qsTrId("id-power-page")
+diff --git a/src/sshsettings.cpp b/src/sshsettings.cpp
+new file mode 100644
+index 0000000..96716e2
+--- /dev/null
++++ b/src/sshsettings.cpp
+@@ -0,0 +1,167 @@
++/*
++ * Copyright (C) 2026 - Jakub Mendyka <jkmendyka@gmail.com>
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "sshsettings.h"
++
++#include <QCryptographicHash>
++#include <QDBusArgument>
++#include <QDBusPendingCallWatcher>
++#include <QFile>
++#include <QNetworkInterface>
++#include <QNetworkReply>
++#include <QNetworkRequest>
++#include <QRegularExpression>
++
++static const char *SERVICE = "org.asteroidos.Ssh1";
++static const char *PATH = "/org/asteroidos/Ssh";
++static const char *PROPERTIES_INTERFACE = "org.freedesktop.DBus.Properties";
++static const int CALL_TIMEOUT = 20000;
++static const int FIND_TIMEOUT = 20000;
++static const int FIND_MAX = 65536;
++
++SshSettings::SshSettings(QObject *parent) :
++    QObject(parent),
++    m_bus(QDBusConnection::systemBus())
++{
++    m_bus.connect(SERVICE, PATH, PROPERTIES_INTERFACE, "PropertiesChanged",
++        this, SLOT(propertiesChanged(QString,QVariantMap,QStringList)));
++}
++
++// Not asked over the bus: that would start it with every start of the settings
++bool SshSettings::installed() const
++{
++    return QFile::exists(QString("/usr/share/dbus-1/system-services/%1.service").arg(SERVICE));
++}
++
++QString SshSettings::address() const
++{
++    const auto entries = QNetworkInterface::interfaceFromName("wlan0").addressEntries();
++    for (const auto &entry : entries)
++        if (entry.ip().protocol() == QAbstractSocket::IPv4Protocol)
++            return entry.ip().toString();
++    return QString();
++}
++
++void SshSettings::query()
++{
++    auto message = QDBusMessage::createMethodCall(SERVICE, PATH, PROPERTIES_INTERFACE, "GetAll");
++    message << QString(SERVICE);
++
++    delete m_query;
++    m_query = new QDBusPendingCallWatcher(m_bus.asyncCall(message, CALL_TIMEOUT), this);
++    connect(m_query, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
++        m_query = nullptr;
++        watcher->deleteLater();
++        queried(watcher->reply());
++    });
++}
++
++void SshSettings::queried(const QDBusMessage &reply)
++{
++    m_running = reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty();
++    m_values = m_running ? qdbus_cast<QVariantMap>(reply.arguments().first()) : QVariantMap();
++    m_keys.clear();
++    if (m_running) {
++        const auto argument = m_values.value("Keys").value<QDBusArgument>();
++
++        argument.beginArray();
++        while (!argument.atEnd()) {
++            QString account, id, type, name;
++            bool fixed = false;
++
++            argument.beginStructure();
++            argument >> account >> id >> type >> name >> fixed;
++            argument.endStructure();
++            m_keys << QVariantMap { { "account", account }, { "id", id }, { "type", type }, { "name", name }, { "fixed", fixed } };
++        }
++        argument.endArray();
++    }
++    emit changed();
++}
++
++void SshSettings::propertiesChanged(const QString &interface, const QVariantMap &, const QStringList &)
++{
++    if (interface == SERVICE)
++        query();
++}
++
++void SshSettings::call(const QString &method, const QVariantList &arguments)
++{
++    auto message = QDBusMessage::createMethodCall(SERVICE, PATH, SERVICE, method);
++    message.setArguments(arguments);
++
++    m_calls++;
++    emit busyChanged();
++    auto watcher = new QDBusPendingCallWatcher(m_bus.asyncCall(message, CALL_TIMEOUT), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, method](QDBusPendingCallWatcher *watcher) {
++        const QString error = watcher->isError() ? watcher->reply().errorName().section('.', -1) : QString();
++
++        watcher->deleteLater();
++        m_calls--;
++        emit busyChanged();
++        // What there is now, also after an error
++        query();
++        emit done(method, error);
++    });
++}
++
++void SshSettings::find(const QString &name)
++{
++    static const QRegularExpression valid("^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$");
++    const unsigned search = ++m_search;
++
++    if (!valid.match(name).hasMatch()) {
++        emit found(name, {}, "name");
++        return;
++    }
++    QNetworkRequest request(QUrl("https://github.com/" + name + ".keys"));
++    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
++    request.setTransferTimeout(FIND_TIMEOUT);
++    auto reply = m_network.get(request);
++    connect(reply, &QNetworkReply::downloadProgress, reply, [reply](qint64 received) {
++        if (received > FIND_MAX)
++            reply->abort();
++    });
++    connect(reply, &QNetworkReply::finished, this, [this, reply, search, name] {
++        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
++        static const QByteArrayList types = { "ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521" };
++        QVariantList keys;
++
++        reply->deleteLater();
++        if (search != m_search)
++            return;
++        if (status == 404) {
++            emit found(name, {}, "none");
++            return;
++        }
++        if (reply->error() != QNetworkReply::NoError || status != 200) {
++            emit found(name, {}, "network");
++            return;
++        }
++        const auto lines = reply->readAll().split('\n');
++        for (const QByteArray &line : lines) {
++            const auto words = line.simplified().split(' ');
++            if (words.size() < 2 || keys.size() == 32 || !types.contains(words[0]))
++                continue;
++            // Only to show it; the service reads the line itself
++            const QByteArray hash = QCryptographicHash::hash(QByteArray::fromBase64(words[1]), QCryptographicHash::Sha256);
++            keys << QVariantMap { { "line", QString::fromLatin1(words[0] + ' ' + words[1]) }, { "type", QString::fromLatin1(words[0]) },
++                                  { "id", "SHA256:" + QString::fromLatin1(hash.toBase64(QByteArray::OmitTrailingEquals)) } };
++        }
++        emit found(name, keys, keys.isEmpty() ? "none" : "");
++    });
++}
+diff --git a/src/sshsettings.h b/src/sshsettings.h
+new file mode 100644
+index 0000000..a45496b
+--- /dev/null
++++ b/src/sshsettings.h
+@@ -0,0 +1,94 @@
++/*
++ * Copyright (C) 2026 - Jakub Mendyka <jkmendyka@gmail.com>
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef SSHSETTINGS_H
++#define SSHSETTINGS_H
++
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QNetworkAccessManager>
++#include <QObject>
++#include <QVariantMap>
++
++class QDBusPendingCallWatcher;
++
++/* org.asteroidos.Ssh1 on the system bus, which starts it when it is asked */
++class SshSettings : public QObject
++{
++    Q_OBJECT
++    Q_PROPERTY(bool installed READ installed CONSTANT)
++    Q_PROPERTY(bool running READ running NOTIFY changed)
++    Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
++    Q_PROPERTY(bool enabled READ enabled NOTIFY changed)
++    Q_PROPERTY(bool passwordLogin READ passwordLogin NOTIFY changed)
++    Q_PROPERTY(bool passwordSet READ passwordSet NOTIFY changed)
++    Q_PROPERTY(int sessions READ sessions NOTIFY changed)
++    Q_PROPERTY(QString address READ address NOTIFY changed)
++    Q_PROPERTY(QString hostKey READ hostKey NOTIFY changed)
++    Q_PROPERTY(QVariantList keys READ keys NOTIFY changed)
++
++public:
++    explicit SshSettings(QObject *parent = nullptr);
++
++    bool installed() const;
++    bool running() const { return m_running; }
++    bool busy() const { return m_calls > 0; }
++    bool enabled() const { return m_values.value("Enabled").toBool(); }
++    bool passwordLogin() const { return m_values.value("PasswordLogin").toBool(); }
++    bool passwordSet() const { return m_values.value("PasswordSet").toBool(); }
++    int sessions() const { return m_values.value("Sessions").toInt(); }
++    QString address() const;
++    QString hostKey() const { return m_values.value("HostKey").toString(); }
++    QVariantList keys() const { return m_keys; }
++
++    Q_INVOKABLE void query();
++    // Each of them ends with done()
++    Q_INVOKABLE void setEnabled(bool on) { call("SetEnabled", { on }); }
++    Q_INVOKABLE void setPasswordLogin(bool on) { call("SetPasswordLogin", { on }); }
++    Q_INVOKABLE void setPassword(const QString &password) { call("SetPassword", { password }); }
++    Q_INVOKABLE void removePassword() { call("RemovePassword"); }
++    Q_INVOKABLE void addKey(const QString &account, const QString &line, const QString &name) { call("AddKey", { account, line, name }); }
++    Q_INVOKABLE void removeKey(const QString &account, const QString &id) { call("RemoveKey", { account, id }); }
++    // The public keys of an account on GitHub; ends with found()
++    Q_INVOKABLE void find(const QString &name);
++
++signals:
++    void changed();
++    void busyChanged();
++    // The error is empty, or the last part of its name: WeakKey, Exists, ...
++    void done(const QString &method, const QString &error);
++    // What was asked for; each key with line, id, type. The error: empty, name, none, network
++    void found(const QString &name, const QVariantList &keys, const QString &error);
++
++private slots:
++    void propertiesChanged(const QString &interface, const QVariantMap &values, const QStringList &invalidated);
++
++private:
++    void call(const QString &method, const QVariantList &arguments = {});
++    void queried(const QDBusMessage &reply);
++
++    QDBusConnection m_bus;
++    QNetworkAccessManager m_network;
++    QVariantMap m_values;
++    QVariantList m_keys;
++    QDBusPendingCallWatcher *m_query = nullptr;
++    int m_calls = 0;
++    unsigned m_search = 0;
++    bool m_running = false;
++};
++
++#endif // SSHSETTINGS_H

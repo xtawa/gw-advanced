@@ -1,0 +1,49 @@
+From: meta-fresh
+Subject: [PATCH] powerkey: a palm is no half of a double press
+
+A palm on the touchscreen is handled as a press of the power key. What the
+double press starts must not be started by a palm: a palm before or after a
+press makes two single presses.
+
+Upstream-Status: Pending
+---
+diff --git a/powerkey.c b/powerkey.c
+index 67322e0..10c65b9 100644
+--- a/powerkey.c
++++ b/powerkey.c
+@@ -415,6 +415,9 @@ static guint    pwrkey_double_press_delay_setting_id = 0;
+ 
+ static guint    pwrkey_double_press_timer_id = 0;
+ 
++/** The press that started the timer is a palm on the touchscreen */
++static bool  pwrkey_double_press_palm = false;
++
+ static gboolean pwrkey_double_press_timer_cb(gpointer aptr);
+ static bool     pwrkey_double_press_timer_pending(void);
+ static bool     pwrkey_double_press_timer_cancel(void);
+@@ -2129,7 +2132,16 @@ static void pwrkey_stm_double_press_timeout(void)
+ 
+ static void pwrkey_stm_powerkey_pressed(void)
+ {
+-    if( pwrkey_double_press_timer_cancel() ) {
++    bool second = pwrkey_double_press_timer_cancel();
++
++    if( second && (pwrkey_home_palm || pwrkey_double_press_palm) ) {
++        /* A palm is no half of a double press: the 1st press was
++         * a single one, and this one starts over */
++        pwrkey_actions_do_single_press();
++        second = false;
++    }
++
++    if( second ) {
+         /* Pressed while we were waiting for double press */
+         pwrkey_actions_do_double_press();
+     }
+@@ -2158,6 +2170,7 @@ static void pwrkey_stm_powerkey_released(void)
+         if( pwrkey_actions_use_double_press() ) {
+             /* There is config for double press -> wait a while
+              * to see if it is double press */
++            pwrkey_double_press_palm = pwrkey_home_palm;
+             pwrkey_double_press_timer_start();
+         }
+         else {

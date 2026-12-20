@@ -1,0 +1,25 @@
+From: meta-fresh
+Subject: [PATCH] hrmsensor: send every reading
+
+A reading that equals the one before it was not sent, so that a client could not
+tell a steady pulse from a sensor that stopped.
+
+Upstream-Status: Pending
+---
+diff --git a/sensors/hrmsensor/hrmsensor.cpp b/sensors/hrmsensor/hrmsensor.cpp
+index 0760965..b63d96b 100644
+--- a/sensors/hrmsensor/hrmsensor.cpp
++++ b/sensors/hrmsensor/hrmsensor.cpp
+@@ -114,7 +114,11 @@ bool HrmSensorChannel::stop()
+ 
+ void HrmSensorChannel::emitData(const HeartRateData& value)
+ {
+-    if (value.bpm_ != previousValue_.bpm_ || value.status_ != previousValue_.status_) {
++    // An equal value of another time is a reading, too: without it a steady pulse
++    // looks like a sensor that stopped
++    if (value.bpm_ != previousValue_.bpm_ || value.status_ != previousValue_.status_
++            || value.timestamp_ != previousValue_.timestamp_) {
++        previousValue_.timestamp_ = value.timestamp_;
+         previousValue_.bpm_ = value.bpm_;
+         previousValue_.status_ = value.status_;
+ 

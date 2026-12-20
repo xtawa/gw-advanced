@@ -1,0 +1,89 @@
+From: meta-fresh
+Subject: [PATCH] battery-udev: a setting to not guess that the battery is full
+
+When charging ends at 90 % or more, the battery is taken for full. With a
+charge limit that is the limit: the kernel says "Not charging" and mce says
+full. Also the event of a battery taken off its charger can come before that
+of the charger, and was a short full.
+
+GuessBatteryFull=false in BatteryUDevSettings is for kernels that say "Full"
+themselves.
+
+Upstream-Status: Pending
+---
+diff --git a/inifiles/battery-udev-settings.ini b/inifiles/battery-udev-settings.ini
+index f9adb80..8ab167c 100644
+--- a/inifiles/battery-udev-settings.ini
++++ b/inifiles/battery-udev-settings.ini
+@@ -45,3 +45,20 @@
+ # Default is:
+ #
+ # RefreshOnHeartbeat = true
++
++# Many devices do not report "Full", or report something
++# else after it, e.g. "Not charging". Thus the battery is
++# assumed to be full also when charging ends at a high
++# enough capacity while a charger is connected.
++#
++# Devices that always report "Full", and stop charging
++# for other reasons too, e.g. due to a charge limit, should
++# use what is reported as it is.
++#
++# To disable:
++#
++# GuessBatteryFull = false
++#
++# Default is:
++#
++# GuessBatteryFull = true
+diff --git a/modules/battery-udev.c b/modules/battery-udev.c
+index cbd00a6..303ea20 100644
+--- a/modules/battery-udev.c
++++ b/modules/battery-udev.c
+@@ -86,6 +86,10 @@
+ #define MCE_CONF_BATTERY_UDEV_REFRESH_ON_HEARTBEAT     "RefreshOnHeartbeat"
+ #define DEFAULT_BATTERY_UDEV_REFRESH_ON_HEARTBEAT      true
+ 
++/** Setting for concluding battery full from end of charging */
++#define MCE_CONF_BATTERY_UDEV_GUESS_BATTERY_FULL       "GuessBatteryFull"
++#define DEFAULT_BATTERY_UDEV_GUESS_BATTERY_FULL        true
++
+ /** Delay between udev notifications and battery state evaluation
+  *
+  * The purpose is to increase chances of getting battery and
+@@ -433,6 +437,9 @@ static bool mcebat_refresh_on_notify = DEFAULT_BATTERY_UDEV_REFRESH_ON_NOTIFY;
+ /** Cached MCE_CONF_BATTERY_UDEV_REFRESH_ON_HEARTBEAT value  */
+ static bool mcebat_refresh_on_heartbeat = DEFAULT_BATTERY_UDEV_REFRESH_ON_HEARTBEAT;
+ 
++/** Cached MCE_CONF_BATTERY_UDEV_GUESS_BATTERY_FULL value  */
++static bool mcebat_guess_battery_full = DEFAULT_BATTERY_UDEV_GUESS_BATTERY_FULL;
++
+ /* ========================================================================= *
+  * CLIENT
+  * ========================================================================= */
+@@ -1730,8 +1737,12 @@ udevdevice_evaluate_battery(udevdevice_t *self, mcebat_t *mcebat)
+      *   Charging -> Not charging -> Charging -> Not charging
+      *
+      * Use heuristics to normalize such things to battery full too.
++     *
++     * Can be disabled for devices that always report "Full" and
++     * use "Not charging" also for other things, like a charge limit.
+      */
+-    else if( mcebat->charger_state == CHARGER_STATE_ON &&
++    else if( mcebat_guess_battery_full &&
++             mcebat->charger_state == CHARGER_STATE_ON &&
+              capacity >= BATTERY_CAPACITY_FULL &&
+              (self->udd_full || self->udd_charging) ) {
+         mcebat->battery_status = BATTERY_STATUS_FULL;
+@@ -2240,6 +2251,11 @@ mcebat_init_settings(void)
+         mce_conf_get_bool(MCE_CONF_BATTERY_UDEV_SETTINGS_GROUP,
+                           MCE_CONF_BATTERY_UDEV_REFRESH_ON_HEARTBEAT,
+                           DEFAULT_BATTERY_UDEV_REFRESH_ON_HEARTBEAT);
++
++    mcebat_guess_battery_full =
++        mce_conf_get_bool(MCE_CONF_BATTERY_UDEV_SETTINGS_GROUP,
++                          MCE_CONF_BATTERY_UDEV_GUESS_BATTERY_FULL,
++                          DEFAULT_BATTERY_UDEV_GUESS_BATTERY_FULL);
+ }
+ 
+ /** Init function for the battery and charger module

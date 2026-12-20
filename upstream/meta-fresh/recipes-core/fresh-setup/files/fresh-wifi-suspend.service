@@ -1,0 +1,12 @@
+[Unit]
+Description=Packet filter of the Wi-Fi driver while the display is off
+After=mce.service fresh-setup.service
+Wants=mce.service
+
+[Service]
+ExecStart=/usr/libexec/fresh-wifi-suspend
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,4 @@
+*.img
+sepolicy.stock
+sepolicy.patched
+tools/

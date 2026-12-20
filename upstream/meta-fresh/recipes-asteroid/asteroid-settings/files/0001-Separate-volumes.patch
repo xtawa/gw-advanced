@@ -1,0 +1,647 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jakub Mendyka <jkmendyka@gmail.com>
+Date: Mon, 30 Nov 2026 21:09:06 +0100
+Subject: [PATCH] Separate volumes
+
+The sound page has those of media, notifications, the assistant and the alarm, which
+PulseAudio keeps for the roles of their streams. The bezel turns the one that was
+touched last. Mute is for all but the alarm and leaves them as they are.
+
+Upstream-Status: Pending
+---
+ i18n/asteroid-settings.en_GB.ts |  20 +++
+ i18n/asteroid-settings.pl.ts    |  20 +++
+ src/qml/SoundPage.qml           | 179 +++++++++++++++++-------
+ src/volumecontrol.cpp           | 237 +++++++++++++++++++++++++-------
+ src/volumecontrol.h             |  68 +++++++--
+ 5 files changed, 410 insertions(+), 114 deletions(-)
+
+diff --git a/i18n/asteroid-settings.en_GB.ts b/i18n/asteroid-settings.en_GB.ts
+index d65e4c5..e0da61a 100644
+--- a/i18n/asteroid-settings.en_GB.ts
++++ b/i18n/asteroid-settings.en_GB.ts
+@@ -29,6 +29,26 @@
+         <oldsource>Volume %1%</oldsource>
+         <translation>Volume</translation>
+     </message>
++    <message id="id-volume-media">
++        <location filename="../src/qml/SoundPage.qml" line="80"/>
++        <source>Media</source>
++        <translation>Media</translation>
++    </message>
++    <message id="id-volume-notification">
++        <location filename="../src/qml/SoundPage.qml" line="82"/>
++        <source>Notifications</source>
++        <translation>Notifications</translation>
++    </message>
++    <message id="id-volume-assistant">
++        <location filename="../src/qml/SoundPage.qml" line="84"/>
++        <source>Assistant</source>
++        <translation>Assistant</translation>
++    </message>
++    <message id="id-volume-alarm">
++        <location filename="../src/qml/SoundPage.qml" line="86"/>
++        <source>Alarm</source>
++        <translation>Alarm</translation>
++    </message>
+     <message id="id-charging-only">
+         <location filename="../src/qml/USBPage.qml" line="31"/>
+         <source>Charging only</source>
+diff --git a/i18n/asteroid-settings.pl.ts b/i18n/asteroid-settings.pl.ts
+index ebed7d4..faf6742 100644
+--- a/i18n/asteroid-settings.pl.ts
++++ b/i18n/asteroid-settings.pl.ts
+@@ -29,6 +29,26 @@
+         <oldsource>Volume %1%</oldsource>
+         <translation>Głośność</translation>
+     </message>
++    <message id="id-volume-media">
++        <location filename="../src/qml/SoundPage.qml" line="80"/>
++        <source>Media</source>
++        <translation>Multimedia</translation>
++    </message>
++    <message id="id-volume-notification">
++        <location filename="../src/qml/SoundPage.qml" line="82"/>
++        <source>Notifications</source>
++        <translation>Powiadomienia</translation>
++    </message>
++    <message id="id-volume-assistant">
++        <location filename="../src/qml/SoundPage.qml" line="84"/>
++        <source>Assistant</source>
++        <translation>Asystent</translation>
++    </message>
++    <message id="id-volume-alarm">
++        <location filename="../src/qml/SoundPage.qml" line="86"/>
++        <source>Alarm</source>
++        <translation>Alarm</translation>
++    </message>
+     <message id="id-charging-only">
+         <location filename="../src/qml/USBPage.qml" line="31"/>
+         <source>Charging only</source>
+diff --git a/src/qml/SoundPage.qml b/src/qml/SoundPage.qml
+index 06c08e1..8d0b918 100644
+--- a/src/qml/SoundPage.qml
++++ b/src/qml/SoundPage.qml
+@@ -23,10 +23,16 @@ import Nemo.Configuration
+ 
+ 
+ Item {
++    id: root
+     property int depth
+     property var pop
++    // The one that the bezel turns
++    property string selected: "media"
++    readonly property bool muted: preMuteLevel.value > 0
++
+     VolumeControl { id: volumeControl }
+ 
++    // Above 0 is muted: the launcher silences all but the alarm
+     ConfigurationValue {
+         id: preMuteLevel
+ 
+@@ -34,66 +40,133 @@ Item {
+         defaultValue: 80
+     }
+ 
+-    Rectangle {
+-        id: soundBackground
+-        anchors.centerIn: parent
+-        anchors.verticalCenterOffset: -Dims.h(24)
+-        color: "black"
+-        radius: width/2
+-        opacity: preMuteLevel.value > 0 ? 0.2 : 0.4
+-        width: Dims.w(27)
+-        height: width
+-
+-        MouseArea {
+-            id: muteButton
+-
+-            anchors.fill: parent
+-            onClicked: [ volumeControl.volume, preMuteLevel.value ] = [ preMuteLevel.value, volumeControl.volume ]
++    Flickable {
++        id: flickable
++        anchors.fill: parent
++        contentHeight: contentColumn.implicitHeight
++
++        Column {
++            id: contentColumn
++            width: parent.width
++
++            Item { width: parent.width; height: Dims.l(10) }
++
++            Rectangle {
++                id: soundBackground
++                anchors.horizontalCenter: parent.horizontalCenter
++                color: "black"
++                radius: width/2
++                opacity: root.muted ? 0.2 : 0.4
++                width: Dims.w(24)
++                height: width
++
++                MouseArea {
++                    id: muteButton
++
++                    anchors.fill: parent
++                    onClicked: preMuteLevel.value = root.muted ? 0 : Math.max(1, volumeControl.media)
++                }
++
++                Icon {
++                    anchors.fill: parent
++                    anchors.margins: Dims.l(3)
++                    name: root.muted ? "ios-sound-indicator-mute" : "ios-sound-indicator-high"
++                }
++            }
++
++            Repeater {
++                model: [
++                    //% "Media"
++                    { name: "media", title: qsTrId("id-volume-media") },
++                    //% "Notifications"
++                    { name: "notification", title: qsTrId("id-volume-notification") },
++                    //% "Assistant"
++                    { name: "assistant", title: qsTrId("id-volume-assistant") },
++                    //% "Alarm"
++                    { name: "alarm", title: qsTrId("id-volume-alarm") }
++                ]
++
++                Column {
++                    id: row
++                    width: contentColumn.width
++                    enabled: volumeControl.available
++                    opacity: enabled ? 1.0 : 0.3
++
++                    Label {
++                        text: modelData.title
++                        width: parent.width
++                        height: Dims.l(12)
++                        font.pixelSize: Dims.l(6)
++                        opacity: root.selected === modelData.name ? 1.0 : 0.6
++                        verticalAlignment: Text.AlignBottom
++                        horizontalAlignment: Text.AlignHCenter
++                        wrapMode: Text.Wrap
++
++                        MouseArea {
++                            anchors.fill: parent
++                            onClicked: root.selected = modelData.name
++                        }
++                    }
++
++                    IntSelector {
++                        id: selector
++                        readonly property int current: volumeControl[modelData.name]
++
++                        width: parent.width
++                        height: Dims.h(25)
++                        stepSize: 10
++                        min: modelData.name === "alarm" ? 10 : 0
++                        opacity: root.muted && modelData.name !== "alarm" ? 0.5 : 1.0
++                        onCurrentChanged: value = current
++                        Component.onCompleted: value = current
++                        onValueChanged: {
++                            if (value === current)
++                                return
++                            root.selected = modelData.name
++                            if (modelData.name !== "alarm")
++                                preMuteLevel.value = 0
++                            volumeControl[modelData.name] = value
++                            sampleTimer.name = modelData.name
++                            sampleTimer.restart()
++                        }
++
++                        Connections {
++                            target: bezel
++                            function onTurned(steps) {
++                                if (row.enabled && root.selected === modelData.name)
++                                    selector.value = Math.max(selector.min, Math.min(selector.max, selector.value + steps * selector.stepSize))
++                            }
++                        }
++                    }
++                }
++            }
++
++            Item { width: parent.width; height: Dims.l(15) }
+         }
+     }
+ 
+-    Icon {
+-        anchors.fill: soundBackground
+-        anchors.margins: Dims.l(3)
+-        name: preMuteLevel.value > 0 ? "ios-sound-indicator-mute" :
+-              volumeControl.volume > "70" ? "ios-sound-indicator-high" :
+-              volumeControl.volume > "30" ? "ios-sound-indicator-mid" :
+-              volumeControl.volume > "0" ? "ios-sound-indicator-low" : "ios-sound-indicator-off"
++    Timer {
++        id: sampleTimer
++        property string name
++        interval: 200
++        onTriggered: volumeControl.sample(name)
+     }
+ 
+-    Column {
+-        width: parent.width
+-        anchors {
+-            top: soundBackground.bottom
+-            topMargin: Dims.h(5)
+-        }
+-
+-        Label {
+-            //% "Volume"
+-            text: qsTrId("id-sound-percentage")
+-            width: parent.width
+-            height: Dims.l(12)
+-            font.pixelSize: Dims.l(6)
+-            verticalAlignment: Text.AlignBottom
+-            horizontalAlignment: Text.AlignHCenter
+-            wrapMode: Text.Wrap
+-        }
++    // Above all else: a wheel event goes to what is on top where the pointer is
++    Item {
++        id: bezel
++        anchors.fill: parent
++        property int angle: 0
++        signal turned(int steps)
+ 
+-        IntSelector {
+-            width: parent.width
+-            height: Dims.h(25)
+-            stepSize: 10
+-            property bool initialized: false
+-            valueLabelVisible: preMuteLevel.value == 0
+-            onValueChanged: {
+-                if (initialized) {
+-                    [ volumeControl.volume, preMuteLevel.value ] = [ value, 0 ]
+-                } else {
+-                    initialized = true
+-                }
++        WheelHandler {
++            onWheel: (event) => {
++                bezel.angle += event.angleDelta.y
++                const steps = bezel.angle / 120 | 0
++                bezel.angle -= steps * 120
++                if (steps !== 0)
++                    bezel.turned(steps)
+             }
+-            Component.onCompleted: value = Math.max(volumeControl.volume, preMuteLevel.value)
+         }
+     }
+ }
+-
+diff --git a/src/volumecontrol.cpp b/src/volumecontrol.cpp
+index 6c219d0..8376271 100644
+--- a/src/volumecontrol.cpp
++++ b/src/volumecontrol.cpp
+@@ -28,74 +28,213 @@
+  */
+ 
+ #include "volumecontrol.h"
+-#include "volumecontrol2interface.h"
+-#include <QDBusMessage>
+-#include <QDBusConnection>
+ #include <QDBusArgument>
+-#include <QDBusReply>
++#include <QDBusMetaType>
++#include <QDBusObjectPath>
++#include <QDBusPendingCallWatcher>
++#include <QDBusServiceWatcher>
++#include <QDBusVariant>
+ 
+-/* 
+- * This manipulates the master volume via the interface described here:
+- * https://wiki.merproject.org/wiki/Nemo/Audio/MainVolume
+- */
++struct ChannelVolume {
++    uint position;
++    uint volume;
++};
++Q_DECLARE_METATYPE(ChannelVolume)
+ 
+-static const char *VOLUME_SERVICE = "com.Meego.MainVolume2";
+-static const char *VOLUME_PATH = "/com/meego/mainvolume2";
++static QDBusArgument &operator<<(QDBusArgument &argument, const ChannelVolume &v)
++{
++    argument.beginStructure();
++    argument << v.position << v.volume;
++    argument.endStructure();
++    return argument;
++}
+ 
+-static QString getPulseaudioBusAddress()
++static const QDBusArgument &operator>>(const QDBusArgument &argument, ChannelVolume &v)
+ {
+-    QString pa_bus_address{getenv("PULSE_DBUS_SERVER")};
+-    if (pa_bus_address == nullptr) {
+-        QDBusInterface pulseaudio("org.pulseaudio.Server", "/org/pulseaudio/server_lookup1", 
+-            "org.freedesktop.DBus.Properties");
+-        auto reply = pulseaudio.call("Get", "org.PulseAudio.ServerLookup1", "Address");
+-        if (reply.type() == QDBusMessage::ReplyMessage && reply.arguments().count() > 0) {
+-            auto addressArray = reply.arguments().first().value<QDBusVariant>().variant().toString().toLatin1();
+-            pa_bus_address = addressArray.data();
+-        }
+-    }
+-    return pa_bus_address;
++    argument.beginStructure();
++    argument >> v.position >> v.volume;
++    argument.endStructure();
++    return argument;
+ }
+ 
++static const QString SERVER = QStringLiteral("org.pulseaudio.Server");
++static const QString PROPERTIES = QStringLiteral("org.freedesktop.DBus.Properties");
++static const QString RESTORE = QStringLiteral("org.PulseAudio.Ext.StreamRestore1");
++static const QString ENTRY = QStringLiteral("org.PulseAudio.Ext.StreamRestore1.RestoreEntry");
++
++static const uint MONO = 0;
++static const uint NORM = 0x10000;
++
++const char *const VolumeControl::ROLES[] = { "x-maemo", "x-notification", "x-assistant", "x-alarm" };
++
+ VolumeControl::VolumeControl(QObject *parent) :
+     QObject(parent)
+ {
+-    auto busname = getPulseaudioBusAddress();
+-    auto con = QDBusConnection::connectToPeer(busname, VOLUME_SERVICE);
+-    m_volIface = new ComMeegoMainVolume2Interface(VOLUME_SERVICE, VOLUME_PATH, con, this);
+-    setSteps(m_volIface->stepCount(), m_volIface->currentStep());
+-    connect(m_volIface, &ComMeegoMainVolume2Interface::StepsUpdated, this, &VolumeControl::setSteps);
++    static int number = 0;
++    m_connection = QStringLiteral("asteroid-settings-volumes-%1").arg(++number);
++
++    qDBusRegisterMetaType<ChannelVolume>();
++    qDBusRegisterMetaType<QList<ChannelVolume>>();
++
++    QDBusServiceWatcher *watcher = new QDBusServiceWatcher(SERVER, QDBusConnection::sessionBus(), QDBusServiceWatcher::WatchForOwnerChange, this);
++    connect(watcher, &QDBusServiceWatcher::serviceOwnerChanged, this, [this](const QString &, const QString &, const QString &owner) {
++        close();
++        if (!owner.isEmpty())
++            open();
++    });
++    open();
+ 
+     m_ngf = new Ngf::Client(this);
+     m_ngf->connect();
+ }
+ 
+-void VolumeControl::setSteps(uint stepCount, uint currentStep)
++VolumeControl::~VolumeControl()
++{
++    close();
++}
++
++bool VolumeControl::available() const
++{
++    for (const Entry &entry : m_entries) {
++        if (!entry.known)
++            return false;
++    }
++    return true;
++}
++
++void VolumeControl::open()
++{
++    const QString address = qEnvironmentVariable("PULSE_DBUS_SERVER");
++    if (!address.isEmpty()) {
++        connectTo(address);
++        return;
++    }
++
++    QDBusMessage message = QDBusMessage::createMethodCall(SERVER, "/org/pulseaudio/server_lookup1", PROPERTIES, "Get");
++    message.setArguments({ "org.PulseAudio.ServerLookup1", "Address" });
++    message.setAutoStartService(false);
++    QDBusPendingCallWatcher *watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, generation = m_generation]() {
++        watcher->deleteLater();
++        const QDBusMessage reply = watcher->reply();
++        if (generation == m_generation && reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty())
++            connectTo(reply.arguments().first().value<QDBusVariant>().variant().toString());
++    });
++}
++
++void VolumeControl::close()
++{
++    m_generation++;
++    if (m_open)
++        QDBusConnection::disconnectFromPeer(m_connection);
++    m_open = false;
++    for (Entry &entry : m_entries) {
++        entry.path.clear();
++        entry.known = false;
++        entry.pending = 0;
++    }
++    emit volumesChanged();
++}
++
++void VolumeControl::connectTo(const QString &address)
+ {
+-    /* The pulseaudio API reports the step count (starting from 0), 
+-     * so the maximum volume is stepCount - 1
+-     */
+-    maximumVolume = stepCount-1;
+-    quint32 clampedVolume = qMin(currentStep, maximumVolume);
+-    int newVolumePercentage = 100.0 * clampedVolume / maximumVolume;
+-
+-    if (volumePercentage != newVolumePercentage) {
+-        volumePercentage = newVolumePercentage;
+-        emit volumeChanged();
++    if (m_open)
++        return;
++
++    QDBusConnection bus = QDBusConnection::connectToPeer(address, m_connection);
++    if (!bus.isConnected()) {
++        qWarning("No volumes from PulseAudio: %s", qPrintable(bus.lastError().message()));
++        QDBusConnection::disconnectFromPeer(m_connection);
++        return;
++    }
++    m_open = true;
++
++    bus.connect(QString(), QString(), ENTRY, "VolumeUpdated", this, SLOT(volumeUpdated(QDBusMessage)));
++    call("/org/pulseaudio/core1", "org.PulseAudio.Core1", "ListenForSignal",
++         { ENTRY + ".VolumeUpdated", QVariant::fromValue(QList<QDBusObjectPath>()) }, Answer());
++
++    for (int i = 0; i < RoleCount; i++) {
++        const Role role = Role(i);
++        call("/org/pulseaudio/stream_restore1", RESTORE, "GetEntryByName", { QString("sink-input-by-media-role:") + ROLES[role] }, [this, role](const QDBusMessage &reply) {
++            if (reply.type() == QDBusMessage::ErrorMessage)
++                return;
++            m_entries[role].path = reply.arguments().first().value<QDBusObjectPath>().path();
++            getVolume(role);
++        });
+     }
+ }
+ 
+-void VolumeControl::setVolume(int volume)
++// An error is an answer as well.
++void VolumeControl::call(const QString &path, const QString &interface, const QString &method, const QVariantList &arguments, const Answer &answer)
++{
++    if (!m_open)
++        return;
++
++    QDBusMessage message = QDBusMessage::createMethodCall(QString(), path, interface, method);
++    message.setArguments(arguments);
++    QDBusPendingCallWatcher *watcher = new QDBusPendingCallWatcher(QDBusConnection(m_connection).asyncCall(message), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, answer, generation = m_generation]() {
++        watcher->deleteLater();
++        const QDBusMessage reply = watcher->reply();
++        if (generation != m_generation)
++            return;
++        if (reply.type() == QDBusMessage::ErrorMessage)
++            qWarning("PulseAudio: %s", qPrintable(reply.errorMessage().trimmed()));
++        if (answer)
++            answer(reply);
++    });
++}
++
++void VolumeControl::setVolume(Role role, int percent)
++{
++    Entry &entry = m_entries[role];
++    percent = qBound(0, percent, 100);
++    if (!entry.known || entry.percent == percent)
++        return;
++
++    // Rounded down, as the steps of the main volume are: above one is the next
++    const QList<ChannelVolume> volume { { MONO, percent * NORM / 100 } };
++    call(entry.path, PROPERTIES, "Set", { ENTRY, "Volume", QVariant::fromValue(QDBusVariant(QVariant::fromValue(volume))) }, [this, role](const QDBusMessage &) {
++        if (--m_entries[role].pending == 0)
++            getVolume(role);
++    });
++    entry.pending++;
++    entry.percent = percent;
++    emit volumesChanged();
++}
++
++void VolumeControl::getVolume(Role role)
++{
++    call(m_entries[role].path, PROPERTIES, "Get", { ENTRY, "Volume" }, [this, role](const QDBusMessage &reply) {
++        if (reply.type() != QDBusMessage::ErrorMessage && !reply.arguments().isEmpty())
++            volumeIs(role, reply.arguments().first().value<QDBusVariant>().variant());
++    });
++}
++
++void VolumeControl::volumeIs(Role role, const QVariant &volume)
++{
++    if (m_entries[role].pending > 0)
++        return;
++
++    uint loudest = 0;
++    for (const ChannelVolume &channel : qdbus_cast<QList<ChannelVolume>>(volume))
++        loudest = qMax(loudest, channel.volume);
++
++    m_entries[role].known = true;
++    m_entries[role].percent = qBound(0, qRound(loudest * 100.0 / NORM), 100);
++    emit volumesChanged();
++}
++
++void VolumeControl::volumeUpdated(const QDBusMessage &signal)
+ {
+-    int newVolumePercentage = qBound(0, volume, 100);
+-    quint32 newVolume = maximumVolume / 100.0 * newVolumePercentage;
+-    if (volumePercentage != newVolumePercentage) {
+-        volumePercentage = newVolumePercentage;
+-        emit volumeChanged();
+-        if (m_volIface->isValid()) {
+-            m_volIface->setCurrentStep(newVolume);
+-            if (m_ngf)
+-                m_ngf->play("notification");
+-        }
++    for (int i = 0; i < RoleCount; i++) {
++        if (!signal.arguments().isEmpty() && m_entries[i].path == signal.path())
++            volumeIs(Role(i), signal.arguments().first());
+     }
+ }
++
++void VolumeControl::sample(const QString &name)
++{
++    m_ngf->play(name == "notification" ? QStringLiteral("notification") :
++                name == "alarm" ? QStringLiteral("alarm_tone") : "volume_" + name);
++}
+diff --git a/src/volumecontrol.h b/src/volumecontrol.h
+index 21e4a99..978ee62 100644
+--- a/src/volumecontrol.h
++++ b/src/volumecontrol.h
+@@ -30,31 +30,75 @@
+ #ifndef VOLUMECONTROL_H
+ #define VOLUMECONTROL_H
+ 
++#include <QDBusConnection>
++#include <QDBusMessage>
+ #include <QObject>
++#include <functional>
+ #include <ngfclient.h>
+ 
+-class ComMeegoMainVolume2Interface;
+-
++/*
++ * The volumes of the roles of streams that PulseAudio's module-stream-restore
++ * keeps, in percent.
++ */
+ class VolumeControl : public QObject
+ {
+     Q_OBJECT
+-    Q_PROPERTY(int volume READ volume WRITE setVolume NOTIFY volumeChanged)
++    Q_PROPERTY(bool available READ available NOTIFY volumesChanged)
++    Q_PROPERTY(int media READ media WRITE setMedia NOTIFY volumesChanged)
++    Q_PROPERTY(int notification READ notification WRITE setNotification NOTIFY volumesChanged)
++    Q_PROPERTY(int assistant READ assistant WRITE setAssistant NOTIFY volumesChanged)
++    Q_PROPERTY(int alarm READ alarm WRITE setAlarm NOTIFY volumesChanged)
+ 
+ public:
+     VolumeControl(QObject *parent = NULL);
+-    int volume() const { return volumePercentage; }
+-    void setVolume(int volume);
++    ~VolumeControl();
++    bool available() const;
++    int media() const { return m_entries[Media].percent; }
++    int notification() const { return m_entries[Notification].percent; }
++    int assistant() const { return m_entries[Assistant].percent; }
++    int alarm() const { return m_entries[Alarm].percent; }
++    void setMedia(int percent) { setVolume(Media, percent); }
++    void setNotification(int percent) { setVolume(Notification, percent); }
++    void setAssistant(int percent) { setVolume(Assistant, percent); }
++    void setAlarm(int percent) { setVolume(Alarm, qMax(10, percent)); }
++
++    // Plays a sound with the volume of a name
++    Q_INVOKABLE void sample(const QString &name);
+ 
+ signals:
+-    void volumeChanged();
++    void volumesChanged();
++
++private slots:
++    void open();
++    void close();
++    void volumeUpdated(const QDBusMessage &signal);
+ 
+ private:
+-    void setSteps(uint stepCount, uint currentStep);
+-    ComMeegoMainVolume2Interface *m_volIface = nullptr;
+-    int volumePercentage = 0;
+-    quint32 maximumVolume = 0;
++    enum Role { Media, Notification, Assistant, Alarm, RoleCount };
++    struct Entry {
++        QString path;
++        int percent = 0;
++        bool known = false;
++        // Changes of ours that are not answered: what is told meanwhile is older
++        int pending = 0;
++    };
++    typedef std::function<void(const QDBusMessage &)> Answer;
++
++    void call(const QString &path, const QString &interface, const QString &method, const QVariantList &arguments, const Answer &answer);
++    void connectTo(const QString &address);
++    void setVolume(Role role, int percent);
++    void getVolume(Role role);
++    void volumeIs(Role role, const QVariant &volume);
++
++    static const char *const ROLES[RoleCount];
++
++    Entry m_entries[RoleCount];
++    // One of its own: the page before may not be gone yet
++    QString m_connection;
++    bool m_open = false;
++    // Answers of an older connection are not for this one
++    uint m_generation = 0;
+     Ngf::Client *m_ngf = nullptr;
+ };
+ 
+-#endif
+-
++#endif // VOLUMECONTROL_H

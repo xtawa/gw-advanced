@@ -1,0 +1,930 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jakub Mendyka <jkmendyka@gmail.com>
+Date: Mon, 30 Nov 2026 21:07:21 +0100
+Subject: [PATCH] Separate volumes
+
+The volumes of media, notifications, the assistant and the alarm are those that
+PulseAudio keeps for the roles of their streams. The sound toggle changes the one
+that is heard, or that of notifications, and the bezel does while it is scrubbed.
+
+Mute silences all but the alarm and leaves the volumes as they are. It is kept where
+it was, so that others that know only the main volume see it, and theirs is taken over.
+
+The sound of a notification is played once, with its feedback, and not for a silent
+one: the view played it whenever it was made, for an older one that was moved as well.
+
+Upstream-Status: Pending
+---
+ i18n/asteroid-launcher.en_GB.ts               |  20 +
+ i18n/asteroid-launcher.pl.ts                  |  20 +
+ lipstick/CMakeLists.txt                       |   1 +
+ lipstick/src/homeapplication.cpp              |   3 +
+ lipstick/src/homeapplication.h                |   4 +
+ .../notificationfeedbackplayer.cpp            |   8 +
+ .../notificationfeedbackplayer.h              |   4 +
+ lipstick/src/volume/streamvolumes.cpp         | 354 ++++++++++++++++++
+ lipstick/src/volume/streamvolumes.h           | 116 ++++++
+ src/qml/notifications/NotificationView.qml    |   7 -
+ src/qml/quickpanel/QuickPanel.qml             | 101 +++--
+ src/qml/quickpanel/QuickPanelToggle.qml       |  11 +-
+ 12 files changed, 608 insertions(+), 41 deletions(-)
+ create mode 100644 lipstick/src/volume/streamvolumes.cpp
+ create mode 100644 lipstick/src/volume/streamvolumes.h
+
+diff --git a/i18n/asteroid-launcher.en_GB.ts b/i18n/asteroid-launcher.en_GB.ts
+index 68f6207..b71e716 100644
+--- a/i18n/asteroid-launcher.en_GB.ts
++++ b/i18n/asteroid-launcher.en_GB.ts
+@@ -224,6 +224,26 @@
+         <source>Volume</source>
+         <translation type="unfinished">Volume</translation>
+     </message>
++    <message id="id-volume-alarm">
++        <location filename="../src/qml/quickpanel/QuickPanel.qml" line="169"/>
++        <source>Alarm</source>
++        <translation>Alarm</translation>
++    </message>
++    <message id="id-volume-assistant">
++        <location filename="../src/qml/quickpanel/QuickPanel.qml" line="171"/>
++        <source>Assistant</source>
++        <translation>Assistant</translation>
++    </message>
++    <message id="id-volume-media">
++        <location filename="../src/qml/quickpanel/QuickPanel.qml" line="173"/>
++        <source>Media</source>
++        <translation>Media</translation>
++    </message>
++    <message id="id-volume-notification">
++        <location filename="../src/qml/quickpanel/QuickPanel.qml" line="175"/>
++        <source>Notifications</source>
++        <translation>Notifications</translation>
++    </message>
+     <message id="id-power-off">
+         <location filename="../src/qml/quickpanel/QuickPanel.qml" line="981"/>
+         <source>Powering off in</source>
+diff --git a/i18n/asteroid-launcher.pl.ts b/i18n/asteroid-launcher.pl.ts
+index d2a721f..f839337 100644
+--- a/i18n/asteroid-launcher.pl.ts
++++ b/i18n/asteroid-launcher.pl.ts
+@@ -224,6 +224,26 @@
+         <source>Volume</source>
+         <translation>Głośność</translation>
+     </message>
++    <message id="id-volume-alarm">
++        <location filename="../src/qml/quickpanel/QuickPanel.qml" line="169"/>
++        <source>Alarm</source>
++        <translation>Alarm</translation>
++    </message>
++    <message id="id-volume-assistant">
++        <location filename="../src/qml/quickpanel/QuickPanel.qml" line="171"/>
++        <source>Assistant</source>
++        <translation>Asystent</translation>
++    </message>
++    <message id="id-volume-media">
++        <location filename="../src/qml/quickpanel/QuickPanel.qml" line="173"/>
++        <source>Media</source>
++        <translation>Multimedia</translation>
++    </message>
++    <message id="id-volume-notification">
++        <location filename="../src/qml/quickpanel/QuickPanel.qml" line="175"/>
++        <source>Notifications</source>
++        <translation>Powiadomienia</translation>
++    </message>
+     <message id="id-power-off">
+         <location filename="../src/qml/quickpanel/QuickPanel.qml" line="981"/>
+         <source>Powering off in</source>
+diff --git a/lipstick/CMakeLists.txt b/lipstick/CMakeLists.txt
+index 79b5343..aa02bb6 100644
+--- a/lipstick/CMakeLists.txt
++++ b/lipstick/CMakeLists.txt
+@@ -23,6 +23,7 @@ set(LIPSTICK_SRC
+ 	src/screenlock/screenlock.cpp
+ 	src/volume/volumecontrol.cpp
+ 	src/volume/pulseaudiocontrol.cpp
++	src/volume/streamvolumes.cpp
+ 	src/usbmodeselector.cpp
+ 	src/bluetoothagent.cpp
+ 	src/localemanager.cpp
+diff --git a/lipstick/src/homeapplication.cpp b/lipstick/src/homeapplication.cpp
+index e7d1c97..fe599b9 100644
+--- a/lipstick/src/homeapplication.cpp
++++ b/lipstick/src/homeapplication.cpp
+@@ -36,6 +36,7 @@
+ #include "lipstickdbus.h"
+ 
+ #include "volume/volumecontrol.h"
++#include "volume/streamvolumes.h"
+ #include "usbmodeselector.h"
+ #include "bluetoothagent.h"
+ #include "localemanager.h"
+@@ -79,6 +80,7 @@ HomeApplication::HomeApplication(int &argc, char **argv)
+     new ScreenLockAdaptor(screenLock);
+ 
+     volumeControl = new VolumeControl;
++    streamVolumes = new StreamVolumes(this);
+     new BatteryNotifier(this);
+     new DiskSpaceNotifier(this);
+     usbModeSelector = new USBModeSelector(this);
+@@ -103,6 +105,7 @@ HomeApplication::HomeApplication(int &argc, char **argv)
+     qmlEngine->rootContext()->setContextProperty("initialSize", QGuiApplication::primaryScreen()->size());
+     qmlEngine->rootContext()->setContextProperty("lipstickSettings", LipstickSettings::instance());
+     qmlEngine->rootContext()->setContextProperty("volumeControl", volumeControl);
++    qmlEngine->rootContext()->setContextProperty("streamVolumes", streamVolumes);
+     qmlEngine->rootContext()->setContextProperty("localeManager", localeMngr);
+     // Overlays rendered directly in the compositor scene (compositor.qml)
+     qmlEngine->rootContext()->setContextProperty("notificationPreviewPresenter", notificationPreviewPresenter);
+diff --git a/lipstick/src/homeapplication.h b/lipstick/src/homeapplication.h
+index 5dbc4e5..f363a41 100644
+--- a/lipstick/src/homeapplication.h
++++ b/lipstick/src/homeapplication.h
+@@ -19,6 +19,7 @@
+ class QQmlEngine;
+ class ScreenLock;
+ class VolumeControl;
++class StreamVolumes;
+ class USBModeSelector;
+ class ShutdownScreen;
+ class NotificationPreviewPresenter;
+@@ -131,6 +132,9 @@ private:
+     //! Logic for setting the device volume
+     VolumeControl *volumeControl;
+ 
++    //! The volumes of the kinds of sound
++    StreamVolumes *streamVolumes;
++
+     //! Logic for showing the USB mode selection dialog
+     USBModeSelector *usbModeSelector;
+ 
+diff --git a/lipstick/src/notifications/notificationfeedbackplayer.cpp b/lipstick/src/notifications/notificationfeedbackplayer.cpp
+index eac2833..305b37a 100644
+--- a/lipstick/src/notifications/notificationfeedbackplayer.cpp
++++ b/lipstick/src/notifications/notificationfeedbackplayer.cpp
+@@ -63,6 +63,13 @@ void NotificationFeedbackPlayer::addNotification(uint id)
+             // Play the feedback related to the notification if any
+             const QString feedback = notification->hints().value(NotificationManager::HINT_FEEDBACK).toString();
+             const QStringList feedbackItems = feedback.split(QStringLiteral(","), Qt::SkipEmptyParts);
++
++            // The sound, when it is new and not a silent one
++            if (!soundedIds.contains(id) && !feedbackItems.contains(QStringLiteral("notif_silent"))) {
++                ngfClient->play(QStringLiteral("notification"));
++            }
++            soundedIds.insert(id);
++
+             if (!feedbackItems.isEmpty()) {
+                 QMap<QString, QVariant> properties;
+                 if (notification->hints().value(NotificationManager::HINT_LED_DISABLED_WITHOUT_BODY_AND_SUMMARY, true).toBool() &&
+@@ -86,6 +93,7 @@ void NotificationFeedbackPlayer::removeNotification(uint id)
+ {
+     LipstickNotification *notification = NotificationManager::instance()->notification(id);
+ 
++    soundedIds.remove(id);
+     if (notification != 0) {
+         // Stop the feedback related to the notification, if any
+         QMultiHash<LipstickNotification *, uint>::iterator it = idToEventId.find(notification);
+diff --git a/lipstick/src/notifications/notificationfeedbackplayer.h b/lipstick/src/notifications/notificationfeedbackplayer.h
+index 032370e..84efc41 100644
+--- a/lipstick/src/notifications/notificationfeedbackplayer.h
++++ b/lipstick/src/notifications/notificationfeedbackplayer.h
+@@ -18,6 +18,7 @@
+ 
+ #include <QObject>
+ #include <QHash>
++#include <QSet>
+ 
+ class LipstickNotification;
+ namespace Ngf {
+@@ -83,6 +84,9 @@ private:
+     //! A mapping between notification IDs and NGF play IDs.
+     QMultiHash<LipstickNotification *, uint> idToEventId;
+ 
++    //! The notifications whose sound was played, or not wanted
++    QSet<uint> soundedIds;
++
+     //! The minimum priority of notifications for which a feedback should be played
+     int minimumPriority_;
+ 
+diff --git a/lipstick/src/volume/streamvolumes.cpp b/lipstick/src/volume/streamvolumes.cpp
+new file mode 100644
+index 0000000..696621a
+--- /dev/null
++++ b/lipstick/src/volume/streamvolumes.cpp
+@@ -0,0 +1,354 @@
++// This file is part of lipstick, a QML desktop library
++//
++// This library is free software; you can redistribute it and/or
++// modify it under the terms of the GNU Lesser General Public
++// License version 2.1 as published by the Free Software Foundation
++// and appearing in the file LICENSE.LGPL included in the packaging
++// of this file.
++//
++// This code is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
++// Lesser General Public License for more details.
++
++#include "streamvolumes.h"
++
++#include <QDBusArgument>
++#include <QDBusMetaType>
++#include <QDBusObjectPath>
++#include <QDBusPendingCallWatcher>
++#include <QDBusServiceWatcher>
++#include <QDBusVariant>
++#include <QMap>
++#include <MDConfItem>
++
++struct ChannelVolume {
++    uint position;
++    uint volume;
++};
++Q_DECLARE_METATYPE(ChannelVolume)
++typedef QMap<QString, QByteArray> PropertyList;
++Q_DECLARE_METATYPE(PropertyList)
++
++static QDBusArgument &operator<<(QDBusArgument &argument, const ChannelVolume &v)
++{
++    argument.beginStructure();
++    argument << v.position << v.volume;
++    argument.endStructure();
++    return argument;
++}
++
++static const QDBusArgument &operator>>(const QDBusArgument &argument, ChannelVolume &v)
++{
++    argument.beginStructure();
++    argument >> v.position >> v.volume;
++    argument.endStructure();
++    return argument;
++}
++
++// The answer to a Get. Nothing from an error
++static QVariant valueOf(const QDBusMessage &reply)
++{
++    if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty())
++        return QVariant();
++    return reply.arguments().first().value<QDBusVariant>().variant();
++}
++
++// The default is what asteroid-settings takes it for
++static int beforeMute(const MDConfItem *item)
++{
++    return qBound(0, item->value(80).toInt(), 100);
++}
++
++static const QString CONNECTION = QStringLiteral("lipstick-stream-volumes");
++static const QString SERVER = QStringLiteral("org.pulseaudio.Server");
++static const QString PROPERTIES = QStringLiteral("org.freedesktop.DBus.Properties");
++static const QString CORE_PATH = QStringLiteral("/org/pulseaudio/core1");
++static const QString CORE = QStringLiteral("org.PulseAudio.Core1");
++static const QString RESTORE_PATH = QStringLiteral("/org/pulseaudio/stream_restore1");
++static const QString RESTORE = QStringLiteral("org.PulseAudio.Ext.StreamRestore1");
++static const QString ENTRY = QStringLiteral("org.PulseAudio.Ext.StreamRestore1.RestoreEntry");
++static const QString MAIN_VOLUME_PATH = QStringLiteral("/com/meego/mainvolume2");
++static const QString MAIN_VOLUME = QStringLiteral("com.Meego.MainVolume2");
++
++// The volume and the key come by different ways, and in either order
++static const int SETTLED = 500;
++static const int TOGETHER = 2000;
++
++static const uint MONO = 0;
++static const uint NORM = 0x10000;
++
++const char *const StreamVolumes::ROLES[] = { "x-maemo", "x-notification", "x-assistant", "x-alarm", "x-system" };
++
++StreamVolumes::StreamVolumes(QObject *parent) :
++    QObject(parent),
++    m_beforeMute(new MDConfItem("/desktop/asteroid/pre-mute-level", this))
++{
++    qDBusRegisterMetaType<ChannelVolume>();
++    qDBusRegisterMetaType<QList<ChannelVolume>>();
++    qDBusRegisterMetaType<PropertyList>();
++
++    connect(m_beforeMute, &MDConfItem::valueChanged, this, &StreamVolumes::beforeMuteChanged);
++    m_restoreTimer.setSingleShot(true);
++    m_restoreTimer.setInterval(SETTLED);
++    connect(&m_restoreTimer, &QTimer::timeout, this, &StreamVolumes::restoreMedia);
++
++    QDBusServiceWatcher *watcher = new QDBusServiceWatcher(SERVER, QDBusConnection::sessionBus(), QDBusServiceWatcher::WatchForOwnerChange, this);
++    connect(watcher, &QDBusServiceWatcher::serviceOwnerChanged, this, [this](const QString &, const QString &, const QString &owner) {
++        close();
++        if (!owner.isEmpty())
++            open();
++    });
++    open();
++}
++
++StreamVolumes::~StreamVolumes()
++{
++    close();
++}
++
++void StreamVolumes::open()
++{
++    const QString address = qEnvironmentVariable("PULSE_DBUS_SERVER");
++    if (!address.isEmpty()) {
++        connectTo(address);
++        return;
++    }
++
++    QDBusMessage message = QDBusMessage::createMethodCall(SERVER, "/org/pulseaudio/server_lookup1", PROPERTIES, "Get");
++    message.setArguments({ "org.PulseAudio.ServerLookup1", "Address" });
++    message.setAutoStartService(false);
++    QDBusPendingCallWatcher *watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, generation = m_generation]() {
++        watcher->deleteLater();
++        const QDBusMessage reply = watcher->reply();
++        if (generation == m_generation && reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty())
++            connectTo(reply.arguments().first().value<QDBusVariant>().variant().toString());
++    });
++}
++
++void StreamVolumes::close()
++{
++    m_generation++;
++    if (m_open)
++        QDBusConnection::disconnectFromPeer(CONNECTION);
++    m_open = false;
++    for (Entry &entry : m_entries) {
++        entry.path.clear();
++        entry.known = false;
++        entry.pending = 0;
++    }
++    m_restoreTimer.stop();
++    m_dropped = 0;
++    m_heard.clear();
++    mediaStateChanged(QString());
++}
++
++void StreamVolumes::connectTo(const QString &address)
++{
++    if (m_open)
++        return;
++
++    QDBusConnection bus = QDBusConnection::connectToPeer(address, CONNECTION);
++    if (!bus.isConnected()) {
++        qWarning("No volumes from PulseAudio: %s", qPrintable(bus.lastError().message()));
++        QDBusConnection::disconnectFromPeer(CONNECTION);
++        return;
++    }
++    m_open = true;
++
++    bus.connect(QString(), QString(), ENTRY, "VolumeUpdated", this, SLOT(volumeUpdated(QDBusMessage)));
++    bus.connect(QString(), MAIN_VOLUME_PATH, MAIN_VOLUME, "MediaStateChanged", this, SLOT(mediaStateChanged(QString)));
++    for (const QString &signal : { ENTRY + ".VolumeUpdated", MAIN_VOLUME + ".MediaStateChanged" })
++        call(CORE_PATH, CORE, "ListenForSignal", { signal, QVariant::fromValue(QList<QDBusObjectPath>()) }, Answer());
++    get(MAIN_VOLUME_PATH, MAIN_VOLUME, "MediaState", [this](const QDBusMessage &reply) {
++        mediaStateChanged(valueOf(reply).toString());
++    });
++
++    for (int i = 0; i < RoleCount; i++) {
++        const Role role = Role(i);
++        call(RESTORE_PATH, RESTORE, "GetEntryByName", { QString("sink-input-by-media-role:") + ROLES[role] }, [this, role](const QDBusMessage &reply) {
++            if (reply.type() == QDBusMessage::ErrorMessage)
++                return;
++            m_entries[role].path = reply.arguments().first().value<QDBusObjectPath>().path();
++            applyMute(role);
++            getVolume(role);
++        });
++    }
++}
++
++// An error is an answer as well.
++void StreamVolumes::call(const QString &path, const QString &interface, const QString &method, const QVariantList &arguments, const Answer &answer)
++{
++    if (!m_open)
++        return;
++
++    QDBusMessage message = QDBusMessage::createMethodCall(QString(), path, interface, method);
++    message.setArguments(arguments);
++    QDBusPendingCallWatcher *watcher = new QDBusPendingCallWatcher(QDBusConnection(CONNECTION).asyncCall(message), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, answer, generation = m_generation]() {
++        watcher->deleteLater();
++        const QDBusMessage reply = watcher->reply();
++        if (generation != m_generation)
++            return;
++        if (reply.type() == QDBusMessage::ErrorMessage)
++            qWarning("PulseAudio: %s", qPrintable(reply.errorMessage().trimmed()));
++        if (answer)
++            answer(reply);
++    });
++}
++
++void StreamVolumes::get(const QString &path, const QString &interface, const QString &property, const Answer &answer)
++{
++    call(path, PROPERTIES, "Get", { interface, property }, answer);
++}
++
++void StreamVolumes::set(const QString &path, const QString &interface, const QString &property, const QVariant &value, const Answer &answer)
++{
++    call(path, PROPERTIES, "Set", { interface, property, QVariant::fromValue(QDBusVariant(value)) }, answer);
++}
++
++void StreamVolumes::setVolume(Role role, int percent)
++{
++    Entry &entry = m_entries[role];
++    percent = qBound(0, percent, 100);
++    if (entry.path.isEmpty() || (entry.known && entry.percent == percent))
++        return;
++
++    // Rounded down, as the steps of the main volume are: above one is the next
++    const QList<ChannelVolume> volume { { MONO, percent * NORM / 100 } };
++    entry.pending++;
++    set(entry.path, ENTRY, "Volume", QVariant::fromValue(volume), [this, role](const QDBusMessage &) {
++        if (--m_entries[role].pending == 0)
++            getVolume(role);
++    });
++    entry.known = true;
++    entry.percent = percent;
++    emit volumesChanged();
++}
++
++void StreamVolumes::getVolume(Role role)
++{
++    get(m_entries[role].path, ENTRY, "Volume", [this, role](const QDBusMessage &reply) {
++        if (reply.type() != QDBusMessage::ErrorMessage)
++            volumeIs(role, valueOf(reply));
++    });
++}
++
++void StreamVolumes::volumeIs(Role role, const QVariant &volume)
++{
++    if (m_entries[role].pending > 0)
++        return;
++
++    uint loudest = 0;
++    for (const ChannelVolume &channel : qdbus_cast<QList<ChannelVolume>>(volume))
++        loudest = qMax(loudest, channel.volume);
++    const int percent = qBound(0, qRound(loudest * 100.0 / NORM), 100);
++
++    Entry &entry = m_entries[role];
++    const bool first = !entry.known;
++    const int before = entry.percent;
++    entry.known = true;
++    if (before != percent) {
++        entry.percent = percent;
++        emit volumesChanged();
++    }
++    if (role != Media || percent > 0)
++        return;
++
++    if (first) {
++        // Muted before this was there, or PulseAudio has lost it
++        if (beforeMute(m_beforeMute) > 1)
++            setVolume(Media, beforeMute(m_beforeMute));
++    } else if (before > 0) {
++        m_dropped = before;
++        m_droppedAt.start();
++        m_restoreTimer.start();
++    }
++}
++
++void StreamVolumes::volumeUpdated(const QDBusMessage &signal)
++{
++    for (int i = 0; i < RoleCount; i++) {
++        if (!signal.arguments().isEmpty() && m_entries[i].path == signal.path())
++            volumeIs(Role(i), signal.arguments().first());
++    }
++}
++
++bool StreamVolumes::muted() const
++{
++    return beforeMute(m_beforeMute) > 0;
++}
++
++void StreamVolumes::setMuted(bool muted)
++{
++    if (muted != this->muted())
++        m_beforeMute->set(muted ? qMax(1, media()) : 0);
++}
++
++void StreamVolumes::beforeMuteChanged()
++{
++    for (int i = 0; i < RoleCount; i++)
++        applyMute(Role(i));
++    m_keyAt.start();
++    m_restoreTimer.start();
++    emit mutedChanged();
++}
++
++void StreamVolumes::applyMute(Role role)
++{
++    if (role != Alarm && !m_entries[role].path.isEmpty())
++        set(m_entries[role].path, ENTRY, "Mute", muted());
++}
++
++void StreamVolumes::restoreMedia()
++{
++    const int before = beforeMute(m_beforeMute);
++    if (before <= 1 || !m_entries[Media].known || media() > 0)
++        return;
++
++    // By the same mute: at once, and the level is that of the key, but for its steps
++    if (m_dropped > 0 && qAbs(m_dropped - before) <= 5 && m_droppedAt.elapsed() < TOGETHER && m_keyAt.isValid() && m_keyAt.elapsed() < TOGETHER)
++        setVolume(Media, m_dropped);
++    else
++        // It is meant to be at 0: a mute of the old kind has to take something to come back to
++        m_beforeMute->set(1);
++    m_dropped = 0;
++}
++
++void StreamVolumes::mediaStateChanged(const QString &state)
++{
++    const bool playing = !state.isEmpty() && state != "inactive";
++    if (m_mediaPlaying != playing) {
++        m_mediaPlaying = playing;
++        emit activeChanged();
++    }
++}
++
++QString StreamVolumes::active() const
++{
++    if (m_heard.contains(ROLES[Alarm]))
++        return "alarm";
++    if (m_heard.contains(ROLES[Assistant]))
++        return "assistant";
++    return m_mediaPlaying ? "media" : "notification";
++}
++
++void StreamVolumes::refreshActive()
++{
++    if (!m_heard.isEmpty()) {
++        m_heard.clear();
++        emit activeChanged();
++    }
++    get(CORE_PATH, CORE, "PlaybackStreams", [this](const QDBusMessage &reply) {
++        const QList<QDBusObjectPath> streams = qdbus_cast<QList<QDBusObjectPath>>(valueOf(reply));
++        for (const QDBusObjectPath &stream : streams) {
++            get(stream.path(), CORE + ".Stream", "PropertyList", [this](const QDBusMessage &reply) {
++                const PropertyList properties = qdbus_cast<PropertyList>(valueOf(reply));
++                // Zero-terminated
++                m_heard.append(QString::fromUtf8(properties.value("media.role").constData()));
++                emit activeChanged();
++            });
++        }
++    });
++}
+diff --git a/lipstick/src/volume/streamvolumes.h b/lipstick/src/volume/streamvolumes.h
+new file mode 100644
+index 0000000..6d760e1
+--- /dev/null
++++ b/lipstick/src/volume/streamvolumes.h
+@@ -0,0 +1,116 @@
++// This file is part of lipstick, a QML desktop library
++//
++// This library is free software; you can redistribute it and/or
++// modify it under the terms of the GNU Lesser General Public
++// License version 2.1 as published by the Free Software Foundation
++// and appearing in the file LICENSE.LGPL included in the packaging
++// of this file.
++//
++// This code is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
++// Lesser General Public License for more details.
++
++#ifndef STREAMVOLUMES_H
++#define STREAMVOLUMES_H
++
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QElapsedTimer>
++#include <QObject>
++#include <QStringList>
++#include <QTimer>
++#include <functional>
++
++class MDConfItem;
++
++/*!
++ * The volumes of the roles of streams that PulseAudio's module-stream-restore
++ * keeps, in percent, and the mute of all of them but the alarm.
++ *
++ * Mute is kept in dconf as the level of the media before it, as it always was:
++ * above 0 is muted, and 1 is for a level of 0. Who only knows that and the main
++ * volume, which is that of the media, takes the volume to 0 as well; the level is put
++ * back here, under the mute.
++ */
++class StreamVolumes : public QObject
++{
++    Q_OBJECT
++    Q_PROPERTY(int media READ media WRITE setMedia NOTIFY volumesChanged)
++    Q_PROPERTY(int notification READ notification WRITE setNotification NOTIFY volumesChanged)
++    Q_PROPERTY(int assistant READ assistant WRITE setAssistant NOTIFY volumesChanged)
++    Q_PROPERTY(int alarm READ alarm WRITE setAlarm NOTIFY volumesChanged)
++    Q_PROPERTY(bool muted READ muted WRITE setMuted NOTIFY mutedChanged)
++    //! What is heard: the name of one of the volumes
++    Q_PROPERTY(QString active READ active NOTIFY activeChanged)
++
++public:
++    explicit StreamVolumes(QObject *parent = nullptr);
++    ~StreamVolumes();
++
++    int media() const { return m_entries[Media].percent; }
++    int notification() const { return m_entries[Notification].percent; }
++    int assistant() const { return m_entries[Assistant].percent; }
++    int alarm() const { return m_entries[Alarm].percent; }
++    void setMedia(int percent) { setVolume(Media, percent); }
++    void setNotification(int percent) { setVolume(Notification, percent); }
++    void setAssistant(int percent) { setVolume(Assistant, percent); }
++    void setAlarm(int percent) { setVolume(Alarm, qMax(10, percent)); }
++
++    bool muted() const;
++    void setMuted(bool muted);
++
++    QString active() const;
++    //! Asks what is heard
++    Q_INVOKABLE void refreshActive();
++
++signals:
++    void volumesChanged();
++    void mutedChanged();
++    void activeChanged();
++
++private slots:
++    void open();
++    void close();
++    void volumeUpdated(const QDBusMessage &signal);
++    void mediaStateChanged(const QString &state);
++    void beforeMuteChanged();
++    void restoreMedia();
++
++private:
++    enum Role { Media, Notification, Assistant, Alarm, System, RoleCount };
++    struct Entry {
++        QString path;
++        int percent = 0;
++        bool known = false;
++        //! Changes of ours that are not answered: what is told meanwhile is older
++        int pending = 0;
++    };
++    typedef std::function<void(const QDBusMessage &)> Answer;
++
++    void call(const QString &path, const QString &interface, const QString &method, const QVariantList &arguments, const Answer &answer);
++    void get(const QString &path, const QString &interface, const QString &property, const Answer &answer);
++    void set(const QString &path, const QString &interface, const QString &property, const QVariant &value, const Answer &answer = Answer());
++    void connectTo(const QString &address);
++    void setVolume(Role role, int percent);
++    void getVolume(Role role);
++    void volumeIs(Role role, const QVariant &volume);
++    void applyMute(Role role);
++
++    static const char *const ROLES[RoleCount];
++
++    Entry m_entries[RoleCount];
++    MDConfItem *m_beforeMute;
++    bool m_open = false;
++    //! Answers of an older connection are not for this one
++    uint m_generation = 0;
++    bool m_mediaPlaying = false;
++    //! What the media were before somebody took them to 0, when that was, and the key's change
++    int m_dropped = 0;
++    QElapsedTimer m_droppedAt;
++    QElapsedTimer m_keyAt;
++    QTimer m_restoreTimer;
++    QStringList m_heard;
++};
++
++#endif
+diff --git a/src/qml/notifications/NotificationView.qml b/src/qml/notifications/NotificationView.qml
+index 065e05b..834fc7d 100644
+--- a/src/qml/notifications/NotificationView.qml
++++ b/src/qml/notifications/NotificationView.qml
+@@ -29,7 +29,6 @@
+ 
+ import QtQuick
+ import org.asteroid.controls
+-import Nemo.Ngf
+ 
+ MouseArea {
+     id: view
+@@ -39,17 +38,11 @@ MouseArea {
+     property bool forbidTop: column.y < 0
+     property real prevY: 0
+ 
+-    NonGraphicalFeedback {
+-        id: notifSound
+-        event: "notification"
+-    }
+-
+     onNotificationChanged: {
+         if(notification !== undefined && notification !== null) {
+             appName.text = notification.appName
+             summary.text = notification.summary
+             body.text = notification.body
+-            notifSound.play()
+             updateTimestamp()
+         }
+     }
+diff --git a/src/qml/quickpanel/QuickPanel.qml b/src/qml/quickpanel/QuickPanel.qml
+index dc09842..f0c3ac3 100644
+--- a/src/qml/quickpanel/QuickPanel.qml
++++ b/src/qml/quickpanel/QuickPanel.qml
+@@ -160,22 +160,31 @@ Item {
+     MceBatteryState { id: batteryChargeState }
+     MceChargerType { id: mceChargerType }
+ 
+-    readonly property int volume: volumeControl ? (volumeControl.maximumVolume ? Math.round((volumeControl.volume / volumeControl.maximumVolume) * 100) : 0) : 0
++    // The volume that the sound toggle changes: that of what is heard, and
++    // the same one for as long as it is scrubbed
++    property string soundRole: streamVolumes.active
++    readonly property int volume: streamVolumes[soundRole]
++    readonly property string soundName: soundRole === "alarm" ?
++            //% "Alarm"
++            qsTrId("id-volume-alarm") : soundRole === "assistant" ?
++            //% "Assistant"
++            qsTrId("id-volume-assistant") : soundRole === "media" ?
++            //% "Media"
++            qsTrId("id-volume-media") :
++            //% "Notifications"
++            qsTrId("id-volume-notification")
+ 
+     function setVolume(volume) {
+-        volumeControl.volume = Math.round((volume / 100) * volumeControl.maximumVolume);
++        // The alarm is not muted
++        if (soundRole !== "alarm")
++            streamVolumes.muted = false
++        streamVolumes[soundRole] = volume
+     }
+ 
+     readonly property bool isCharging: mceChargerType.type != MceChargerType.None
+ 
+     AppLauncher { id: appLauncher }
+ 
+-    ConfigurationValue {
+-        id: preMuteLevel
+-        key: "/desktop/asteroid/pre-mute-level"
+-        defaultValue: 80
+-    }
+-
+     ConfigurationValue {
+         id: preCinemaAodState
+         key: "/desktop/asteroid/quickpanel/pre-cinema-aod-state"
+@@ -538,6 +547,27 @@ Item {
+         // x, y, width, height are set imperatively in onActiveScrubChanged
+     }
+ 
++    // The bezel turns the volume, and only while it is scrubbed. Above all else:
++    // a wheel event goes to what is on top where the pointer is.
++    Item {
++        id: bezel
++        anchors.fill: parent
++        z: 1
++        property int angle: 0
++        signal turned(int steps)
++
++        WheelHandler {
++            enabled: activeScrub && scrubMode === "volume"
++            onEnabledChanged: bezel.angle = 0
++            onWheel: (event) => {
++                bezel.angle += event.angleDelta.y
++                const steps = bezel.angle / 120 | 0
++                bezel.angle -= steps * 120
++                if (steps !== 0) bezel.turned(steps)
++            }
++        }
++    }
++
+     // scrubCover — the actual interactive scrubber display. Position and size
+     // are fixed at scrubRangeWidth/scrubCoverHeight; only opacity is animated
+     // by scrubStartAnim/scrubEndAnim. Declared after morphRect so it paints
+@@ -700,8 +730,7 @@ Item {
+ 
+         //% "Brightness"
+         text: scrubMode === "brightness" ? qsTrId("id-brightness") :
+-        //% "Volume"
+-              qsTrId("id-volume")
++              soundName
+ 
+         Behavior on opacity {
+             NumberAnimation { duration: 200; easing.type: Easing.InOutQuad }
+@@ -842,44 +871,52 @@ Item {
+             rangeStepSize: 10
+             scrubWidth: rootitem.width
+ 
+-            icon: preMuteLevel.value > 0 || volume === 0 ? "ios-sound-indicator-mute" :
++            icon: streamVolumes.muted ? "ios-sound-indicator-mute" :
+                   volume > 70 ? "ios-sound-indicator-high" :
+                   volume > 30 ? "ios-sound-indicator-mid" :
+                   volume > 0 ? "ios-sound-indicator-low" : "ios-sound-indicator-off"
+ 
+             // checked reflects mute state only — volume at 0% while unmuted
+             // is silent but not muted and should not deactivate the toggle
+-            checked: !(preMuteLevel.value > 0 || volume === 0)
++            checked: !streamVolumes.muted
++
++            onPressed: streamVolumes.refreshActive()
+ 
+             onClicked: {
+                 if (wasScrubbing) { wasScrubbing = false; return }
+-                const tempVolume = volume
+-                let targetVolume = preMuteLevel.value
+-                if (tempVolume === 0 && targetVolume === 0) targetVolume = 100
+-                setVolume(targetVolume)
+-                preMuteLevel.value = tempVolume
+-                if (targetVolume > 0) soundDelayTimer.start()
++                streamVolumes.muted = !streamVolumes.muted
++                if (!streamVolumes.muted) soundDelayTimer.start()
+             }
+ 
+-            rangeValue: volume
+             onRangeValueChanged: {
+-                if (scrubbing) {
+-                    // Scrubbing to any value > 0 while muted clears the mute
+-                    // state — the user is explicitly setting a volume level
+-                    if (rangeValue > 0 && preMuteLevel.value > 0) {
+-                        preMuteLevel.value = 0
+-                    }
+-                    setVolume(rangeValue)
+-                }
++                if (scrubbing && rangeValue !== volume) setVolume(rangeValue)
+             }
+ 
+             onScrubbingChanged: {
+                 if (scrubbing) {
++                    // Scrubbing while muted clears the mute state — the user
++                    // is explicitly setting a volume level
++                    rootitem.soundRole = streamVolumes.active
++                    if (soundRole !== "alarm")
++                        streamVolumes.muted = false
++                    rangeMin = soundRole === "alarm" ? 10 : 0
++                    rangeValue = volume
+                     rootitem.scrubMode = "volume"
+                     rootitem.activeScrub = true
+                 } else {
+                     rootitem.activeScrub = false
+-                    if (rangeValue > 0) soundDelayTimer.start()
++                    if (soundRole === "notification" && rangeValue > 0) soundDelayTimer.start()
++                    rootitem.soundRole = Qt.binding(function () { return streamVolumes.active })
++                }
++            }
++
++            Connections {
++                target: bezel
++                function onTurned(steps) {
++                    if (!soundToggle.scrubbing)
++                        return
++                    soundToggle.rest()
++                    soundToggle.rangeValue = Math.max(rangeMin, Math.min(rangeMax, rangeValue + steps * rangeStepSize))
+                 }
+             }
+ 
+@@ -898,7 +935,7 @@ Item {
+             id: cinemaToggle
+             icon: "ios-film-outline"
+ 
+-            property bool isMuted: DeviceSpecs.hasSpeaker ? preMuteLevel.value > 0 : true
++            property bool isMuted: DeviceSpecs.hasSpeaker ? streamVolumes.muted : true
+             property bool actualState: isMuted && !alwaysOnDisplay.value;
+ 
+             checkable: true
+@@ -908,8 +945,7 @@ Item {
+                 if (!checked) {
+                     preCinemaAodState.value = alwaysOnDisplay.value;
+                     if (DeviceSpecs.hasSpeaker && !isMuted) {
+-                        preMuteLevel.value = volume;
+-                        setVolume(0);
++                        streamVolumes.muted = true;
+                     }
+                     alwaysOnDisplay.value = false;
+                     displaySettings.lowPowerModeEnabled = false;
+@@ -917,8 +953,7 @@ Item {
+                     alwaysOnDisplay.value = preCinemaAodState.value;
+                     displaySettings.lowPowerModeEnabled = alwaysOnDisplay.value;
+                     if (DeviceSpecs.hasSpeaker && isMuted) {
+-                        setVolume(preMuteLevel.value);
+-                        preMuteLevel.value = 0;
++                        streamVolumes.muted = false;
+                     }
+                 }
+             }
+diff --git a/src/qml/quickpanel/QuickPanelToggle.qml b/src/qml/quickpanel/QuickPanelToggle.qml
+index 90072bb..22986b5 100644
+--- a/src/qml/quickpanel/QuickPanelToggle.qml
++++ b/src/qml/quickpanel/QuickPanelToggle.qml
+@@ -67,6 +67,7 @@ MouseArea {
+     
+     onPressAndHold: {
+         if (!rangeBased) return
++        restX = NaN
+         scrubbing = true
+         wasScrubbing = true
+         preventStealing = true
+@@ -81,9 +82,17 @@ MouseArea {
+         // ListView steals horizontal swipes naturally. Once scrubbing is
+         // active, all position events are ours.
+         if (!scrubbing) return
+-        updateValue(mapToItem(rootitem, mouseX, 0).x)
++        var x = mapToItem(rootitem, mouseX, 0).x
++        if (Math.abs(x - restX) < Dims.l(4)) return
++        restX = NaN
++        updateValue(x)
+     }
+ 
++    // After rest() a finger that does not go elsewhere changes nothing: the value
++    // was changed by other means.
++    property real restX: NaN
++    function rest() { restX = mapToItem(rootitem, mouseX, 0).x }
++
+     // onReleased is the unconditional cleanup — clears scrub state regardless
+     // of which path activated it. wasScrubbing intentionally NOT cleared here
+     // since onClicked fires after onReleased and needs to read it.

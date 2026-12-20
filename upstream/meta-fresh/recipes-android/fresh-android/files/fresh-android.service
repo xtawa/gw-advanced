@@ -1,0 +1,14 @@
+[Unit]
+Description=Android container (One UI's service managers and HALs)
+After=local-fs.target systemd-udev-trigger.service
+
+[Service]
+ExecStart=/usr/libexec/fresh-android/android-start.sh
+ExecStop=/usr/bin/lxc-stop -n android -k
+Restart=on-failure
+RestartSec=10
+# lxc-start creates its own cgroups and the container device rules
+Delegate=yes
+
+[Install]
+WantedBy=multi-user.target

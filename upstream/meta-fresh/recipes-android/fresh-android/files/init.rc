@@ -1,0 +1,45 @@
+# Minimal Android for a container: service managers and the HALs fresh-android
+# picks. No ueventd, vold, apexd, zygote; nothing mounts a block device.
+on early-init
+    setprop ro.bt.bdaddr_path /mnt/vendor/efs/bluetooth/bt_addr
+    export ANDROID_ROOT /system
+    export ANDROID_DATA /data
+    export ANDROID_ART_ROOT /apex/com.android.art
+    export ANDROID_I18N_ROOT /apex/com.android.i18n
+    export ANDROID_TZDATA_ROOT /apex/com.android.tzdata
+    setprop ro.cold_boot_done true
+    # gpsd (class main, started by fresh-gnss) waits for it before it does anything
+    setprop service.bootanim.exit 1
+    setrlimit nice 40 40
+    setrlimit nofile 32768 32768
+    mkdir /linkerconfig/bootstrap 0755
+    mkdir /linkerconfig/default 0755
+    write /linkerconfig/bootstrap/ld.config.txt \#
+    write /linkerconfig/default/ld.config.txt \#
+    chmod 644 /linkerconfig/bootstrap/ld.config.txt
+    chmod 644 /linkerconfig/default/ld.config.txt
+    mount none /linkerconfig/bootstrap /linkerconfig bind rec
+    mkdir /apex/com.android.runtime 0755
+    mkdir /apex/com.android.os.statsd 0755
+    mount none /mnt/apex/com.android.runtime /apex/com.android.runtime bind
+    mount none /mnt/apex/com.android.os.statsd /apex/com.android.os.statsd bind
+    copy /mnt/apex-info-list.xml /apex/apex-info-list.xml
+    chmod 0644 /apex/apex-info-list.xml
+    perform_apex_config --bootstrap
+
+on init
+    symlink /dev/binderfs/binder /dev/binder
+    symlink /dev/binderfs/hwbinder /dev/hwbinder
+    symlink /dev/binderfs/vndbinder /dev/vndbinder
+    start logd
+    start servicemanager
+    start hwservicemanager
+    start vndservicemanager
+
+on late-init
+    trigger boot
+
+on boot
+    class_start core
+    class_start early_hal
+    class_start hal

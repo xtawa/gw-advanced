@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jakub Mendyka <jkmendyka@gmail.com>
+Date: Sun, 29 Nov 2026 22:47:57 +0100
+Subject: [PATCH] compositor: a back button
+
+F20, which a keymap can put on a hardware key: a swipe to the right for an
+application with layers of its own, the end of any other application, the
+watchface on the home screen.
+
+Upstream-Status: Pending
+---
+ .../compositor/lipstickcompositorwindow.cpp   | 32 +++++++++++++++++++
+ .../src/compositor/lipstickcompositorwindow.h |  2 ++
+ src/qml/compositor/compositor.qml             | 23 +++++++++++++
+ 3 files changed, 57 insertions(+)
+
+diff --git a/lipstick/src/compositor/lipstickcompositorwindow.cpp b/lipstick/src/compositor/lipstickcompositorwindow.cpp
+index 82b7922..e19215a 100644
+--- a/lipstick/src/compositor/lipstickcompositorwindow.cpp
++++ b/lipstick/src/compositor/lipstickcompositorwindow.cpp
+@@ -14,6 +14,7 @@
+ ****************************************************************************/
+ 
+ #include <QCoreApplication>
++#include <QPointer>
+ #include <QWaylandCompositor>
+ #include <QWaylandSeat>
+ #include <QTimer>
+@@ -186,6 +187,37 @@ bool LipstickCompositorWindow::eventFilter(QObject *obj, QEvent *event)
+     return false;
+ }
+ 
++// For a back button: what the application would get from a swipe to the right
++// that starts at the left border.
++void LipstickCompositorWindow::swipeRight()
++{
++    const int steps = 8;
++    const int id = 10; // not one of a real finger
++    QPointer<QWaylandSurface> target = surface();
++
++    if (!target || m_swiping)
++        return;
++    m_swiping = true;
++    for (int i = 0; i <= steps; i++) {
++        QTimer::singleShot(i * 16, this, [this, target, i]() {
++            if (target && target->client()) {
++                QWaylandSeat *seat = target->compositor()->defaultSeat();
++                const QPointF pos(1 + width() * 0.8 * i / steps, height() / 2);
++
++                if (i == 0)
++                    seat->sendTouchPointPressed(target, id, pos);
++                else if (i == steps)
++                    seat->sendTouchPointReleased(target, id, pos);
++                else
++                    seat->sendTouchPointMoved(target, id, pos);
++                seat->sendTouchFrameEvent(target->client());
++            }
++            if (i == steps)
++                m_swiping = false;
++        });
++    }
++}
++
+ bool LipstickCompositorWindow::isInProcess() const
+ {
+     return false;
+diff --git a/lipstick/src/compositor/lipstickcompositorwindow.h b/lipstick/src/compositor/lipstickcompositorwindow.h
+index 5d463be..1101a68 100644
+--- a/lipstick/src/compositor/lipstickcompositorwindow.h
++++ b/lipstick/src/compositor/lipstickcompositorwindow.h
+@@ -52,6 +52,7 @@ public:
+ 
+     QString category() const;
+     virtual QString title() const;
++    Q_INVOKABLE void swipeRight();
+     virtual bool isInProcess() const;
+     qint16 windowFlags();
+ 
+@@ -109,6 +110,7 @@ private:
+     bool m_windowClosed:1;
+     bool m_removePosted:1;
+     bool m_interceptingTouch:1;
++    bool m_swiping = false;
+     bool m_mapped : 1;
+     bool m_noHardwareComposition: 1;
+     bool m_focusOnTouch : 1;
+diff --git a/src/qml/compositor/compositor.qml b/src/qml/compositor/compositor.qml
+index c7b6c04..03b626d 100644
+--- a/src/qml/compositor/compositor.qml
++++ b/src/qml/compositor/compositor.qml
+@@ -98,6 +98,29 @@ Item {
+         source: "connectivity/BluetoothAgent.qml"
+     }
+ 
++    // A back button: a swipe to the right for the application that handles it
++    // itself, the end of any other, the watchface on the home screen.
++    Shortcut {
++        sequence: "F20"
++        context: Qt.ApplicationShortcut
++        autoRepeat: false
++        onActivated: {
++            if (comp.homeActive) {
++                if (Desktop.panelsGrid != null)
++                    Desktop.panelsGrid.moveTo(0, 0)
++            } else if (comp.topmostWindowRequestsGesturesDisabled) {
++                comp.topmostWindow.window.swipeRight()
++            } else {
++                gestureArea.gestureStarted("right")
++                gestureArea.gesture = "right"
++                gestureArea.max = gestureArea.width
++                gestureArea.value = gestureArea.width * 0.2
++                gestureArea.gestureFinished("right")
++                gestureArea.reset()
++            }
++        }
++    }
++
+     BorderGestureArea {
+         id: gestureArea
+         enabled: comp ? comp.appActive : false

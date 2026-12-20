@@ -1,0 +1,6 @@
+# The GPU, the buffers and the display for the compositor's user
+KERNEL=="mali0", MODE="0666"
+KERNEL=="ion", MODE="0666"
+KERNEL=="ashmem", MODE="0666"
+KERNEL=="video[0-9]*", SUBSYSTEM=="video4linux", MODE="0666"
+KERNEL=="fb0", SUBSYSTEM=="graphics", MODE="0666"

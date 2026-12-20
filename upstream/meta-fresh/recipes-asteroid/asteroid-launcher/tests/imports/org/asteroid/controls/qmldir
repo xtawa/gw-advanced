@@ -1,0 +1,3 @@
+module org.asteroid.controls
+singleton Dims 1.0 Dims.qml
+BorderGestureArea 1.0 BorderGestureArea.qml

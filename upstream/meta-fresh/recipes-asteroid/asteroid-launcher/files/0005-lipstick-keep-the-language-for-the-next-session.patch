@@ -1,0 +1,203 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jakub Mendyka <jkmendyka@gmail.com>
+Date: Mon, 30 Nov 2026 17:04:07 +0100
+Subject: [PATCH] lipstick: keep the language for the next session
+
+selectLocale() lasted until the session ended. It now also writes LANG to the
+environment.d of the user, for the languages to choose from only.
+
+Upstream-Status: Pending
+---
+ lipstick/CMakeLists.txt        |   1 +
+ lipstick/src/keptlanguage.cpp  | 107 +++++++++++++++++++++++++++++++++
+ lipstick/src/keptlanguage.h    |  32 ++++++++++
+ lipstick/src/localemanager.cpp |   4 ++
+ 4 files changed, 144 insertions(+)
+ create mode 100644 lipstick/src/keptlanguage.cpp
+ create mode 100644 lipstick/src/keptlanguage.h
+
+diff --git a/lipstick/CMakeLists.txt b/lipstick/CMakeLists.txt
+index 6977f3f..79b5343 100644
+--- a/lipstick/CMakeLists.txt
++++ b/lipstick/CMakeLists.txt
+@@ -26,6 +26,7 @@ set(LIPSTICK_SRC
+ 	src/usbmodeselector.cpp
+ 	src/bluetoothagent.cpp
+ 	src/localemanager.cpp
++	src/keptlanguage.cpp
+ 	src/shutdownscreen.cpp
+ 	src/screenshotservice.cpp
+ )
+diff --git a/lipstick/src/keptlanguage.cpp b/lipstick/src/keptlanguage.cpp
+new file mode 100644
+index 0000000..2a2899e
+--- /dev/null
++++ b/lipstick/src/keptlanguage.cpp
+@@ -0,0 +1,107 @@
++/***************************************************************************
++**
++** This file is part of lipstick.
++**
++** This library is free software; you can redistribute it and/or
++** modify it under the terms of the GNU Lesser General Public
++** License version 2.1 as published by the Free Software Foundation
++** and appearing in the file LICENSE.LGPL included in the packaging
++** of this file.
++**
++****************************************************************************/
++
++#include "keptlanguage.h"
++
++#include <QDebug>
++#include <QDir>
++#include <QFile>
++#include <QFileInfo>
++#include <QRegularExpression>
++#include <QSettings>
++#include <QStandardPaths>
++#include <QTemporaryFile>
++
++#include <cerrno>
++#include <cstdio>
++#include <cstring>
++#include <fcntl.h>
++#include <unistd.h>
++
++bool KeptLanguage::isSupported(const QString &localeCode, const QString &languages)
++{
++    // Nothing that means something in a file of variables
++    static const QRegularExpression valid(QRegularExpression::anchoredPattern(
++            QStringLiteral("[A-Za-z0-9_]{1,32}(\\.[A-Za-z0-9-]{1,16})?(@[A-Za-z0-9]{1,16})?")));
++    if (!valid.match(localeCode).hasMatch()) {
++        return false;
++    }
++    const QFileInfoList files = QDir(languages).entryInfoList(QStringList("*.conf"), QDir::Files);
++    for (const QFileInfo &file : files) {
++        if (QSettings(file.filePath(), QSettings::IniFormat).value("LocaleCode").toString() == localeCode) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static void syncDirectory(const QString &directory)
++{
++    int fd = open(QFile::encodeName(directory).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++    if (fd >= 0) {
++        fsync(fd);
++        close(fd);
++    }
++}
++
++static bool writeFile(const QString &directory, const QString &path, const QByteArray &content)
++{
++    // A name that systemd does not read, with access for the user only
++    QTemporaryFile file(directory + "/50-language.XXXXXX");
++    if (!file.open() || file.write(content) != content.size() || !file.flush()) {
++        qWarning() << "The language is not kept:" << file.fileName() << file.errorString();
++        return false;
++    }
++    if (fsync(file.handle()) != 0) {
++        qWarning() << "The language is not kept:" << path << strerror(errno);
++        return false;
++    }
++    if (rename(QFile::encodeName(file.fileName()).constData(), QFile::encodeName(path).constData()) != 0) {
++        qWarning() << "The language is not kept:" << path << strerror(errno);
++        return false;
++    }
++    file.setAutoRemove(false);
++    syncDirectory(directory);
++    return true;
++}
++
++bool KeptLanguage::keep(const QString &localeCode, const QString &languages, const QString &config)
++{
++    if (!isSupported(localeCode, languages)) {
++        qWarning() << "The language is not kept, there is no" << localeCode.left(32);
++        return false;
++    }
++
++    // Where systemd's environment.d generator looks, too
++    const QString base = !config.isEmpty() ? config
++            : QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
++    const QString directory = base + "/environment.d";
++    const QString path = directory + "/50-language.conf";
++    const QByteArray content = "LANG=" + localeCode.toLatin1() + "\n";
++
++    const QFileInfo info(path);
++    if (info.isFile() && !info.isSymLink()) {
++        QFile old(path);
++        if (old.open(QIODevice::ReadOnly) && old.read(content.size() + 1) == content) {
++            return true;
++        }
++    }
++
++    const QFile::Permissions user = QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner;
++    if (QDir().mkdir(base, user)) {
++        syncDirectory(QFileInfo(base).path());
++    }
++    if (QDir().mkdir(directory, user)) {
++        syncDirectory(base);
++    }
++    return writeFile(directory, path, content);
++}
+diff --git a/lipstick/src/keptlanguage.h b/lipstick/src/keptlanguage.h
+new file mode 100644
+index 0000000..36ce887
+--- /dev/null
++++ b/lipstick/src/keptlanguage.h
+@@ -0,0 +1,32 @@
++/***************************************************************************
++**
++** This file is part of lipstick.
++**
++** This library is free software; you can redistribute it and/or
++** modify it under the terms of the GNU Lesser General Public
++** License version 2.1 as published by the Free Software Foundation
++** and appearing in the file LICENSE.LGPL included in the packaging
++** of this file.
++**
++****************************************************************************/
++
++#ifndef KEPTLANGUAGE_H
++#define KEPTLANGUAGE_H
++
++#include <QString>
++
++// The language of the next session: LANG in the user's environment.d, which
++// systemd gives to everything it starts.
++namespace KeptLanguage
++{
++    // One of the languages to choose from
++    bool isSupported(const QString &localeCode,
++                     const QString &languages = QStringLiteral("/usr/share/supported-languages"));
++
++    // False, with nothing changed, if there is no such language or no way to write
++    bool keep(const QString &localeCode,
++              const QString &languages = QStringLiteral("/usr/share/supported-languages"),
++              const QString &config = QString());
++}
++
++#endif // KEPTLANGUAGE_H
+diff --git a/lipstick/src/localemanager.cpp b/lipstick/src/localemanager.cpp
+index a1ce9ed..29b9003 100644
+--- a/lipstick/src/localemanager.cpp
++++ b/lipstick/src/localemanager.cpp
+@@ -13,6 +13,7 @@
+ ****************************************************************************/
+ 
+ #include "localemanager.h"
++#include "keptlanguage.h"
+ 
+ #include <QLocale>
+ #include <QDBusConnection>
+@@ -53,6 +54,9 @@ QString LocaleManager::getEmptyString()
+ 
+ void LocaleManager::selectLocale(QString locale)
+ {
++    // For the sessions to come, also if an earlier try failed
++    KeptLanguage::keep(locale);
++
+     // Already active, skip the retranslation and booster restart
+     if (qgetenv("LANG") == locale.toUtf8())
+         return;

@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jakub Mendyka <jkmendyka@gmail.com>
+Date: Sun, 29 Nov 2026 14:02:19 +0100
+Subject: [PATCH] linker: q: serve __tls_get_addr from glibc thread storage
+
+bionic's own __tls_get_addr finds its DTV through the thread pointer, where
+a glibc thread keeps glibc's. Mali blobs with thread_local variables crashed
+in threads other than the first one.
+Upstream-Status: Pending
+---
+ hybris/common/q/linker.cpp     |  5 +-
+ hybris/common/q/linker_tls.cpp | 94 +++++++++++++++++++++++++++++++++-
+ hybris/common/q/linker_tls.h   |  2 +
+ 3 files changed, 99 insertions(+), 2 deletions(-)
+
+diff --git a/hybris/common/q/linker.cpp b/hybris/common/q/linker.cpp
+index bb43299..3fd50b0 100644
+--- a/hybris/common/q/linker.cpp
++++ b/hybris/common/q/linker.cpp
+@@ -2438,7 +2438,7 @@ bool do_dlsym(void* handle,
+           return false;
+         }
+         const TlsIndex ti { tls_module->module_id, sym->st_value };
+-        *symbol = TLS_GET_ADDR(&ti);
++        *symbol = hybris_tls_get_addr(&ti);
+       } else {
+ #ifdef WANT_ARM_TRACING
+         if (_wrapping_enabled) {
+@@ -2958,6 +2958,9 @@ bool soinfo::relocate(const VersionTracker& version_tracker, ElfRelIteratorT&& r
+       const version_info* vi = nullptr;
+ 
+       sym_addr = reinterpret_cast<ElfW(Addr)>(_get_hooked_symbol(sym_name, get_realpath()));
++      if (!sym_addr && !strcmp(sym_name, "__tls_get_addr")) {
++        sym_addr = reinterpret_cast<ElfW(Addr)>(hybris_tls_get_addr);
++      }
+ 
+       if (!sym_addr) {
+         if (!lookup_version_info(version_tracker, sym, sym_name, &vi)) {
+diff --git a/hybris/common/q/linker_tls.cpp b/hybris/common/q/linker_tls.cpp
+index a014bbb..8dc8858 100644
+--- a/hybris/common/q/linker_tls.cpp
++++ b/hybris/common/q/linker_tls.cpp
+@@ -41,6 +41,9 @@
+ #include "linker_main.h"
+ #include "linker_soinfo.h"
+ #include <stdint.h>
++#include <pthread.h>
++#include <stdlib.h>
++#include <string.h>
+ 
+ __LIBC_HIDDEN__ _Atomic(size_t) __libc_tls_generation_copy = {SIZE_MAX};
+ 
+@@ -90,7 +93,8 @@ static void unregister_tls_module(soinfo* si) {
+ 
+   soinfo_tls* si_tls = si->get_tls();
+   TlsModule& mod = g_tls_modules[__tls_module_id_to_idx(si_tls->module_id)];
+-  CHECK(mod.static_offset == SIZE_MAX);
++  // No check that static_offset is SIZE_MAX: under hybris the static layout is
++  // never finished nor used, every module lives in dynamic TLS.
+   CHECK(mod.soinfo_ptr == si);
+   mod = {};
+   si_tls->module_id = kTlsUninitializedModuleId;
+@@ -151,3 +155,91 @@ void unregister_soinfo_tls(soinfo* si) {
+   }
+   return unregister_tls_module(si);
+ }
++
++// __tls_get_addr for the libraries this linker loads. bionic's own finds its
++// DTV through the thread pointer, where a glibc thread keeps glibc's. Here the
++// blocks of a thread hang on a pthread key instead.
++struct hybris_tls_block {
++  size_t generation;  // of the module the block belongs to
++  void* data;
++};
++
++struct hybris_tls_thread {
++  size_t generation;  // of the module table the blocks were last checked against
++  size_t count;
++  hybris_tls_block* blocks;
++};
++
++static pthread_key_t hybris_tls_key;
++static pthread_once_t hybris_tls_once = PTHREAD_ONCE_INIT;
++
++static void hybris_tls_free(void* arg) {
++  hybris_tls_thread* t = static_cast<hybris_tls_thread*>(arg);
++  for (size_t i = 0; i < t->count; ++i) free(t->blocks[i].data);
++  free(t->blocks);
++  free(t);
++}
++
++static void hybris_tls_init() {
++  pthread_key_create(&hybris_tls_key, hybris_tls_free);
++}
++
++static __attribute__((noinline)) void* hybris_tls_slow_path(hybris_tls_thread* t, size_t idx) {
++  ScopedSignalBlocker ssb;
++  TlsModules& modules = __libc_shared_globals()->tls_modules;
++  ScopedReadLock locker(&modules.rwlock);
++
++  if (t == nullptr) {
++    t = static_cast<hybris_tls_thread*>(calloc(1, sizeof(*t)));
++    CHECK(t != nullptr);
++    pthread_setspecific(hybris_tls_key, t);
++  }
++  if (t->count < g_tls_modules.size()) {
++    size_t count = g_tls_modules.size();
++    t->blocks = static_cast<hybris_tls_block*>(realloc(t->blocks, count * sizeof(*t->blocks)));
++    CHECK(t->blocks != nullptr);
++    memset(t->blocks + t->count, 0, (count - t->count) * sizeof(*t->blocks));
++    t->count = count;
++  }
++  // Drop the blocks of modules that were unloaded (or replaced) since.
++  size_t generation = __libc_tls_generation_copy;
++  if (t->generation != generation) {
++    for (size_t i = 0; i < t->count; ++i) {
++      if (t->blocks[i].data != nullptr &&
++          (g_tls_modules[i].soinfo_ptr == nullptr ||
++           g_tls_modules[i].first_generation != t->blocks[i].generation)) {
++        free(t->blocks[i].data);
++        t->blocks[i] = {};
++      }
++    }
++    t->generation = generation;
++  }
++
++  CHECK(idx < t->count);
++  hybris_tls_block& block = t->blocks[idx];
++  if (block.data == nullptr) {
++    const TlsModule& mod = g_tls_modules[idx];
++    CHECK(mod.soinfo_ptr != nullptr);
++    size_t align = mod.segment.alignment < sizeof(void*) ? sizeof(void*) : mod.segment.alignment;
++    CHECK(posix_memalign(&block.data, align, mod.segment.size ? mod.segment.size : 1) == 0);
++    memcpy(block.data, mod.segment.init_ptr, mod.segment.init_size);
++    memset(static_cast<char*>(block.data) + mod.segment.init_size, 0,
++           mod.segment.size - mod.segment.init_size);
++    block.generation = mod.first_generation;
++  }
++  return block.data;
++}
++
++extern "C" void* hybris_tls_get_addr(const TlsIndex* ti) {
++  pthread_once(&hybris_tls_once, hybris_tls_init);
++  hybris_tls_thread* t = static_cast<hybris_tls_thread*>(pthread_getspecific(hybris_tls_key));
++  size_t idx = __tls_module_id_to_idx(ti->module_id);
++  void* data;
++  if (t != nullptr && t->generation == __libc_tls_generation_copy && idx < t->count &&
++      t->blocks[idx].data != nullptr) {
++    data = t->blocks[idx].data;
++  } else {
++    data = hybris_tls_slow_path(t, idx);
++  }
++  return static_cast<char*>(data) + ti->offset;
++}
+diff --git a/hybris/common/q/linker_tls.h b/hybris/common/q/linker_tls.h
+index 5a20a64..5d078f6 100644
+--- a/hybris/common/q/linker_tls.h
++++ b/hybris/common/q/linker_tls.h
+@@ -43,6 +43,8 @@ void unregister_soinfo_tls(soinfo* si);
+ 
+ const TlsModule& get_tls_module(size_t module_id);
+ 
++extern "C" void* hybris_tls_get_addr(const TlsIndex* ti);
++
+ typedef size_t TlsDescResolverFunc(size_t);
+ 
+ struct TlsDescriptor {
+-- 
+2.56.1
+

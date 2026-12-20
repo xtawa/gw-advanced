@@ -1,0 +1,20 @@
+#!/bin/sh
+# An update of the package that was cut short left the notification store aside.
+(
+    cd /home/ceres/.local/share/system/privileged/Notifications 2>/dev/null || exit
+    [ -f .update/notifications.db ] || exit
+    if [ ! .update/notifications.db -ef notifications.db ]; then
+        rm -f notifications.db notifications.db-wal notifications.db-shm
+        [ ! -f .update/notifications.db-wal ] || ln .update/notifications.db-wal . || exit
+        ln .update/notifications.db . || exit
+    fi
+    rm -rf .update
+)
+
+# The compositor needs the allocator of the Android container.
+i=0
+while [ ! -e /run/fresh/android/ready ] && [ $i -lt 60 ]; do
+    sleep 1
+    i=$((i + 1))
+done
+exit 0

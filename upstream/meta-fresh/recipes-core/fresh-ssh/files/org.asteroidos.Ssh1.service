@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=org.asteroidos.Ssh1
+Exec=/bin/false
+User=root
+SystemdService=fresh-ssh.service

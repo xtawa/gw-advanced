@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jakub Mendyka <jkmendyka@gmail.com>
+Date: Mon, 30 Nov 2026 21:07:55 +0100
+Subject: [PATCH] The alarm goes on until it is answered
+
+Its sound is one of its own, with a volume of its own, and repeats with the
+vibration. The display stays on, as the launcher closes the alarm when it goes off.
+After two minutes it ends as it did after half a one.
+
+Upstream-Status: Pending
+---
+ alarmpresenter/main.qml | 64 +++++++++++++++++++++++++++++++++--------
+ 1 file changed, 52 insertions(+), 12 deletions(-)
+
+diff --git a/alarmpresenter/main.qml b/alarmpresenter/main.qml
+index eb71b84..87ad887 100644
+--- a/alarmpresenter/main.qml
++++ b/alarmpresenter/main.qml
+@@ -46,6 +46,9 @@ Application {
+             if (activeDialogs.length > 0 && (activeDialogs[0].type === Alarm.Calendar
+                     || activeDialogs[0].type === Alarm.Clock
+                     || activeDialogs[0].type === Alarm.Countdown)) {
++                // Another one has all of its time
++                if (autoSnoozeTimer.running && alarmDialog !== activeDialogs[0])
++                    autoSnoozeTimer.restart()
+                 alarmDialog = activeDialogs[0]
+                 dialogOnScreen = true
+             }
+@@ -104,6 +107,7 @@ Application {
+             leftMargin: Dims.iconButtonMargin
+         }
+         onClicked: {
++            ring.stop()
+             // Disable the alarm if it is a singleshot
+             for(var i = 0; alarmModel.count > i; i++) {
+                 if (alarmModel.get(i).alarmTime === (+twoDigits(alarmDialog.hour)+":"+twoDigits(alarmDialog.minute))) {
+@@ -112,7 +116,6 @@ Application {
+                     }
+                 }
+             }
+-            feedback.stop()
+             if(alarmDialog !== undefined && alarmDialog !== null)
+                 alarmDialog.dismiss()
+             alarmTimeField.text = ""
+@@ -131,7 +134,7 @@ Application {
+         }
+         visible: alarmDialog !== undefined && alarmDialog !== null
+         onClicked: {
+-            feedback.stop()
++            ring.stop()
+             if(alarmDialog !== undefined && alarmDialog !== null) {
+                 if (alarmDialog.type === Alarm.Countdown) {
+                     alarmDialog.enabled = true
+@@ -163,9 +166,9 @@ Application {
+ 
+     Timer {
+         id: autoSnoozeTimer
+-        interval: 30000
++        interval: 120000
+         onTriggered: {
+-            feedback.stop()
++            ring.stop()
+             if(alarmDialog !== undefined && alarmDialog !== null)
+                 alarmDialog.close()
+             alarmTimeField.text = ""
+@@ -183,7 +186,7 @@ Application {
+ 
+         function alarm_ui_feedback_ind(event) {
+             if (event == "powerkey") {
+-                feedback.stop()
++                ring.stop()
+                 if(alarmDialog !== undefined && alarmDialog !== null)
+                     alarmDialog.snooze()
+                 alarmTimeField.text = ""
+@@ -194,14 +197,51 @@ Application {
+     }
+ 
+     NonGraphicalFeedback {
+-        id: notificationSound
+-        event: "notification"
++        id: tone
++        event: "alarm_tone"
+     }
+ 
+-    Component.onCompleted: {
+-        mceRequest.call("req_display_state_on", undefined)
+-        feedback.play()
+-        notificationSound.play()
+-        autoSnoozeTimer.start()
++    QtObject {
++        id: ring
++
++        function start() {
++            mceRequest.call("req_display_state_on", undefined)
++            feedback.play()
++            toneTimer.start()
++            blankingTimer.start()
++            autoSnoozeTimer.start()
++        }
++
++        function stop() {
++            if (!toneTimer.running)
++                return
++            autoSnoozeTimer.stop()
++            blankingTimer.stop()
++            toneTimer.stop()
++            tone.stop()
++            feedback.stop()
++            mceRequest.call("req_display_cancel_blanking_pause", undefined)
++        }
+     }
++
++    // With the vibration, which takes as long
++    Timer {
++        id: toneTimer
++        interval: 1500
++        repeat: true
++        triggeredOnStart: true
++        onTriggered: tone.play()
++    }
++
++    // The launcher closes what is open when the display goes off. mce forgets a
++    // pause after a minute.
++    Timer {
++        id: blankingTimer
++        interval: 30000
++        repeat: true
++        triggeredOnStart: true
++        onTriggered: mceRequest.call("req_display_blanking_pause", undefined)
++    }
++
++    Component.onCompleted: ring.start()
+ }

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<apex-info-list>
+<apex-info moduleName="com.android.runtime" modulePath="/system/apex/com.android.runtime.apex" preinstalledModulePath="/system/apex/com.android.runtime.apex" versionCode="1" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false"></apex-info>
+<apex-info moduleName="com.android.os.statsd" modulePath="/system/apex/com.android.os.statsd.apex" preinstalledModulePath="/system/apex/com.android.os.statsd.apex" versionCode="1" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false"></apex-info>
+</apex-info-list>

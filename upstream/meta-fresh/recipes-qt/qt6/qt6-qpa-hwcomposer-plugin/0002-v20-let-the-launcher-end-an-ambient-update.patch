@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jakub Mendyka <jkmendyka@gmail.com>
+Date: Sun, 29 Nov 2026 21:12:39 +0100
+Subject: [PATCH] v20: let the launcher end an ambient update
+
+AmbientUpdateBegin and AmbientUpdateEnd: the display stays in doze for the frames
+in between and is suspended once, at the end, when the launcher has prepared the
+hardware that takes the panel over. Nothing changes for a launcher that does not
+ask.
+
+Upstream-Status: Pending
+---
+ hwcomposer/hwcomposer_backend.h       |  3 +++
+ hwcomposer/hwcomposer_backend_v20.cpp | 36 +++++++++++++++++++++++++++
+ hwcomposer/hwcomposer_backend_v20.h   |  7 ++++++
+ hwcomposer/hwcomposer_context.cpp     |  5 ++++
+ hwcomposer/hwcomposer_context.h       |  1 +
+ hwcomposer/qeglfsintegration.cpp      |  6 +++++
+ 6 files changed, 58 insertions(+)
+
+diff --git a/hwcomposer/hwcomposer_backend.h b/hwcomposer/hwcomposer_backend.h
+index 730b88f..a7c0cc0 100644
+--- a/hwcomposer/hwcomposer_backend.h
++++ b/hwcomposer/hwcomposer_backend.h
+@@ -112,6 +112,9 @@ public:
+     virtual void swap(EGLNativeDisplayType display, EGLSurface surface) = 0;
+     virtual bool ambientModeSupport() {return false;}
+     virtual void ambientModeEnabled(bool enable);
++    // Between begin and end of an update of the ambient screen the display may
++    // stay in doze. begin: whether it will. end: whether it was suspended by it.
++    virtual bool ambientUpdate(bool begin) { Q_UNUSED(begin); return false; }
+     virtual void sleepDisplay(bool sleep) = 0;
+     virtual float refreshRate() = 0;
+ 
+diff --git a/hwcomposer/hwcomposer_backend_v20.cpp b/hwcomposer/hwcomposer_backend_v20.cpp
+index 1867c8d..31b7ac9 100644
+--- a/hwcomposer/hwcomposer_backend_v20.cpp
++++ b/hwcomposer/hwcomposer_backend_v20.cpp
+@@ -231,6 +231,11 @@ void HWC2Window::present(HWComposerNativeWindowBuffer *buffer)
+         if (m_updateInDoze && lastPresentFence != -1) {
+             sync_wait(lastPresentFence, 200);
+         }
++        // Several frames make an update; with the end of it the display can be
++        // handed over to hardware that draws on its own.
++        if (m_updateInDoze && m_backend->deferSuspend()) {
++            return;
++        }
+         hwc2_compat_display_set_power_mode(hwcDisplay, HWC2_POWER_MODE_DOZE_SUSPEND);
+     }
+ }
+@@ -244,6 +249,8 @@ HwComposerBackend_v20::HwComposerBackend_v20(hw_module_t *hwc_module, power_modu
+     , hwc2_primary_display(NULL)
+     , hwc2_primary_layer(NULL)
+     , m_displayOff(true)
++    , m_deferSuspend(false)
++    , m_awaitsSuspend(false)
+ {
+     procs = new HwcProcs_v20();
+     procs->on_vsync_received = hwc2_callback_vsync;
+@@ -345,10 +352,39 @@ HwComposerBackend_v20::swap(EGLNativeDisplayType display, EGLSurface surface)
+ #endif
+ }
+ 
++bool
++HwComposerBackend_v20::ambientUpdate(bool begin)
++{
++    if (begin) {
++        m_deferSuspend = m_dozing && qgetenv("QPA_HWC2_FORCE_DOZE_UPDATE") == "doze";
++        return m_deferSuspend;
++    }
++    m_deferSuspend = false;
++    if (!m_awaitsSuspend.exchange(false)) {
++        return false;
++    }
++    hwc2_compat_display_set_power_mode(hwc2_primary_display, HWC2_POWER_MODE_DOZE_SUSPEND);
++    return true;
++}
++
++bool
++HwComposerBackend_v20::deferSuspend()
++{
++    if (!m_deferSuspend) {
++        return false;
++    }
++    m_awaitsSuspend = true;
++    // The update may have ended meanwhile, on another thread. Whoever takes the
++    // flag suspends the display.
++    return m_deferSuspend || !m_awaitsSuspend.exchange(false);
++}
++
+ void
+ HwComposerBackend_v20::sleepDisplay(bool sleep)
+ {
+     m_displayOff = sleep;
++    m_deferSuspend = false;
++    m_awaitsSuspend = false;
+     if (sleep) {
+         // Stop the timer so we don't end up calling into eventControl after the
+         // screen has been turned off. Doing so leads to logcat errors being
+diff --git a/hwcomposer/hwcomposer_backend_v20.h b/hwcomposer/hwcomposer_backend_v20.h
+index 396d352..b2d8385 100644
+--- a/hwcomposer/hwcomposer_backend_v20.h
++++ b/hwcomposer/hwcomposer_backend_v20.h
+@@ -52,6 +52,7 @@
+ 
+ #include <QObject>
+ #include <QBasicTimer>
++#include <atomic>
+ 
+ class HwcProcs_v20;
+ class QWindow;
+@@ -69,6 +70,7 @@ public:
+     {
+         return true;
+     };
++    virtual bool ambientUpdate(bool begin) Q_DECL_OVERRIDE;
+     virtual void sleepDisplay(bool sleep);
+     virtual float refreshRate();
+     virtual bool getScreenSizes(int *width, int *height, float *physical_width, float *physical_height);
+@@ -76,6 +78,9 @@ public:
+     {
+         return m_dozing;
+     }
++    // An ambient update is going on: called when its frame is on the panel,
++    // true if the end of the update will suspend the display.
++    bool deferSuspend();
+ 
+     virtual bool requestUpdate(QEglFSWindow *window) Q_DECL_OVERRIDE;
+ 
+@@ -96,6 +101,8 @@ private:
+ 
+     bool m_displayOff;
+     bool m_dozing;
++    std::atomic<bool> m_deferSuspend;
++    std::atomic<bool> m_awaitsSuspend;
+     QBasicTimer m_deliverUpdateTimeout;
+     QBasicTimer m_vsyncTimeout;
+     QSet<QWindow *> m_pendingUpdate;
+diff --git a/hwcomposer/hwcomposer_context.cpp b/hwcomposer/hwcomposer_context.cpp
+index 59d6292..8b7f59d 100644
+--- a/hwcomposer/hwcomposer_context.cpp
++++ b/hwcomposer/hwcomposer_context.cpp
+@@ -161,6 +161,11 @@ void HwComposerContext::ambientModeEnabled(bool enable)
+     backend->ambientModeEnabled(enable);
+ }
+ 
++bool HwComposerContext::ambientUpdate(bool begin)
++{
++    return backend->ambientUpdate(begin);
++}
++
+ void HwComposerContext::sleepDisplay(bool sleep)
+ {
+     if (sleep) {
+diff --git a/hwcomposer/hwcomposer_context.h b/hwcomposer/hwcomposer_context.h
+index 666e928..0ccca74 100644
+--- a/hwcomposer/hwcomposer_context.h
++++ b/hwcomposer/hwcomposer_context.h
+@@ -90,6 +90,7 @@ public:
+ 
+     bool ambientModeSupport();
+     void ambientModeEnabled(bool enable);
++    bool ambientUpdate(bool begin);
+     void sleepDisplay(bool sleep);
+     qreal refreshRate() const;
+ 
+diff --git a/hwcomposer/qeglfsintegration.cpp b/hwcomposer/qeglfsintegration.cpp
+index f1d65c8..7386bf4 100644
+--- a/hwcomposer/qeglfsintegration.cpp
++++ b/hwcomposer/qeglfsintegration.cpp
+@@ -230,6 +230,12 @@ void *QEglFSIntegration::nativeResourceForIntegration(const QByteArray &resource
+         mHwc->ambientModeEnabled(true);
+     } else if (lowerCaseResource == "ambientdisable") {
+         mHwc->ambientModeEnabled(false);
++    } else if (lowerCaseResource == "ambientupdatebegin") {
++        // Whether the display stays in doze until ambientupdateend
++        return reinterpret_cast<void *>(mHwc->ambientUpdate(true));
++    } else if (lowerCaseResource == "ambientupdateend") {
++        // Whether this is what suspended the display
++        return reinterpret_cast<void *>(mHwc->ambientUpdate(false));
+     } else if (lowerCaseResource == "displayoff") {
+         // Called from lipstick to turn off the display (src/homeapplication.cpp)
+         mHwc->sleepDisplay(true);
