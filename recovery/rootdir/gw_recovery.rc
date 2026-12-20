@@ -1,0 +1,30 @@
+# GW-Advanced SM-L705F Recovery Init Services
+#
+# Coexists cleanly with stock init.rc, init.recovery.s5e5535.rc,
+# init.recovery.s5e5535.wlbt.rc, and init.recovery.samsung.rc.
+# Stock `recovery` and `wirelessd` services are NOT modified or removed.
+
+on boot
+    mkdir /tmp/gw-recovery 0700 root root
+    start gw_wifiadb
+
+service gw_wifiadb /system/bin/sh /system/bin/gw_wifiadb.sh
+    disabled
+    oneshot
+    user root
+    group root
+    seclabel u:r:recovery:s0
+
+service gw_powerd /system/bin/sh /system/bin/gw_powerd.sh
+    disabled
+    oneshot
+    user root
+    group root
+    seclabel u:r:recovery:s0
+
+service gw_ui /system/bin/gw_ui
+    disabled
+    oneshot
+    user root
+    group root
+    seclabel u:r:recovery:s0
