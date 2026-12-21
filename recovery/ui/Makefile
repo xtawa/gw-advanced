@@ -9,7 +9,8 @@ ARM_CC    ?= arm-linux-gnueabihf-gcc
 ARM_STRIP ?= arm-linux-gnueabihf-strip
 HOST_CC   ?= gcc
 
-CFLAGS_COMMON := -O2 -Wall -Wextra -std=gnu11
+GW_VERSION ?= v0.9-rc3
+CFLAGS_COMMON := -O2 -Wall -Wextra -std=gnu11 -DGW_VERSION=\"$(GW_VERSION)\"
 ARM_CFLAGS    := $(CFLAGS_COMMON) -march=armv7-a -mfpu=vfpv3-d16 -static
 HOST_CFLAGS   := $(CFLAGS_COMMON) -DGW_UI_HOST_TEST
 

@@ -6,6 +6,8 @@
 
 on boot
     mkdir /tmp/gw-recovery 0700 root root
+    # Start the read-only monitor here, independently of the network helper.
+    start gw_powerd
     start gw_wifiadb
 
 service gw_wifiadb /system/bin/sh /system/bin/gw_wifiadb.sh
@@ -17,7 +19,6 @@ service gw_wifiadb /system/bin/sh /system/bin/gw_wifiadb.sh
 
 service gw_powerd /system/bin/sh /system/bin/gw_powerd.sh
     disabled
-    oneshot
     user root
     group root
     seclabel u:r:recovery:s0

@@ -40,7 +40,7 @@ def main():
                 ["bash", os.path.join(ROOT, "scripts/build_recovery.sh"),
                  "--stock", STOCK_RECOVERY,
                  "--out", out_dir,
-                 "--version", "v0.9-rc1",
+                 "--version", "v0.9-rc3",
                  "--avb-key", key_pem],
                 check=True,
             )
@@ -77,25 +77,40 @@ def main():
         ]:
             assert req in entries, f"Missing expected ramdisk entry: {req}"
 
+        # Confirm embedded gw_ui carries exact version string (not stale v0.9-rc1)
+        assert b"v0.9-rc3" in entries["system/bin/gw_ui"].data, "gw_ui missing v0.9-rc3 version string!"
+
+        # Confirm gw_recovery.rc starts gw_powerd directly on boot
+        rc_txt = entries["system/etc/init/gw_recovery.rc"].data.decode("utf-8", "replace")
+        assert "start gw_powerd" in rc_txt
+
         # Confirm prop.default keeps ro.adb.secure=1 by default
         prop_txt = entries["prop.default"].data.decode("utf-8", "replace")
         assert "ro.secure=0" in prop_txt
         assert "ro.debuggable=1" in prop_txt
         assert "ro.adb.secure=1" in prop_txt
 
-        # Verify embedded sepolicy inside candidate image (incl. P0-1 & P0-3 rules)
+        # Verify embedded sepolicy inside candidate image (incl. P0-1, P0-3, and RC3 adbd->su rules)
         sepol_p = os.path.join(td, "embedded_sepolicy")
         open(sepol_p, "wb").write(entries["sepolicy"].data)
         info = subprocess.check_output(["seinfo", sepol_p], text=True)
         assert "Policy Version:             30" in info
         assert "Permissives:           0" in info
-        s1 = subprocess.check_output(["sesearch", "-A", "-s", "recovery", "-t", "shell_exec", "-c", "file", "-p", "entrypoint", sepol_p], text=True)
-        assert "entrypoint" in s1
-        s2 = subprocess.check_output(["sesearch", "-A", "-s", "recovery", "-t", "adbd_config_prop", "-c", "property_service", "-p", "set", sepol_p], text=True)
-        assert "set" in s2
-        s3 = subprocess.check_output(["sesearch", "-A", "-s", "su", "-t", "recovery_block_device", "-c", "blk_file", "-p", "write", sepol_p], text=True)
-        assert "write" in s3
-        print("  PASS: embedded ramdisk files, ro.adb.secure=1, stock wirelessd, and P0/P1 SELinux policy verified")
+        for s, t, c, p in [
+            ("recovery", "shell_exec", "file", "entrypoint"),
+            ("recovery", "adbd_config_prop", "property_service", "set"),
+            ("adbd", "su", "process", "dyntransition"),
+            ("su", "port", "tcp_socket", "name_bind"),
+            ("su", "adb_keys_file", "file", "read"),
+            ("su", "sysfs_battery", "file", "read"),
+            ("su", "cache_file", "dir", "mounton"),
+            ("su", "recovery_block_device", "blk_file", "write"),
+            ("recovery", "proc_net_tcp_udp", "file", "read"),
+            ("recovery", "system_lib_file", "system", "module_load"),
+        ]:
+            out = subprocess.check_output(["sesearch", "-A", "-s", s, "-t", t, "-c", c, "-p", p, sepol_p], text=True)
+            assert p in out, f"Missing embedded sepolicy rule: {s} -> {t}:{c} {p}"
+        print("  PASS: embedded ramdisk files, v0.9-rc3 UI, ro.adb.secure=1, stock wirelessd, and RC3 SELinux policy verified")
 
         print("[3/4] Verifying AVB signature on candidate image...")
         avb_info = avb_tool.parse_avb_image(avb_img)

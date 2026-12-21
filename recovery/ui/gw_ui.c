@@ -42,7 +42,9 @@
 
 #include "font.h"
 
-#define GW_VERSION "v0.9-rc1"
+#ifndef GW_VERSION
+#define GW_VERSION "v0.9-rc3"
+#endif
 #define GW_MODEL   "SM-L705F"
 
 #define DEFAULT_W 480
@@ -116,9 +118,14 @@ typedef struct {
     char charge_type[32];
     char charger_online[16];
     char charger_source[24];
+    char wireless_online[16];
+    char wpc_online_raw[16];
     char temp_c[16];
     char temp_alert[16];
+    char unit_profile[24];
+    char volt_unit[12];
     char volt_mv[16];
+    char curr_unit[12];
     char curr_ma[16];
     char batt_est_mw[16];
     char charge_counter[24];
@@ -415,9 +422,14 @@ static void load_power_state(power_state_t *p)
     snprintf(p->charge_type, sizeof(p->charge_type), "N/A");
     snprintf(p->charger_online, sizeof(p->charger_online), "Unknown");
     snprintf(p->charger_source, sizeof(p->charger_source), "Unknown");
+    snprintf(p->wireless_online, sizeof(p->wireless_online), "N/A");
+    snprintf(p->wpc_online_raw, sizeof(p->wpc_online_raw), "N/A");
     snprintf(p->temp_c, sizeof(p->temp_c), "N/A");
     snprintf(p->temp_alert, sizeof(p->temp_alert), "NONE");
+    snprintf(p->unit_profile, sizeof(p->unit_profile), "unverified");
+    snprintf(p->volt_unit, sizeof(p->volt_unit), "?");
     snprintf(p->volt_mv, sizeof(p->volt_mv), "N/A");
+    snprintf(p->curr_unit, sizeof(p->curr_unit), "?");
     snprintf(p->curr_ma, sizeof(p->curr_ma), "N/A");
     snprintf(p->batt_est_mw, sizeof(p->batt_est_mw), "N/A");
     snprintf(p->charge_counter, sizeof(p->charge_counter), "N/A");
@@ -442,9 +454,14 @@ static void load_power_state(power_state_t *p)
         else if (!strcmp(k, "CHARGE_TYPE")) snprintf(p->charge_type, sizeof(p->charge_type), "%s", v);
         else if (!strcmp(k, "CHARGER_ONLINE")) snprintf(p->charger_online, sizeof(p->charger_online), "%s", v);
         else if (!strcmp(k, "CHARGER_SOURCE")) snprintf(p->charger_source, sizeof(p->charger_source), "%s", v);
+        else if (!strcmp(k, "WIRELESS_ONLINE")) snprintf(p->wireless_online, sizeof(p->wireless_online), "%s", v);
+        else if (!strcmp(k, "WPC_ONLINE_RAW")) snprintf(p->wpc_online_raw, sizeof(p->wpc_online_raw), "%s", v);
         else if (!strcmp(k, "TEMP_C")) snprintf(p->temp_c, sizeof(p->temp_c), "%s", v);
         else if (!strcmp(k, "TEMP_ALERT")) snprintf(p->temp_alert, sizeof(p->temp_alert), "%s", v);
+        else if (!strcmp(k, "UNIT_PROFILE")) snprintf(p->unit_profile, sizeof(p->unit_profile), "%s", v);
+        else if (!strcmp(k, "VOLT_UNIT")) snprintf(p->volt_unit, sizeof(p->volt_unit), "%s", v);
         else if (!strcmp(k, "VOLT_MV")) snprintf(p->volt_mv, sizeof(p->volt_mv), "%s", v);
+        else if (!strcmp(k, "CURR_UNIT")) snprintf(p->curr_unit, sizeof(p->curr_unit), "%s", v);
         else if (!strcmp(k, "CURR_MA")) snprintf(p->curr_ma, sizeof(p->curr_ma), "%s", v);
         else if (!strcmp(k, "BATT_EST_MW")) snprintf(p->batt_est_mw, sizeof(p->batt_est_mw), "%s", v);
         else if (!strcmp(k, "CHARGE_COUNTER")) snprintf(p->charge_counter, sizeof(p->charge_counter), "%s", v);
@@ -637,13 +654,13 @@ static void draw_page_battery(const power_state_t *p)
 {
     char b0[64], b1[64], b2[64], b3[64], b4[64], b5[64], b6[64], b7[64], b8[64];
     snprintf(b0, sizeof(b0), "Capacity: %s%% (%s)", p->capacity, p->status);
-    snprintf(b1, sizeof(b1), "Charger: %s (online=%s)", p->charger_source, p->charger_online);
+    snprintf(b1, sizeof(b1), "Chg:%s wir=%s wpc=%s", p->charger_source, p->wireless_online, p->wpc_online_raw);
     snprintf(b2, sizeof(b2), "Type: %s | Health: %s", p->charge_type, p->health);
     snprintf(b3, sizeof(b3), "Temp: %s C (alert=%s)", p->temp_c, p->temp_alert);
-    snprintf(b4, sizeof(b4), "Voltage: %s mV", p->volt_mv);
-    snprintf(b5, sizeof(b5), "Current: %s mA (raw sign)", p->curr_ma);
+    snprintf(b4, sizeof(b4), "Volt: %s mV (%s)", p->volt_mv, p->volt_unit);
+    snprintf(b5, sizeof(b5), "Curr: %s mA (%s raw sign)", p->curr_ma, p->curr_unit);
     snprintf(b6, sizeof(b6), "Batt Est: %s mW (not WPC in)", p->batt_est_mw);
-    snprintf(b7, sizeof(b7), "Full/Des: %s / %s", p->charge_full, p->charge_full_design);
+    snprintf(b7, sizeof(b7), "Profile: %s", p->unit_profile);
     snprintf(b8, sizeof(b8), "Flash Gate: %s", p->flash_safe);
     const char *lines[] = {b0, b1, b2, b3, b4, b5, b6, b7, b8};
     draw_info_lines("BATTERY TELEMETRY", p, lines, 9);

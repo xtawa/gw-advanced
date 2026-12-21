@@ -229,19 +229,36 @@ def test_offline_sepolicy():
         assert "Policy Version:             30" in info
         assert "Permissives:           0" in info
 
-        # Verify P0-1, P0-2, P0-3, P1-1 critical rules via sesearch
+        # Verify P0/P1/RC3 critical rules via sesearch (incl. adbd->su dyntransition & su-hosted adbd daemon rules)
         checks = [
             ("recovery", "shell_exec", "file", "entrypoint"),
             ("recovery", "system_file", "file", "entrypoint"),
             ("init", "recovery", "process", "noatsecure"),
             ("recovery", "adbd_config_prop", "property_service", "set"),     # P0-1
+            ("recovery", "ctl_adbd_prop", "property_service", "set"),        # RC3
             ("recovery", "rootfs", "file", "write"),                          # P0-2
             ("recovery", "adb_keys_file", "file", "write"),                   # P0-2
             ("adbd", "su", "process", "transition"),                          # P0-3
+            ("adbd", "su", "process", "dyntransition"),                       # RC3 P0-A (selinux_android_setcon)
+            ("adbd", "tmpfs", "file", "write"),                               # RC3 P0 (adb push /tmp)
+            ("su", "su", "tcp_socket", "listen"),                             # RC3 P0-B (adbd TCP 5555 in su)
+            ("su", "port", "tcp_socket", "name_bind"),                        # RC3 P0-B
+            ("su", "node", "tcp_socket", "node_bind"),                        # RC3 P0-B
+            ("su", "adb_keys_file", "file", "read"),                          # RC3 P0-B
+            ("su", "adbd_config_prop", "file", "read"),                       # RC3 P0-B
+            ("su", "functionfs", "file", "write"),                            # RC3 P0-B
+            ("su", "ffs_control_prop", "property_service", "set"),            # RC3 P0-B
+            ("su", "proc_last_kmsg", "file", "read"),                         # RC3 diagnostics
+            ("su", "sysfs_battery", "file", "read"),                          # RC3 Pro-audit P1-1 (gw_adb_backup battery gate)
+            ("su", "cache_file", "dir", "mounton"),                           # RC3 Pro-audit P1-2 (mount /cache from su)
+            ("su", "tmpfs", "dir", "mounton"),                                # RC3 Pro-audit P1-2 (mount on /tmp from su)
             ("su", "recovery_block_device", "blk_file", "write"),             # P0-3
             ("su", "tmpfs", "file", "write"),                                 # P0-3
             ("su", "system_file", "file", "execute_no_trans"),                # P0-3
             ("recovery", "proc_modules", "file", "read"),                     # P1-1
+            ("recovery", "proc_cmdline", "file", "read"),                     # RC3
+            ("recovery", "proc_net_tcp_udp", "file", "read"),                 # RC3 Pro-audit P1-3 (count_adb_clients)
+            ("recovery", "system_lib_file", "system", "module_load"),         # RC3 Pro-audit P1-4 (rfkill.ko fallback)
             ("recovery", "shell_data_file", "file", "write"),                 # P1-1
         ]
         for s, t, c, p in checks:
@@ -256,7 +273,7 @@ def test_offline_sepolicy():
         )
         info_diag = subprocess.check_output(["seinfo", out_diag], text=True)
         assert "Permissives:           4" in info_diag
-        print(f"  PASS: all {len(checks)} P0/P1 SELinux rules verified via seinfo & sesearch")
+        print(f"  PASS: all {len(checks)} P0/P1/RC3 SELinux rules verified via seinfo & sesearch")
 
 
 def main():

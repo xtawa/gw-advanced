@@ -17,9 +17,55 @@ GW_POWER_LOG="${GW_POWER_LOG:-/tmp/gw_powerd.log}"
 GW_POWER_INTERVAL="${GW_POWER_INTERVAL:-3}"
 GW_ONCE="${GW_ONCE:-0}"
 
+# This is telemetry provenance, not an authorization or a boot decision. A
+# model/build property alone does not identify the active vendor power drivers.
+GW_MODULE_NOTES_ROOT="${GW_MODULE_NOTES_ROOT:-/sys/module}"
+power_cmd() {
+    if command -v "$1" >/dev/null 2>&1; then
+        "$@"
+    elif command -v toybox >/dev/null 2>&1; then
+        toybox "$@"
+    else
+        return 127
+    fi
+}
+get_stock_prop() {
+    if command -v getprop >/dev/null 2>&1; then
+        getprop "$1"
+    elif command -v toolbox >/dev/null 2>&1; then
+        toolbox getprop "$1"
+    else
+        power_cmd getprop "$1"
+    fi
+}
+note_hex() {
+    [ -r "$1" ] || return 1
+    power_cmd od -An -v -tx1 "$1" 2>/dev/null | power_cmd tr -d ' \r\n\t'
+}
+BZF4_IDENTITY=0
+if [ "$(get_stock_prop ro.product.system.model 2>/dev/null)" = "SM-L705F" ] &&
+   [ "$(get_stock_prop ro.build.version.incremental 2>/dev/null)" = "L705FXXS3BZF4" ]; then
+    BZF4_IDENTITY=1
+fi
+# The complete GNU ELF note (header + build ID) from each exact stock module.
+# Recheck notes on each sample: either driver may be absent or probed late.
+read_unit_profile() {
+    UNIT_PROFILE=unverified
+    BATT_VOLTAGE_DEFAULT=unknown
+    BATT_CURRENT_DEFAULT=unknown
+    [ "$BZF4_IDENTITY" = 1 ] || return 0
+    [ "$(note_hex "$GW_MODULE_NOTES_ROOT/sec_battery/notes/.note.gnu.build-id")" = \
+        040000001400000003000000474e55005844ebce1093acc00e8a6b965273260e84527a53 ] || return 0
+    [ "$(note_hex "$GW_MODULE_NOTES_ROOT/s2mpw05_fuelgauge/notes/.note.gnu.build-id")" = \
+        040000001400000003000000474e5500acd8194b08250ff4455ee6ae823967eb16787eae ] || return 0
+    UNIT_PROFILE=sm-l705f-bzf4
+    BATT_VOLTAGE_DEFAULT=uV
+    BATT_CURRENT_DEFAULT=mA
+}
+
 read_node() {
     if [ -r "$1" ]; then
-        tr -d '\r\n' < "$1" 2>/dev/null
+        power_cmd tr -d '\r\n' < "$1" 2>/dev/null
     fi
 }
 
@@ -38,6 +84,42 @@ is_int() {
             ;;
         *) return 0 ;;
     esac
+}
+
+# Convert only an explicitly identified source/units pair. The Samsung exports
+# are unverified on this firmware: keep raw evidence rather than guessing units.
+# M_MILLI is signed; M_FRAC is the unsigned remainder in microunits.
+read_metric() {
+    M_SOURCE=battery
+    M_UNIT=$2
+    value=$(read_node "$BATT/$1")
+    if [ -z "$value" ]; then
+        M_SOURCE=s2mpw05-fuelgauge
+        M_UNIT=$3
+        value=$(read_node "$FG/$1")
+    fi
+    if [ -z "$value" ]; then M_SOURCE=none; M_UNIT=unknown; fi
+    case "$1:$M_UNIT" in
+        voltage_now:uV|voltage_now:mV|current_now:uA|current_now:mA) ;;
+        *) M_UNIT=unknown ;;
+    esac
+    M_RAW=N/A; M_MILLI=N/A; M_FRAC=0
+    # Canonical decimal only: never evaluate a sysfs string as shell arithmetic.
+    digits=$value; minus=
+    case "$digits" in -*) minus=-; digits=${digits#-} ;; +*) digits=${digits#+} ;; esac
+    case "$digits" in ''|*[!0-9]*) return ;; esac
+    while [ "${digits#0}" != "$digits" ]; do digits=${digits#0}; done
+    if [ -z "$digits" ]; then digits=0; minus=; fi
+    M_RAW=$minus$digits
+    # Deliberately wider than a watch reading; avoid signed-32-bit overflow.
+    [ "${#digits}" -le 9 ] || return
+    if [ "$1" = voltage_now ] && [ "$minus" = - ]; then return; fi
+    case "$M_UNIT" in
+        uA|uV) whole=$((digits / 1000)); M_FRAC=$((digits % 1000)) ;;
+        mA|mV) whole=$digits ;;
+        *) return ;;
+    esac
+    if [ "$whole" = 0 ]; then M_MILLI=0; else M_MILLI=$minus$whole; fi
 }
 
 poll_once() {
@@ -112,41 +194,32 @@ poll_once() {
         TEMP_C="N/A"
     fi
 
-    # Voltage (normalize uV -> mV if magnitude > 100000)
-    RAW_V="$(read_node "$BATT/voltage_now")"
-    [ -z "$RAW_V" ] && RAW_V="$(read_node "$FG/voltage_now")"
-    if is_int "$RAW_V"; then
-        if [ "$RAW_V" -gt 100000 ]; then
-            VOLT_MV=$((RAW_V / 1000))
-        else
-            VOLT_MV="$RAW_V"
-        fi
-    else
-        VOLT_MV="N/A"
+    # This stock profile is valid only for the battery node. The exact stock
+    # fuel-gauge descriptor exposes ONLINE, not these two internal getters.
+    read_unit_profile
+    read_metric voltage_now "${GW_BATT_VOLTAGE_UNIT:-$BATT_VOLTAGE_DEFAULT}" "${GW_FG_VOLTAGE_UNIT:-unknown}"
+    VOLT_RAW=$M_RAW; VOLT_UNIT=$M_UNIT; VOLT_SOURCE=$M_SOURCE; VOLT_MV=$M_MILLI
+    # The verified stock manager can cache 0 on a missing/failed gauge read.
+    # Continue to report the raw value, but do not claim a measured 0 V pack.
+    if [ "$UNIT_PROFILE" = sm-l705f-bzf4 ] && [ "$VOLT_SOURCE" = battery ] && [ "$VOLT_RAW" = 0 ]; then
+        VOLT_MV=N/A
     fi
+    read_metric current_now "${GW_BATT_CURRENT_UNIT:-$BATT_CURRENT_DEFAULT}" "${GW_FG_CURRENT_UNIT:-unknown}"
+    CURR_RAW=$M_RAW; CURR_UNIT=$M_UNIT; CURR_SOURCE=$M_SOURCE; CURR_MA=$M_MILLI
 
-    # Current (normalize uA -> mA if |val| > 10000; preserve raw sign transparently)
-    RAW_I="$(read_node "$BATT/current_now")"
-    [ -z "$RAW_I" ] && RAW_I="$(read_node "$FG/current_now")"
-    if is_int "$RAW_I"; then
-        abs_i="$RAW_I"
-        [ "$abs_i" -lt 0 ] && abs_i=$(( -abs_i ))
-        if [ "$abs_i" -gt 10000 ]; then
-            CURR_MA=$((RAW_I / 1000))
-        else
-            CURR_MA="$RAW_I"
-        fi
-    else
-        CURR_MA="N/A"
-    fi
-
-    # Battery pack electrical estimate only (mW = mV * |mA| / 1000); NOT labeled as WPC pad input power
+    # Battery-pack estimate only, not pad input. Keep sub-mA current when
+    # calculating integer mW. Split products for 32-bit recovery shells and
+    # decline an out-of-range result instead of overflowing into a plausible one.
+    BATT_EST_MW="N/A"
     if is_int "$VOLT_MV" && is_int "$CURR_MA"; then
-        abs_ma="$CURR_MA"
-        [ "$abs_ma" -lt 0 ] && abs_ma=$(( -abs_ma ))
-        BATT_EST_MW=$(( (VOLT_MV * abs_ma) / 1000 ))
-    else
-        BATT_EST_MW="N/A"
+        abs_ma=${CURR_MA#-}
+        if [ "$abs_ma" = 0 ] || [ "$VOLT_MV" -le "$((2147483647 / abs_ma))" ]; then
+            vi=$((VOLT_MV * abs_ma))
+            rem=$(((vi % 1000) * 1000))
+            if [ "$M_FRAC" = 0 ] || [ "$VOLT_MV" -le "$(((2147483647 - rem) / M_FRAC))" ]; then
+                BATT_EST_MW=$((vi / 1000 + (rem + VOLT_MV * M_FRAC) / 1000000))
+            fi
+        fi
     fi
 
     # Optional charge counters
@@ -167,7 +240,7 @@ poll_once() {
         fi
     fi
 
-    # Safe-to-flash advisory gate: capacity >= 25%, OR (>= 15% AND actively charging), and not overheated
+    # Safe-to-flash advisory gate: capacity >= 25%, OR (>= 15% AND a charger reports online), and not overheated
     FLASH_SAFE="UNKNOWN"
     if [ "$TEMP_ALERT" = "HIGH" ]; then
         FLASH_SAFE="BLOCK_TEMP"
@@ -179,17 +252,29 @@ poll_once() {
         fi
     fi
 
-    cat <<EOF > "${GW_POWER_STATE}.new"
+    WIR_STATE="${WIR_ON:-N/A}"
+    WPC_STATE="${WPC_ON:-N/A}"
+
+    power_cmd cat <<EOF > "${GW_POWER_STATE}.new"
 CAPACITY=$CAPACITY
 STATUS=$STATUS
 HEALTH=$HEALTH
 CHARGE_TYPE=$CHARGE_TYPE
 CHARGER_ONLINE=$CHARGER_ONLINE
 CHARGER_SOURCE=$CHARGER_SOURCE
+WIRELESS_ONLINE=$WIR_STATE
+WPC_ONLINE_RAW=$WPC_STATE
 TEMP_RAW=$TEMP_RAW
 TEMP_C=$TEMP_C
 TEMP_ALERT=$TEMP_ALERT
+UNIT_PROFILE=$UNIT_PROFILE
+VOLT_RAW=$VOLT_RAW
+VOLT_UNIT=$VOLT_UNIT
+VOLT_SOURCE=$VOLT_SOURCE
 VOLT_MV=$VOLT_MV
+CURR_RAW=$CURR_RAW
+CURR_UNIT=$CURR_UNIT
+CURR_SOURCE=$CURR_SOURCE
 CURR_MA=$CURR_MA
 BATT_EST_MW=$BATT_EST_MW
 CHARGE_COUNTER=$CHG_CTR
@@ -198,11 +283,11 @@ CHARGE_FULL_DESIGN=$CHG_DESIGN
 BATT_ALERT=$BATT_ALERT
 FLASH_SAFE=$FLASH_SAFE
 EOF
-    mv "${GW_POWER_STATE}.new" "$GW_POWER_STATE"
+    power_cmd mv "${GW_POWER_STATE}.new" "$GW_POWER_STATE"
 
-    CUR_SIG="${CHARGER_SOURCE}:${STATUS}:${BATT_ALERT}:${TEMP_ALERT}"
+    CUR_SIG="${CHARGER_SOURCE}:${WIR_STATE}:${WPC_STATE}:${STATUS}:${BATT_ALERT}:${TEMP_ALERT}"
     if [ "$CUR_SIG" != "$PREV_SIG" ]; then
-        echo "gw_powerd: cap=${CAPACITY}% status=${STATUS} src=${CHARGER_SOURCE} temp=${TEMP_C}C v=${VOLT_MV}mV i=${CURR_MA}mA batt_alert=${BATT_ALERT} temp_alert=${TEMP_ALERT}" >> "$GW_POWER_LOG"
+        echo "gw_powerd: cap=${CAPACITY}% status=${STATUS} src=${CHARGER_SOURCE} wir=${WIR_STATE} wpc=${WPC_STATE} temp=${TEMP_C}C v=${VOLT_MV}mV i=${CURR_MA}mA profile=${UNIT_PROFILE} batt_alert=${BATT_ALERT} temp_alert=${TEMP_ALERT}" >> "$GW_POWER_LOG"
         PREV_SIG="$CUR_SIG"
     fi
 }
@@ -213,5 +298,5 @@ echo "gw_powerd: starting monitor on $GW_PSY_ROOT" >> "$GW_POWER_LOG"
 while :; do
     poll_once
     [ "$GW_ONCE" = "1" ] && exit 0
-    sleep "$GW_POWER_INTERVAL"
+    power_cmd sleep "$GW_POWER_INTERVAL" || exit 1
 done

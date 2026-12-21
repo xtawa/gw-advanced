@@ -39,6 +39,13 @@ jobs:
       - name: Run V0.2-V0.4 Wi-Fi, ADB, NetOdin & SELinux patcher tests
         run: python3 tests/test_v02_v04_wifi_sepolicy.py
 
+      - name: Run BZF4 power telemetry units & local startup tests (sh & bash)
+        run: |
+          GW_TEST_SHELL=sh python3 tests/test_power_telemetry_units.py
+          GW_TEST_SHELL=bash python3 tests/test_power_telemetry_units.py
+          LOCAL_INIT_TEST_SHELL=sh python3 tests/test_gw_recovery_local_startup.py
+          LOCAL_INIT_TEST_SHELL=bash python3 tests/test_gw_recovery_local_startup.py
+
       - name: Run V0.5-V0.6 Power monitor, ARMv7 cross-compile, QEMU & UI preview tests
         run: python3 tests/test_v05_v06_power_ui.py
 

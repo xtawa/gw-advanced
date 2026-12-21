@@ -1,44 +1,28 @@
-# SM-L705F Battery Driver & Wireless Charging Analysis (V0.5)
+# SM-L705F battery and CPS4019 recovery telemetry (L705FXXS3BZF4)
 
-## 1. Verified Hardware & Driver Stack `[Static-Verified]`
+## Verified in the stock TGY recovery
 
-From stock `recovery.img` ramdisk modules and decompiled `recovery_dtbo` (`dtbo_00.dts`, `cps4019-charger@30`):
+The source is the extracted `SAMFW.COM_SM-L705F_TGY_L705FXXS3BZF4_fac` recovery, not a custom recovery image. The ramdisk's `lib/modules/modules.load.recovery` lists the Exynos W1000 PMIC, Samsung battery manager, fuel gauge, charger, wireless receiver and thermal modules; `modules.dep` records their dependency graph. The recovery DTBO pairs `battery` with `s2mpw05-fuelgauge` and `s2mpw05-charger`, and configures `cps4019-charger@30`. In the seven inspected DTBO entries, `cps4019,tx-off-high-temp=480` is a **DT configuration**, not a measured receiver cutoff.
 
-| Subsystem | Driver Module (in stock recovery ramdisk) | Power Supply / Sysfs Node | Key Details |
-|---|---|---|---|
-| **Battery Manager** | `lib/modules/sec-battery.ko` | `/sys/class/power_supply/battery/` | Main telemetry hub (`capacity`, `status`, `health`, `temp`, `voltage_now`, `current_now`, `charge_type`, `charge_counter`, `charge_full`, `charge_full_design`). |
-| **PMIC / System Charger** | `lib/modules/s2mpw05_mfd.ko`, `s2mpw05-charger.ko`, `s2mpw05-muic.ko` | `/sys/class/power_supply/s2mpw05-charger/` | Exynos W1000 main PMIC charger interface. |
-| **Fuel Gauge** | `lib/modules/s2mpw05-fuelgauge.ko`, `s2mpw05_adc_5535.ko` | `/sys/class/power_supply/s2mpw05-fuelgauge/` | Backup source for `capacity`, `voltage_now`, `current_now`, `temp`. |
-| **Wireless Power Receiver (WPC)** | `lib/modules/cps4019-charger.ko` | `/sys/class/power_supply/wireless/` & `/sys/class/power_supply/wpc/` | I²C `@0x30` (`compatible = "cps4019,i2c"`), DT thermal cutoff `cps4019,tx-off-high-temp = <0x1e0>` (**48.0 °C**), `cc_cv_threshold = 0x37`, `half_bridge_threshold = 0x3c`. |
-| **Thermistors** | `lib/modules/sec_thermistor.ko`, `exynos_thermal_v2.ko` | Thermal zones + `battery/temp` | `sec_ap_thermistor`, `sec_cp_thermistor`, `batt_temp` in tenths of °C. |
-| **Stock Charger Binary** | `/system/bin/charger` | `android.hardware.health@2.0/2.1` | Present in recovery ramdisk for offline LPM charging mode. |
+| Source | Exact stock export | What it does not prove |
+|---|---|---|
+| `battery` (`sec-battery.ko`) | `voltage_now`: **µV**. `sec_bat_get_property` multiplies the gauge-cached millivolts by 1000. | A cached zero on probe/read failure is not measured 0 V. |
+| `battery` | `current_now`: **mA**, not the generic Linux µA convention. `sec_bat_get_battery_info` requests gauge property 17 with selector 1 (the mA path in `s2mpw05_fg_get_property`), caches it and the battery getter exports it unchanged. | Offline analysis does not establish pad draw or net charging at runtime. Preserve the kernel sign. |
+| `s2mpw05-fuelgauge` | The stock descriptor registers only property 4 (`online`). The internal voltage/current callbacks do not make those nodes visible in its standard sysfs directory. | Other builds may export direct values; never assume this model's primary units for a direct gauge node. |
+| `wireless` (`sec-battery.ko`) | `online` is a Boolean cable-type result; `present` is tied to the receiver configuration. | Neither proves pack current. In particular, never use `present=1` as charging. |
 
----
+The generic [Linux power_supply ABI](https://docs.kernel.org/power/power_supply_class.html) uses microvolts and microamps. Do not apply that policy to a vendor callback established to return mA, and never choose units by magnitude.
 
-## 2. Critical Samsung Telemetry Semantics & Safety Rules
+## Read-only monitor behavior
 
-1. **`wireless/present` vs `wireless/online` Quirk**:
-   - Proven in `upstream/meta-fresh/recipes-nemomobile/mce/mce/0001-battery-udev-present-is-no-charger-when-there-is-online.patch`: Samsung's `wireless` power supply reports `present=1` permanently (indicating the hardware receiver coil/IC exists).
-   - **`gw_powerd.sh` strictly checks `wireless/online` and `wpc/online`** (never `present`) to determine whether a wireless charger is actively supplying power.
-2. **No Synthetic `"Full"` Guessing**:
-   - Trust the kernel `battery/status` string (`Charging`, `Discharging`, `Not charging`, `Full`, `Unknown`).
-3. **Units & Power Estimate Honesty**:
-   - `temp`: tenths of °C (`352` → `35.2 °C`).
-   - `voltage_now`: normalized `µV → mV` if `> 100000`.
-   - `current_now`: normalized `µA → mA` if `|I| > 10000`; sign convention (positive = charging vs discharging) varies across Samsung fuel-gauge kernels and MUST be verified on hardware `[Pending-Device]`. Raw sign is displayed transparently.
-   - `V × |I|` is labeled strictly as **`Batt Est (mW)`**, NEVER as wireless charger pad input power.
-   - Any missing or unreadable sysfs node displays **`N/A`** or **`Unknown`** — zero fabricated values.
-4. **Hard Safety Boundaries**:
-   - `gw_powerd.sh` is **strictly read-only**. It NEVER writes to `wc_enable`, `batt_slate_mode`, thermal thresholds, or voltage/current registers.
-   - Advisory alerts only: `TEMP_WARN >= 42.0 °C`, `TEMP_HIGH >= 46.0 °C` (below CPS4019's `48.0 °C` hardware cutoff), `LOW_BATT <= 15%`, `CRIT_BATT <= 8%`.
-   - **Never auto-powers off mid-operation**: High-risk writes (`gw_adb_backup.sh restore`) check battery >= 25% or active charging **before** starting, never aborting midway through `dd`.
+- The monitor applies the BZF4 defaults to **`battery` only**, after seeing `ro.product.system.model=SM-L705F`, `ro.build.version.incremental=L705FXXS3BZF4` and both matching active GNU module build notes in `/sys/module/{sec_battery,s2mpw05_fuelgauge}/notes`. The notes are rechecked per sample so missing/late/changed modules are not treated as identified. This is a telemetry attribution check, not a boot or security policy. Without that evidence, the stock defaults remain unknown rather than being inherited by another build.
+- The extracted stock ramdisk has multicall `toolbox` (`getprop`) and `toybox` (`od`, `tr`, `cat`, `mv`, `sleep`), not separate binaries for those commands. The monitor can call the installed applets directly if command links are absent.
+- State includes `UNIT_PROFILE`, `VOLT_RAW/UNIT/SOURCE` and `CURR_RAW/UNIT/SOURCE`. Explicit, independently verified per-node overrides are available via `GW_BATT_VOLTAGE_UNIT` / `GW_FG_VOLTAGE_UNIT` (`uV` or `mV`) and `GW_BATT_CURRENT_UNIT` / `GW_FG_CURRENT_UNIT` (`uA` or `mA`). Missing nodes or unknown units suppress the respective display conversion. Capacity is separate; a normalized current can remain unknown even when a percentage is available.
+- The integer `VOLT_MV` and `CURR_MA` truncate toward zero; the estimate retains fractional mA internally before rounding down to integer mW. `BATT_EST_MW` is an **absolute battery-pack estimate**, not the wireless pad's input power or a direction flag. Never infer `Full` from `Not charging`, or charging from a single telemetry snapshot.
+- The monitor reads sysfs and only writes its own state/log files. It does not change thermal thresholds, charger controls or partition operations. The existing `FLASH_SAFE` field is advisory: measured high temperature blocks; otherwise known capacity ≥25%, or ≥15% with the source online, meets its capacity check. Missing temperature does not prove a safe temperature.
 
----
+## Cold/off-mode versus active recovery
 
-## 3. Wireless Charging Feasibility in Recovery `[Analyzed]` / `[Pending-Device]`
+Stock recovery starts the `default` and `hal` classes on `boot`; its generic ramdisk init defines `/system/bin/charger`, and the binary has HIDL Health 2.0/2.1 and a system-default fallback. The Samsung/S5E5535 init files do not supply an extra charger service. CPS4019 and PMIC modules have dependencies and a hardware configuration in the image. This is evidence that the software pieces are available, **not** that a cold pad attach reaches recovery, probes the receiver, enables sufficient pack current, or works while the screen/Wi-Fi is active.
 
-- **Kernel Independence**: Because `sec-battery.ko`, `s2mpw05-charger.ko`, `s2mpw05-fuelgauge.ko`, and `cps4019-charger.ko` are all loaded in recovery ramdisk by the stock kernel, basic WPC negotiation, battery charging regulation, and thermal throttling operate inside kernel space independent of Android Framework / `system_server`.
-- **Open `[Pending-Device]` Verification Items**:
-  1. Confirm whether `cps4019-charger.ko` requires any external firmware blob from `/vendor/firmware` (none appeared in recovery ramdisk; CPS4019 typically runs from internal MTP/OTP flash).
-  2. Confirm whether `android.hardware.health` HAL or Samsung charging daemon is needed to exit low-current trickle mode in recovery.
-  3. Measure actual net battery current (`current_now` sign & magnitude) during sustained Wi-Fi ADB transfer with OLED blanked (120s idle blank) vs screen on, verifying whether net-positive charging is sustained below 44 °C.
+No physical watch was connected for the analysis. Compare authorized read-only samples on/off the same pad under a controlled stock boot state. Record time, screen/network load, temperature, `battery/status`, signed current and a sufficiently long capacity trend; use a charge counter only when its node is actually exposed and reliable. In active recovery, compare screen on vs off to test sustained net charging separately from cold/off-mode behavior. Keep hardware protections intact.

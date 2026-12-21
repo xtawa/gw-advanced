@@ -112,7 +112,6 @@ while pidof recovery >/dev/null 2>&1 && [ $w -lt 6 ]; do
     usleep 500000 2>/dev/null || sleep 1
     w=$((w + 1))
 done
-setprop ctl.start gw_powerd || echo "gw_wifiadb: WARN failed starting gw_powerd"
 setprop ctl.start gw_ui || echo "gw_wifiadb: WARN failed starting gw_ui"
 
 # ---------- Stage Optional Configs & Authorized ADB Keys ----------

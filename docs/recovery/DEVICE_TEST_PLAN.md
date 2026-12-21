@@ -1,7 +1,7 @@
 # SM-L705F Real-Device Test Plan (V0.9 → V1.0 Gate)
 
-> **Status**: Candidate `v0.9-rc1` is **OFFLINE-TESTED ONLY** and **NOT YET DEVICE-VERIFIED**.
-> **Rule**: Do NOT mark V1.0 or claim reliable unbrick capability until EVERY P0 gate below passes on physical SM-L705F hardware.
+> **Status**: Candidate `v0.9-rc3` is **OFFLINE-TESTED ONLY** and **NOT YET DEVICE-VERIFIED**.
+> **Rule**: Do NOT mark V1.0 or claim reliable unbrick capability until EVERY P0 gate below passes on physical SM-L705U/SM-L705F hardware.
 
 ---
 
@@ -12,7 +12,7 @@
    - `dd if=/dev/block/by-name/recovery of=/sdcard/stock_recovery_live.img bs=1048576`
    - Pull to PC and verify `sha256sum` matches stock `fa2ddaf70b1728d0afa0e01f4f75dcb308d73d87ebbd9509ad4c78b80eeb1dc9`.
    - Also back up `vbmeta` and `misc` read-only.
-4. Prepare `/cache/gw-recovery/` from rooted Android:
+4. Prepare `/cache/gw-recovery/` from rooted Android (**mandatory for Wi-Fi ADB because stock SM-L705F `adbd` hardcodes `auth_required=1`**):
    - `adb_keys`: Copy your workstation `~/.android/adbkey.pub` to `/cache/gw-recovery/adb_keys` (`0644`).
    - `wpa.conf` (optional): Home/lab 2.4 GHz / 5 GHz WPA2 network config (`0600`).
 5. Keep full stock `SAMFW.COM_SM-L705F_TGY_L705FXXS3BZF4_fac.zip` + Brokkr Flash ready on host PC.
@@ -20,9 +20,9 @@
 ---
 
 ## Stage 1: Safe Flash & Boot Gate (AVB/SVB & DEFEX Verification)
-1. Flash `recovery-gw-advanced-avb.img` (Hypothesis A) to `/dev/block/by-name/recovery` **from rooted Android via `dd`** (NOT NetOdin) and verify read-back `sha256sum` matches exact candidate hash.
+1. Flash `recovery-sm-l705f-v0.9-rc3-avb-testkey.img` (Hypothesis A) to `/dev/block/by-name/recovery` **from rooted Android via `dd`** (NOT NetOdin) and verify read-back `sha256sum` matches exact candidate hash.
 2. Reboot to recovery (`su -c 'reboot recovery'`).
-   - **If SBOOT rejects recovery**: Watch falls back or reboots to normal Android. Inspect `/proc/last_kmsg` from rooted Android to see exact `avb_slot_verify` / `SecureBoot` error, then test `recovery-gw-advanced-unsigned.img` (Hypothesis B) before ever considering `vbmeta` changes.
+   - **If SBOOT rejects recovery**: Watch falls back or reboots to normal Android. Inspect `/proc/last_kmsg` from rooted Android to see exact `avb_slot_verify` / `SecureBoot` error, then test `recovery-sm-l705f-v0.9-rc3-unsigned.img` (Hypothesis B) before ever considering `vbmeta` changes.
 3. Observe screen & network:
    - If `gw_ui` renders 480×480 status screen → **PASS Display Gate** (check `/tmp/gw_ui.log` for DRM vs fbdev).
    - If screen stays black but Wi-Fi ADB connects → inspect `/tmp/gw_ui.log`, `/tmp/gw_wifiadb.log`, and `dmesg | grep -iE 'avc|defex|drm|fb'`!

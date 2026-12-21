@@ -251,10 +251,11 @@ int main(int argc, char **argv)
         policydb_destroy(&db);
         return 1;
     }
+    uint32_t policyvers = db.policyvers;
     fclose(fout);
     policydb_destroy(&db);
 
     printf("sepolicy_patch: policy_v%u patched -> %s (allow_added=%d, allow_updated=%d, permissive=%d)\n",
-           db.policyvers, out_path, added, updated, permissives);
+           policyvers, out_path, added, updated, permissives);
     return 0;
 }

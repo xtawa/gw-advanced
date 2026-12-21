@@ -20,7 +20,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 STOCK_IMG=""
 OUT_DIR=""
-VERSION="v0.9-rc1"
+VERSION="v0.9-rc3"
 AVB_KEY=""
 ADB_KEY=""
 KERNEL_OVERRIDE=""
@@ -61,9 +61,9 @@ echo "[1/7] Building offline libsepol SELinux patcher..."
 SEPOL_BIN="$WORK/sepolicy_patch"
 gcc -O2 -Wall -Wextra -o "$SEPOL_BIN" "$ROOT/tools/sepolicy_patch.c" /usr/lib/x86_64-linux-gnu/libsepol.a
 
-# 2. Cross-compile 32-bit ARMv7 static gw_ui
-echo "[2/7] Cross-compiling static ARMv7 gw_ui..."
-make -C "$ROOT/recovery/ui" target >/dev/null
+# 2. Cross-compile 32-bit ARMv7 static gw_ui with matching version string
+echo "[2/7] Cross-compiling static ARMv7 gw_ui ($VERSION)..."
+make -C "$ROOT/recovery/ui" clean target GW_VERSION="$VERSION" >/dev/null
 GW_UI_BIN="$ROOT/recovery/ui/build/gw_ui"
 file "$GW_UI_BIN" | grep -q "ELF 32-bit LSB executable, ARM" || { echo "ERROR: gw_ui wrong ELF ABI" >&2; exit 1; }
 
@@ -191,7 +191,13 @@ assert diff["ramdisk_removed"] == [], f"Unexpected removed stock files: {diff['r
 assert avb["vbmeta"]["vbmeta_hash_verified"] is True, "AVB VBMeta hash failed!"
 assert avb["vbmeta"]["descriptors"][0]["digest_verified"] is True, "AVB recovery digest failed!"
 
+avb["file"] = os.path.basename(avb["file"])
+open(f"{out_dir}/AVB_REPORT.json", "w").write(json.dumps(avb, indent=2) + "\n")
+
 git_rev = subprocess.check_output(["git", "-C", root, "rev-parse", "--short", "HEAD"], text=True).strip()
+git_dirty = subprocess.check_output(["git", "-C", root, "status", "--porcelain"], text=True).strip()
+if git_dirty:
+    git_rev += "-dirty"
 manifest = {
     "project": "GW-Advanced SM-L705F Wi-Fi Recovery",
     "version": version,

@@ -35,6 +35,9 @@ def run_powerd_case(psy_tree: dict) -> dict:
             "GW_POWER_STATE": state_file,
             "GW_POWER_LOG": log_file,
             "GW_ONCE": "1",
+            # These synthetic files use the Linux power_supply micro-unit convention.
+            "GW_BATT_VOLTAGE_UNIT": "uV", "GW_FG_VOLTAGE_UNIT": "uV",
+            "GW_BATT_CURRENT_UNIT": "uA", "GW_FG_CURRENT_UNIT": "uA",
         })
         subprocess.run(["sh", POWERD], env=env, check=True)
         out = {}
@@ -62,6 +65,7 @@ def test_power_monitor():
     })
     assert s["CAPACITY"] == "64"
     assert s["CHARGER_ONLINE"] == "1" and s["CHARGER_SOURCE"] == "Wireless"
+    assert s["WIRELESS_ONLINE"] == "1" and s["WPC_ONLINE_RAW"] == "1"
     assert s["TEMP_C"] == "35.2" and s["TEMP_ALERT"] == "NONE"
     assert s["VOLT_MV"] == "4120" and s["CURR_MA"] == "480"
     assert s["FLASH_SAFE"] == "OK"
@@ -76,6 +80,7 @@ def test_power_monitor():
         "wpc": {"online": 0},
     })
     assert s["CHARGER_ONLINE"] == "0" and s["CHARGER_SOURCE"] == "None"
+    assert s["WIRELESS_ONLINE"] == "0" and s["WPC_ONLINE_RAW"] == "0"
     assert s["CURR_MA"] == "-310"
     assert s["BATT_EST_MW"] == "1205"
 
@@ -109,6 +114,7 @@ def test_power_monitor():
     assert s["VOLT_MV"] == "N/A"
     assert s["CURR_MA"] == "N/A"
     assert s["CHARGER_SOURCE"] == "Unknown"
+    assert s["WIRELESS_ONLINE"] == "N/A" and s["WPC_ONLINE_RAW"] == "N/A"
     print("  PASS: all 6 power/wireless/thermal/missing-sysfs scenarios verified")
 
 
@@ -149,19 +155,19 @@ def test_ui_scenarios():
     scenarios = [
         ("01_home_sta_wireless_charging", "home", 0,
          {"STATE": "CONNECTED", "MODE": "STA", "IFACE": "wlan0", "SSID": "Lab-5G", "IP": "192.168.10.42", "RSSI": "-54", "ADB_STATE": "READY", "ADB_PORT": "5555", "ADB_AUTH": "KEY_AUTH", "ADB_CLIENTS": "1", "NOTE": "STA online"},
-         {"CAPACITY": "78", "STATUS": "Charging", "HEALTH": "Good", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "TEMP_C": "35.4", "TEMP_ALERT": "NONE", "VOLT_MV": "4180", "CURR_MA": "420", "BATT_EST_MW": "1755", "BATT_ALERT": "NONE", "FLASH_SAFE": "OK"}),
+         {"CAPACITY": "78", "STATUS": "Charging", "HEALTH": "Good", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "WIRELESS_ONLINE": "1", "WPC_ONLINE_RAW": "1", "TEMP_C": "35.4", "TEMP_ALERT": "NONE", "UNIT_PROFILE": "sm-l705f-bzf4", "VOLT_UNIT": "uV", "VOLT_MV": "4180", "CURR_UNIT": "mA", "CURR_MA": "126", "BATT_EST_MW": "526", "BATT_ALERT": "NONE", "FLASH_SAFE": "OK"}),
         ("02_home_ap_fallback_auth_wait", "home", 0,
          {"STATE": "AP_ACTIVE", "MODE": "AP", "IFACE": "wlan0", "SSID": "GWULTRA-REC-9A4F", "AP_PASS": "k7m3p-x9w2r", "IP": "192.168.49.1", "ADB_STATE": "AUTH_WAIT", "ADB_PORT": "5555", "ADB_AUTH": "KEY_REQUIRED", "ADB_CLIENTS": "0", "NOTE": "WPA2 AP ready"},
-         {"CAPACITY": "100", "STATUS": "Full", "HEALTH": "Good", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "TEMP_C": "33.1", "TEMP_ALERT": "NONE", "VOLT_MV": "4380", "CURR_MA": "12", "BATT_EST_MW": "52", "BATT_ALERT": "NONE", "FLASH_SAFE": "OK"}),
+         {"CAPACITY": "100", "STATUS": "Full", "HEALTH": "Good", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "WIRELESS_ONLINE": "1", "WPC_ONLINE_RAW": "1", "TEMP_C": "33.1", "TEMP_ALERT": "NONE", "UNIT_PROFILE": "sm-l705f-bzf4", "VOLT_UNIT": "uV", "VOLT_MV": "4380", "CURR_UNIT": "mA", "CURR_MA": "12", "BATT_EST_MW": "52", "BATT_ALERT": "NONE", "FLASH_SAFE": "OK"}),
         ("03_home_reconnecting_low_batt", "home", 0,
          {"STATE": "RECONNECTING", "MODE": "STA", "IFACE": "wlan0", "SSID": "Lab-5G", "IP": "N/A", "ADB_STATE": "READY", "ADB_PORT": "5555", "ADB_AUTH": "KEY_AUTH", "ADB_CLIENTS": "0", "NOTE": "Link lost (retry 2/3)"},
-         {"CAPACITY": "12", "STATUS": "Discharging", "HEALTH": "Good", "CHARGER_ONLINE": "0", "CHARGER_SOURCE": "None", "TEMP_C": "30.2", "TEMP_ALERT": "NONE", "VOLT_MV": "3580", "CURR_MA": "-260", "BATT_EST_MW": "930", "BATT_ALERT": "LOW", "FLASH_SAFE": "LOW_BATT"}),
+         {"CAPACITY": "12", "STATUS": "Discharging", "HEALTH": "Good", "CHARGER_ONLINE": "0", "CHARGER_SOURCE": "None", "WIRELESS_ONLINE": "0", "WPC_ONLINE_RAW": "0", "TEMP_C": "30.2", "TEMP_ALERT": "NONE", "UNIT_PROFILE": "sm-l705f-bzf4", "VOLT_UNIT": "uV", "VOLT_MV": "3580", "CURR_UNIT": "mA", "CURR_MA": "-260", "BATT_EST_MW": "930", "BATT_ALERT": "LOW", "FLASH_SAFE": "LOW_BATT"}),
         ("04_home_high_temp_alert", "home", 0,
          {"STATE": "CONNECTED", "MODE": "STA", "IFACE": "wlan0", "SSID": "Lab-5G", "IP": "192.168.10.99", "RSSI": "-61", "ADB_STATE": "READY", "ADB_PORT": "5555", "ADB_AUTH": "KEY_AUTH", "ADB_CLIENTS": "1", "NOTE": "IP changed"},
-         {"CAPACITY": "65", "STATUS": "Charging", "HEALTH": "Overheat", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "TEMP_C": "46.8", "TEMP_ALERT": "HIGH", "VOLT_MV": "4140", "CURR_MA": "190", "BATT_EST_MW": "786", "BATT_ALERT": "NONE", "FLASH_SAFE": "BLOCK_TEMP"}),
+         {"CAPACITY": "65", "STATUS": "Charging", "HEALTH": "Overheat", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "WIRELESS_ONLINE": "1", "WPC_ONLINE_RAW": "1", "TEMP_C": "46.8", "TEMP_ALERT": "HIGH", "UNIT_PROFILE": "sm-l705f-bzf4", "VOLT_UNIT": "uV", "VOLT_MV": "4140", "CURR_UNIT": "mA", "CURR_MA": "190", "BATT_EST_MW": "786", "BATT_ALERT": "NONE", "FLASH_SAFE": "BLOCK_TEMP"}),
         ("05_home_battery_unreadable", "home", 0,
          {"STATE": "CONNECTED", "MODE": "STA", "IFACE": "wlan0", "SSID": "Lab-5G", "IP": "192.168.10.42", "RSSI": "-58", "ADB_STATE": "READY", "ADB_PORT": "5555", "ADB_AUTH": "KEY_AUTH", "ADB_CLIENTS": "0", "NOTE": "STA online"},
-         {"CAPACITY": "N/A", "STATUS": "Unknown", "HEALTH": "Unknown", "CHARGER_ONLINE": "Unknown", "CHARGER_SOURCE": "Unknown", "TEMP_C": "N/A", "TEMP_ALERT": "NONE", "VOLT_MV": "N/A", "CURR_MA": "N/A", "BATT_EST_MW": "N/A", "BATT_ALERT": "NONE", "FLASH_SAFE": "UNKNOWN"}),
+         {"CAPACITY": "N/A", "STATUS": "Unknown", "HEALTH": "Unknown", "CHARGER_ONLINE": "Unknown", "CHARGER_SOURCE": "Unknown", "WIRELESS_ONLINE": "N/A", "WPC_ONLINE_RAW": "N/A", "TEMP_C": "N/A", "TEMP_ALERT": "NONE", "UNIT_PROFILE": "unverified", "VOLT_UNIT": "unknown", "VOLT_MV": "N/A", "CURR_UNIT": "unknown", "CURR_MA": "N/A", "BATT_EST_MW": "N/A", "BATT_ALERT": "NONE", "FLASH_SAFE": "UNKNOWN"}),
         ("06_main_menu", "menu", 2,
          {"STATE": "CONNECTED", "MODE": "STA", "IP": "192.168.10.42"},
          {"CAPACITY": "78", "STATUS": "Charging", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless"}),
@@ -170,7 +176,7 @@ def test_ui_scenarios():
          {"CAPACITY": "14", "STATUS": "Discharging", "CHARGER_ONLINE": "0", "BATT_ALERT": "LOW"}),
         ("08_battery_details", "battery", 0,
          {"STATE": "CONNECTED", "MODE": "STA", "IP": "192.168.10.42"},
-         {"CAPACITY": "78", "STATUS": "Charging", "HEALTH": "Good", "CHARGE_TYPE": "Fast", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "TEMP_C": "35.4", "TEMP_ALERT": "NONE", "VOLT_MV": "4180", "CURR_MA": "420", "BATT_EST_MW": "1755", "CHARGE_FULL": "590000", "CHARGE_FULL_DESIGN": "590000", "FLASH_SAFE": "OK"}),
+         {"CAPACITY": "78", "STATUS": "Charging", "HEALTH": "Good", "CHARGE_TYPE": "Fast", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "WIRELESS_ONLINE": "1", "WPC_ONLINE_RAW": "1", "TEMP_C": "35.4", "TEMP_ALERT": "NONE", "UNIT_PROFILE": "sm-l705f-bzf4", "VOLT_UNIT": "uV", "VOLT_MV": "4166", "CURR_UNIT": "mA", "CURR_MA": "126", "BATT_EST_MW": "524", "CHARGE_FULL": "590000", "CHARGE_FULL_DESIGN": "590000", "FLASH_SAFE": "OK"}),
     ]
 
     with tempfile.TemporaryDirectory() as td:
