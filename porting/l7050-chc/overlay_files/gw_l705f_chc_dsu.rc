@@ -1,0 +1,12 @@
+# SM-L7050 CHC -> SM-L705F DSU Bring-Up Init Hook (Stage 6.1)
+# Enables passwordless bring-up ADB over Wi-Fi (port 5555) and USB configfs
+# without setting ro.debuggable=1 (avoiding SM-L705F kgdboc/fiq_debugger trigger).
+
+on post-fs-data
+    setprop service.adb.tcp.port 5555
+    setprop persist.sys.usb.config mtp,adb
+
+on property:sys.boot_completed=1
+    setprop service.adb.tcp.port 5555
+    setprop sys.usb.config mtp,adb
+    restart adbd

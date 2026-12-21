@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Offline unit tests for SM-L705F DSU pre-adaptation configs, scripts, and EROFS builders."""
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+COMMON_DIR = os.path.join(REPO_ROOT, "porting", "common")
+PW3_DIR = os.path.join(REPO_ROOT, "porting", "pixel-watch-3")
+L7050_DIR = os.path.join(REPO_ROOT, "porting", "l7050-chc")
+
+
+class TestDsuPreAdaptConfigs(unittest.TestCase):
+    def _load_cfg(self, path: str) -> dict:
+        with open(path, "r", encoding="utf-8") as fp:
+            return json.load(fp)
+
+    def test_pw3_config_safety_invariants(self) -> None:
+        cfg = self._load_cfg(os.path.join(PW3_DIR, "preadapt_config.json"))
+        sys_cfg = cfg["partitions"]["system"]
+
+        # 1. Must replace PW3 /cache symlink and add Samsung mount points
+        self.assertIn("cache", sys_cfg["delete_paths"])
+        added_dirs = {d["path"]: d for d in sys_cfg["add_dirs"]}
+        for req in ("cache", "efs", "prism", "optics", "omr"):
+            self.assertIn(req, added_dirs, f"Missing required SM-L705F mount point /{req}")
+            self.assertTrue(added_dirs[req]["selinux"].startswith("u:object_r:"))
+        self.assertEqual(added_dirs["cache"]["uid"], 1000)
+        self.assertEqual(added_dirs["cache"]["gid"], 2001)
+        self.assertEqual(added_dirs["efs"]["selinux"], "u:object_r:efs_file:s0")
+        self.assertEqual(added_dirs["prism"]["selinux"], "u:object_r:system_file:s0")
+        self.assertEqual(added_dirs["optics"]["selinux"], "u:object_r:vendor_file:s0")
+        self.assertEqual(added_dirs["omr"]["selinux"], "u:object_r:omr_file:s0")
+
+        # 2. Must NEVER set ro.debuggable=1 (triggers kgdboc/fiq_debugger on SM-L705F!)
+        for pname, pcfg in cfg["partitions"].items():
+            for bp, patch in pcfg.get("prop_patches", {}).items():
+                self.assertNotEqual(
+                    patch.get("set_keys", {}).get("ro.debuggable"),
+                    "1",
+                    f"ro.debuggable=1 forbidden on SM-L705F ({pname}:{bp})",
+                )
+
+        # 3. Must remove hwservicemanager.always_sets_disabled & enable ADB bring-up
+        sys_bp = sys_cfg["prop_patches"]["system/build.prop"]
+        self.assertIn("hwservicemanager.always_sets_disabled", sys_bp["remove_keys"])
+        self.assertEqual(sys_bp["set_keys"]["ro.adb.secure"], "0")
+        self.assertEqual(sys_bp["set_keys"]["service.adb.tcp.port"], "5555")
+        self.assertEqual(sys_bp["set_keys"]["ro.wear.comms.offload.enabled"], "false")
+
+        # 4. All overlay files must exist & match hardware contracts
+        for fspec in sys_cfg["add_files"]:
+            src = os.path.join(PW3_DIR, fspec["source"])
+            self.assertTrue(os.path.isfile(src), f"Missing overlay file: {src}")
+
+        with open(os.path.join(PW3_DIR, "overlay_files", "gpio_keys.kl"), encoding="utf-8") as fp:
+            kl = fp.read()
+        self.assertIn("key 580", kl)
+        self.assertIn("BACK", kl)
+
+        with open(os.path.join(PW3_DIR, "overlay_files", "sec_touchscreen.idc"), encoding="utf-8") as fp:
+            idc = fp.read()
+        self.assertIn("touch.deviceType = touchScreen", idc)
+
+        with open(os.path.join(PW3_DIR, "overlay_files", "gw_l705f_port.rc"), encoding="utf-8") as fp:
+            rc = fp.read()
+        self.assertIn("setprop sys.usb.config mtp,adb", rc)
+        self.assertIn("restart adbd", rc)
+
+    def test_l7050_chc_config_safety_invariants(self) -> None:
+        cfg = self._load_cfg(os.path.join(L7050_DIR, "preadapt_config.json"))
+        sys_cfg = cfg["partitions"]["system"]
+        for pname, pcfg in cfg["partitions"].items():
+            for bp, patch in pcfg.get("prop_patches", {}).items():
+                self.assertNotEqual(
+                    patch.get("set_keys", {}).get("ro.debuggable"),
+                    "1",
+                    f"ro.debuggable=1 forbidden on SM-L705F ({pname}:{bp})",
+                )
+        sys_bp = sys_cfg["prop_patches"]["system/build.prop"]
+        self.assertEqual(sys_bp["set_keys"]["ro.adb.secure"], "0")
+        self.assertEqual(sys_bp["set_keys"]["persist.sys.checkin_mediator_supported"], "false")
+        for fspec in sys_cfg["add_files"]:
+            src = os.path.join(L7050_DIR, fspec["source"])
+            self.assertTrue(os.path.isfile(src), f"Missing overlay file: {src}")
+
+    def test_shell_scripts_posix_syntax_and_safety_guards(self) -> None:
+        for rel in ("porting/common/dsu_install_on_watch.sh", "porting/common/dsu_stage2_loopback.sh"):
+            full = os.path.join(REPO_ROOT, rel)
+            subprocess.run(["sh", "-n", full], check=True)
+        for rel in ("porting/pixel-watch-3/build_dsu_bundle.sh", "porting/l7050-chc/build_dsu_bundle.sh"):
+            full = os.path.join(REPO_ROOT, rel)
+            subprocess.run(["bash", "-n", full], check=True)
+
+        with open(os.path.join(COMMON_DIR, "dsu_install_on_watch.sh"), encoding="utf-8") as fp:
+            installer = fp.read()
+        self.assertIn("--no-reboot", installer)
+        self.assertIn("--single-boot", installer)
+        self.assertIn("sha256sum -c SHA256SUMS.txt", installer)
+        self.assertIn('INSTALL_DIR="/data/gsi/dsu/"', installer)
+        self.assertIn("df -Pk /data", installer)
+        self.assertNotIn("dd if=", installer)
+        # Regression guards for 32-bit Android mksh/toybox overflow (>2 GiB): forbid $((...)) and wc -c
+        code_lines = "\n".join(
+            ln for ln in installer.splitlines() if not ln.lstrip().startswith("#")
+        )
+        self.assertNotIn("$((", code_lines, "32-bit mksh $((...)) overflows at 2 GiB; use awk instead")
+        self.assertNotIn("wc -c", code_lines, "32-bit Android toybox wc -c overflows at 2 GiB; use stat -c%s instead")
+        self.assertIn("stat -c%s", code_lines)
+
+        # Verify 64-bit awk math expressions directly for >2 GiB sizes (L7050 system.img + 4 GiB userdata)
+        ud_bytes = subprocess.check_output(
+            ["awk", "-v", "g=4", 'BEGIN { printf "%.0f", g * 1073741824 }'], text=True
+        ).strip()
+        self.assertEqual(ud_bytes, "4294967296")
+        subprocess.run(
+            ["awk", "-v", "s=2812628992", "BEGIN { exit !((s + 0) > 0 && ((s + 0) % 4096) == 0) }"],
+            check=True,
+        )
+        res_bad = subprocess.run(
+            ["awk", "-v", "s=2812628993", "BEGIN { exit !((s + 0) > 0 && ((s + 0) % 4096) == 0) }"],
+            check=False,
+        )
+        self.assertNotEqual(res_bad.returncode, 0)
+        need_kb = subprocess.check_output(
+            [
+                "awk", "-v", "u=4294967296", "-v", "a=2812628992", "-v", "b=71094272", "-v", "c=364707840",
+                'BEGIN { printf "%.0f", (u + a + b + c + 1073741824) / 1024 }',
+            ],
+            text=True,
+        ).strip()
+        self.assertEqual(need_kb, "8415176")
+
+    def test_pax_tar_binary_xattr_and_erofs_roundtrip(self) -> None:
+        import sys
+        sys.path.insert(0, COMMON_DIR)
+        from ext4_to_erofs_preadapt import write_pax_entry
+        from erofs_to_erofs_preadapt import ErofsImage
+
+        cap_val = bytes.fromhex("01000002c0000000000000000000000000000000")
+        with tempfile.TemporaryDirectory() as td:
+            tar_p = os.path.join(td, "test.tar")
+            img_p = os.path.join(td, "test.erofs")
+            with open(tar_p, "wb") as fp:
+                write_pax_entry(
+                    fp, "./", 0o755, 0, 0, b"5",
+                    xattrs={b"security.selinux": b"u:object_r:rootfs:s0"},
+                )
+                write_pax_entry(
+                    fp, "bin/", 0o755, 0, 2000, b"5",
+                    xattrs={b"security.selinux": b"u:object_r:system_file:s0"},
+                )
+                write_pax_entry(
+                    fp, "bin/run-as", 0o750, 0, 2000, b"0",
+                    data=b"ELF_DUMMY_PAYLOAD",
+                    xattrs={
+                        b"security.selinux": b"u:object_r:runas_exec:s0",
+                        b"security.capability": cap_val,
+                    },
+                )
+                write_pax_entry(
+                    fp, "bin/sh-link", 0o777, 0, 0, b"2",
+                    linkname="/system/bin/sh",
+                    xattrs={b"security.selinux": b"u:object_r:system_file:s0"},
+                )
+                fp.write(b"\x00" * 1024)
+
+            subprocess.run(["mkfs.erofs", "--tar=f", "-T0", "--quiet", img_p, tar_p], check=True)
+            subprocess.run(["fsck.erofs", "--extract", img_p], check=True, stdout=subprocess.DEVNULL)
+
+            eimg = ErofsImage(img_p)
+            try:
+                root = eimg.read_inode(eimg.root_nid)
+                self.assertEqual(root["xattrs"][b"security.selinux"], b"u:object_r:rootfs:s0")
+                top = {n: nid for n, nid, _ in eimg.iter_dir(root)}
+                bdir = eimg.read_inode(top["bin"])
+                ents = {n: nid for n, nid, _ in eimg.iter_dir(bdir)}
+                runas = eimg.read_inode(ents["run-as"])
+                self.assertEqual(runas["uid"], 0)
+                self.assertEqual(runas["gid"], 2000)
+                self.assertEqual(runas["mode"] & 0o7777, 0o750)
+                self.assertEqual(runas["xattrs"][b"security.selinux"], b"u:object_r:runas_exec:s0")
+                self.assertEqual(runas["xattrs"][b"security.capability"], cap_val)
+                self.assertEqual(eimg.read_data(runas), b"ELF_DUMMY_PAYLOAD")
+                link = eimg.read_inode(ents["sh-link"])
+                self.assertEqual(eimg.read_data(link), b"/system/bin/sh")
+            finally:
+                eimg.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
