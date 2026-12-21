@@ -1,0 +1,34 @@
+{
+  "file": "recovery-sm-l705f-v0.9-rc3-avb-testkey.img",
+  "size": 117440512,
+  "has_footer": true,
+  "footer": {
+    "version": "1.0",
+    "original_image_size": 69955600,
+    "vbmeta_offset": 69959680,
+    "vbmeta_size": 2112
+  },
+  "vbmeta": {
+    "required_libavb": "1.0",
+    "algorithm_type": 2,
+    "rollback_index": 0,
+    "rollback_index_location": 0,
+    "flags": 0,
+    "release_string": "gw-advanced avb 1.0",
+    "public_key_sha1": "0f2cf9dd2671f3efeb0ccf6c59cef4ee805429b9",
+    "public_key_sha256": "029573a45f66b1eea84ba3915e3c4b416409c055e0b7067be3e0532bc346bb31",
+    "vbmeta_hash_verified": true,
+    "descriptors": [
+      {
+        "type": "hash",
+        "partition_name": "recovery",
+        "image_size": 69955600,
+        "hash_algorithm": "sha256",
+        "salt": "4b774f23f9ac3973de8cdada6cf49476c7801fc59d4ea828b88716dd93c6546f",
+        "digest": "5a6875db4c46f32887c8462b1cfdfe705b59ed245259f4659178c9386e60bbca",
+        "flags": 0,
+        "digest_verified": true
+      }
+    ]
+  }
+}
