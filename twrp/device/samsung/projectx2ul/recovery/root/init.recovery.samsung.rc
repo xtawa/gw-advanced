@@ -1,0 +1,80 @@
+#
+# Copyright (C) 2026 GW-Advanced Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Samsung SM-L705F recovery hardware, /cache preservation, and NetOdin (wirelessd) init
+#
+
+on init
+    # CRITICAL: Upstream TWRP etc/init.rc executes `symlink /data/cache /cache`.
+    # SM-L705F has a real 183 MiB physical /cache partition (/dev/block/by-name/cache).
+    # Undo the symlink immediately so /cache mounts cleanly as TWRP storage & Wi-Fi config store.
+    rm /cache
+    mkdir /cache 0770 system cache
+
+    # Undo any /efs symlink and prepare Samsung EFS mountpoints
+    rm /efs
+    mkdir /efs 0771 radio system
+    mkdir /sec_efs 0771 radio system
+
+    # Optimized TCP buffers for Samsung Wireless Download (NetOdin) & Web Flash (:8080)
+    write /proc/sys/net/ipv4/tcp_rmem "4096 131072 262144"
+    write /proc/sys/net/ipv4/tcp_wmem "4096 131072 2621440"
+    write /proc/sys/net/core/rmem_max "262144"
+    write /proc/sys/net/core/wmem_max "2621440"
+
+on fs
+    # Required by Exynos reboot reason writes (reboot wireless_download / reboot download)
+    symlink /dev/block/by-name/param /dev/block/param
+    chown root system /dev/block/param
+    chmod 0666 /dev/block/param
+
+    # Wait for ueventd by-name block symlinks (mmcblk0p* on s5e5535)
+    wait /dev/block/by-name/super
+
+# Stock Samsung Wireless Download (NetOdin / Brokkr) triggers — preserved 100%
+on fs && property:ro.boot.wirelessd=1
+    chmod 0600 /dev/block/mmcblk0
+    symlink /dev/block/by-name/bota /dev/block/bota
+    chown root system /dev/block/bota
+    chmod 0600 /dev/block/bota
+    symlink /dev/block/by-name/steady /dev/block/steady
+    chown root system /dev/block/steady
+    chmod 0600 /dev/block/steady
+
+on fs && property:ro.boot.wirelessd=2
+    chmod 0600 /dev/block/mmcblk0
+    symlink /dev/block/by-name/steady /dev/block/steady
+    chown root system /dev/block/steady
+    chmod 0600 /dev/block/steady
+    symlink /dev/block/by-name/debug /dev/block/debug
+
+on post-fs-data
+    mkdir /data/vendor 0771 root root
+    mkdir /data/vendor/conn 0771 root root
+    mkdir /data/vendor/wifi 0771 root root
+    mkdir /data/vendor/wifi/hostapd 0770 root root
+    mkdir /data/vendor/wifi/wpa 0770 root root
+    mkdir /data/vendor/wifi/wpa/sockets 0770 root root
+    mkdir /data/vendor/log 0770 root root
+    mkdir /data/vendor/log/wifi 0770 wifi system
+
+    mkdir /data_mirror/vendor 0771 root root
+    mkdir /data_mirror/vendor/conn 0771 root root
+    mkdir /data_mirror/vendor/wifi 0771 root root
+    mkdir /data_mirror/vendor/wifi/hostapd 0770 root root
+    mkdir /data_mirror/vendor/wifi/wpa 0770 root root
+    mkdir /data_mirror/vendor/wifi/wpa/sockets 0770 root root
+    mkdir /data_mirror/vendor/log 0770 root root
+    mkdir /data_mirror/vendor/log/wifi 0770 wifi system
+
+on boot
+    setprop wifi.interface wlan0
+
+# ABI-isolated stock Android 16 Samsung NetOdin daemon (/system/stock16/bin/wirelessd)
+# Started automatically by stock recovery_stock when ro.boot.wirelessd=1 or 2.
+service wirelessd /system/bin/gw_stock_exec.sh wirelessd
+    disabled
+    user root
+    group system
+    seclabel u:r:recovery:s0

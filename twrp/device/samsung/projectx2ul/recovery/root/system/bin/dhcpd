@@ -1,0 +1,2 @@
+#!/system/bin/sh
+exec /system/bin/gw_stock_exec.sh dhcpd "$@"

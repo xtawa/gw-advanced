@@ -438,6 +438,14 @@ fi
 # Never exit: init kills the entire process group of a finished oneshot service.
 STA_FAILS=0
 while :; do
+    # Manual switch to fallback AP mode (e.g., from TWRP Wi-Fi page)
+    if [ -f "$GW_TMP/force_ap.flag" ]; then
+        rm -f "$GW_TMP/force_ap.flag"
+        echo "gw_wifiadb: force_ap.flag detected; switching to WPA2 AP mode"
+        start_ap
+        STA_FAILS=0
+    fi
+
     # Hot Wi-Fi reconfiguration triggered by gw_httpd (/api/wifi/connect)
     if [ -f "$GW_TMP/wifi_reload.flag" ]; then
         rm -f "$GW_TMP/wifi_reload.flag"

@@ -1,0 +1,40 @@
+#
+# Copyright (C) 2026 GW-Advanced Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# TWRP partition flags for Samsung Galaxy Watch Ultra (SM-L705F / s5e5535)
+# Note: /cache is a real 183 MiB ext4 partition (/dev/block/by-name/cache)
+# and serves as the primary unencrypted staging/storage area while /data
+# uses Samsung Android 16 KeyMint V4 FBEv2.
+#
+
+# mount_point       fstype  device                              flags
+/cache              ext4    /dev/block/by-name/cache            flags=display="Cache (183MB)";backup=1;wipeingui;storage;settingsstorage
+/boot               emmc    /dev/block/by-name/boot             flags=display="Boot";backup=1;flashimg=1
+/init_boot          emmc    /dev/block/by-name/init_boot        flags=display="Init Boot";backup=1;flashimg=1
+/vendor_boot        emmc    /dev/block/by-name/vendor_boot      flags=display="Vendor Boot";backup=1;flashimg=1
+/recovery           emmc    /dev/block/by-name/recovery         flags=display="Recovery";backup=1;flashimg=1
+/dtbo               emmc    /dev/block/by-name/dtbo             flags=display="DTBO";backup=1;flashimg=1
+/dtb                emmc    /dev/block/by-name/dtb              flags=display="DTB";backup=1;flashimg=1
+/vbmeta             emmc    /dev/block/by-name/vbmeta           flags=display="VBMeta";backup=1;flashimg=1
+/vbmeta_system      emmc    /dev/block/by-name/vbmeta_system    flags=display="VBMeta System";backup=1;flashimg=1
+/vbmeta_samsung     emmc    /dev/block/by-name/vbmeta_samsung   flags=display="VBMeta Samsung";backup=1;flashimg=1
+/super              emmc    /dev/block/by-name/super            flags=display="Super (Raw)";backup=0;flashimg=1
+
+# Logical image slots inside super (for direct image flashing in TWRP Install Image)
+/system_image       emmc    /dev/block/mapper/system            flags=display="System Image";backup=0;flashimg=1
+/vendor_image       emmc    /dev/block/mapper/vendor            flags=display="Vendor Image";backup=0;flashimg=1
+/product_image      emmc    /dev/block/mapper/product           flags=display="Product Image";backup=0;flashimg=1
+/system_ext_image   emmc    /dev/block/mapper/system_ext        flags=display="System_Ext Image";backup=0;flashimg=1
+/odm_image          emmc    /dev/block/mapper/odm               flags=display="ODM Image";backup=0;flashimg=1
+/vendor_dlkm_image  emmc    /dev/block/mapper/vendor_dlkm       flags=display="Vendor_DLKM Image";backup=0;flashimg=1
+
+# Critical Samsung calibration / modem / CSC partitions (backupable, NOT casually wipeable)
+/efs                ext4    /dev/block/by-name/efs              flags=display="EFS";backup=1
+/sec_efs            ext4    /dev/block/by-name/sec_efs          flags=display="Sec EFS";backup=1
+/cpefs              ext4    /dev/block/by-name/cpefs            flags=display="CP EFS";backup=1
+/modem              emmc    /dev/block/by-name/radio            flags=display="Modem (CP)";backup=1;flashimg=1
+/prism              ext4    /dev/block/by-name/prism            flags=display="Prism (CSC)";backup=1
+/optics             ext4    /dev/block/by-name/optics           flags=display="Optics (CSC)";backup=1
+/misc               emmc    /dev/block/by-name/misc             flags=display="Misc (BCB)";backup=1
+/metadata           ext4    /dev/block/by-name/metadata         flags=display="Metadata";backup=0;wipeingui

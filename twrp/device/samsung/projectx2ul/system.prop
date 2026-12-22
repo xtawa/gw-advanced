@@ -1,0 +1,37 @@
+#
+# Copyright (C) 2026 GW-Advanced Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# System properties for Samsung Galaxy Watch Ultra (SM-L705F / projectx2ul)
+#
+
+# Hardware identity (matches real-device probe.txt & stock L705FXXS3BZF4)
+ro.product.manufacturer=samsung
+ro.product.brand=samsung
+ro.product.model=SM-L705F
+ro.product.device=projectx2ul
+ro.product.name=projectx2ulxx
+ro.board.platform=erd5535
+ro.hardware=s5e5535
+ro.hardware.chipname=s5e5535
+ro.boot.hardware=s5e5535
+
+# Display (480x480 circular Super AMOLED)
+ro.sf.lcd_density=340
+ro.minui.pixel_format=RGBX_8888
+
+# Dynamic partitions
+ro.boot.dynamic_partitions=true
+
+# Wi-Fi & Wi-Fi ADB (:5555)
+wifi.interface=wlan0
+service.adb.tcp.port=5555
+persist.adb.tcp.port=5555
+ro.adb.secure=1
+ro.debuggable=1
+service.adb.root=1
+
+# USB gadget controller (for diagnostic fallback only; watch has no user USB port)
+sys.usb.controller=10b00000.dwc3
+sys.usb.configfs=1
+sys.usb.config=adb

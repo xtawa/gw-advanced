@@ -1,0 +1,66 @@
+From 24ee1b4d6db8b366679412ea7695029d6071201e Mon Sep 17 00:00:00 2001
+From: GW-Advanced <gw-advanced@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:53:17 +0000
+Subject: [PATCH 1/5] minuitwrp: use mmap64 for 64-bit GEM offsets and fix
+ Exynos non-main CRTC teardown
+
+---
+ minuitwrp/graphics_drm.cpp | 30 +++++++++++++++++++++---------
+ 1 file changed, 21 insertions(+), 9 deletions(-)
+
+diff --git a/minuitwrp/graphics_drm.cpp b/minuitwrp/graphics_drm.cpp
+index 99ebd28..89395e9 100644
+--- a/minuitwrp/graphics_drm.cpp
++++ b/minuitwrp/graphics_drm.cpp
+@@ -513,10 +513,10 @@ static drm_surface *drm_create_surface(int width, int height) {
+     surface->base.pixel_bytes = create_dumb.bpp / 8;
+     surface->base.format = base_format;
+     surface->base.data = (unsigned char*)
+-                         mmap(nullptr,
+-                              surface->base.height * surface->base.row_bytes,
+-                              PROT_READ | PROT_WRITE, MAP_SHARED,
+-                              drm_fd, map_dumb.offset);
++                         mmap64(nullptr,
++                                surface->base.height * surface->base.row_bytes,
++                                PROT_READ | PROT_WRITE, MAP_SHARED,
++                                drm_fd, static_cast<off64_t>(map_dumb.offset));
+     if (surface->base.data == MAP_FAILED) {
+         printf("mmap() failed");
+         drm_destroy_surface(surface);
+@@ -648,16 +648,28 @@ static void disable_non_main_crtcs(int fd,
+   drmModeAtomicReqPtr atomic_req = drmModeAtomicAlloc();
+   for (int i = 0; i < resources->count_connectors; i++) {
+     drmModeConnector* connector = drmModeGetConnector(fd, resources->connectors[i]);
++    if (!connector)
++      continue;
+     drmModeCrtc* crtc = find_crtc_for_connector(fd, resources, connector);
++    if (!crtc) {
++      drmModeFreeConnector(connector);
++      continue;
++    }
+     if (crtc->crtc_id != main_crtc->crtc_id) {
+       // Switching to atomic commit. Given only crtc, we can only set ACTIVE = 0
+-      // to disable any Nonmain CRTCs
++      // to disable any non-main CRTCs (e.g. Exynos DPU Writeback CRTC).
+       find_prop_id(&crtc_res, crtc, Crtc, crtc->crtc_id, "ACTIVE", prop_id);
+-      if (prop_id == 0)
+-        return;
++      if (prop_id == 0) {
++        drmModeFreeCrtc(crtc);
++        drmModeFreeConnector(connector);
++        continue;
++      }
+ 
+-      if (drmModeAtomicAddProperty(atomic_req, main_monitor_crtc->crtc_id, prop_id, 0) < 0)
+-        return;
++      if (drmModeAtomicAddProperty(atomic_req, crtc->crtc_id, prop_id, 0) < 0) {
++        drmModeFreeCrtc(crtc);
++        drmModeFreeConnector(connector);
++        continue;
++      }
+ 
+     }
+     drmModeFreeCrtc(crtc);
+-- 
+2.56.1
+

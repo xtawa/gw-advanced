@@ -1,0 +1,42 @@
+#
+# Copyright (C) 2026 GW-Advanced Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# GW-Advanced Wi-Fi STA/AP, Wi-Fi ADB (:5555), WPC Power Monitor, and :8080 Web Portal
+# Runs alongside TWRP UI; automatically yields when Samsung NetOdin (ro.boot.wirelessd=1/2) is active.
+#
+
+on boot
+    mkdir /tmp/gw-recovery 0700 root root
+    # Initialize default disarmed Web Portal state with fresh 6-digit PIN so TWRP UI displays it immediately
+    exec u:r:recovery:s0 -- /system/bin/sh /system/bin/gw_twrp_ctl.sh init_web
+    start gw_powerd
+    start gw_wifiadb
+
+# Stop GW Wi-Fi stack immediately if Wireless Download mode is requested
+on property:ro.boot.wirelessd=1
+    stop gw_httpd
+    stop gw_wifiadb
+
+on property:ro.boot.wirelessd=2
+    stop gw_httpd
+    stop gw_wifiadb
+
+service gw_powerd /system/bin/sh /system/bin/gw_powerd.sh
+    disabled
+    user root
+    group root
+    seclabel u:r:recovery:s0
+
+service gw_wifiadb /system/bin/sh /system/bin/gw_wifiadb.sh
+    disabled
+    oneshot
+    user root
+    group root
+    seclabel u:r:recovery:s0
+
+service gw_httpd /system/bin/gw_httpd
+    disabled
+    user root
+    group root
+    seclabel u:r:recovery:s0

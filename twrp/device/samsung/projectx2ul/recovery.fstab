@@ -1,0 +1,42 @@
+#
+# Copyright (C) 2026 GW-Advanced Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# TWRP recovery.fstab for Samsung Galaxy Watch Ultra (SM-L705F / s5e5535)
+# Verified against stock L705FXXS3BZF4 recovery.fstab and real-device super metadata.
+#
+
+# Logical partitions inside super (6,123,683,840 B, group_basic)
+system          /system         erofs   ro              wait,logical,first_stage_mount
+system          /system         ext4    ro              wait,logical,first_stage_mount
+system_ext      /system_ext     erofs   ro              wait,logical,first_stage_mount
+vendor          /vendor         erofs   ro              wait,logical,first_stage_mount
+product         /product        erofs   ro              wait,logical,first_stage_mount
+odm             /odm            erofs   ro              wait,logical,first_stage_mount
+vendor_dlkm     /vendor_dlkm    erofs   ro              wait,logical,first_stage_mount
+system_dlkm     /system_dlkm    erofs   ro              wait,logical,first_stage_mount
+
+# Physical partitions
+/dev/block/by-name/metadata     /metadata       ext4    noatime,nosuid,nodev,discard            wait,check,formattable
+/dev/block/by-name/cache        /cache          ext4    noatime,nosuid,nodev,discard            wait,check,formattable
+/dev/block/by-name/userdata     /data           f2fs    noatime,nosuid,nodev,discard,fsync_mode=nobarrier   wait,check,formattable,length=-20480
+/dev/block/by-name/efs          /efs            ext4    noatime,nosuid,nodev                    wait,check
+/dev/block/by-name/sec_efs      /sec_efs        ext4    noatime,nosuid,nodev                    wait,check
+/dev/block/by-name/prism        /prism          ext4    ro                                      wait
+/dev/block/by-name/optics       /optics         ext4    ro                                      wait
+/dev/block/by-name/carrier      /carrier        ext4    noatime,nosuid,nodev                    wait
+/dev/block/by-name/keydata      /keydata        ext4    noatime,nosuid,nodev                    wait
+/dev/block/by-name/keyrefuge    /keyrefuge      f2fs    noatime,nosuid,nodev                    wait
+
+# Raw flashable partitions
+/dev/block/by-name/boot         /boot           emmc    defaults                                recoveryonly
+/dev/block/by-name/init_boot    /init_boot      emmc    defaults                                recoveryonly
+/dev/block/by-name/vendor_boot  /vendor_boot    emmc    defaults                                recoveryonly
+/dev/block/by-name/recovery     /recovery       emmc    defaults                                recoveryonly
+/dev/block/by-name/dtbo         /dtbo           emmc    defaults                                recoveryonly
+/dev/block/by-name/dtb          /dtb            emmc    defaults                                recoveryonly
+/dev/block/by-name/vbmeta       /vbmeta         emmc    defaults                                recoveryonly
+/dev/block/by-name/vbmeta_system  /vbmeta_system  emmc  defaults                                recoveryonly
+/dev/block/by-name/vbmeta_samsung /vbmeta_samsung emmc  defaults                                recoveryonly
+/dev/block/by-name/radio        /modem          emmc    defaults                                recoveryonly
+/dev/block/by-name/misc         /misc           emmc    defaults                                recoveryonly

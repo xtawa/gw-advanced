@@ -1,0 +1,228 @@
+From 7361f0c4e1c3eee99ded095f4178ac0332610992 Mon Sep 17 00:00:00 2001
+From: GW-Advanced <gw-advanced@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:53:17 +0000
+Subject: [PATCH 5/5] twrp: add GW Wi-Fi/ADB/Web Portal UI telemetry, gw_wifi
+ page, and NetOdin wireless_download reboot
+
+---
+ gui/theme/common/watch.xml | 88 +++++++++++++++++++++++++++++++++-----
+ twrp-functions.cpp         |  3 ++
+ twrp-functions.hpp         |  3 +-
+ twrp.cpp                   | 48 +++++++++++++++++++++
+ 4 files changed, 130 insertions(+), 12 deletions(-)
+
+diff --git a/gui/theme/common/watch.xml b/gui/theme/common/watch.xml
+index 9e3a232..628905b 100755
+--- a/gui/theme/common/watch.xml
++++ b/gui/theme/common/watch.xml
+@@ -257,6 +257,73 @@
+ 			</button>
+ 		</page>
+ 
++		<page name="gw_wifi">
++			<template name="page"/>
++
++			<text style="text_m_accent">
++				<placement x="%center_x%" y="%row1_y%" placement="5"/>
++				<text>Wi-Fi ADB &amp; Web Portal (:8080)</text>
++			</text>
++
++			<text style="text_m">
++				<placement x="%center_x%" y="%row3_y%" placement="5"/>
++				<text>%tw_gw_wifi_mode%: %tw_gw_wifi_ip%  (%tw_gw_wifi_ssid%)</text>
++			</text>
++
++			<text style="text_m">
++				<placement x="%center_x%" y="%row5_y%" placement="5"/>
++				<text>ADB:5555 [%tw_gw_adb_state%]  PIN: %tw_gw_web_pin%</text>
++			</text>
++
++			<text style="text_s">
++				<condition var1="tw_gw_wifi_mode" var2="AP"/>
++				<placement x="%center_x%" y="%row6a_y%" placement="5"/>
++				<text>AP PW: %tw_gw_ap_pass%</text>
++			</text>
++
++			<button style="main_button">
++				<condition var1="tw_gw_web_armed" var2="0"/>
++				<placement x="%col1_x_left%" y="%row8_y%"/>
++				<text>Arm Web</text>
++				<action function="cmd">/system/bin/gw_twrp_ctl.sh arm_web</action>
++			</button>
++
++			<button style="main_button">
++				<condition var1="tw_gw_web_armed" var2="1"/>
++				<placement x="%col1_x_left%" y="%row8_y%"/>
++				<text>Disarm Web</text>
++				<action function="cmd">/system/bin/gw_twrp_ctl.sh disarm_web</action>
++			</button>
++
++			<button style="main_button">
++				<placement x="%col1_x_right%" y="%row8_y%"/>
++				<text>New PIN</text>
++				<action function="cmd">/system/bin/gw_twrp_ctl.sh rotate_pin</action>
++			</button>
++
++			<button style="main_button">
++				<placement x="%col1_x_left%" y="%row11_y%"/>
++				<text>Wi-Fi Reconn</text>
++				<action function="cmd">/system/bin/gw_twrp_ctl.sh reconnect_wifi</action>
++			</button>
++
++			<button style="main_button">
++				<placement x="%col1_x_right%" y="%row11_y%"/>
++				<text>AP Mode</text>
++				<action function="cmd">/system/bin/gw_twrp_ctl.sh toggle_ap</action>
++			</button>
++
++			<action>
++				<touch key="back"/>
++				<action function="page">main3</action>
++			</action>
++
++			<action>
++				<touch key="home"/>
++				<action function="page">main</action>
++			</action>
++		</page>
++
+ 		<page name="copylog">
+ 			<template name="page"/>
+ 
+@@ -318,8 +385,8 @@
+ 
+ 			<button style="main_button">
+ 				<placement x="%col1_x_right%" y="%row6_y%"/>
+-				<text>{@copy_log_btn=Copy Log}</text>
+-				<action function="page">copylog</action>
++				<text>Wi-Fi / Web</text>
++				<action function="page">gw_wifi</action>
+ 			</button>
+ 
+ 			<button style="main_button">
+@@ -3565,20 +3632,19 @@
+ 			</button>
+ 
+ 			<button style="main_button">
+-				<condition var1="tw_edl_mode" var2="1"/>
+ 				<placement x="%col1_x_right%" y="%row11_y%"/>
+-				<text>{@rb_edl_btn=EDL}</text>
++				<text>NetOdin DL</text>
+ 				<actions>
+ 					<action function="set">tw_back=reboot</action>
+ 					<action function="set">tw_action=reboot</action>
+-					<action function="set">tw_action_param=edl</action>
+-					<action function="set">tw_reboot_param=edl</action>
++					<action function="set">tw_action_param=wireless_download</action>
++					<action function="set">tw_reboot_param=wireless_download</action>
+ 					<action function="set">tw_has_action2=0</action>
+-					<action function="set">tw_text1={@no_os1=No OS Installed! Are you}</action>
+-					<action function="set">tw_text2={@no_osrb=sure you wish to reboot?}</action>
+-					<action function="set">tw_action_text1={@rebooting=Rebooting...}</action>
+-					<action function="set">tw_complete_text1={@rebooting=Rebooting...}</action>
+-					<action function="set">tw_slider_text={@swipe_reboot_s=   Reboot}</action>
++					<action function="set">tw_text1=Reboot to Samsung</action>
++					<action function="set">tw_text2=Wireless Download (NetOdin)?</action>
++					<action function="set">tw_action_text1=Rebooting to NetOdin...</action>
++					<action function="set">tw_complete_text1=Rebooting to NetOdin...</action>
++					<action function="set">tw_slider_text=NetOdin</action>
+ 					<action function="page">rebootcheck</action>
+ 				</actions>
+ 			</button>
+diff --git a/twrp-functions.cpp b/twrp-functions.cpp
+index 1a404c6..f5e2c3e 100644
+--- a/twrp-functions.cpp
++++ b/twrp-functions.cpp
+@@ -654,6 +654,9 @@ int TWFunc::tw_reboot(RebootCommand command)
+ 			return property_set(ANDROID_RB_PROPERTY, "reboot,edl");
+ 		case rb_fastboot:
+ 			return property_set(ANDROID_RB_PROPERTY, "reboot,fastboot");
++		case rb_wireless_download:
++			check_and_run_script("/system/bin/rebootdownload.sh", "reboot wireless_download");
++			return property_set(ANDROID_RB_PROPERTY, "reboot,wireless_download");
+ 		default:
+ 			return -1;
+ 	}
+diff --git a/twrp-functions.hpp b/twrp-functions.hpp
+index 203638a..f15db87 100644
+--- a/twrp-functions.hpp
++++ b/twrp-functions.hpp
+@@ -42,7 +42,8 @@ typedef enum
+ 	rb_bootloader,
+ 	rb_download,
+ 	rb_edl,
+-	rb_fastboot
++	rb_fastboot,
++	rb_wireless_download
+ } RebootCommand;
+ 
+ enum Archive_Type {
+diff --git a/twrp.cpp b/twrp.cpp
+index 7b4fce2..236ed9a 100644
+--- a/twrp.cpp
++++ b/twrp.cpp
+@@ -338,6 +338,8 @@ static void reboot() {
+ 		TWFunc::tw_reboot(rb_edl);
+ 	else if (Reboot_Arg == "fastboot")
+ 		TWFunc::tw_reboot(rb_fastboot);
++	else if (Reboot_Arg == "wireless_download")
++		TWFunc::tw_reboot(rb_wireless_download);
+ 	else
+ 		TWFunc::tw_reboot(rb_system);
+ }
+@@ -502,6 +504,52 @@ int main(int argc, char **argv) {
+ 			value = std::to_string(lastVal) + "%" + charging;
+ 			DataManager::SetValue("tw_battery", value);
+ 
++			// Sync GW-Advanced Wi-Fi / Wi-Fi ADB / Web Flash portal telemetry for TWRP UI
++			auto readKvFile = [](const char* path, const char* key, std::string& out) {
++				FILE* f = fopen(path, "rt");
++				if (!f) return false;
++				char line[256];
++				size_t klen = strlen(key);
++				bool found = false;
++				while (fgets(line, sizeof(line), f)) {
++					if (strncmp(line, key, klen) == 0 && line[klen] == '=') {
++						char* v = line + klen + 1;
++						size_t n = strlen(v);
++						while (n > 0 && (v[n - 1] == '\n' || v[n - 1] == '\r')) v[--n] = '\0';
++						out = v;
++						found = true;
++						break;
++					}
++				}
++				fclose(f);
++				return found;
++			};
++			static int net_tick = 0;
++			if ((net_tick++ & 1) == 0) {
++				std::string wmode = "OFF", wip = "0.0.0.0", wssid = "-", wpass = "-", wadb = "WAIT";
++				std::string warm = "0", wpin = "------", wport = "8080";
++				readKvFile("/tmp/gw_net.state", "MODE", wmode);
++				readKvFile("/tmp/gw_net.state", "IP", wip);
++				readKvFile("/tmp/gw_net.state", "SSID", wssid);
++				readKvFile("/tmp/gw_net.state", "AP_PASS", wpass);
++				readKvFile("/tmp/gw_net.state", "ADB_STATE", wadb);
++				readKvFile("/tmp/gw_web.state", "ARMED", warm);
++				readKvFile("/tmp/gw_web.state", "PIN", wpin);
++				readKvFile("/tmp/gw_web.state", "PORT", wport);
++				DataManager::SetValue("tw_gw_wifi_mode", wmode);
++				DataManager::SetValue("tw_gw_wifi_ip", wip);
++				DataManager::SetValue("tw_gw_wifi_ssid", wssid);
++				DataManager::SetValue("tw_gw_ap_pass", wpass);
++				DataManager::SetValue("tw_gw_adb_state", wadb);
++				DataManager::SetValue("tw_gw_web_armed", warm);
++				DataManager::SetValue("tw_gw_web_pin", wpin);
++				DataManager::SetValue("tw_gw_web_url", "http://" + wip + ":" + wport);
++				std::string wsum = (wip != "0.0.0.0" && !wip.empty())
++				                       ? (wmode + " " + wip)
++				                       : "Wi-Fi Starting...";
++				DataManager::SetValue("tw_gw_wifi_summary", wsum);
++			}
++
+ 			// Sleep for a specified interval (e.g., 1 second) before checking again
+ 			std::this_thread::sleep_for(std::chrono::seconds(1));
+ 		}
+-- 
+2.56.1
+

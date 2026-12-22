@@ -1,0 +1,191 @@
+name: Build TWRP (SM-L705F Galaxy Watch Ultra)
+
+on:
+  workflow_dispatch:
+    inputs:
+      stock_recovery_url:
+        description: "Direct download URL to stock SM-L705F recovery.img (L705FXXS3BZF4)"
+        required: true
+        type: string
+      defex_free_kernel_url:
+        description: "Direct download URL to DEFEX-free 6.1.134 kernel (bakasu_Image)"
+        required: true
+        type: string
+      twrp_branch:
+        description: "minimal-manifest-twrp branch"
+        required: false
+        default: "twrp-12.1"
+        type: string
+      sign_avb:
+        description: "Sign recovery image with AVB RSA-4096 testkey & wrap Odin .tar.md5"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  build-twrp:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - name: Free GitHub runner disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
+          sudo apt-get clean
+          df -h
+
+      - name: Checkout GW-Advanced repository
+        uses: actions/checkout@v4
+        with:
+          path: gw-advanced
+
+      - name: Install Android / TWRP build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex g++-multilib gcc-multilib \
+            gcc-arm-linux-gnueabihf git gnupg gperf liblz4-tool lz4 libncurses5 \
+            libssl-dev python3 python3-pil rsync unzip wget zip
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          chmod a+x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Compile static ARMv7 gw_httpd (:8080 Web Flash Portal)
+        working-directory: gw-advanced
+        run: |
+          make -C recovery/web clean || true
+          make -C recovery/web target
+          file recovery/web/build/gw_httpd
+
+      - name: Download & extract stock SM-L705F blobs + DEFEX-free kernel
+        working-directory: gw-advanced
+        env:
+          STOCK_URL: ${{ inputs.stock_recovery_url }}
+          KERNEL_URL: ${{ inputs.defex_free_kernel_url }}
+        run: |
+          mkdir -p /tmp/blobs_in
+          curl -fL "$STOCK_URL" -o /tmp/blobs_in/stock_recovery.img
+          curl -fL "$KERNEL_URL" -o /tmp/blobs_in/bakasu_Image
+          chmod +x twrp/tools/extract_stock_blobs.sh
+          ./twrp/tools/extract_stock_blobs.sh \
+            --stock-recovery /tmp/blobs_in/stock_recovery.img \
+            --kernel /tmp/blobs_in/bakasu_Image \
+            --out twrp/device/samsung/projectx2ul/prebuilt
+
+      - name: Sync minimal-manifest-twrp (${{ inputs.twrp_branch }})
+        run: |
+          mkdir -p twrp_src
+          cd twrp_src
+          git config --global user.name "GW-Advanced CI"
+          git config --global user.email "ci@gw-advanced.local"
+          git config --global color.ui false
+          repo init --depth=1 -u https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git -b "${{ inputs.twrp_branch }}"
+          repo sync -c --no-clone-bundle --no-tags --force-sync -j"$(nproc)"
+
+      - name: Apply GW-Advanced TWRP C++ patches (DRM64, Type-B touch, circular UI, WPC, Wi-Fi/Web)
+        run: |
+          cd twrp_src/bootable/recovery
+          for p in "$GITHUB_WORKSPACE"/gw-advanced/twrp/patches/*.patch; do
+            echo "Applying $(basename "$p") ..."
+            git apply --check "$p"
+            git apply "$p"
+          done
+
+      - name: Install native 480x480 circular theme watch_round480 & device tree
+        run: |
+          mkdir -p twrp_src/bootable/recovery/gui/theme/watch_round480
+          cp -a gw-advanced/twrp/theme/watch_round480/. twrp_src/bootable/recovery/gui/theme/watch_round480/
+          python3 twrp_src/bootable/recovery/gui/theme/watch_round480/generate_assets.py \
+            twrp_src/bootable/recovery/gui/theme/watch_round480/images
+          mkdir -p twrp_src/device/samsung/projectx2ul
+          cp -a gw-advanced/twrp/device/samsung/projectx2ul/. twrp_src/device/samsung/projectx2ul/
+          chmod +x twrp_src/device/samsung/projectx2ul/recovery/root/system/bin/*
+
+      - name: Build TWRP recoveryimage for projectx2ul
+        run: |
+          cd twrp_src
+          set +u
+          source build/envsetup.sh
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export LC_ALL=C
+          lunch twrp_projectx2ul-eng
+          mka recoveryimage -j"$(nproc)"
+
+      - name: Post-process ramdisk (NetOdin dispatch + /charger symlink), AVB sign & Odin wrap
+        env:
+          SIGN_AVB: ${{ inputs.sign_avb }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="$GITHUB_WORKSPACE/twrp_src/out/target/product/projectx2ul"
+          ROOT_DIR="$OUT_DIR/recovery/root"
+          PREBUILT="$GITHUB_WORKSPACE/gw-advanced/twrp/device/samsung/projectx2ul/prebuilt"
+          DIST="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$DIST"
+
+          # Install dual-mode NetOdin dispatcher at /system/bin/recovery, moving real TWRP to recovery_twrp
+          if [ ! -f "$ROOT_DIR/system/bin/recovery_twrp" ]; then
+            mv "$ROOT_DIR/system/bin/recovery" "$ROOT_DIR/system/bin/recovery_twrp"
+          fi
+          cp -f "$ROOT_DIR/system/bin/gw_recovery_dispatch.sh" "$ROOT_DIR/system/bin/recovery"
+          chmod 0755 "$ROOT_DIR/system/bin/recovery" "$ROOT_DIR/system/bin/recovery_twrp"
+
+          # Preserve offline power-off WPC charger via /charger -> /system/bin/gw_charger
+          rm -f "$ROOT_DIR/charger"
+          ln -s /system/bin/gw_charger "$ROOT_DIR/charger"
+
+          # Repack ramdisk using Samsung stock LZ4 legacy format (magic 02 21 4c 18)
+          (cd "$ROOT_DIR" && find . | LC_ALL=C sort | cpio -o -H newc --owner=0:0 | lz4 -l -9) > /tmp/twrp_ramdisk.cpio.lz4
+
+          MKBOOTIMG="$(find "$GITHUB_WORKSPACE/twrp_src/out/host/linux-x86/bin" -name mkbootimg | head -n 1)"
+          "$MKBOOTIMG" \
+            --header_version 2 \
+            --pagesize 2048 \
+            --base 0x10000000 \
+            --kernel_offset 0x00008000 \
+            --ramdisk_offset 0x00000000 \
+            --tags_offset 0x00000000 \
+            --board SRPXC18C003 \
+            --cmdline "bootconfig buildtime_bootconfig=enable androidboot.serialconsole=0 loop.max_part=7" \
+            --kernel "$PREBUILT/kernel" \
+            --ramdisk /tmp/twrp_ramdisk.cpio.lz4 \
+            --recovery_dtbo "$PREBUILT/dtbo.img" \
+            --dtb "$PREBUILT/dtb.img" \
+            -o "$DIST/recovery.img"
+
+          if [ "$SIGN_AVB" = "true" ]; then
+            AVBTOOL="$(find "$GITHUB_WORKSPACE/twrp_src/out/host/linux-x86/bin" "$GITHUB_WORKSPACE/twrp_src/external/avb" \( -name avbtool -o -name avbtool.py \) | head -n 1)"
+            KEY="$GITHUB_WORKSPACE/twrp_src/external/avb/test/data/testkey_rsa4096.pem"
+            if [[ "$AVBTOOL" == *.py ]]; then
+              AVB_CMD=(python3 "$AVBTOOL")
+            else
+              AVB_CMD=("$AVBTOOL")
+            fi
+            "${AVB_CMD[@]}" add_hash_footer \
+              --image "$DIST/recovery.img" \
+              --partition_name recovery \
+              --partition_size 117440512 \
+              --algorithm SHA256_RSA4096 \
+              --key "$KEY" \
+              --rollback_index 0
+          fi
+
+          # Wrap into Samsung Odin/NetOdin flashable .tar.md5
+          (
+            cd "$DIST"
+            tar --format=ustar -cf AP_twrp-sm-l705f-L705FXXS3BZF4.tar recovery.img
+            md5sum -t AP_twrp-sm-l705f-L705FXXS3BZF4.tar >> AP_twrp-sm-l705f-L705FXXS3BZF4.tar
+            mv AP_twrp-sm-l705f-L705FXXS3BZF4.tar AP_twrp-sm-l705f-L705FXXS3BZF4.tar.md5
+            sha256sum recovery.img AP_twrp-sm-l705f-L705FXXS3BZF4.tar.md5 > SHA256SUMS.txt
+          )
+          ls -lh "$DIST"
+
+      - name: Upload flashable TWRP recovery artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: twrp-sm-l705f-projectx2ul
+          path: |
+            dist/recovery.img
+            dist/AP_twrp-sm-l705f-L705FXXS3BZF4.tar.md5
+            dist/SHA256SUMS.txt
+          retention-days: 30

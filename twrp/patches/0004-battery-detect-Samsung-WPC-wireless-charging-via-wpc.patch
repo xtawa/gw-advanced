@@ -1,0 +1,122 @@
+From ac318c7ec2327fbc1dea338c6ab4a8d870ff125c Mon Sep 17 00:00:00 2001
+From: GW-Advanced <gw-advanced@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:53:17 +0000
+Subject: [PATCH 4/5] battery: detect Samsung WPC wireless charging via
+ wpc/wireless online and expose coil temp
+
+---
+ twrp.cpp | 79 ++++++++++++++++++++++++++++++++++++++++----------------
+ 1 file changed, 57 insertions(+), 22 deletions(-)
+
+diff --git a/twrp.cpp b/twrp.cpp
+index eedc581..7b4fce2 100644
+--- a/twrp.cpp
++++ b/twrp.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <string>
+ #include <sys/stat.h>
+ #include <sys/types.h>
+@@ -420,40 +421,74 @@ int main(int argc, char **argv) {
+ 	static char charging = ' ';
+ 	static int lastVal = -1;
+ 
+-	// Function to monitor battery in the background
++	// Helper: read a small integer sysfs node safely (returns fallback on error)
++	auto readSysfsInt = [](const char* path, int fallback) -> int {
++		FILE* f = fopen(path, "rt");
++		if (!f) return fallback;
++		char buf[32] = {0};
++		int out = fallback;
++		if (fgets(buf, sizeof(buf), f)) out = atoi(buf);
++		fclose(f);
++		return out;
++	};
++
++	// Function to monitor battery & Samsung WPC wireless charging in the background
+ 	auto monitorBatteryInBackground = [&]() {
+ 		while (true) {
+ #ifdef TW_USE_LEGACY_BATTERY_SERVICES
+-			char cap_s[4];
++			char cap_s[16] = {0};
+ #ifdef TW_CUSTOM_BATTERY_PATH
+-			string capacity_file = EXPAND(TW_CUSTOM_BATTERY_PATH);
+-			capacity_file += "/capacity";
+-			FILE * cap = fopen(capacity_file.c_str(),"rt");
++			string batt_dir = EXPAND(TW_CUSTOM_BATTERY_PATH);
+ #else
+-			FILE * cap = fopen("/sys/class/power_supply/battery/capacity","rt");
++			string batt_dir = "/sys/class/power_supply/battery";
+ #endif
++			FILE * cap = fopen((batt_dir + "/capacity").c_str(), "rt");
+ 			if (cap) {
+-				fgets(cap_s, 4, cap);
++				if (fgets(cap_s, sizeof(cap_s), cap)) {
++					lastVal = atoi(cap_s);
++					if (lastVal > 100) lastVal = 100;
++					if (lastVal < 0) lastVal = 0;
++				}
+ 				fclose(cap);
+-				lastVal = atoi(cap_s);
+-				if (lastVal > 100)	lastVal = 101;
+-				if (lastVal < 0)	lastVal = 0;
+ 			}
+-#ifdef TW_CUSTOM_BATTERY_PATH
+-			string status_file = EXPAND(TW_CUSTOM_BATTERY_PATH);
+-			status_file += "/status";
+-			cap = fopen(status_file.c_str(),"rt");
+-#else
+-			cap = fopen("/sys/class/power_supply/battery/status","rt");
+-#endif
++			char st_s[32] = {0};
++			cap = fopen((batt_dir + "/status").c_str(), "rt");
+ 			if (cap) {
+-				fgets(cap_s, 2, cap);
++				fgets(st_s, sizeof(st_s), cap);
+ 				fclose(cap);
+-				if (cap_s[0] == 'C')
+-					charging = '+';
+-				else
+-					charging = ' ';
+ 			}
++			// Samsung Exynos WPC (cps4019 + sec-battery): always check `online`, NEVER `present`.
++			bool wpc_online = (readSysfsInt("/sys/class/power_supply/wpc/online", 0) == 1) ||
++			                  (readSysfsInt("/sys/class/power_supply/wireless/online", 0) == 1);
++			bool wired_online = (readSysfsInt("/sys/class/power_supply/s2mpw05-charger/online", 0) == 1) ||
++			                    (readSysfsInt("/sys/class/power_supply/usb/online", 0) == 1) ||
++			                    (readSysfsInt("/sys/class/power_supply/ac/online", 0) == 1);
++			if (st_s[0] == 'C' || wpc_online || (st_s[0] == 'F' && wired_online))
++				charging = '+';
++			else
++				charging = ' ';
++
++			DataManager::SetValue("tw_wpc_online", wpc_online ? "1" : "0");
++			DataManager::SetValue("tw_charge_src", wpc_online ? "WPC" : (charging == '+' ? "CHG" : "BAT"));
++
++			int raw_temp = readSysfsInt((batt_dir + "/temp").c_str(), -9999);
++			char temp_buf[24] = "N/A";
++			if (raw_temp > -500 && raw_temp < 1200) {
++				int abs_t = raw_temp < 0 ? -raw_temp : raw_temp;
++				snprintf(temp_buf, sizeof(temp_buf), "%s%d.%dC",
++				         raw_temp < 0 ? "-" : "", abs_t / 10, abs_t % 10);
++				DataManager::SetValue("tw_temp_alert", raw_temp >= 440 ? "1" : "0");
++			} else {
++				DataManager::SetValue("tw_temp_alert", "0");
++			}
++			DataManager::SetValue("tw_battery_temp", temp_buf);
++			char detail_buf[48];
++			snprintf(detail_buf, sizeof(detail_buf), "%d%%%s%s %s",
++			         lastVal < 0 ? 0 : lastVal,
++			         charging == '+' ? "+" : "",
++			         wpc_online ? " WPC" : "",
++			         temp_buf);
++			DataManager::SetValue("tw_battery_detail", detail_buf);
+ #else
+ 			auto battery_info = GetBatteryInfo();
+ 			if (battery_info.charging) {
+-- 
+2.56.1
+

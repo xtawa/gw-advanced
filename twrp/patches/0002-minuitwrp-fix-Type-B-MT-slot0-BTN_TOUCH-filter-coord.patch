@@ -1,0 +1,188 @@
+From a80cc3c778097d66c28e35e921653d5b1916b3a4 Mon Sep 17 00:00:00 2001
+From: GW-Advanced <gw-advanced@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:11:30 +0000
+Subject: [PATCH] minuitwrp: fix Type-B MT slot0, BTN_TOUCH filter, coord
+ retention, and KEY_APPSELECT
+
+---
+ gui/hardwarekeyboard.cpp |  6 ++++
+ minuitwrp/events.cpp     | 64 ++++++++++++++++++++++++++--------------
+ 2 files changed, 48 insertions(+), 22 deletions(-)
+
+diff --git a/gui/hardwarekeyboard.cpp b/gui/hardwarekeyboard.cpp
+index 12c4737..f6b5a4a 100644
+--- a/gui/hardwarekeyboard.cpp
++++ b/gui/hardwarekeyboard.cpp
+@@ -51,11 +51,17 @@ HardwareKeyboard::~HardwareKeyboard()
+ }
+ 
+ // Map keys to other keys.
++#ifndef KEY_APPSELECT
++#define KEY_APPSELECT 0x244
++#endif
++
+ static int TranslateKeyCode(int key_code)
+ {
+ 	switch (key_code) {
+ 		case KEY_SLEEP: // Lock key on Asus Transformer hardware keyboard
+ 			return KEY_POWER;
++		case KEY_APPSELECT: // Galaxy Watch Ultra (SM-L705F) physical Back button
++			return KEY_BACK;
+ 	}
+ 	return key_code;
+ }
+diff --git a/minuitwrp/events.cpp b/minuitwrp/events.cpp
+index e497df6..b99e99f 100644
+--- a/minuitwrp/events.cpp
++++ b/minuitwrp/events.cpp
+@@ -120,6 +120,7 @@ struct ev {
+ 
+     struct position p, mt_p;
+     int down;
++    int cur_slot;
+ };
+ 
+ static struct pollfd ev_fds[MAX_DEVICES];
+@@ -499,8 +500,21 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+     printf("EV: %s => type: %x  code: %x  value: %d\n", e->deviceName, ev->type, ev->code, ev->value);
+ #endif
+ 
+-	// Handle keyboard events, value of 1 indicates key down, 0 indicates key up
++	// Handle keyboard events, value of 1 indicates key down, 0 indicates key up.
++	// Consume Linux MT pointer-emulation pseudo-keys (BTN_TOUCH / BTN_TOOL_*) so they
++	// do not reach InputHandler::process_EV_KEY() and wipe touch_status mid-tap/drag.
+ 	if (ev->type == EV_KEY) {
++#ifndef TW_USE_KEY_CODE_TOUCH_SYNC
++		if (ev->code == BTN_TOUCH ||
++		    ev->code == BTN_TOOL_FINGER ||
++		    ev->code == BTN_TOOL_DOUBLETAP ||
++		    ev->code == BTN_TOOL_TRIPLETAP ||
++		    ev->code == BTN_TOOL_QUADTAP ||
++		    ev->code == BTN_TOOL_QUINTTAP ||
++		    ev->code == BTN_TOOL_PALM) {
++			return 1;
++		}
++#endif
+ 		return 0;
+ 	}
+ 
+@@ -551,13 +565,19 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+             }
+             break;
+ 
++        case ABS_MT_SLOT: //2f
++            e->cur_slot = ev->value;
++#ifdef _EVENT_LOGGING
++            printf("EV: %s => ABS_MT_SLOT %d\n", e->deviceName, ev->value);
++#endif
++            return 1;
++
+         case ABS_MT_TOUCH_MAJOR: //30
+-            if (ev->value == 0)
++            if (e->cur_slot != 0) return 1;
++            if (ev->value == 0 && !use_tracking_id_negative_as_touch_release)
+             {
+ #ifndef TW_IGNORE_MAJOR_AXIS_0
+-                // We're in a touch release, although some devices will still send positions as well
+-                e->mt_p.x = 0;
+-                e->mt_p.y = 0;
++                // Legacy Type-A release; skipped once Type-B TRACKING_ID=-1 is detected
+                 touchReleaseOnNextSynReport = 1;
+ #endif
+             }
+@@ -566,12 +586,10 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+ #endif
+             break;
+ 
+-		case ABS_MT_PRESSURE: //3a
+-                    if (ev->value == 0)
++        case ABS_MT_PRESSURE: //3a
++            if (e->cur_slot != 0) return 1;
++            if (ev->value == 0 && !use_tracking_id_negative_as_touch_release)
+             {
+-                // We're in a touch release, although some devices will still send positions as well
+-                e->mt_p.x = 0;
+-                e->mt_p.y = 0;
+                 touchReleaseOnNextSynReport = 1;
+             }
+ #ifdef _EVENT_LOGGING
+@@ -579,7 +597,8 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+ #endif
+             break;
+ 
+-		case ABS_MT_POSITION_X: //35
++        case ABS_MT_POSITION_X: //35
++            if (e->cur_slot != 0) return 1;
+             e->mt_p.synced |= 0x01;
+             e->mt_p.x = ev->value;
+ #ifdef _EVENT_LOGGING
+@@ -588,6 +607,7 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+             break;
+ 
+         case ABS_MT_POSITION_Y: //36
++            if (e->cur_slot != 0) return 1;
+             e->mt_p.synced |= 0x02;
+             e->mt_p.y = ev->value;
+ #ifdef _EVENT_LOGGING
+@@ -614,6 +634,7 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+             break;
+ 
+         case ABS_MT_TRACKING_ID: //39
++            if (e->cur_slot != 0) return 1;
+ #ifdef TW_IGNORE_ABS_MT_TRACKING_ID
+ #ifdef _EVENT_LOGGING
+             printf("EV: %s => EV_ABS ABS_MT_TRACKING_ID %d ignored\n", e->deviceName, ev->value);
+@@ -621,14 +642,17 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+             return 1;
+ #endif
+             if (ev->value < 0) {
+-                e->mt_p.x = 0;
+-                e->mt_p.y = 0;
++                /* Preserve e->mt_p.x / e->mt_p.y across Type-B lifts so kernel axis
++                 * deduplication on repeated taps at the same X or Y never jumps to 0. */
+                 touchReleaseOnNextSynReport = 2;
+                 use_tracking_id_negative_as_touch_release = 1;
+ #ifdef _EVENT_LOGGING
+                 if (use_tracking_id_negative_as_touch_release)
+                     printf("using ABS_MT_TRACKING_ID value -1 to indicate touch releases\n");
+ #endif
++            } else if (e->mt_p.x != 0 || e->mt_p.y != 0) {
++                /* Re-arm sync on new Type-B contact in case kernel deduplicated unchanged X/Y */
++                e->mt_p.synced |= 0x03;
+             }
+ #ifdef _EVENT_LOGGING
+             printf("EV: %s => EV_ABS ABS_MT_TRACKING_ID %d\n", e->deviceName, ev->value);
+@@ -656,10 +680,6 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+             printf("EV: %s => EV_ABS ABS_MT_DISTANCE %d\n", e->deviceName, ev->value);
+ 			return 1;
+             break;
+-        case ABS_MT_SLOT:
+-            printf("EV: %s => ABS_MT_SLOT %d\n", e->deviceName, ev->value);
+-			return 1;
+-			break;
+ #endif
+ 
+         default:
+@@ -719,14 +739,14 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+     }
+     lastWasSynReport = 1;
+ 
+-    // Retrieve where the x,y position is
+-    if (e->p.synced & 0x03)
++    // Retrieve where the x,y position is (prefer authoritative Type-B MT over ST emulation)
++    if (e->mt_p.synced & 0x03)
+     {
+-        vk_tp_to_screen(&e->p, &x, &y);
++        vk_tp_to_screen(&e->mt_p, &x, &y);
+     }
+-    else if (e->mt_p.synced & 0x03)
++    else if (e->p.synced & 0x03)
+     {
+-        vk_tp_to_screen(&e->mt_p, &x, &y);
++        vk_tp_to_screen(&e->p, &x, &y);
+     }
+     else
+     {
+-- 
+2.56.1
+

@@ -1,0 +1,97 @@
+From 2d051ad316e527a69aa4609e7a1952ccf34e9023 Mon Sep 17 00:00:00 2001
+From: GW-Advanced <gw-advanced@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:53:17 +0000
+Subject: [PATCH 3/5] gui: fix TW_ROUND_SCREEN off-center math and circular
+ watch slider/scroll ergonomics
+
+---
+ gui/pages.cpp      | 11 +++++++----
+ gui/scrolllist.cpp |  4 ++++
+ gui/slider.cpp     | 13 +++++++++++++
+ 3 files changed, 24 insertions(+), 4 deletions(-)
+
+diff --git a/gui/pages.cpp b/gui/pages.cpp
+index d970fda..65ca2f8 100755
+--- a/gui/pages.cpp
++++ b/gui/pages.cpp
+@@ -897,13 +897,16 @@ int PageSet::LoadDetails(LoadingContext& ctx, xml_node<>* root)
+ 				}
+ #endif
+ 				if (width != 0 && height != 0) {
+-					float scale_w = (((float)gr_fb_width() + (float)tw_w_offset) - ((float)offx * 2.0)) / (float)width;
+-					float scale_h = (((float)gr_fb_height() + (float)tw_h_offset) - ((float)offy * 2.0)) / (float)height;
+ #ifdef TW_ROUND_SCREEN
+ 					float scale_off_w = ((float)gr_fb_width() + (float)tw_w_offset) / (float)width;
+ 					float scale_off_h = ((float)gr_fb_height() + (float)tw_h_offset) / (float)height;
+-					tw_x_offset = offx * scale_off_w;
+-					tw_y_offset = offy * scale_off_h;
++					tw_x_offset = (int)((float)offx * scale_off_w);
++					tw_y_offset = (int)((float)offy * scale_off_h);
++					float scale_w = (((float)gr_fb_width() + (float)tw_w_offset) - ((float)tw_x_offset * 2.0f)) / (float)width;
++					float scale_h = (((float)gr_fb_height() + (float)tw_h_offset) - ((float)tw_y_offset * 2.0f)) / (float)height;
++#else
++					float scale_w = (((float)gr_fb_width() + (float)tw_w_offset) - ((float)offx * 2.0f)) / (float)width;
++					float scale_h = (((float)gr_fb_height() + (float)tw_h_offset) - ((float)offy * 2.0f)) / (float)height;
+ #endif
+ 					if (scale_w != 1 || scale_h != 1) {
+ 						LOGINFO("Scaling theme width %fx and height %fx, offsets x: %i y: %i w: %i h: %i\n",
+diff --git a/gui/scrolllist.cpp b/gui/scrolllist.cpp
+index cdc6c9e..a8def7d 100755
+--- a/gui/scrolllist.cpp
++++ b/gui/scrolllist.cpp
+@@ -142,6 +142,10 @@ GUIScrollList::GUIScrollList(xml_node<>* node) : GUIObject(node)
+ 
+ 	if (actualItemHeight / 3 > 6)
+ 		touchDebounce = actualItemHeight / 3;
++#ifdef TW_ROUND_SCREEN
++	if (touchDebounce < 14)
++		touchDebounce = 14;
++#endif
+ }
+ 
+ GUIScrollList::~GUIScrollList()
+diff --git a/gui/slider.cpp b/gui/slider.cpp
+index a183d28..3c3db77 100755
+--- a/gui/slider.cpp
++++ b/gui/slider.cpp
+@@ -175,8 +175,13 @@ int GUISlider::NotifyTouch(TOUCH_STATE state, int x, int y)
+ 	switch (state)
+ 	{
+ 	case TOUCH_START:
++#ifdef TW_ROUND_SCREEN
++		if (x >= mRenderX - 16 && x <= mRenderX + sTouchW + 24 &&
++			y >= mRenderY - 16 && y <= mRenderY + mRenderH + 16)
++#else
+ 		if (x >= mRenderX && x <= mRenderX + sTouchW &&
+ 			y >= mRenderY && y <= mRenderY + mRenderH)
++#endif
+ 		{
+ 			sCurTouchX = x - (sTouchW / 2);
+ 			if (sCurTouchX < mRenderX)
+@@ -188,7 +193,11 @@ int GUISlider::NotifyTouch(TOUCH_STATE state, int x, int y)
+ 	case TOUCH_DRAG:
+ 		if (!dragging)
+ 			return 0;
++#ifdef TW_ROUND_SCREEN
++		if (y < mRenderY - (sTouchH * 2) || y > mRenderY + mRenderH + (sTouchH * 2))
++#else
+ 		if (y < mRenderY - sTouchH || y > mRenderY + (sTouchH * 2))
++#endif
+ 		{
+ 			sCurTouchX = mRenderX;
+ 			dragging = false;
+@@ -207,7 +216,11 @@ int GUISlider::NotifyTouch(TOUCH_STATE state, int x, int y)
+ 		if (!dragging)
+ 			return 0;
+ 
++#ifdef TW_ROUND_SCREEN
++		if (sCurTouchX >= mRenderX + (((mRenderW - sTouchW) * 82) / 100)) {
++#else
+ 		if (sCurTouchX >= mRenderX + mRenderW - sTouchW) {
++#endif
+ 
+ #ifndef TW_NO_HAPTICS
+ 			DataManager::Vibrate("tw_button_vibrate");
+-- 
+2.56.1
+

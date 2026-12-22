@@ -13,3 +13,10 @@ dist/
 __pycache__/
 *.pyc
 .DS_Store
+
+# TWRP proprietary prebuilt blobs & build-generated theme PNGs
+twrp/device/samsung/projectx2ul/prebuilt/
+twrp/theme/watch_round480/images/
+*.ko
+*.bin
+
