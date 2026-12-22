@@ -57,6 +57,7 @@ def test_init_rc():
         "service gw_wifiadb /system/bin/sh /system/bin/gw_wifiadb.sh",
         "service gw_powerd /system/bin/sh /system/bin/gw_powerd.sh",
         "service gw_ui /system/bin/gw_ui",
+        "service gw_httpd /system/bin/gw_httpd",
         "seclabel u:r:recovery:s0",
     ]:
         assert token in rc, f"Missing expected RC line: {token}"
@@ -152,36 +153,36 @@ def run_wifiadb_scenario(name: str, extra_env: dict, mock_overrides: dict,
 def test_netodin_preservation():
     print("[3/5] Testing Wireless Download / NetOdin non-interference guards...")
     rc, st, props, _ = run_wifiadb_scenario("prop", {}, {"getprop": '[ "$1" = "ro.boot.wirelessd" ] && echo 1'})
-    assert rc == 0 and st.get("STATE") == "WIRELESS_DOWNLOAD" and "ctl.stop recovery" not in props
+    assert rc == 0 and st.get("STATE") == "WIRELESS_DOWNLOAD" and "ctl.stop recovery" not in props and "ctl.start gw_httpd" not in props
 
     rc, st, props, _ = run_wifiadb_scenario("pidof", {}, {"pidof": '[ "$1" = "wirelessd" ] && echo 420'})
-    assert rc == 0 and st.get("STATE") == "WIRELESS_DOWNLOAD" and "ctl.stop recovery" not in props
+    assert rc == 0 and st.get("STATE") == "WIRELESS_DOWNLOAD" and "ctl.stop recovery" not in props and "ctl.start gw_httpd" not in props
 
     # BCB with recovery args placed after offset 64 + NUL bytes (tests P1-2 fix!)
     bcb = (b"boot-recovery" + b"\x00" * 70 + b"recovery\n--wireless_download\n").ljust(1024, b"\x00")
     rc, st, props, _ = run_wifiadb_scenario("bcb_offset", {}, {}, misc_bytes=bcb)
-    assert rc == 0 and st.get("STATE") == "WIRELESS_DOWNLOAD" and "ctl.stop recovery" not in props
+    assert rc == 0 and st.get("STATE") == "WIRELESS_DOWNLOAD" and "ctl.stop recovery" not in props and "ctl.start gw_httpd" not in props
 
     rc, st, props, _ = run_wifiadb_scenario("cmdline", {}, {}, cmdline="bootconfig androidboot.wirelessd=2")
-    assert rc == 0 and st.get("STATE") == "WIRELESS_DOWNLOAD" and "ctl.stop recovery" not in props
-    print("  PASS: all 4 Wireless Download trigger paths (incl. >64B NUL-padded BCB) cleanly yield")
+    assert rc == 0 and st.get("STATE") == "WIRELESS_DOWNLOAD" and "ctl.stop recovery" not in props and "ctl.start gw_httpd" not in props
+    print("  PASS: all 4 Wireless Download trigger paths cleanly yield without starting gw_ui/gw_httpd")
 
 
 def test_wifi_and_adb_security():
-    print("[4/5] Testing STA key blocking, STA key auth, AP fallback, and client count...")
-    # P0-4: STA mode WITHOUT adb_keys MUST block TCP 5555!
+    print("[4/5] Testing STA interactive prompt mode, STA key+prompt, AP fallback, and gw_httpd launch...")
+    # v1.0: STA mode WITHOUT pre-provisioned adb_keys enters INTERACTIVE prompt mode (gated by gw_ui /dev/socket/adbd)
     rc, st, props, _ = run_wifiadb_scenario(
-        "sta_no_key",
+        "sta_interactive_prompt",
         {"_STAGE_FILES": [("wpa.conf", 'network={\n  ssid="LabWiFi"\n  psk="secretpass"\n}\n')]},
         {},
     )
     assert rc == 0
     assert st.get("MODE") == "STA" and st.get("STATE") == "CONNECTED"
-    assert st.get("ADB_STATE") == "BLOCKED_NO_KEY"
-    assert "service.adb.tcp.port 5555" not in props, "STA without key must NOT open TCP 5555!"
-    assert "ctl.stop adbd" in props
+    assert st.get("ADB_AUTH") == "INTERACTIVE" and st.get("ADB_STATE") == "PROMPT_READY"
+    assert "service.adb.tcp.port 5555" in props
+    assert "ctl.start gw_httpd" in props
 
-    # STA mode WITH adb_keys -> KEY_AUTH READY + TCP 5555 enabled
+    # STA mode WITH adb_keys -> KEY+PROMPT READY + TCP 5555 enabled
     rc, st, props, _ = run_wifiadb_scenario(
         "sta_with_key",
         {"_STAGE_FILES": [
@@ -191,7 +192,7 @@ def test_wifi_and_adb_security():
         {},
     )
     assert rc == 0
-    assert st.get("ADB_AUTH") == "KEY_AUTH" and st.get("ADB_STATE") == "READY"
+    assert st.get("ADB_AUTH") == "KEY+PROMPT" and st.get("ADB_STATE") == "READY"
     assert "service.adb.tcp.port 5555" in props
 
     # AP fallback mode (no wpa.conf) -> AP_ACTIVE with GWULTRA-REC-XXXX & 192.168.49.1
@@ -200,12 +201,13 @@ def test_wifi_and_adb_security():
     assert st.get("MODE") == "AP" and st.get("STATE") == "AP_ACTIVE"
     assert st.get("IP") == "192.168.49.1"
     assert st.get("SSID", "").startswith("GWULTRA-REC-")
-    assert st.get("ADB_STATE") == "AUTH_WAIT"
-    print("  PASS: STA key blocking, STA key auth, and AP fallback verified with awk disabled")
+    assert st.get("ADB_AUTH") == "INTERACTIVE" and st.get("ADB_STATE") == "PROMPT_READY"
+    assert "ctl.start gw_httpd" in props
+    print("  PASS: STA interactive prompt, STA key+prompt, AP fallback, and gw_httpd verified with awk disabled")
 
 
 def test_offline_sepolicy():
-    print("[5/5] Testing offline libsepol SELinux patching + P0/P1 rule assertions...")
+    print("[5/5] Testing offline libsepol SELinux patching + v1.0 rule assertions...")
     with tempfile.TemporaryDirectory() as td:
         bin_path = os.path.join(td, "sepolicy_patch")
         subprocess.run(
@@ -229,7 +231,6 @@ def test_offline_sepolicy():
         assert "Policy Version:             30" in info
         assert "Permissives:           0" in info
 
-        # Verify P0/P1/RC3 critical rules via sesearch (incl. adbd->su dyntransition & su-hosted adbd daemon rules)
         checks = [
             ("recovery", "shell_exec", "file", "entrypoint"),
             ("recovery", "system_file", "file", "entrypoint"),
@@ -238,10 +239,19 @@ def test_offline_sepolicy():
             ("recovery", "ctl_adbd_prop", "property_service", "set"),        # RC3
             ("recovery", "rootfs", "file", "write"),                          # P0-2
             ("recovery", "adb_keys_file", "file", "write"),                   # P0-2
+            ("recovery", "port", "tcp_socket", "name_bind"),                  # v1.0 gw_httpd :8080
+            ("recovery", "node", "tcp_socket", "node_bind"),                  # v1.0 gw_httpd :8080
+            ("recovery", "adbd_socket", "sock_file", "write"),                # v1.0 gw_ui /dev/socket/adbd
+            ("recovery", "su", "unix_stream_socket", "connectto"),            # v1.0 gw_ui -> su-hosted adbd
+            ("recovery", "adbd", "unix_stream_socket", "connectto"),          # v1.0 gw_ui -> adbd
+            ("recovery", "init", "unix_stream_socket", "connectto"),          # v1.0 gw_ui -> init socket
+            ("recovery", "tmpfs", "file", "lock"),                            # v1.0 gw_httpd flock
+            ("recovery", "tmpfs", "dir", "mounton"),                          # v1.0 /cache persist
+            ("recovery", "labeledfs", "filesystem", "mount"),                 # v1.0 /cache persist
             ("adbd", "su", "process", "transition"),                          # P0-3
-            ("adbd", "su", "process", "dyntransition"),                       # RC3 P0-A (selinux_android_setcon)
-            ("adbd", "tmpfs", "file", "write"),                               # RC3 P0 (adb push /tmp)
-            ("su", "su", "tcp_socket", "listen"),                             # RC3 P0-B (adbd TCP 5555 in su)
+            ("adbd", "su", "process", "dyntransition"),                       # RC3 P0-A
+            ("adbd", "tmpfs", "file", "write"),                               # RC3 P0
+            ("su", "su", "tcp_socket", "listen"),                             # RC3 P0-B
             ("su", "port", "tcp_socket", "name_bind"),                        # RC3 P0-B
             ("su", "node", "tcp_socket", "node_bind"),                        # RC3 P0-B
             ("su", "adb_keys_file", "file", "read"),                          # RC3 P0-B
@@ -249,16 +259,16 @@ def test_offline_sepolicy():
             ("su", "functionfs", "file", "write"),                            # RC3 P0-B
             ("su", "ffs_control_prop", "property_service", "set"),            # RC3 P0-B
             ("su", "proc_last_kmsg", "file", "read"),                         # RC3 diagnostics
-            ("su", "sysfs_battery", "file", "read"),                          # RC3 Pro-audit P1-1 (gw_adb_backup battery gate)
-            ("su", "cache_file", "dir", "mounton"),                           # RC3 Pro-audit P1-2 (mount /cache from su)
-            ("su", "tmpfs", "dir", "mounton"),                                # RC3 Pro-audit P1-2 (mount on /tmp from su)
+            ("su", "sysfs_battery", "file", "read"),                          # RC3 Pro-audit P1-1
+            ("su", "cache_file", "dir", "mounton"),                           # RC3 Pro-audit P1-2
+            ("su", "tmpfs", "dir", "mounton"),                                # RC3 Pro-audit P1-2
             ("su", "recovery_block_device", "blk_file", "write"),             # P0-3
             ("su", "tmpfs", "file", "write"),                                 # P0-3
             ("su", "system_file", "file", "execute_no_trans"),                # P0-3
             ("recovery", "proc_modules", "file", "read"),                     # P1-1
             ("recovery", "proc_cmdline", "file", "read"),                     # RC3
-            ("recovery", "proc_net_tcp_udp", "file", "read"),                 # RC3 Pro-audit P1-3 (count_adb_clients)
-            ("recovery", "system_lib_file", "system", "module_load"),         # RC3 Pro-audit P1-4 (rfkill.ko fallback)
+            ("recovery", "proc_net_tcp_udp", "file", "read"),                 # RC3 Pro-audit P1-3
+            ("recovery", "system_lib_file", "system", "module_load"),         # RC3 Pro-audit P1-4
             ("recovery", "shell_data_file", "file", "write"),                 # P1-1
         ]
         for s, t, c, p in checks:

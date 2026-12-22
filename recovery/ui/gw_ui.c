@@ -1,16 +1,22 @@
 /*
- * GW-Advanced Recovery UI for Samsung Galaxy Watch Ultra (SM-L705F / 480x480 Round AMOLED)
+ * GW-Advanced TWRP-Style Circular Recovery UI (v1.0-rc1)
+ * Target: Samsung Galaxy Watch Ultra (SM-L705F / 480x480 Round AMOLED)
  *
  * Features:
+ *   - TWRP Watch / TicWatch-inspired circular 480x480 dark UI:
+ *       * 360-degree bezel battery / armed-flash ring
+ *       * Curved top status bar + live Wi-Fi/AP/PIN strip
+ *       * 2x2 rounded icon action tiles (Home + More pages)
+ *       * Bottom TWRP navigation bar (< BACK | O HOME | = LOG)
+ *   - True 2D (x, y) touchscreen hit-testing (ABS_MT_POSITION_X/Y) + 3-button fallback
+ *   - Native-style interactive /dev/socket/adbd RSA authorization prompt
+ *     (exact SM-L705F libadbd_auth.so protocol: "PK<b64> <host>" -> "OK" / "NO",
+ *     RFC 1321 MD5 fingerprint, ALLOW ONCE / ALWAYS ALLOW / DENY + /cache persistence)
+ *   - Hardware-armed Web Flash Mode (6-digit /dev/urandom PIN, 15m auto-disarm,
+ *     physical on-watch confirmation modal for all partitions with tier warnings,
+ *     real-time flash & SHA-256 verification progress screen)
  *   - DRM dumb-buffer backend (/dev/dri/card0) with fbdev (/dev/graphics/fb0) fallback
- *   - Circular 480x480 layout with outer battery arc, status badges, and chord-safe text
- *   - Reads /tmp/gw_net.state (from gw_wifiadb.sh) and /tmp/gw_power.state (from gw_powerd.sh)
- *   - Honest telemetry: displays N/A / Unknown for missing metrics (no fabricated numbers)
- *   - Full menu with explicit confirmation dialogs for high-risk actions
- *   - 3-button support: Upper KEY_POWER (0x74), Lower KEY_APPSELECT (0x244),
- *     Quick Button candidates (KEY_WINK/KEY_HOMEPAGE/KEY_STEM_PRIMARY/KEY_VOLUMEUP),
- *     long-press support, touchscreen zones, and idle backlight blanking (keeps Wi-Fi ADB alive)
- *   - Compile with -DGW_UI_HOST_TEST for headless host simulation & PPM framebuffer dumps
+ *   - Compile with -DGW_UI_HOST_TEST for headless PNG rendering & live adbd socket tests
  */
 
 #define _GNU_SOURCE
@@ -19,20 +25,24 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
 #ifndef GW_UI_HOST_TEST
 #include <linux/fb.h>
+#include <linux/fs.h>
 #include <linux/input.h>
-#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -41,16 +51,19 @@
 #endif
 
 #include "font.h"
+#include "md5_b64.h"
 
 #ifndef GW_VERSION
-#define GW_VERSION "v0.9-rc3"
+#define GW_VERSION "v1.0-rc1"
 #endif
 #define GW_MODEL   "SM-L705F"
 
 #define DEFAULT_W 480
 #define DEFAULT_H 480
-#define IDLE_BLANK_MS 120000L
-#define LONG_PRESS_MS 1100L
+#define IDLE_BLANK_MS 120000LL
+#define LONG_PRESS_MS 1100LL
+#define ADB_PROMPT_TIMEOUT_MS 45000LL
+#define WEB_ARM_TTL_SEC 900L
 #define MAX_INPUTS 16
 
 /* Key codes (verified from SM-L705F DTBO + Quick Button candidates) */
@@ -82,19 +95,28 @@
 #define BTN_TOUCH 330
 #endif
 
-/* Color palette (RGB888, OLED-friendly deep blacks + high contrast) */
-#define COL_BG         0x000000
-#define COL_CARD       0x121821
-#define COL_BORDER     0x283648
-#define COL_ACCENT     0xFF9F1C
-#define COL_BLUE       0x3A86FF
-#define COL_SEL_BG     0x1D4ED8
-#define COL_TEXT       0xF1F5F9
-#define COL_MUTED      0x94A3B8
-#define COL_GREEN      0x22C55E
-#define COL_YELLOW     0xFACC15
-#define COL_RED        0xEF4444
-#define COL_CYAN       0x38BDF8
+/* TWRP Watch AMOLED Circular Color Palette (RGB888) */
+#define COL_BG            0x0B0F14
+#define COL_CARD          0x151D28
+#define COL_TILE          0x182230
+#define COL_TILE_SEL      0x1E324A
+#define COL_BORDER        0x2B3B50
+#define COL_TWRP_CYAN     0x00B4D8
+#define COL_TWRP_CYAN_DK  0x0077B6
+#define COL_TWRP_ORANGE   0xF59E0B
+#define COL_ACCENT        0xF59E0B
+#define COL_BLUE          0x38BDF8
+#define COL_SEL_BG        0x0077B6
+#define COL_TEXT          0xF8FAFC
+#define COL_MUTED         0x94A3B8
+#define COL_DIM           0x64748B
+#define COL_GREEN         0x22C55E
+#define COL_GREEN_DK      0x15803D
+#define COL_YELLOW        0xFACC15
+#define COL_RED           0xEF4444
+#define COL_RED_DK        0xB91C1C
+#define COL_CYAN          0x00B4D8
+#define COL_NAV_BG        0x111822
 
 typedef struct {
     char state[32];
@@ -135,8 +157,45 @@ typedef struct {
     char flash_safe[24];
 } power_state_t;
 
+typedef struct {
+    int armed;
+    char pin[16];
+    int port;
+    int64_t armed_at;
+} web_state_t;
+
+typedef struct {
+    char id[48];
+    char status[24]; /* IDLE, WAIT_CONFIRM, BACKING_UP, FLASHING, VERIFYING, DONE, ERROR, DENIED */
+    char part[48];
+    char tier[24];   /* standard, critical_bl, efs_danger */
+    char mode[16];   /* STAGED, STREAM */
+    char format[16]; /* RAW, SPARSE */
+    uint64_t size_bytes;
+    uint64_t part_bytes;
+    char sha256[80];
+    int progress;
+    char msg[96];
+} flash_req_t;
+
+typedef struct {
+    int active;
+    char raw_pk[2048];
+    char host[64];
+    char fp_full[64];
+    char fp_line1[32];
+    char fp_line2[32];
+    int64_t deadline_ms;
+    int remaining_s;
+} adb_prompt_t;
+
 typedef enum {
     PAGE_HOME = 0,
+    PAGE_MORE,
+    PAGE_WEB_FLASH,
+    PAGE_ADB_PROMPT,
+    PAGE_FLASH_CONFIRM,
+    PAGE_FLASH_PROGRESS,
     PAGE_MENU,
     PAGE_CONFIRM,
     PAGE_WIFI_INFO,
@@ -148,7 +207,8 @@ typedef enum {
 } ui_page_t;
 
 typedef enum {
-    ACT_WIFI_INFO = 0,
+    ACT_WEB_FLASH = 0,
+    ACT_WIFI_INFO,
     ACT_ADB_INFO,
     ACT_DEVICE_INFO,
     ACT_BATTERY_INFO,
@@ -169,12 +229,13 @@ typedef struct {
 
 /* Safe non-destructive items first; high-risk items never default-selected. */
 static const menu_item_t MENU_ITEMS[ACT_COUNT] = {
-    {"Wi-Fi Settings",     0},
-    {"ADB Settings",       0},
+    {"Web Flash Mode",     0},
+    {"Wi-Fi / AP Status",  0},
+    {"ADB Auth Status",    0},
     {"Device Information", 0},
-    {"Battery Info",       0},
+    {"Battery Telemetry",  0},
     {"Partition Info",     0},
-    {"View Logs",          0},
+    {"Console Logs",       0},
     {"Stock Recovery",     0},
     {"Reboot System",      1},
     {"Reboot Recovery",    1},
@@ -184,12 +245,22 @@ static const menu_item_t MENU_ITEMS[ACT_COUNT] = {
 
 typedef struct {
     ui_page_t page;
+    ui_page_t return_page;
+    int home_sel;      /* 0..3 tile focus on PAGE_HOME */
+    int more_sel;      /* 0..3 tile focus on PAGE_MORE */
+    int web_sel;       /* 0 = Arm/Disarm, 1 = New PIN */
+    int adb_sel;       /* 0 = DENY (safe default), 1 = ALLOW ONCE, 2 = ALWAYS ALLOW */
+    int flash_sel;     /* 0 = NO - CANCEL (safe default), 1 = YES - FLASH NOW */
+    int prog_sel;      /* 0 = DONE, 1 = REBOOT RECOVERY */
     int menu_sel;
     int menu_scroll;
-    int confirm_sel; /* 0 = Cancel (safe default), 1 = Confirm */
+    int confirm_sel;   /* 0 = Cancel (safe default), 1 = Confirm */
     menu_action_t pending_action;
     int log_scroll;
     int blank;
+    int adbd_connected;
+    char last_flash_id[48];
+    char flash_notice[64];
 } ui_state_t;
 
 /* ---------- Framebuffer / Display ---------- */
@@ -220,10 +291,35 @@ static struct {
     int bgr;
 } d;
 
-static const char *g_net_path = "/tmp/gw_net.state";
-static const char *g_pwr_path = "/tmp/gw_power.state";
-static const char *g_log_path = "/tmp/gw_wifiadb.log";
-static const char *g_ui_log   = "/tmp/gw_ui.log";
+static const char *g_net_path       = "/tmp/gw_net.state";
+static const char *g_pwr_path       = "/tmp/gw_power.state";
+static const char *g_web_path       = "/tmp/gw_web.state";
+static const char *g_flash_req_path = "/tmp/gw_flash_req.state";
+static const char *g_flash_ack_path = "/tmp/gw_flash_ack.state";
+static const char *g_log_path       = "/tmp/gw_wifiadb.log";
+static const char *g_ui_log         = "/tmp/gw_ui.log";
+static const char *g_adbd_sock      = "/dev/socket/adbd";
+static const char *g_adb_keys_prod  = "/product/etc/security/adb_keys";
+static const char *g_adb_keys_data  = "/data/misc/adb/adb_keys";
+static const char *g_cache_dev      = "/dev/block/by-name/cache";
+static const char *g_cache_keys_override = NULL;
+
+static void init_env_paths(void)
+{
+    const char *v;
+    if ((v = getenv("GW_NET_STATE")) && *v) g_net_path = v;
+    if ((v = getenv("GW_POWER_STATE")) && *v) g_pwr_path = v;
+    if ((v = getenv("GW_WEB_STATE")) && *v) g_web_path = v;
+    if ((v = getenv("GW_FLASH_REQ")) && *v) g_flash_req_path = v;
+    if ((v = getenv("GW_FLASH_ACK")) && *v) g_flash_ack_path = v;
+    if ((v = getenv("GW_LOG")) && *v) g_log_path = v;
+    if ((v = getenv("GW_UI_LOG")) && *v) g_ui_log = v;
+    if ((v = getenv("GW_ADBD_SOCK")) && *v) g_adbd_sock = v;
+    if ((v = getenv("GW_ADB_KEYS_PROD")) && *v) g_adb_keys_prod = v;
+    if ((v = getenv("GW_ADB_KEYS_DATA")) && *v) g_adb_keys_data = v;
+    if ((v = getenv("GW_CACHE_DEV")) && *v) g_cache_dev = v;
+    if ((v = getenv("GW_CACHE_KEYS_FILE")) && *v) g_cache_keys_override = v;
+}
 
 static void logmsg(const char *fmt, ...)
 {
@@ -238,13 +334,19 @@ static void logmsg(const char *fmt, ...)
     fclose(f);
 }
 
+static int64_t now_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000LL + (int64_t)(t.tv_nsec / 1000000L);
+}
+
 /* ---------- Drawing Primitives ---------- */
 
 static inline void px(int x, int y, uint32_t rgb)
 {
     if (x < 0 || y < 0 || (uint32_t)x >= d.w || (uint32_t)y >= d.h)
         return;
-    /* Mask outside circular screen radius */
     int cx = (int)d.w / 2;
     int cy = (int)d.h / 2;
     int r = (cx < cy ? cx : cy);
@@ -261,6 +363,19 @@ static void clear_screen(void)
 {
     for (uint32_t y = 0; y < d.h; y++)
         memset(d.draw + (size_t)y * d.pitch, 0, (size_t)d.w * 4);
+    /* Fill inner circular AMOLED canvas with TWRP dark charcoal */
+    int cx = (int)d.w / 2;
+    int cy = (int)d.h / 2;
+    int r = (cx < cy ? cx : cy) - 2;
+    int r2 = r * r;
+    for (int y = 0; y < (int)d.h; y++) {
+        int dy = y - cy;
+        for (int x = 0; x < (int)d.w; x++) {
+            int dx = x - cx;
+            if (dx * dx + dy * dy <= r2)
+                px(x, y, COL_BG);
+        }
+    }
 }
 
 static void rect_fill(int x, int y, int w, int h, uint32_t rgb)
@@ -282,49 +397,6 @@ static void rect_outline(int x, int y, int w, int h, uint32_t rgb)
     }
 }
 
-/* Draw circular battery gauge arc along outer watch bezel */
-static void draw_battery_ring(int pct, uint32_t col, int charging)
-{
-    int cx = (int)d.w / 2;
-    int cy = (int)d.h / 2;
-    int r_outer = cx - 4;
-    int r_inner = cx - 12;
-    double sweep_deg = (pct >= 0 && pct <= 100) ? (360.0 * pct / 100.0) : 0.0;
-
-    for (int y = 0; y < (int)d.h; y++) {
-        for (int x = 0; x < (int)d.w; x++) {
-            int dx = x - cx, dy = y - cy;
-            int r2 = dx * dx + dy * dy;
-            if (r2 < r_inner * r_inner || r2 > r_outer * r_outer)
-                continue;
-            double ang = atan2((double)dx, (double)(-dy)) * 180.0 / 3.141592653589793;
-            if (ang < 0.0)
-                ang += 360.0;
-            if (pct >= 0 && ang <= sweep_deg)
-                px(x, y, col);
-            else
-                px(x, y, charging ? 0x1E293B : 0x161D26);
-        }
-    }
-}
-
-static void draw_battery_icon(int x, int y, int pct, int charging, uint32_t col)
-{
-    rect_outline(x, y + 2, 26, 14, COL_TEXT);
-    rect_fill(x + 26, y + 5, 3, 8, COL_TEXT);
-    if (pct > 0) {
-        int fw = (pct > 100 ? 100 : pct) * 22 / 100;
-        if (fw < 2) fw = 2;
-        rect_fill(x + 2, y + 4, fw, 10, col);
-    }
-    if (charging) {
-        /* Small lightning bolt indicator beside icon */
-        rect_fill(x + 32, y + 3, 4, 5, COL_YELLOW);
-        rect_fill(x + 30, y + 7, 6, 3, COL_YELLOW);
-        rect_fill(x + 31, y + 10, 4, 5, COL_YELLOW);
-    }
-}
-
 static void text_at(int x, int y, const char *s, uint32_t rgb)
 {
     for (; *s; s++, x += FONT_W) {
@@ -339,6 +411,55 @@ static void text_at(int x, int y, const char *s, uint32_t rgb)
     }
 }
 
+#include "twrp_gfx.h"
+
+static void draw_bezel_ring(int pct, uint32_t col, int armed, int charging)
+{
+    int cx = (int)d.w / 2;
+    int cy = (int)d.h / 2;
+    int r_outer = cx - 3;
+    int r_inner = cx - 11;
+    double sweep_deg = (pct >= 0 && pct <= 100) ? (360.0 * pct / 100.0) : 0.0;
+    uint32_t active_col = armed ? COL_TWRP_ORANGE : col;
+    uint32_t track_col  = armed ? 0x451A03 : (charging ? 0x1E293B : 0x18202B);
+
+    for (int y = 0; y < (int)d.h; y++) {
+        for (int x = 0; x < (int)d.w; x++) {
+            int dx = x - cx, dy = y - cy;
+            int r2 = dx * dx + dy * dy;
+            if (r2 < r_inner * r_inner || r2 > r_outer * r_outer)
+                continue;
+            if (armed) {
+                /* Full amber safety ring when Web Flash is ARMED */
+                px(x, y, COL_TWRP_ORANGE);
+                continue;
+            }
+            double ang = atan2((double)dx, (double)(-dy)) * 180.0 / 3.141592653589793;
+            if (ang < 0.0) ang += 360.0;
+            if (pct >= 0 && ang <= sweep_deg)
+                px(x, y, active_col);
+            else
+                px(x, y, track_col);
+        }
+    }
+}
+
+static void draw_mini_battery(int x, int y, int pct, int charging, uint32_t col)
+{
+    rect_outline(x, y + 2, 24, 13, COL_TEXT);
+    rect_fill(x + 24, y + 5, 3, 7, COL_TEXT);
+    if (pct > 0) {
+        int fw = (pct > 100 ? 100 : pct) * 20 / 100;
+        if (fw < 2) fw = 2;
+        rect_fill(x + 2, y + 4, fw, 9, col);
+    }
+    if (charging) {
+        rect_fill(x + 29, y + 2, 3, 5, COL_YELLOW);
+        rect_fill(x + 28, y + 6, 5, 3, COL_YELLOW);
+        rect_fill(x + 29, y + 9, 3, 5, COL_YELLOW);
+    }
+}
+
 static int chord_max_chars(int y)
 {
     int r = (int)d.w / 2 - 18;
@@ -348,6 +469,23 @@ static int chord_max_chars(int y)
     int half = (int)sqrt((double)(r * r - dy * dy));
     int mc = (2 * half - 8) / FONT_W;
     return mc > 0 ? mc : 0;
+}
+
+static void text_center_box(int bx, int bw, int y, const char *s, uint32_t rgb)
+{
+    int maxc = (bw - 8) / FONT_W;
+    if (maxc <= 0) return;
+    char buf[96];
+    snprintf(buf, sizeof(buf), "%s", s);
+    if ((int)strlen(buf) > maxc) {
+        if (maxc >= 3) {
+            buf[maxc - 2] = '.';
+            buf[maxc - 1] = '.';
+        }
+        buf[maxc] = '\0';
+    }
+    int x = bx + (bw - (int)strlen(buf) * FONT_W) / 2;
+    text_at(x, y, buf, rgb);
 }
 
 static void text_center(int y, const char *s, uint32_t rgb)
@@ -368,7 +506,7 @@ static void text_center(int y, const char *s, uint32_t rgb)
     text_at(x, y, buf, rgb);
 }
 
-/* ---------- State File Parsing ---------- */
+/* ---------- State File & IPC Parsing ---------- */
 
 static void load_kv_init_net(net_state_t *n)
 {
@@ -379,7 +517,7 @@ static void load_kv_init_net(net_state_t *n)
     snprintf(n->ip, sizeof(n->ip), "N/A");
     snprintf(n->adb_state, sizeof(n->adb_state), "STOPPED");
     snprintf(n->adb_port, sizeof(n->adb_port), "5555");
-    snprintf(n->adb_auth, sizeof(n->adb_auth), "KEY_REQUIRED");
+    snprintf(n->adb_auth, sizeof(n->adb_auth), "INTERACTIVE");
     snprintf(n->adb_clients, sizeof(n->adb_clients), "0");
     snprintf(n->note, sizeof(n->note), "Starting Wi-Fi...");
 }
@@ -388,8 +526,7 @@ static void load_net_state(net_state_t *n)
 {
     load_kv_init_net(n);
     FILE *f = fopen(g_net_path, "r");
-    if (!f)
-        return;
+    if (!f) return;
     char line[256];
     while (fgets(line, sizeof(line), f)) {
         line[strcspn(line, "\r\n")] = '\0';
@@ -439,8 +576,7 @@ static void load_power_state(power_state_t *p)
     snprintf(p->flash_safe, sizeof(p->flash_safe), "UNKNOWN");
 
     FILE *f = fopen(g_pwr_path, "r");
-    if (!f)
-        return;
+    if (!f) return;
     char line[256];
     while (fgets(line, sizeof(line), f)) {
         line[strcspn(line, "\r\n")] = '\0';
@@ -473,6 +609,121 @@ static void load_power_state(power_state_t *p)
     fclose(f);
 }
 
+#ifndef GW_UI_HOST_TEST
+static void generate_random_pin(char *out, size_t sz)
+{
+    uint32_t rnd = 0;
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        if (read(fd, &rnd, sizeof(rnd)) != (ssize_t)sizeof(rnd))
+            rnd = (uint32_t)now_ms() ^ (uint32_t)getpid();
+        close(fd);
+    } else {
+        rnd = (uint32_t)now_ms() ^ (uint32_t)getpid();
+    }
+    snprintf(out, sz, "%06u", rnd % 1000000u);
+}
+
+static void save_web_state(const web_state_t *w)
+{
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s.new", g_web_path);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    FILE *f = fdopen(fd, "w");
+    if (!f) { close(fd); return; }
+    fprintf(f, "ARMED=%d\nPIN=%s\nPORT=%d\nARMED_AT=%lld\nARM_TTL=%ld\n",
+            w->armed ? 1 : 0, w->pin, w->port > 0 ? w->port : 8080,
+            (long long)w->armed_at, WEB_ARM_TTL_SEC);
+    fclose(f);
+    rename(tmp, g_web_path);
+}
+#endif
+
+#ifdef GW_UI_HOST_TEST
+static void load_web_state(web_state_t *w)
+{
+    memset(w, 0, sizeof(*w));
+    snprintf(w->pin, sizeof(w->pin), "000000");
+    w->port = 8080;
+    FILE *f = fopen(g_web_path, "r");
+    if (!f) return;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char *k = line, *v = eq + 1;
+        if (!strcmp(k, "ARMED")) w->armed = atoi(v) ? 1 : 0;
+        else if (!strcmp(k, "PIN")) snprintf(w->pin, sizeof(w->pin), "%s", v);
+        else if (!strcmp(k, "PORT")) w->port = atoi(v) > 0 ? atoi(v) : 8080;
+        else if (!strcmp(k, "ARMED_AT")) w->armed_at = strtoll(v, NULL, 10);
+    }
+    fclose(f);
+}
+#endif
+
+static void load_flash_req(flash_req_t *r)
+{
+    memset(r, 0, sizeof(*r));
+    snprintf(r->status, sizeof(r->status), "IDLE");
+    snprintf(r->tier, sizeof(r->tier), "standard");
+    snprintf(r->mode, sizeof(r->mode), "STAGED");
+    snprintf(r->format, sizeof(r->format), "RAW");
+    FILE *f = fopen(g_flash_req_path, "r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char *k = line, *v = eq + 1;
+        if (!strcmp(k, "ID")) snprintf(r->id, sizeof(r->id), "%s", v);
+        else if (!strcmp(k, "STATUS")) snprintf(r->status, sizeof(r->status), "%s", v);
+        else if (!strcmp(k, "PART")) snprintf(r->part, sizeof(r->part), "%s", v);
+        else if (!strcmp(k, "TIER")) snprintf(r->tier, sizeof(r->tier), "%s", v);
+        else if (!strcmp(k, "MODE")) snprintf(r->mode, sizeof(r->mode), "%s", v);
+        else if (!strcmp(k, "FORMAT")) snprintf(r->format, sizeof(r->format), "%s", v);
+        else if (!strcmp(k, "SIZE_BYTES")) r->size_bytes = strtoull(v, NULL, 10);
+        else if (!strcmp(k, "PART_BYTES")) r->part_bytes = strtoull(v, NULL, 10);
+        else if (!strcmp(k, "SHA256")) snprintf(r->sha256, sizeof(r->sha256), "%s", v);
+        else if (!strcmp(k, "PROGRESS")) r->progress = atoi(v);
+        else if (!strcmp(k, "MSG")) snprintf(r->msg, sizeof(r->msg), "%s", v);
+    }
+    fclose(f);
+}
+
+#ifndef GW_UI_HOST_TEST
+static void write_flash_ack(const char *id, const char *decision)
+{
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s.new", g_flash_ack_path);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    FILE *f = fdopen(fd, "w");
+    if (!f) { close(fd); return; }
+    fprintf(f, "ID=%s\nDECISION=%s\n", id, decision);
+    fclose(f);
+    rename(tmp, g_flash_ack_path);
+    logmsg("flash_ack: id=%s decision=%s", id, decision);
+}
+#endif
+
+static void format_size_human(uint64_t bytes, char *out, size_t sz)
+{
+    if (bytes >= 1073741824ULL) {
+        snprintf(out, sz, "%.2f GiB", (double)bytes / 1073741824.0);
+    } else if (bytes >= 1048576ULL) {
+        snprintf(out, sz, "%.1f MiB", (double)bytes / 1048576.0);
+    } else if (bytes >= 1024ULL) {
+        snprintf(out, sz, "%.1f KiB", (double)bytes / 1024.0);
+    } else {
+        snprintf(out, sz, "%llu B", (unsigned long long)bytes);
+    }
+}
+
 static int parse_capacity(const power_state_t *p)
 {
     if (!isdigit((unsigned char)p->capacity[0]))
@@ -488,212 +739,670 @@ static uint32_t batt_color(const power_state_t *p, int cap)
     if (!strcmp(p->temp_alert, "WARN") || !strcmp(p->batt_alert, "LOW"))
         return COL_YELLOW;
     if (!strcmp(p->status, "Full"))
-        return COL_CYAN;
+        return COL_TWRP_CYAN;
     if (!strcmp(p->charger_online, "1") || !strcmp(p->status, "Charging"))
         return COL_GREEN;
     if (cap >= 0 && cap <= 15)
         return COL_RED;
-    return COL_BLUE;
+    return COL_TWRP_CYAN;
 }
 
-/* ---------- Page Renderers ---------- */
+/* ---------- ADB Key Persistence & /dev/socket/adbd Protocol ---------- */
 
-static void draw_header(const char *title, const power_state_t *p)
+static void mkdir_p_parent(const char *filepath)
 {
-    int cap = parse_capacity(p);
-    int chg = (!strcmp(p->charger_online, "1") || !strcmp(p->status, "Charging"));
-    uint32_t bcol = batt_color(p, cap);
-    draw_battery_ring(cap, bcol, chg);
-
-    text_center(28, "GW-ADV RECOVERY", COL_ACCENT);
-    char sub[64];
-    snprintf(sub, sizeof(sub), "%s | %s", GW_MODEL, GW_VERSION);
-    text_center(50, sub, COL_MUTED);
-    if (title && *title)
-        text_center(74, title, COL_CYAN);
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%s", filepath);
+    char *slash = strrchr(buf, '/');
+    if (!slash || slash == buf) return;
+    *slash = '\0';
+    for (char *p = buf + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(buf, 0755);
+            *p = '/';
+        }
+    }
+    mkdir(buf, 0755);
 }
 
-static void draw_page_home(const net_state_t *n, const power_state_t *p)
+static int append_unique_key(const char *path, const char *key_line, mode_t mode)
 {
-    draw_header(NULL, p);
-    int cap = parse_capacity(p);
-    int chg = (!strcmp(p->charger_online, "1") || !strcmp(p->status, "Charging"));
-    uint32_t bcol = batt_color(p, cap);
+    mkdir_p_parent(path);
+    /* Check if key already exists */
+    FILE *rf = fopen(path, "r");
+    if (rf) {
+        char line[2048];
+        while (fgets(line, sizeof(line), rf)) {
+            line[strcspn(line, "\r\n")] = '\0';
+            if (strcmp(line, key_line) == 0) {
+                fclose(rf);
+                return 0;
+            }
+        }
+        fclose(rf);
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, mode);
+    if (fd < 0) return -1;
+    size_t len = strlen(key_line);
+    ssize_t w1 = write(fd, key_line, len);
+    ssize_t w2 = write(fd, "\n", 1);
+    fsync(fd);
+    close(fd);
+    chmod(path, mode);
+    return (w1 == (ssize_t)len && w2 == 1) ? 0 : -1;
+}
 
-    /* Power card */
-    rect_fill(72, 78, 336, 86, COL_CARD);
-    rect_outline(72, 78, 336, 86, bcol);
-    draw_battery_icon(92, 88, cap, chg, bcol);
-
-    char line[96];
-    if (cap >= 0)
-        snprintf(line, sizeof(line), "Batt: %d%% (%s)", cap, p->status);
-    else
-        snprintf(line, sizeof(line), "Batt: N/A (%s)", p->status);
-    text_at(134, 88, line, COL_TEXT);
-
-    snprintf(line, sizeof(line), "Chg: %s | Temp: %s C",
-             p->charger_source, p->temp_c);
-    text_center(112, line, (!strcmp(p->temp_alert, "HIGH")) ? COL_RED :
-                           (!strcmp(p->temp_alert, "WARN")) ? COL_YELLOW : COL_MUTED);
-
-    if (!strcmp(p->temp_alert, "HIGH"))
-        text_center(136, "! HIGH BATTERY TEMP !", COL_RED);
-    else if (!strcmp(p->batt_alert, "CRITICAL") || !strcmp(p->batt_alert, "LOW"))
-        text_center(136, "! LOW BATTERY - CHARGE !", COL_YELLOW);
+static int persist_adb_key(const char *key_line)
+{
+    if (!key_line || !*key_line) return -1;
+    int rc = 0;
+    if (append_unique_key(g_adb_keys_prod, key_line, 0644) == 0)
+        logmsg("adbd_auth: saved key to %s", g_adb_keys_prod);
     else {
-        snprintf(line, sizeof(line), "V:%smV I:%smA H:%s", p->volt_mv, p->curr_ma, p->health);
-        text_center(136, line, COL_MUTED);
+        logmsg("adbd_auth: ERROR failed saving key to %s", g_adb_keys_prod);
+        rc = -1;
+    }
+    if (append_unique_key(g_adb_keys_data, key_line, 0640) == 0)
+        logmsg("adbd_auth: saved key to %s", g_adb_keys_data);
+    else
+        logmsg("adbd_auth: WARN failed saving key to %s", g_adb_keys_data);
+
+    if (g_cache_keys_override && *g_cache_keys_override) {
+        if (append_unique_key(g_cache_keys_override, key_line, 0600) == 0)
+            logmsg("adbd_auth: persisted key to %s", g_cache_keys_override);
+        else
+            rc = -1;
+        return rc;
+    }
+#ifndef GW_UI_HOST_TEST
+    /* Serialize /cache mount across gw_ui, gw_httpd, and gw_wifiadb via shared flock */
+    int lfd = open("/tmp/gw_cache.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lfd >= 0) flock(lfd, LOCK_EX);
+
+    mkdir("/tmp/gw-cache-ui", 0700);
+    pid_t p = fork();
+    if (p == 0) {
+        execl("/system/bin/mount", "mount", "-t", "ext4", g_cache_dev, "/tmp/gw-cache-ui", (char *)NULL);
+        _exit(127);
+    }
+    int st = 1;
+    if (p > 0 && waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+        mkdir("/tmp/gw-cache-ui/gw-recovery", 0700);
+        if (append_unique_key("/tmp/gw-cache-ui/gw-recovery/adb_keys", key_line, 0600) == 0)
+            logmsg("adbd_auth: persisted key to /cache/gw-recovery/adb_keys");
+        else
+            logmsg("adbd_auth: WARN failed writing /cache/gw-recovery/adb_keys");
+        sync();
+        pid_t u = fork();
+        if (u == 0) {
+            execl("/system/bin/umount", "umount", "/tmp/gw-cache-ui", (char *)NULL);
+            _exit(127);
+        }
+        int ust = 1;
+        if (u > 0 && waitpid(u, &ust, 0) == u) {
+            if (!WIFEXITED(ust) || WEXITSTATUS(ust) != 0)
+                logmsg("adbd_auth: WARN umount /tmp/gw-cache-ui failed");
+        }
+    } else {
+        logmsg("adbd_auth: WARN could not mount %s to persist key", g_cache_dev);
+    }
+    if (lfd >= 0) {
+        flock(lfd, LOCK_UN);
+        close(lfd);
+    }
+#endif
+    return rc;
+}
+
+static int adbd_connect_socket(void)
+{
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(g_adbd_sock) >= sizeof(addr.sun_path)) {
+        close(fd);
+        return -1;
+    }
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", g_adbd_sock);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        if (errno != EINPROGRESS) {
+            close(fd);
+            return -1;
+        }
+    }
+    logmsg("adbd_auth: connected to %s (fd=%d)", g_adbd_sock, fd);
+    return fd;
+}
+
+static int adbd_send_reply(int fd, const char *code2)
+{
+    if (fd < 0 || !code2) return -1;
+    ssize_t n = send(fd, code2, 2, MSG_NOSIGNAL);
+    logmsg("adbd_auth: sent '%c%c' -> rc=%zd", code2[0], code2[1], n);
+    return (n == 2) ? 0 : -1;
+}
+
+/*
+ * Strictly validate & parse incoming ADB PK payload.
+ * Rejects oversized payloads or ANY embedded control chars (\r, \n, NUL tricks, <0x20, 0x7f)
+ * to prevent multi-line key smuggling into adb_keys on ALWAYS ALLOW.
+ * Returns 1 if valid, 0 if malformed/rejected.
+ */
+static int populate_adb_prompt(adb_prompt_t *ap, const char *pk_payload)
+{
+    memset(ap, 0, sizeof(*ap));
+    if (!pk_payload) return 0;
+    size_t l = strlen(pk_payload);
+    while (l > 0 && (pk_payload[l - 1] == '\r' || pk_payload[l - 1] == '\n'))
+        l--;
+    if (l < 16 || l >= sizeof(ap->raw_pk))
+        return 0;
+    for (size_t i = 0; i < l; i++) {
+        unsigned char c = (unsigned char)pk_payload[i];
+        if (c < 0x20 || c == 0x7f)
+            return 0; /* Reject embedded newline / control characters */
+    }
+    memcpy(ap->raw_pk, pk_payload, l);
+    ap->raw_pk[l] = '\0';
+    ap->active = 1;
+    gw_adb_key_fingerprint(ap->raw_pk,
+                           ap->fp_full, sizeof(ap->fp_full),
+                           ap->fp_line1, sizeof(ap->fp_line1),
+                           ap->fp_line2, sizeof(ap->fp_line2),
+                           ap->host, sizeof(ap->host));
+    ap->deadline_ms = now_ms() + ADB_PROMPT_TIMEOUT_MS;
+    ap->remaining_s = (int)(ADB_PROMPT_TIMEOUT_MS / 1000LL);
+    return 1;
+}
+
+/* ---------- TWRP Circular UI Renderers ---------- */
+
+/* Top curved-chord TWRP Watch header + bezel ring */
+static void draw_twrp_header(const char *sub_title,
+                             const net_state_t *n,
+                             const power_state_t *p,
+                             const web_state_t *w)
+{
+    int cap = parse_capacity(p);
+    int chg = (!strcmp(p->charger_online, "1") || !strcmp(p->status, "Charging"));
+    uint32_t bcol = batt_color(p, cap);
+    draw_bezel_ring(cap, bcol, w->armed, chg);
+
+    /* Row 1 (y=22): concise <=13-char brand header so chord never truncates */
+    if (w->armed) {
+        text_center(22, "TWRP * ARMED", COL_TWRP_ORANGE);
+    } else {
+        char brand[48];
+        snprintf(brand, sizeof(brand), "TWRP %s", GW_VERSION);
+        text_center(22, brand, COL_TWRP_CYAN);
     }
 
-    /* Network + ADB card */
-    uint32_t ncol = (!strcmp(n->state, "CONNECTED") || !strcmp(n->state, "AP_ACTIVE"))
-                    ? COL_GREEN : (!strcmp(n->state, "ERROR") ? COL_RED : COL_YELLOW);
-    rect_fill(52, 176, 376, 152, COL_CARD);
-    rect_outline(52, 176, 376, 152, ncol);
+    /* Row 2 (y=46): Battery icon + pct + temp + charger/alert */
+    char pstr[96];
+    int has_temp = (strcmp(p->temp_c, "N/A") != 0 && *p->temp_c != '\0');
+    if (!strcmp(p->temp_alert, "HIGH"))
+        snprintf(pstr, sizeof(pstr), "%s%% !HOT %sC!", p->capacity, p->temp_c);
+    else if (!strcmp(p->batt_alert, "LOW") || !strcmp(p->batt_alert, "CRITICAL"))
+        snprintf(pstr, sizeof(pstr), "%s%% !LOW! %s%s", p->capacity, p->temp_c, has_temp ? "C" : "");
+    else if (cap >= 0)
+        snprintf(pstr, sizeof(pstr), "%d%%  %s%s  %s", cap, p->temp_c, has_temp ? "C" : "",
+                 !strcmp(p->charger_source, "Wireless") ? "WPC" :
+                 (chg ? "CHG" : "BAT"));
+    else if (has_temp)
+        snprintf(pstr, sizeof(pstr), "Batt:N/A  %sC", p->temp_c);
+    else
+        snprintf(pstr, sizeof(pstr), "Batt:N/A  Temp:N/A");
+
+    int total_w = 36 + (int)strlen(pstr) * FONT_W;
+    int bx = ((int)d.w - total_w) / 2;
+    draw_mini_battery(bx, 46, cap, chg, bcol);
+    uint32_t pcol = (!strcmp(p->temp_alert, "HIGH") || !strcmp(p->batt_alert, "CRITICAL"))
+                    ? COL_RED : (!strcmp(p->batt_alert, "LOW") ? COL_YELLOW : COL_TEXT);
+    text_at(bx + 36, 46, pstr, pcol);
+
+    /* Row 3 (y=72): Sub-title or Live IP / AP Password strip (fits <=28 chars) */
+    if (sub_title && *sub_title) {
+        text_center(72, sub_title, w->armed ? COL_TWRP_ORANGE : COL_TWRP_CYAN);
+    } else {
+        char nline[128];
+        uint32_t ncol = (!strcmp(n->state, "CONNECTED") || !strcmp(n->state, "AP_ACTIVE"))
+                        ? COL_GREEN : (!strcmp(n->state, "ERROR") ? COL_RED : COL_YELLOW);
+        if (!strcmp(n->mode, "AP")) {
+            snprintf(nline, sizeof(nline), "AP PW: %.20s", *n->ap_pass ? n->ap_pass : "N/A");
+            text_center(72, nline, COL_YELLOW);
+        } else if (!strcmp(n->mode, "STA") && !strcmp(n->state, "CONNECTED")) {
+            if (w->armed) {
+                snprintf(nline, sizeof(nline), "WEB ARMED  PIN:%s", w->pin);
+                text_center(72, nline, COL_TWRP_ORANGE);
+            } else {
+                const char *adb_short = !strcmp(n->adb_state, "PROMPT_READY") ? "PROMPT" : n->adb_state;
+                snprintf(nline, sizeof(nline), "STA %.15s | ADB:%s", n->ip, adb_short);
+                text_center(72, nline, ncol);
+            }
+        } else {
+            snprintf(nline, sizeof(nline), "Wi-Fi: %.20s", n->state);
+            text_center(72, nline, ncol);
+        }
+    }
+
+    /* Row 4 (y=98): TWRP signature horizontal accent rule */
+    hline_thick(94, 98, 292, 2, w->armed ? COL_TWRP_ORANGE : COL_TWRP_CYAN_DK);
+}
+
+/* Signature TWRP Watch Bottom Navigation Bar: < BACK | O HOME | = LOG */
+static void draw_twrp_navbar(ui_page_t page, const net_state_t *n, const web_state_t *w)
+{
+    /* Back button (left) */
+    rrect_fill(106, 362, 76, 44, 14, COL_NAV_BG);
+    rrect_outline(106, 362, 76, 44, 14, 2, COL_BORDER);
+    draw_twrp_icon(144, 384, ICON_NAV_BACK, COL_MUTED, COL_NAV_BG);
+
+    /* Home button (center) */
+    int is_home = (page == PAGE_HOME);
+    rrect_fill(194, 358, 92, 50, 16, is_home ? COL_TILE_SEL : COL_NAV_BG);
+    rrect_outline(194, 358, 92, 50, 16, 2, is_home ? COL_TWRP_CYAN : COL_BORDER);
+    draw_twrp_icon(240, 383, ICON_NAV_HOME, is_home ? COL_TWRP_CYAN : COL_TEXT, COL_NAV_BG);
+
+    /* Console / Logs button (right) */
+    int is_log = (page == PAGE_LOGS);
+    rrect_fill(298, 362, 76, 44, 14, is_log ? COL_TILE_SEL : COL_NAV_BG);
+    rrect_outline(298, 362, 76, 44, 14, 2, is_log ? COL_TWRP_CYAN : COL_BORDER);
+    draw_twrp_icon(336, 384, ICON_NAV_LOG, is_log ? COL_TWRP_CYAN : COL_MUTED, COL_NAV_BG);
+
+    /* Subtle bottom chord caption */
+    char foot[64];
+    if (w->armed)
+        snprintf(foot, sizeof(foot), "WEB :%d PIN %s", w->port, w->pin);
+    else if (strcmp(n->ip, "N/A") != 0)
+        snprintf(foot, sizeof(foot), "%s:%d", n->ip, w->port);
+    else
+        snprintf(foot, sizeof(foot), "%s | UNVERIFIED", GW_MODEL);
+    text_center(418, foot, w->armed ? COL_TWRP_ORANGE : COL_DIM);
+}
+
+/* Single TWRP rounded square action tile in 2x2 circular grid */
+static void draw_twrp_tile(int idx, twrp_icon_t icon, const char *title,
+                           const char *sub, uint32_t accent, int selected)
+{
+    static const int TX[4] = {74, 248, 74, 248};
+    static const int TY[4] = {116, 116, 234, 234};
+    const int tw = 158, th = 106, rad = 16;
+    int x = TX[idx], y = TY[idx];
+
+    uint32_t bg = selected ? COL_TILE_SEL : COL_TILE;
+    uint32_t bd = selected ? accent : COL_BORDER;
+    rrect_fill(x, y, tw, th, rad, bg);
+    rrect_outline(x, y, tw, th, rad, selected ? 3 : 2, bd);
+
+    if (selected)
+        hline_thick(x + 28, y + 4, tw - 56, 3, accent);
+
+    draw_twrp_icon(x + tw / 2, y + 32, icon, accent, bg);
+    text_center_box(x, tw, y + 58, title, COL_TEXT);
+    text_center_box(x, tw, y + 80, sub, selected ? accent : COL_MUTED);
+}
+
+static void draw_page_home(const ui_state_t *st, const net_state_t *n,
+                           const power_state_t *p, const web_state_t *w)
+{
+    draw_twrp_header(NULL, n, p, w);
+
+    char sub0[64], sub1[96], sub2[64];
+    if (w->armed)
+        snprintf(sub0, sizeof(sub0), "ARMED :%d", w->port);
+    else
+        snprintf(sub0, sizeof(sub0), "DISARMED");
 
     if (!strcmp(n->mode, "AP")) {
-        snprintf(line, sizeof(line), "AP: %s", *n->ssid ? n->ssid : "GWULTRA-REC");
-        text_center(186, line, COL_TEXT);
-        snprintf(line, sizeof(line), "Pass: %s", *n->ap_pass ? n->ap_pass : "N/A");
-        text_center(210, line, COL_YELLOW);
-    } else if (!strcmp(n->mode, "STA")) {
-        if (*n->rssi)
-            snprintf(line, sizeof(line), "Wi-Fi: %s (%s dBm)", n->ssid, n->rssi);
+        /* Show suffix cleanly if SSID starts with GWULTRA-REC- so full ID fits inside tile */
+        if (strncmp(n->ssid, "GWULTRA-", 8) == 0)
+            snprintf(sub1, sizeof(sub1), "%.14s", n->ssid + 8);
         else
-            snprintf(line, sizeof(line), "Wi-Fi: %s (%s)", n->ssid, n->state);
-        text_center(186, line, COL_TEXT);
-        text_center(210, n->note, COL_MUTED);
+            snprintf(sub1, sizeof(sub1), "%.14s", *n->ssid ? n->ssid : "AP Active");
+    } else if (!strcmp(n->mode, "STA") && *n->ssid) {
+        snprintf(sub1, sizeof(sub1), "%.14s", n->ssid);
     } else {
-        snprintf(line, sizeof(line), "Wi-Fi: %s", n->state);
-        text_center(186, line, ncol);
-        text_center(210, n->note, COL_MUTED);
+        snprintf(sub1, sizeof(sub1), "%.14s", n->state);
     }
 
-    snprintf(line, sizeof(line), "IP: %s:%s", n->ip, n->adb_port);
-    text_center(236, line, COL_CYAN);
+    if (!strcmp(n->adb_state, "READY"))
+        snprintf(sub2, sizeof(sub2), "READY (%s)", n->adb_clients);
+    else if (!strcmp(n->adb_state, "PROMPT_READY"))
+        snprintf(sub2, sizeof(sub2), "PROMPT OK");
+    else
+        snprintf(sub2, sizeof(sub2), "%.14s", n->adb_state);
 
-    uint32_t acol = !strcmp(n->adb_state, "READY") ? COL_GREEN :
-                    (!strcmp(n->adb_state, "AUTH_WAIT") ? COL_YELLOW : COL_MUTED);
-    snprintf(line, sizeof(line), "ADB: %s [%s]", n->adb_state, n->adb_auth);
-    text_center(262, line, acol);
+    draw_twrp_tile(0, ICON_FLASH,   "Web Flash", sub0,
+                   w->armed ? COL_TWRP_ORANGE : COL_TWRP_CYAN, st->home_sel == 0);
+    draw_twrp_tile(1, ICON_WIFI,    "Wi-Fi / AP", sub1,
+                   (!strcmp(n->state, "CONNECTED") || !strcmp(n->state, "AP_ACTIVE"))
+                   ? COL_GREEN : COL_YELLOW, st->home_sel == 1);
+    draw_twrp_tile(2, ICON_ADB_KEY, "ADB Auth",  sub2,
+                   COL_TWRP_CYAN, st->home_sel == 2);
+    draw_twrp_tile(3, ICON_MORE,    "More Tools", "Batt/Reboot",
+                   COL_BLUE, st->home_sel == 3);
 
-    snprintf(line, sizeof(line), "Clients: %s | Flash: %s", n->adb_clients, p->flash_safe);
-    text_center(288, line, COL_MUTED);
-
-    /* Action hint button */
-    rect_fill(120, 344, 240, 36, COL_SEL_BG);
-    text_center(353, "OPEN MENU (PWR)", COL_TEXT);
-    text_center(394, "LOWER:MENU  QUICK:INFO", COL_MUTED);
-    text_center(416, "UNVERIFIED CANDIDATE", COL_ACCENT);
+    draw_twrp_navbar(PAGE_HOME, n, w);
 }
 
-static void draw_page_menu(const ui_state_t *st, const power_state_t *p)
+static void draw_page_more(const ui_state_t *st, const net_state_t *n,
+                           const power_state_t *p, const web_state_t *w)
 {
-    draw_header("MAIN MENU", p);
-    const int visible = 7;
+    draw_twrp_header("MORE TOOLS", n, p, w);
+
+    char sub0[64];
+    snprintf(sub0, sizeof(sub0), "%s%% %sC", p->capacity, p->temp_c);
+
+    draw_twrp_tile(0, ICON_BATTERY,    "Battery",    sub0,          COL_GREEN,       st->more_sel == 0);
+    draw_twrp_tile(1, ICON_PARTITIONS, "Partitions", "42 PIT List", COL_TWRP_CYAN,   st->more_sel == 1);
+    draw_twrp_tile(2, ICON_CONSOLE,    "Console",    "Live Logs",   COL_BLUE,        st->more_sel == 2);
+    draw_twrp_tile(3, ICON_REBOOT,     "Power/Menu", "Reboot/Stock",COL_TWRP_ORANGE, st->more_sel == 3);
+
+    draw_twrp_navbar(PAGE_MORE, n, w);
+}
+
+static void draw_page_web_flash(const ui_state_t *st, const net_state_t *n,
+                                const power_state_t *p, const web_state_t *w)
+{
+    draw_twrp_header(w->armed ? "WEB FLASH: ARMED" : "WEB PORTAL", n, p, w);
+
+    rrect_fill(58, 108, 364, 140, 16, COL_CARD);
+    rrect_outline(58, 108, 364, 140, 16, 2, w->armed ? COL_TWRP_ORANGE : COL_TWRP_CYAN);
+
+    char url[64];
+    snprintf(url, sizeof(url), "http://%s:%d",
+             strcmp(n->ip, "N/A") ? n->ip : "192.168.49.1", w->port);
+    text_center(116, url, COL_TWRP_CYAN);
+    text_center(140, "6-DIGIT WEB PIN:", COL_MUTED);
+    text_center_2x(162, (int)d.w, w->pin, w->armed ? COL_TWRP_ORANGE : COL_TEXT);
+
+    if (*st->flash_notice) {
+        text_center(216, st->flash_notice, COL_RED);
+    } else if (!strcmp(p->flash_safe, "BLOCK_TEMP")) {
+        text_center(216, "BLOCKED: HIGH TEMP!", COL_RED);
+    } else if (!strcmp(p->flash_safe, "LOW_BATT")) {
+        text_center(216, "BLOCKED: LOW BATT!", COL_YELLOW);
+    } else if (w->armed) {
+        text_center(216, "ALL-PART FLASH ARMED (15m)", COL_TWRP_ORANGE);
+    } else {
+        text_center(216, "Wi-Fi/Backup OK | Flash LOCKED", COL_MUTED);
+    }
+
+    uint32_t arm_bg = w->armed ? COL_RED_DK : COL_TWRP_CYAN_DK;
+    if (st->web_sel != 0) arm_bg = COL_TILE;
+    rrect_fill(74, 260, 332, 42, 12, arm_bg);
+    rrect_outline(74, 260, 332, 42, 12, st->web_sel == 0 ? 3 : 2,
+                  w->armed ? COL_RED : COL_TWRP_ORANGE);
+    text_center(272, w->armed ? "DISARM WEB FLASH" : "ARM WEB FLASH", COL_TEXT);
+
+    rrect_fill(116, 310, 248, 38, 12, st->web_sel == 1 ? COL_TILE_SEL : COL_TILE);
+    rrect_outline(116, 310, 248, 38, 12, st->web_sel == 1 ? 3 : 2, COL_TWRP_CYAN);
+    text_center(320, "ROTATE PIN", st->web_sel == 1 ? COL_TEXT : COL_MUTED);
+
+    draw_twrp_navbar(PAGE_WEB_FLASH, n, w);
+}
+
+static void draw_page_adb_prompt(const ui_state_t *st, const adb_prompt_t *ap,
+                                 const net_state_t *n, const power_state_t *p,
+                                 const web_state_t *w)
+{
+    draw_twrp_header("ALLOW WI-FI ADB?", n, p, w);
+
+    rrect_fill(52, 110, 376, 134, 16, COL_CARD);
+    rrect_outline(52, 110, 376, 134, 16, 2, COL_TWRP_CYAN);
+
+    char hline[96];
+    snprintf(hline, sizeof(hline), "Host: %s", ap->host);
+    text_center(118, hline, COL_TEXT);
+    text_center(142, "RSA MD5 Fingerprint:", COL_MUTED);
+    text_center(166, ap->fp_line1, COL_TWRP_CYAN);
+    text_center(188, ap->fp_line2, COL_TWRP_CYAN);
+
+    char tline[48];
+    snprintf(tline, sizeof(tline), "Auto-deny in %ds", ap->remaining_s > 0 ? ap->remaining_s : 0);
+    text_center(216, tline, ap->remaining_s <= 10 ? COL_RED : COL_YELLOW);
+
+    rrect_fill(86, 256, 308, 40, 12, st->adb_sel == 0 ? COL_RED_DK : COL_TILE);
+    rrect_outline(86, 256, 308, 40, 12, st->adb_sel == 0 ? 3 : 2, COL_RED);
+    text_center(267, "DENY (DEFAULT)", COL_TEXT);
+
+    rrect_fill(86, 304, 308, 40, 12, st->adb_sel == 1 ? COL_TWRP_CYAN_DK : COL_TILE);
+    rrect_outline(86, 304, 308, 40, 12, st->adb_sel == 1 ? 3 : 2, COL_TWRP_CYAN);
+    text_center(315, "ALLOW ONCE", COL_TEXT);
+
+    rrect_fill(86, 352, 308, 40, 12, st->adb_sel == 2 ? COL_GREEN_DK : COL_TILE);
+    rrect_outline(86, 352, 308, 40, 12, st->adb_sel == 2 ? 3 : 2, COL_GREEN);
+    text_center(363, "ALWAYS ALLOW", COL_TEXT);
+
+    text_center(404, "TAP OR LOWER:SEL PWR:OK", COL_DIM);
+}
+
+static void draw_page_flash_confirm(const ui_state_t *st, const flash_req_t *fr,
+                                    const net_state_t *n, const power_state_t *p,
+                                    const web_state_t *w)
+{
+    int is_danger = (!strcmp(fr->tier, "critical_bl") || !strcmp(fr->tier, "efs_danger"));
+    const char *hdr = !strcmp(fr->tier, "efs_danger") ? "! EFS / IMEI DANGER !" :
+                      (!strcmp(fr->tier, "critical_bl") ? "! CRITICAL BL / TEE !" : "CONFIRM FLASH");
+    draw_twrp_header(hdr, n, p, w);
+
+    uint32_t border_col = is_danger ? COL_RED : COL_TWRP_ORANGE;
+    rrect_fill(52, 110, 376, 164, 16, COL_CARD);
+    rrect_outline(52, 110, 376, 164, 16, 3, border_col);
+
+    char l0[96], l1[96], l2[96], l3[96];
+    char sz_img[24], sz_part[24];
+    format_size_human(fr->size_bytes, sz_img, sizeof(sz_img));
+    format_size_human(fr->part_bytes, sz_part, sizeof(sz_part));
+
+    snprintf(l0, sizeof(l0), "Partition: %s", *fr->part ? fr->part : "unknown");
+    snprintf(l1, sizeof(l1), "Img:%s / Part:%s", sz_img, sz_part);
+    snprintf(l2, sizeof(l2), "Mode:%s | Fmt:%s", fr->mode, fr->format);
+    snprintf(l3, sizeof(l3), "SHA:%.18s..", *fr->sha256 ? fr->sha256 : "streaming");
+
+    text_center(120, l0, is_danger ? COL_RED : COL_TWRP_ORANGE);
+    text_center(146, l1, COL_TEXT);
+    text_center(172, l2, COL_TWRP_CYAN);
+    text_center(198, l3, COL_MUTED);
+
+    if (!strcmp(fr->tier, "efs_danger"))
+        text_center(226, "RISK: PERMANENT IMEI LOSS!", COL_RED);
+    else if (!strcmp(fr->tier, "critical_bl"))
+        text_center(226, "RISK: HARD BRICK / EDL!", COL_RED);
+    else
+        text_center(226, "Auto-backup + SHA256 verify", COL_GREEN);
+
+    text_center(248, "Check phone SHA256 before YES", COL_DIM);
+
+    rrect_fill(86, 286, 308, 42, 12, st->flash_sel == 0 ? COL_TWRP_CYAN_DK : COL_TILE);
+    rrect_outline(86, 286, 308, 42, 12, st->flash_sel == 0 ? 3 : 2, COL_TWRP_CYAN);
+    text_center(298, "NO - CANCEL", COL_TEXT);
+
+    rrect_fill(86, 338, 308, 42, 12, st->flash_sel == 1 ? COL_RED_DK : COL_TILE);
+    rrect_outline(86, 338, 308, 42, 12, st->flash_sel == 1 ? 3 : 2, COL_RED);
+    text_center(350, "YES - FLASH NOW", st->flash_sel == 1 ? COL_TEXT : COL_ACCENT);
+
+    text_center(394, "TAP OR LOWER:TOG PWR:OK", COL_DIM);
+}
+
+static void draw_page_flash_progress(const ui_state_t *st, const flash_req_t *fr,
+                                     const net_state_t *n, const power_state_t *p,
+                                     const web_state_t *w)
+{
+    int is_done = (!strcmp(fr->status, "DONE"));
+    int is_err  = (!strcmp(fr->status, "ERROR") || !strcmp(fr->status, "DENIED"));
+    const char *hdr = is_done ? "FLASH COMPLETE" :
+                      (is_err ? "FLASH STOPPED" : "FLASHING...");
+    draw_twrp_header(hdr, n, p, w);
+
+    rrect_fill(54, 112, 372, 174, 16, COL_CARD);
+    rrect_outline(54, 112, 372, 174, 16, 2,
+                  is_done ? COL_GREEN : (is_err ? COL_RED : COL_TWRP_CYAN));
+
+    if (is_done)
+        draw_twrp_icon(240, 140, ICON_CHECK, COL_GREEN, COL_CARD);
+    else if (is_err)
+        draw_twrp_icon(240, 140, ICON_WARN, COL_RED, COL_CARD);
+    else
+        draw_twrp_icon(240, 140, ICON_FLASH, COL_TWRP_ORANGE, COL_CARD);
+
+    char l0[96], l1[32];
+    snprintf(l0, sizeof(l0), "%s [%s]", *fr->part ? fr->part : "partition", fr->status);
+    text_center(164, l0, is_done ? COL_GREEN : (is_err ? COL_RED : COL_TEXT));
+
+    int pct = fr->progress;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    if (is_done) pct = 100;
+    rrect_fill(78, 194, 324, 26, 10, 0x0B131D);
+    rrect_outline(78, 194, 324, 26, 10, 2, COL_BORDER);
+    int fw = (320 * pct) / 100;
+    if (fw > 4)
+        rrect_fill(80, 196, fw, 22, 8, is_done ? COL_GREEN : (is_err ? COL_RED : COL_TWRP_CYAN));
+    snprintf(l1, sizeof(l1), "%d%%", pct);
+    text_center(198, l1, COL_TEXT);
+
+    text_center(232, *fr->msg ? fr->msg : "Do NOT power off watch!",
+                is_err ? COL_RED : COL_MUTED);
+    if (*fr->sha256) {
+        char sl[64];
+        snprintf(sl, sizeof(sl), "SHA:%.22s", fr->sha256);
+        text_center(256, sl, COL_TWRP_CYAN);
+    }
+
+    if (is_done || is_err) {
+        rrect_fill(86, 298, 148, 44, 12, st->prog_sel == 0 ? COL_TWRP_CYAN_DK : COL_TILE);
+        rrect_outline(86, 298, 148, 44, 12, st->prog_sel == 0 ? 3 : 2, COL_TWRP_CYAN);
+        text_center_box(86, 148, 311, "DONE", COL_TEXT);
+
+        rrect_fill(246, 298, 148, 44, 12, st->prog_sel == 1 ? 0xB45309 : COL_TILE);
+        rrect_outline(246, 298, 148, 44, 12, st->prog_sel == 1 ? 3 : 2, COL_TWRP_ORANGE);
+        text_center_box(246, 148, 311, "REBOOT REC", COL_TEXT);
+        draw_twrp_navbar(PAGE_FLASH_PROGRESS, n, w);
+    } else {
+        text_center(320, "WRITING BLOCK DEVICE...", COL_TWRP_ORANGE);
+        text_center(348, "Keep watch on charger", COL_MUTED);
+    }
+}
+
+static void draw_page_menu(const ui_state_t *st, const net_state_t *n,
+                           const power_state_t *p, const web_state_t *w)
+{
+    draw_twrp_header("POWER & SYSTEM MENU", n, p, w);
+    const int visible = 6;
     int start = st->menu_scroll;
     if (st->menu_sel < start) start = st->menu_sel;
     if (st->menu_sel >= start + visible) start = st->menu_sel - visible + 1;
 
-    int y = 108;
+    int y = 112;
     for (int i = 0; i < visible && (start + i) < ACT_COUNT; i++) {
         int idx = start + i;
         int selected = (idx == st->menu_sel);
-        if (selected)
-            rect_fill(74, y - 4, 332, FONT_H + 8,
-                      MENU_ITEMS[idx].high_risk ? 0x991B1B : COL_SEL_BG);
+        rrect_fill(68, y - 4, 344, FONT_H + 14, 10,
+                   selected ? (MENU_ITEMS[idx].high_risk ? COL_RED_DK : COL_TWRP_CYAN_DK) : COL_TILE);
+        rrect_outline(68, y - 4, 344, FONT_H + 14, 10, selected ? 2 : 1,
+                      selected ? (MENU_ITEMS[idx].high_risk ? COL_RED : COL_TWRP_CYAN) : COL_BORDER);
         uint32_t col = selected ? COL_TEXT :
-                       (MENU_ITEMS[idx].high_risk ? COL_ACCENT : COL_BLUE);
-        text_center(y, MENU_ITEMS[idx].label, col);
-        y += FONT_H + 18;
+                       (MENU_ITEMS[idx].high_risk ? COL_ACCENT : COL_TEXT);
+        text_center(y + 2, MENU_ITEMS[idx].label, col);
+        y += FONT_H + 22;
     }
-    text_center(394, "PWR:SELECT  LOWER:NEXT", COL_MUTED);
-    text_center(416, "LONG-PWR:HOME", COL_MUTED);
+    draw_twrp_navbar(PAGE_MENU, n, w);
 }
 
-static void draw_page_confirm(const ui_state_t *st, const power_state_t *p)
+static void draw_page_confirm(const ui_state_t *st, const net_state_t *n,
+                              const power_state_t *p, const web_state_t *w)
 {
-    draw_header("CONFIRM ACTION", p);
-    rect_fill(60, 120, 360, 130, COL_CARD);
-    rect_outline(60, 120, 360, 130, COL_RED);
+    draw_twrp_header("CONFIRM ACTION", n, p, w);
+    rrect_fill(58, 114, 364, 132, 16, COL_CARD);
+    rrect_outline(58, 114, 364, 132, 16, 2, COL_RED);
 
-    text_center(138, MENU_ITEMS[st->pending_action].label, COL_ACCENT);
-    text_center(168, "Are you sure?", COL_TEXT);
+    text_center(132, MENU_ITEMS[st->pending_action].label, COL_ACCENT);
+    text_center(164, "Are you sure?", COL_TEXT);
     if (!strcmp(p->batt_alert, "LOW") || !strcmp(p->batt_alert, "CRITICAL"))
-        text_center(198, "WARN: LOW BATTERY!", COL_RED);
+        text_center(196, "WARN: LOW BATTERY!", COL_RED);
     else if (!strcmp(p->temp_alert, "HIGH"))
-        text_center(198, "WARN: HIGH TEMP!", COL_RED);
+        text_center(196, "WARN: HIGH TEMP!", COL_RED);
     else
-        text_center(198, "Default is Cancel", COL_MUTED);
+        text_center(196, "Default is Cancel", COL_MUTED);
 
-    /* Cancel (0) / Confirm (1) */
-    rect_fill(110, 276, 260, 36, st->confirm_sel == 0 ? COL_SEL_BG : COL_CARD);
-    text_center(285, "NO - CANCEL", st->confirm_sel == 0 ? COL_TEXT : COL_MUTED);
+    rrect_fill(96, 266, 288, 40, 12, st->confirm_sel == 0 ? COL_TWRP_CYAN_DK : COL_TILE);
+    rrect_outline(96, 266, 288, 40, 12, 2, COL_TWRP_CYAN);
+    text_center(277, "NO - CANCEL", st->confirm_sel == 0 ? COL_TEXT : COL_MUTED);
 
-    rect_fill(110, 324, 260, 36, st->confirm_sel == 1 ? 0xB91C1C : COL_CARD);
-    text_center(333, "YES - EXECUTE", st->confirm_sel == 1 ? COL_TEXT : COL_ACCENT);
-    text_center(388, "LOWER:TOGGLE  PWR:OK", COL_MUTED);
+    rrect_fill(96, 316, 288, 40, 12, st->confirm_sel == 1 ? COL_RED_DK : COL_TILE);
+    rrect_outline(96, 316, 288, 40, 12, 2, COL_RED);
+    text_center(327, "YES - EXECUTE", st->confirm_sel == 1 ? COL_TEXT : COL_ACCENT);
+
+    draw_twrp_navbar(PAGE_CONFIRM, n, w);
 }
 
-static void draw_info_lines(const char *title, const power_state_t *p,
-                            const char **lines, int count)
+static void draw_info_lines(const char *title, const net_state_t *n,
+                            const power_state_t *p, const web_state_t *w,
+                            ui_page_t pg, const char **lines, int count)
 {
-    draw_header(title, p);
-    rect_fill(46, 104, 388, 274, COL_CARD);
-    rect_outline(46, 104, 388, 274, COL_BORDER);
-    int y = 116;
-    for (int i = 0; i < count && y + FONT_H < 372; i++) {
-        text_center(y, lines[i], i == 0 ? COL_ACCENT : COL_TEXT);
-        y += FONT_H + 8;
+    draw_twrp_header(title, n, p, w);
+    rrect_fill(52, 110, 376, 238, 16, COL_CARD);
+    rrect_outline(52, 110, 376, 238, 16, 2, COL_BORDER);
+    int y = 122;
+    for (int i = 0; i < count && y + FONT_H < 342; i++) {
+        text_center(y, lines[i], i == 0 ? COL_TWRP_CYAN : COL_TEXT);
+        y += FONT_H + 7;
     }
-    text_center(394, "PWR / LOWER: BACK", COL_MUTED);
+    draw_twrp_navbar(pg, n, w);
 }
 
-static void draw_page_battery(const power_state_t *p)
+static void draw_page_battery(const net_state_t *n, const power_state_t *p, const web_state_t *w)
 {
-    char b0[64], b1[64], b2[64], b3[64], b4[64], b5[64], b6[64], b7[64], b8[64];
+    char b0[96], b1[96], b2[96], b3[96], b4[96], b5[96], b6[96], b7[96], b8[96];
     snprintf(b0, sizeof(b0), "Capacity: %s%% (%s)", p->capacity, p->status);
     snprintf(b1, sizeof(b1), "Chg:%s wir=%s wpc=%s", p->charger_source, p->wireless_online, p->wpc_online_raw);
     snprintf(b2, sizeof(b2), "Type: %s | Health: %s", p->charge_type, p->health);
     snprintf(b3, sizeof(b3), "Temp: %s C (alert=%s)", p->temp_c, p->temp_alert);
     snprintf(b4, sizeof(b4), "Volt: %s mV (%s)", p->volt_mv, p->volt_unit);
     snprintf(b5, sizeof(b5), "Curr: %s mA (%s raw sign)", p->curr_ma, p->curr_unit);
-    snprintf(b6, sizeof(b6), "Batt Est: %s mW (not WPC in)", p->batt_est_mw);
+    snprintf(b6, sizeof(b6), "Batt Est: %s mW", p->batt_est_mw);
     snprintf(b7, sizeof(b7), "Profile: %s", p->unit_profile);
     snprintf(b8, sizeof(b8), "Flash Gate: %s", p->flash_safe);
     const char *lines[] = {b0, b1, b2, b3, b4, b5, b6, b7, b8};
-    draw_info_lines("BATTERY TELEMETRY", p, lines, 9);
+    draw_info_lines("BATTERY TELEMETRY", n, p, w, PAGE_BATTERY_INFO, lines, 9);
 }
 
-static void draw_page_wifi(const net_state_t *n, const power_state_t *p)
+static void draw_page_wifi(const net_state_t *n, const power_state_t *p, const web_state_t *w)
 {
-    char l0[64], l1[64], l2[64], l3[64], l4[64], l5[64], l6[64];
+    char l0[96], l1[96], l2[96], l3[96], l4[96], l5[96], l6[96], l7[96];
     snprintf(l0, sizeof(l0), "Mode: %s | State: %s", n->mode, n->state);
     snprintf(l1, sizeof(l1), "Iface: %s (scsc_wlan)", n->iface);
     snprintf(l2, sizeof(l2), "SSID: %s", *n->ssid ? n->ssid : "N/A");
     snprintf(l3, sizeof(l3), "IPv4: %s", n->ip);
     snprintf(l4, sizeof(l4), "RSSI: %s dBm", *n->rssi ? n->rssi : "N/A");
     snprintf(l5, sizeof(l5), "AP Pass: %s", *n->ap_pass ? n->ap_pass : "(STA mode)");
-    snprintf(l6, sizeof(l6), "Note: %s", n->note);
-    const char *lines[] = {l0, l1, l2, l3, l4, l5, l6};
-    draw_info_lines("WI-FI STATUS", p, lines, 7);
+    snprintf(l6, sizeof(l6), "Web: http://%s:%d",
+             strcmp(n->ip, "N/A") ? n->ip : "192.168.49.1", w->port);
+    snprintf(l7, sizeof(l7), "Web PIN: %s (configure Wi-Fi)", w->pin);
+    const char *lines[] = {l0, l1, l2, l3, l4, l5, l6, l7};
+    draw_info_lines("WI-FI & WEB CONFIG", n, p, w, PAGE_WIFI_INFO, lines, 8);
 }
 
-static void draw_page_adb(const net_state_t *n, const power_state_t *p)
+static void draw_page_adb(const ui_state_t *st, const net_state_t *n,
+                          const power_state_t *p, const web_state_t *w)
 {
-    char l0[64], l1[64], l2[64], l3[64], l4[64], l5[64];
+    char l0[96], l1[96], l2[96], l3[96], l4[96], l5[96], l6[96];
     snprintf(l0, sizeof(l0), "ADB State: %s", n->adb_state);
     snprintf(l1, sizeof(l1), "Endpoint: %s:%s", n->ip, n->adb_port);
     snprintf(l2, sizeof(l2), "Auth Mode: %s", n->adb_auth);
-    snprintf(l3, sizeof(l3), "Active Clients: %s", n->adb_clients);
-    snprintf(l4, sizeof(l4), "Keys: /cache/gw-recovery/adb_keys");
-    snprintf(l5, sizeof(l5), "Use chunked push/pull, not exec-in");
-    const char *lines[] = {l0, l1, l2, l3, l4, l5};
-    draw_info_lines("ADB OVER WI-FI", p, lines, 6);
+    snprintf(l3, sizeof(l3), "Prompt Daemon: %s", st->adbd_connected ? "LINKED" : "WAIT_SOCK");
+    snprintf(l4, sizeof(l4), "Active Clients: %s", n->adb_clients);
+    snprintf(l5, sizeof(l5), "Run: adb connect %s:%s", n->ip, n->adb_port);
+    snprintf(l6, sizeof(l6), "Watch pops RSA confirm dialog!");
+    const char *lines[] = {l0, l1, l2, l3, l4, l5, l6};
+    draw_info_lines("WI-FI ADB AUTH", n, p, w, PAGE_ADB_INFO, lines, 7);
 }
 
-static void draw_page_device(const power_state_t *p)
+static void draw_page_device(const net_state_t *n, const power_state_t *p, const web_state_t *w)
 {
     const char *lines[] = {
         "Samsung Galaxy Watch Ultra",
@@ -705,29 +1414,29 @@ static void draw_page_device(const power_state_t *p)
         "Display: 480x480 Round AMOLED",
         "Wi-Fi: SCSC mx140 | WPC: CPS4019",
     };
-    draw_info_lines("DEVICE INFORMATION", p, lines, 8);
+    draw_info_lines("DEVICE INFORMATION", n, p, w, PAGE_DEVICE_INFO, lines, 8);
 }
 
-static void draw_page_partitions(const power_state_t *p)
+static void draw_page_partitions(const net_state_t *n, const power_state_t *p, const web_state_t *w)
 {
     const char *lines[] = {
-        "PIT: PROJECTX2UL_USA_OPEN (42)",
-        "boot: 64 MiB (v4 kernel only)",
-        "init_boot: 16 MiB | v_boot: 64 MiB",
-        "recovery: 112 MiB (v2 standalone)",
-        "dtbo: 8 MiB | vbmeta: 512 KiB",
-        "super: 5840 MiB (7 logical EROFS)",
-        "cache: 200 MiB (ext4 configs)",
-        "userdata: f2fs + inlinecrypt FBE",
+        "PIT: PROJECTX2UL (42 parts)",
+        "boot: 64M | init_boot: 16M",
+        "vendor_boot: 64M | dtbo: 8M",
+        "recovery: 112M | vbmeta: 512K",
+        "super: 5840M (7 EROFS parts)",
+        "cache: 200M | userdata: f2fs",
+        "Web Portal flashes ALL parts",
+        "with Tier-2/3 BL/EFS guard!",
     };
-    draw_info_lines("PARTITION LAYOUT", p, lines, 8);
+    draw_info_lines("PARTITION LAYOUT", n, p, w, PAGE_PARTITION_INFO, lines, 8);
 }
 
-static void draw_page_logs(const power_state_t *p)
+static void draw_page_logs(const net_state_t *n, const power_state_t *p, const web_state_t *w)
 {
     static char buf[8][64];
     const char *ptrs[8];
-    int n = 0;
+    int cnt = 0;
     FILE *f = fopen(g_log_path, "r");
     if (f) {
         char ring[8][64];
@@ -735,49 +1444,55 @@ static void draw_page_logs(const power_state_t *p)
         char line[256];
         while (fgets(line, sizeof(line), f)) {
             line[strcspn(line, "\r\n")] = '\0';
-            snprintf(ring[total % 8], sizeof(ring[0]), "%s", line);
+            snprintf(ring[total % 8], sizeof(ring[0]), "%.60s", line);
             total++;
         }
         fclose(f);
         int start = total > 8 ? total - 8 : 0;
         for (int i = start; i < total; i++) {
-            snprintf(buf[n], sizeof(buf[0]), "%s", ring[i % 8]);
-            ptrs[n] = buf[n];
-            n++;
+            snprintf(buf[cnt], sizeof(buf[0]), "%s", ring[i % 8]);
+            ptrs[cnt] = buf[cnt];
+            cnt++;
         }
     }
-    if (n == 0) {
+    if (cnt == 0) {
         ptrs[0] = "No logs available yet.";
-        n = 1;
+        cnt = 1;
     }
-    draw_info_lines("RECENT LOGS", p, ptrs, n);
+    draw_info_lines("CONSOLE LOGS", n, p, w, PAGE_LOGS, ptrs, cnt);
 }
 
-static void render_ui(const ui_state_t *st, const net_state_t *n, const power_state_t *p)
+static void render_ui(const ui_state_t *st, const net_state_t *n,
+                      const power_state_t *p, const web_state_t *w,
+                      const adb_prompt_t *ap, const flash_req_t *fr)
 {
     clear_screen();
     switch (st->page) {
-    case PAGE_HOME:           draw_page_home(n, p); break;
-    case PAGE_MENU:           draw_page_menu(st, p); break;
-    case PAGE_CONFIRM:        draw_page_confirm(st, p); break;
-    case PAGE_WIFI_INFO:      draw_page_wifi(n, p); break;
-    case PAGE_ADB_INFO:       draw_page_adb(n, p); break;
-    case PAGE_DEVICE_INFO:    draw_page_device(p); break;
-    case PAGE_BATTERY_INFO:   draw_page_battery(p); break;
-    case PAGE_PARTITION_INFO: draw_page_partitions(p); break;
-    case PAGE_LOGS:           draw_page_logs(p); break;
+    case PAGE_HOME:           draw_page_home(st, n, p, w); break;
+    case PAGE_MORE:           draw_page_more(st, n, p, w); break;
+    case PAGE_WEB_FLASH:      draw_page_web_flash(st, n, p, w); break;
+    case PAGE_ADB_PROMPT:     draw_page_adb_prompt(st, ap, n, p, w); break;
+    case PAGE_FLASH_CONFIRM:  draw_page_flash_confirm(st, fr, n, p, w); break;
+    case PAGE_FLASH_PROGRESS: draw_page_flash_progress(st, fr, n, p, w); break;
+    case PAGE_MENU:           draw_page_menu(st, n, p, w); break;
+    case PAGE_CONFIRM:        draw_page_confirm(st, n, p, w); break;
+    case PAGE_WIFI_INFO:      draw_page_wifi(n, p, w); break;
+    case PAGE_ADB_INFO:       draw_page_adb(st, n, p, w); break;
+    case PAGE_DEVICE_INFO:    draw_page_device(n, p, w); break;
+    case PAGE_BATTERY_INFO:   draw_page_battery(n, p, w); break;
+    case PAGE_PARTITION_INFO: draw_page_partitions(n, p, w); break;
+    case PAGE_LOGS:           draw_page_logs(n, p, w); break;
     }
 }
 
-/* ---------- Host Simulator Entry Point ---------- */
+/* ---------- Host Simulator & Live ADB Socket Test Entry Point ---------- */
 
 #ifdef GW_UI_HOST_TEST
 
 static int write_ppm(const char *path)
 {
     FILE *f = fopen(path, "wb");
-    if (!f)
-        return -1;
+    if (!f) return -1;
     fprintf(f, "P6\n%u %u\n255\n", d.w, d.h);
     for (uint32_t y = 0; y < d.h; y++) {
         for (uint32_t x = 0; x < d.w; x++) {
@@ -790,21 +1505,84 @@ static int write_ppm(const char *path)
     return 0;
 }
 
+static int run_adbd_socket_host_test(const char *decision)
+{
+    int fd = -1;
+    for (int i = 0; i < 30 && fd < 0; i++) {
+        fd = adbd_connect_socket();
+        if (fd < 0) usleep(50000);
+    }
+    if (fd < 0) {
+        fprintf(stderr, "Failed to connect to %s\n", g_adbd_sock);
+        return 1;
+    }
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    int r = poll(&pfd, 1, 5000);
+    if (r <= 0) {
+        fprintf(stderr, "Timeout waiting for PK packet\n");
+        close(fd);
+        return 1;
+    }
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    if (n <= 2 || buf[0] != 'P' || buf[1] != 'K') {
+        fprintf(stderr, "Unexpected packet (len=%zd)\n", n);
+        close(fd);
+        return 1;
+    }
+    buf[n] = '\0';
+    adb_prompt_t ap;
+    if (!populate_adb_prompt(&ap, buf + 2)) {
+        printf("REJECTED=MALFORMED_PK\n");
+        fflush(stdout);
+        adbd_send_reply(fd, "NO");
+        close(fd);
+        return 0;
+    }
+    printf("HOST=%s\nFP=%s\nDECISION=%s\n", ap.host, ap.fp_full, decision);
+    fflush(stdout);
+
+    if (!strcmp(decision, "always")) {
+        persist_adb_key(ap.raw_pk);
+        adbd_send_reply(fd, "OK");
+    } else if (!strcmp(decision, "allow_once")) {
+        adbd_send_reply(fd, "OK");
+    } else {
+        adbd_send_reply(fd, "NO");
+    }
+    close(fd);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    init_env_paths();
     const char *out_ppm = NULL;
+    const char *adb_pk_arg = NULL;
+    const char *adbd_test_auto = NULL;
+
     ui_state_t st;
     memset(&st, 0, sizeof(st));
     st.page = PAGE_HOME;
+    st.adbd_connected = 1;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--net") && i + 1 < argc) g_net_path = argv[++i];
         else if (!strcmp(argv[i], "--power") && i + 1 < argc) g_pwr_path = argv[++i];
+        else if (!strcmp(argv[i], "--web") && i + 1 < argc) g_web_path = argv[++i];
+        else if (!strcmp(argv[i], "--flash-req") && i + 1 < argc) g_flash_req_path = argv[++i];
         else if (!strcmp(argv[i], "--log") && i + 1 < argc) g_log_path = argv[++i];
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out_ppm = argv[++i];
+        else if (!strcmp(argv[i], "--adb-pk") && i + 1 < argc) adb_pk_arg = argv[++i];
+        else if (!strcmp(argv[i], "--adbd-test-auto") && i + 1 < argc) adbd_test_auto = argv[++i];
         else if (!strcmp(argv[i], "--page") && i + 1 < argc) {
             const char *pg = argv[++i];
             if (!strcmp(pg, "home")) st.page = PAGE_HOME;
+            else if (!strcmp(pg, "more")) st.page = PAGE_MORE;
+            else if (!strcmp(pg, "web")) st.page = PAGE_WEB_FLASH;
+            else if (!strcmp(pg, "adb_prompt")) st.page = PAGE_ADB_PROMPT;
+            else if (!strcmp(pg, "flash_confirm")) st.page = PAGE_FLASH_CONFIRM;
+            else if (!strcmp(pg, "flash_progress")) st.page = PAGE_FLASH_PROGRESS;
             else if (!strcmp(pg, "menu")) st.page = PAGE_MENU;
             else if (!strcmp(pg, "confirm")) { st.page = PAGE_CONFIRM; st.pending_action = ACT_WIRELESS_DOWNLOAD; }
             else if (!strcmp(pg, "wifi")) st.page = PAGE_WIFI_INFO;
@@ -814,11 +1592,23 @@ int main(int argc, char **argv)
             else if (!strcmp(pg, "partitions")) st.page = PAGE_PARTITION_INFO;
             else if (!strcmp(pg, "logs")) st.page = PAGE_LOGS;
         } else if (!strcmp(argv[i], "--sel") && i + 1 < argc) {
-            st.menu_sel = atoi(argv[++i]);
+            int s = atoi(argv[++i]);
+            st.menu_sel = s;
+            st.home_sel = s % 4;
+            st.more_sel = s % 4;
+            st.adb_sel = s % 3;
+            st.flash_sel = s % 2;
+            st.prog_sel = s % 2;
+            st.web_sel = s % 2;
         }
     }
+
+    if (adbd_test_auto) {
+        return run_adbd_socket_host_test(adbd_test_auto);
+    }
+
     if (!out_ppm) {
-        fprintf(stderr, "Usage: %s --out <file.ppm> [--net file] [--power file] [--page home|menu|confirm|wifi|adb|device|battery|partitions|logs]\n", argv[0]);
+        fprintf(stderr, "Usage: %s --out <file.ppm> [--net f] [--power f] [--web f] [--flash-req f] [--adb-pk str] [--page ...]\n", argv[0]);
         return 2;
     }
 
@@ -831,25 +1621,37 @@ int main(int argc, char **argv)
 
     net_state_t ns;
     power_state_t ps;
+    web_state_t ws;
+    flash_req_t fr;
+    adb_prompt_t ap;
+    memset(&ap, 0, sizeof(ap));
+
     load_net_state(&ns);
     load_power_state(&ps);
-    render_ui(&st, &ns, &ps);
+    load_web_state(&ws);
+    if (!strcmp(ws.pin, "000000")) snprintf(ws.pin, sizeof(ws.pin), "482913");
+    load_flash_req(&fr);
 
+    if (adb_pk_arg) {
+        populate_adb_prompt(&ap, adb_pk_arg);
+    } else if (st.page == PAGE_ADB_PROMPT) {
+        populate_adb_prompt(&ap, "QAAAAL1mockSampleAndroidAdbPublicKeyPayloadForRenderTest== dev@macbook-pro");
+    }
+
+    render_ui(&st, &ns, &ps, &ws, &ap, &fr);
     int rc = write_ppm(out_ppm);
     free(d.draw);
     return rc == 0 ? 0 : 1;
 }
 
-#else /* Target SM-L705F DRM + fbdev runtime */
+#else /* Target SM-L705F DRM + fbdev + 2D Touch + /dev/socket/adbd Runtime */
 
 static void drm_destroy_buffer(struct drm_buf *b)
 {
-    if (b->map && b->map != MAP_FAILED && b->size > 0) {
+    if (b->map && b->map != MAP_FAILED && b->size > 0)
         munmap(b->map, (size_t)b->size);
-    }
-    if (d.drm_fd >= 0 && b->fb_id) {
+    if (d.drm_fd >= 0 && b->fb_id)
         ioctl(d.drm_fd, DRM_IOCTL_MODE_RMFB, &b->fb_id);
-    }
     if (d.drm_fd >= 0 && b->handle) {
         struct drm_mode_destroy_dumb dd = {.handle = b->handle};
         ioctl(d.drm_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
@@ -898,8 +1700,7 @@ static int drm_create_buffer(struct drm_buf *b)
 static int drm_open_card(const char *path)
 {
     d.drm_fd = open(path, O_RDWR | O_CLOEXEC);
-    if (d.drm_fd < 0)
-        return -1;
+    if (d.drm_fd < 0) return -1;
     if (ioctl(d.drm_fd, DRM_IOCTL_SET_MASTER, 0) < 0) {
         logmsg("drm: SET_MASTER failed on %s: %s", path, strerror(errno));
         return -1;
@@ -959,8 +1760,7 @@ static int drm_open_card(const char *path)
                 }
             }
         }
-        if (!crtc)
-            crtc = crtcs[0];
+        if (!crtc) crtc = crtcs[0];
         d.crtc_id = crtc;
         break;
     }
@@ -998,8 +1798,7 @@ static int fb_open(void)
     const char *paths[] = {"/dev/graphics/fb0", "/dev/fb0"};
     for (unsigned i = 0; i < 2 && d.fb_fd < 0; i++)
         d.fb_fd = open(paths[i], O_RDWR | O_CLOEXEC);
-    if (d.fb_fd < 0)
-        return -1;
+    if (d.fb_fd < 0) return -1;
     if (ioctl(d.fb_fd, FBIOGET_VSCREENINFO, &d.var) < 0 ||
         ioctl(d.fb_fd, FBIOGET_FSCREENINFO, &d.fix) < 0 ||
         d.var.bits_per_pixel != 32 || d.var.xres == 0 || d.var.yres == 0)
@@ -1007,10 +1806,8 @@ static int fb_open(void)
     d.w = d.var.xres;
     d.h = d.var.yres;
     d.pitch = d.fix.line_length;
-    if (d.pitch < d.w * 4 || d.fix.smem_len < (size_t)d.pitch * d.h) {
-        logmsg("fbdev: invalid smem_len=%u for %ux%u pitch=%u", d.fix.smem_len, d.w, d.h, d.pitch);
+    if (d.pitch < d.w * 4 || d.fix.smem_len < (size_t)d.pitch * d.h)
         return -1;
-    }
     d.fb_map = mmap(NULL, d.fix.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, d.fb_fd, 0);
     if (d.fb_map == MAP_FAILED) {
         d.fb_map = NULL;
@@ -1035,18 +1832,15 @@ static int present(void)
             return -1;
         }
         struct drm_mode_fb_dirty_cmd dirty = {.fb_id = d.buf[back].fb_id};
-        if (ioctl(d.drm_fd, DRM_IOCTL_MODE_DIRTYFB, &dirty) < 0 && errno != ENOSYS && errno != EINVAL) {
+        if (ioctl(d.drm_fd, DRM_IOCTL_MODE_DIRTYFB, &dirty) < 0 && errno != ENOSYS && errno != EINVAL)
             logmsg("drm: DIRTYFB warn: %s", strerror(errno));
-        }
         d.front = back;
         d.draw = d.buf[!d.front].map;
         d.pitch = d.buf[!d.front].pitch;
         return 0;
     } else if (d.fb_fd >= 0) {
         d.var.yoffset = 0;
-        if (ioctl(d.fb_fd, FBIOPAN_DISPLAY, &d.var) < 0) {
-            logmsg("fbdev: FBIOPAN_DISPLAY warn: %s", strerror(errno));
-        }
+        ioctl(d.fb_fd, FBIOPAN_DISPLAY, &d.var);
         return 0;
     }
     return -1;
@@ -1074,7 +1868,6 @@ static void display_close(void)
     d.draw = NULL;
 }
 
-/* Returns number of backlight sysfs nodes updated; caller handles OLED black-frame fallback */
 static int set_brightness(int on)
 {
     int updated = 0;
@@ -1096,19 +1889,17 @@ static int set_brightness(int on)
             fd = open(path, O_WRONLY);
             if (fd >= 0) {
                 int len = snprintf(buf, sizeof(buf), "%d", on ? (maxv * 2 / 3) : 0);
-                if (write(fd, buf, (size_t)len) > 0)
-                    updated++;
+                if (write(fd, buf, (size_t)len) > 0) updated++;
                 close(fd);
             }
         }
         closedir(dir);
     }
-    if (d.fb_fd >= 0) {
+    if (d.fb_fd >= 0)
         ioctl(d.fb_fd, FBIOBLANK, on ? FB_BLANK_UNBLANK : FB_BLANK_POWERDOWN);
-    }
     if (!on && updated == 0 && d.draw) {
-        /* OLED fallback when no backlight sysfs exists: push pure black frame */
-        clear_screen();
+        for (uint32_t y = 0; y < d.h; y++)
+            memset(d.draw + (size_t)y * d.pitch, 0, (size_t)d.w * 4);
         present();
     }
     return updated;
@@ -1124,8 +1915,6 @@ static void run_cmd(const char *const argv[])
     if (p > 0) {
         int status = 0;
         waitpid(p, &status, 0);
-        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-            logmsg("cmd %s exited status=%d", argv[0], status);
     }
 }
 
@@ -1135,22 +1924,15 @@ static void setprop_val(const char *k, const char *v)
     run_cmd(argv);
 }
 
-static long now_ms(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long)t.tv_sec * 1000L + t.tv_nsec / 1000000L;
-}
-
-/* ---------- Input Device Management (EVIOCGABS + SYN_REPORT + Event Queue) ---------- */
+/* ---------- 2D Touch + 3-Button Input Management ---------- */
 
 typedef struct {
     int fd;
     char path[64];
-    int has_abs_y;
-    int abs_y_min;
-    int abs_y_max;
-    int cur_y_scaled;
+    int has_abs_x, abs_x_min, abs_x_max;
+    int has_abs_y, abs_y_min, abs_y_max;
+    int cur_x_scaled, cur_y_scaled;
+    int cur_slot;
     int touch_pressed;
     int touch_pending_syn;
 } input_dev_t;
@@ -1158,6 +1940,7 @@ typedef struct {
 typedef struct {
     int code;
     int is_long_pwr;
+    int touch_x;
     int touch_y;
 } queued_ev_t;
 
@@ -1167,8 +1950,7 @@ static int g_ninputs = 0;
 static void close_all_inputs(void)
 {
     for (int i = 0; i < g_ninputs; i++) {
-        if (g_inputs[i].fd >= 0)
-            close(g_inputs[i].fd);
+        if (g_inputs[i].fd >= 0) close(g_inputs[i].fd);
         g_inputs[i].fd = -1;
     }
     g_ninputs = 0;
@@ -1186,8 +1968,7 @@ static int input_already_open(const char *path)
 static void scan_inputs(void)
 {
     DIR *dir = opendir("/dev/input");
-    if (!dir)
-        return;
+    if (!dir) return;
     struct dirent *e;
     while ((e = readdir(dir)) && g_ninputs < MAX_INPUTS) {
         if (strncmp(e->d_name, "event", 5) != 0) continue;
@@ -1201,38 +1982,47 @@ static void scan_inputs(void)
         memset(dev, 0, sizeof(*dev));
         dev->fd = fd;
         snprintf(dev->path, sizeof(dev->path), "%s", path);
+        dev->cur_x_scaled = (int)d.w / 2;
         dev->cur_y_scaled = (int)d.h / 2;
 
-        struct input_absinfo absinfo;
-        if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &absinfo) == 0 && absinfo.maximum > absinfo.minimum) {
-            dev->has_abs_y = 1;
-            dev->abs_y_min = absinfo.minimum;
-            dev->abs_y_max = absinfo.maximum;
-            logmsg("input: %s MT_Y=[%d..%d]", path, dev->abs_y_min, dev->abs_y_max);
-        } else if (ioctl(fd, EVIOCGABS(ABS_Y), &absinfo) == 0 && absinfo.maximum > absinfo.minimum) {
-            dev->has_abs_y = 1;
-            dev->abs_y_min = absinfo.minimum;
-            dev->abs_y_max = absinfo.maximum;
-            logmsg("input: %s ABS_Y=[%d..%d]", path, dev->abs_y_min, dev->abs_y_max);
+        struct input_absinfo ai;
+        if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ai) == 0 && ai.maximum > ai.minimum) {
+            dev->has_abs_x = 1; dev->abs_x_min = ai.minimum; dev->abs_x_max = ai.maximum;
+        } else if (ioctl(fd, EVIOCGABS(ABS_X), &ai) == 0 && ai.maximum > ai.minimum) {
+            dev->has_abs_x = 1; dev->abs_x_min = ai.minimum; dev->abs_x_max = ai.maximum;
+        }
+        if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ai) == 0 && ai.maximum > ai.minimum) {
+            dev->has_abs_y = 1; dev->abs_y_min = ai.minimum; dev->abs_y_max = ai.maximum;
+        } else if (ioctl(fd, EVIOCGABS(ABS_Y), &ai) == 0 && ai.maximum > ai.minimum) {
+            dev->has_abs_y = 1; dev->abs_y_min = ai.minimum; dev->abs_y_max = ai.maximum;
+        }
+        if (dev->has_abs_x || dev->has_abs_y) {
+            logmsg("input: %s X=[%d..%d] Y=[%d..%d]", path,
+                   dev->abs_x_min, dev->abs_x_max, dev->abs_y_min, dev->abs_y_max);
         }
     }
     closedir(dir);
 }
 
-static int scale_touch_y(const input_dev_t *dev, int raw_y)
+static int scale_coord(int has, int mn, int mx, int raw, uint32_t dim)
 {
-    if (!dev->has_abs_y || dev->abs_y_max <= dev->abs_y_min)
-        return raw_y;
-    long span = (long)dev->abs_y_max - (long)dev->abs_y_min;
-    long norm = (long)raw_y - (long)dev->abs_y_min;
+    if (!has || mx <= mn) return raw;
+    long span = (long)mx - (long)mn;
+    long norm = (long)raw - (long)mn;
     if (norm < 0) norm = 0;
     if (norm > span) norm = span;
-    return (int)(norm * (long)d.h / span);
+    return (int)(norm * (long)dim / span);
 }
 
-static int execute_action(menu_action_t act, ui_state_t *st)
+static int hit_box(int x, int y, int bx, int by, int bw, int bh)
+{
+    return (x >= bx && x < bx + bw && y >= by && y < by + bh);
+}
+
+static int execute_action(menu_action_t act, ui_state_t *st, web_state_t *ws)
 {
     switch (act) {
+    case ACT_WEB_FLASH:      st->page = PAGE_WEB_FLASH; st->flash_notice[0] = '\0'; return 0;
     case ACT_WIFI_INFO:      st->page = PAGE_WIFI_INFO; return 0;
     case ACT_ADB_INFO:       st->page = PAGE_ADB_INFO; return 0;
     case ACT_DEVICE_INFO:    st->page = PAGE_DEVICE_INFO; return 0;
@@ -1240,11 +2030,14 @@ static int execute_action(menu_action_t act, ui_state_t *st)
     case ACT_PARTITION_INFO: st->page = PAGE_PARTITION_INFO; return 0;
     case ACT_VIEW_LOGS:      st->page = PAGE_LOGS; return 0;
     case ACT_STOCK_RECOVERY:
-        logmsg("action: handing off display to stock recovery");
+        logmsg("action: disarming web flash & handing off display to stock recovery");
+        ws->armed = 0;
+        save_web_state(ws);
+        setprop_val("ctl.stop", "gw_httpd");
         close_all_inputs();
         display_close();
         setprop_val("ctl.start", "recovery");
-        return 1; /* exit gw_ui */
+        return 1;
     case ACT_REBOOT_SYSTEM:
         sync();
         setprop_val("sys.powerctl", "reboot");
@@ -1266,11 +2059,84 @@ static int execute_action(menu_action_t act, ui_state_t *st)
     }
 }
 
+static void toggle_web_arm(ui_state_t *st, web_state_t *ws, const power_state_t *ps)
+{
+    st->flash_notice[0] = '\0';
+    if (ws->armed) {
+        ws->armed = 0;
+        ws->armed_at = 0;
+        save_web_state(ws);
+        logmsg("web_flash: DISARMED by user");
+        return;
+    }
+    if (!strcmp(ps->flash_safe, "BLOCK_TEMP")) {
+        snprintf(st->flash_notice, sizeof(st->flash_notice), "BLOCKED: HIGH TEMP (%sC)", ps->temp_c);
+        return;
+    }
+    if (!strcmp(ps->flash_safe, "LOW_BATT")) {
+        snprintf(st->flash_notice, sizeof(st->flash_notice), "BLOCKED: LOW BATT (%s%%)", ps->capacity);
+        return;
+    }
+    ws->armed = 1;
+    ws->armed_at = now_ms() / 1000LL;
+    save_web_state(ws);
+    logmsg("web_flash: ARMED by user");
+}
+
+static void open_home_tile(int tile, ui_state_t *st)
+{
+    st->return_page = PAGE_HOME;
+    switch (tile) {
+    case 0: st->page = PAGE_WEB_FLASH; st->flash_notice[0] = '\0'; break;
+    case 1: st->page = PAGE_WIFI_INFO; break;
+    case 2: st->page = PAGE_ADB_INFO; break;
+    case 3: st->page = PAGE_MORE; st->more_sel = 0; break;
+    }
+}
+
+static void open_more_tile(int tile, ui_state_t *st)
+{
+    st->return_page = PAGE_MORE;
+    switch (tile) {
+    case 0: st->page = PAGE_BATTERY_INFO; break;
+    case 1: st->page = PAGE_PARTITION_INFO; break;
+    case 2: st->page = PAGE_LOGS; break;
+    case 3: st->page = PAGE_MENU; st->menu_sel = 0; st->menu_scroll = 0; break;
+    }
+}
+
+static void finish_adb_prompt(int decision, int adbd_fd, ui_state_t *st, adb_prompt_t *ap)
+{
+    if (!ap->active) return;
+    if (decision == 2) {
+        if (persist_adb_key(ap->raw_pk) < 0)
+            logmsg("adbd_auth: WARN ALWAYS_ALLOW persistence partially failed (still authorizing session)");
+        adbd_send_reply(adbd_fd, "OK");
+    } else if (decision == 1) {
+        adbd_send_reply(adbd_fd, "OK");
+    } else {
+        adbd_send_reply(adbd_fd, "NO");
+    }
+    ap->active = 0;
+    st->page = st->return_page;
+}
+
+static void sync_menu_scroll(ui_state_t *st)
+{
+    const int visible = 6;
+    if (st->menu_sel < st->menu_scroll)
+        st->menu_scroll = st->menu_sel;
+    if (st->menu_sel >= st->menu_scroll + visible)
+        st->menu_scroll = st->menu_sel - visible + 1;
+    if (st->menu_scroll < 0) st->menu_scroll = 0;
+}
+
 int main(void)
 {
+    init_env_paths();
     d.drm_fd = -1;
     d.fb_fd = -1;
-    logmsg("gw_ui %s starting for %s", GW_VERSION, GW_MODEL);
+    logmsg("gw_ui %s (TWRP circular UI + adbd auth + web flash) starting for %s", GW_VERSION, GW_MODEL);
 
     int ok = -1;
     for (int i = 0; i < 20 && ok < 0; i++) {
@@ -1285,7 +2151,7 @@ int main(void)
         }
     }
     if (ok < 0) {
-        logmsg("no display device available; exiting (Wi-Fi ADB remains active)");
+        logmsg("no display device available; exiting (Wi-Fi ADB & Web remain active)");
         return 1;
     }
     set_brightness(1);
@@ -1294,38 +2160,81 @@ int main(void)
     ui_state_t st, prev_st;
     memset(&st, 0, sizeof(st));
     st.page = PAGE_HOME;
+    st.return_page = PAGE_HOME;
 
-    long last_input = now_ms();
-    long last_scan = last_input;
-    long pwr_down_ms = 0;
+    web_state_t ws, prev_ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.armed = 0;
+    ws.port = 8080;
+    generate_random_pin(ws.pin, sizeof(ws.pin));
+    save_web_state(&ws);
 
     net_state_t ns, prev_ns;
     power_state_t ps, prev_ps;
+    flash_req_t fr, prev_fr;
+    adb_prompt_t ap, prev_ap;
+    memset(&ap, 0, sizeof(ap));
+    memset(&prev_ap, 0, sizeof(prev_ap));
+
     load_net_state(&ns);
     load_power_state(&ps);
-    render_ui(&st, &ns, &ps);
+    load_flash_req(&fr);
+
+    int adbd_fd = adbd_connect_socket();
+    st.adbd_connected = (adbd_fd >= 0);
+
+    int64_t last_input = now_ms();
+    int64_t last_scan = last_input;
+    int64_t last_adbd_try = last_input;
+    int64_t flash_last_change_ms = last_input;
+    int64_t pwr_down_ms = 0;
+
+    render_ui(&st, &ns, &ps, &ws, &ap, &fr);
     if (present() < 0 && d.drm_fd >= 0) {
         logmsg("drm initial present failed, trying fbdev fallback");
         display_close();
         if (fb_open() == 0) {
-            render_ui(&st, &ns, &ps);
+            render_ui(&st, &ns, &ps, &ws, &ap, &fr);
             present();
         }
     }
-    prev_st = st;
-    prev_ns = ns;
-    prev_ps = ps;
+    prev_st = st; prev_ns = ns; prev_ps = ps; prev_ws = ws; prev_fr = fr; prev_ap = ap;
 
     for (;;) {
-        long tnow = now_ms();
-        if (tnow - last_scan >= 5000L) {
+        int64_t tnow = now_ms();
+        if (tnow - last_scan >= 5000LL) {
             scan_inputs();
             last_scan = tnow;
         }
+        if (adbd_fd < 0 && (tnow - last_adbd_try >= 2000LL)) {
+            adbd_fd = adbd_connect_socket();
+            st.adbd_connected = (adbd_fd >= 0);
+            last_adbd_try = tnow;
+        }
 
-        struct pollfd pfds[MAX_INPUTS];
-        int map_idx[MAX_INPUTS];
+        int flash_in_progress = (!strcmp(fr.status, "BACKING_UP") ||
+                                 !strcmp(fr.status, "FLASHING") ||
+                                 !strcmp(fr.status, "VERIFYING"));
+        int flash_stale = (flash_in_progress && fr.progress == 0 &&
+                           (tnow - flash_last_change_ms) > 90000LL);
+
+        /* Auto-disarm Web Flash after 15 min idle (unless actively flashing & not stale) */
+        if (ws.armed && ws.armed_at > 0 &&
+            !(flash_in_progress && !flash_stale) &&
+            strcmp(fr.status, "WAIT_CONFIRM") != 0) {
+            if ((tnow / 1000LL) - ws.armed_at >= WEB_ARM_TTL_SEC) {
+                ws.armed = 0;
+                ws.armed_at = 0;
+                save_web_state(&ws);
+                logmsg("web_flash: auto-disarmed after TTL");
+            }
+        }
+
+        /* Poll input devices + /dev/socket/adbd together */
+        struct pollfd pfds[MAX_INPUTS + 1];
+        int map_idx[MAX_INPUTS + 1];
         int np = 0;
+        int adbd_pidx = -1;
         for (int i = 0; i < g_ninputs; i++) {
             if (g_inputs[i].fd >= 0) {
                 pfds[np].fd = g_inputs[i].fd;
@@ -1335,15 +2244,86 @@ int main(void)
                 np++;
             }
         }
+        if (adbd_fd >= 0) {
+            adbd_pidx = np;
+            pfds[np].fd = adbd_fd;
+            pfds[np].events = POLLIN;
+            pfds[np].revents = 0;
+            map_idx[np] = -1;
+            np++;
+        }
 
-        int r = poll(pfds, (nfds_t)np, 1000);
+        int r = poll(pfds, (nfds_t)np, 400);
+        int force_redraw = 0;
+
+        /* Handle incoming /dev/socket/adbd packets */
+        if (r > 0 && adbd_pidx >= 0 && pfds[adbd_pidx].revents) {
+            if (pfds[adbd_pidx].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                logmsg("adbd_auth: socket closed (revents=0x%x), will reconnect", pfds[adbd_pidx].revents);
+                close(adbd_fd);
+                adbd_fd = -1;
+                st.adbd_connected = 0;
+                if (ap.active && st.page == PAGE_ADB_PROMPT) {
+                    ap.active = 0;
+                    st.page = st.return_page;
+                }
+            } else if (pfds[adbd_pidx].revents & POLLIN) {
+                char abuf[4096];
+                ssize_t an = read(adbd_fd, abuf, sizeof(abuf) - 1);
+                if (an <= 0) {
+                    close(adbd_fd);
+                    adbd_fd = -1;
+                    st.adbd_connected = 0;
+                    if (ap.active && st.page == PAGE_ADB_PROMPT) {
+                        ap.active = 0;
+                        st.page = st.return_page;
+                    }
+                } else {
+                    abuf[an] = '\0';
+                    if (an > 2 && abuf[0] == 'P' && abuf[1] == 'K') {
+                        if (!populate_adb_prompt(&ap, abuf + 2)) {
+                            logmsg("adbd_auth: REJECTED malformed PK payload (control char or oversized)");
+                            adbd_send_reply(adbd_fd, "NO");
+                        } else {
+                            if (st.page != PAGE_ADB_PROMPT)
+                                st.return_page = (st.page == PAGE_FLASH_CONFIRM || st.page == PAGE_FLASH_PROGRESS)
+                                                 ? PAGE_HOME : st.page;
+                            logmsg("adbd_auth: PK prompt host='%s' fp=%s", ap.host, ap.fp_full);
+                            st.adb_sel = 0; /* Safe default: DENY */
+                            st.page = PAGE_ADB_PROMPT;
+                            last_input = now_ms();
+                            if (st.blank) {
+                                st.blank = 0;
+                                set_brightness(1);
+                            }
+                            force_redraw = 1;
+                        }
+                    } else if (an >= 2) {
+                        logmsg("adbd_auth: event '%c%c' len=%zd", abuf[0], abuf[1], an);
+                    }
+                }
+            }
+        }
+
+        /* ADB prompt auto-deny timeout */
+        if (ap.active && st.page == PAGE_ADB_PROMPT) {
+            int64_t rem = ap.deadline_ms - now_ms();
+            if (rem <= 0) {
+                logmsg("adbd_auth: prompt timed out -> DENY");
+                finish_adb_prompt(0, adbd_fd, &st, &ap);
+                force_redraw = 1;
+            } else {
+                ap.remaining_s = (int)((rem + 999LL) / 1000LL);
+            }
+        }
+
+        /* Collect hardware key & 2D touch events (Type-B multitouch slot-0 guarded) */
         queued_ev_t queue[32];
         int qlen = 0;
-
         for (int i = 0; r > 0 && i < np; i++) {
+            if (i == adbd_pidx) continue;
             input_dev_t *dev = &g_inputs[map_idx[i]];
             if (pfds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                logmsg("input: closing %s on revents=0x%x", dev->path, pfds[i].revents);
                 close(dev->fd);
                 dev->fd = -1;
                 continue;
@@ -1352,14 +2332,26 @@ int main(void)
 
             struct input_event ev;
             while (read(dev->fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-                if (ev.type == EV_ABS && (ev.code == ABS_MT_POSITION_Y || ev.code == ABS_Y)) {
-                    dev->cur_y_scaled = scale_touch_y(dev, ev.value);
+                if (ev.type == EV_ABS && ev.code == ABS_MT_SLOT) {
+                    dev->cur_slot = ev.value;
+                } else if (ev.type == EV_ABS && ev.code == ABS_MT_POSITION_X) {
+                    if (dev->cur_slot == 0)
+                        dev->cur_x_scaled = scale_coord(dev->has_abs_x, dev->abs_x_min, dev->abs_x_max, ev.value, d.w);
+                } else if (ev.type == EV_ABS && ev.code == ABS_MT_POSITION_Y) {
+                    if (dev->cur_slot == 0)
+                        dev->cur_y_scaled = scale_coord(dev->has_abs_y, dev->abs_y_min, dev->abs_y_max, ev.value, d.h);
+                } else if (ev.type == EV_ABS && ev.code == ABS_X) {
+                    dev->cur_x_scaled = scale_coord(dev->has_abs_x, dev->abs_x_min, dev->abs_x_max, ev.value, d.w);
+                } else if (ev.type == EV_ABS && ev.code == ABS_Y) {
+                    dev->cur_y_scaled = scale_coord(dev->has_abs_y, dev->abs_y_min, dev->abs_y_max, ev.value, d.h);
                 } else if (ev.type == EV_ABS && ev.code == ABS_MT_TRACKING_ID) {
-                    if (ev.value >= 0 && !dev->touch_pressed) {
-                        dev->touch_pressed = 1;
-                        dev->touch_pending_syn = 1;
-                    } else if (ev.value < 0) {
-                        dev->touch_pressed = 0;
+                    if (dev->cur_slot == 0) {
+                        if (ev.value >= 0 && !dev->touch_pressed) {
+                            dev->touch_pressed = 1;
+                            dev->touch_pending_syn = 1;
+                        } else if (ev.value < 0) {
+                            dev->touch_pressed = 0;
+                        }
                     }
                 } else if (ev.type == EV_KEY) {
                     if (ev.code == BTN_TOUCH) {
@@ -1372,42 +2364,87 @@ int main(void)
                     } else if (ev.code == KEY_POWER) {
                         if (ev.value == 1) pwr_down_ms = now_ms();
                         else if (ev.value == 0 && pwr_down_ms > 0) {
-                            long dur = now_ms() - pwr_down_ms;
+                            int64_t dur = now_ms() - pwr_down_ms;
                             pwr_down_ms = 0;
                             if (qlen < 32) {
                                 queue[qlen].code = KEY_POWER;
                                 queue[qlen].is_long_pwr = (dur >= LONG_PRESS_MS);
+                                queue[qlen].touch_x = dev->cur_x_scaled;
                                 queue[qlen].touch_y = dev->cur_y_scaled;
                                 qlen++;
                             }
-                            logmsg("key KEY_POWER dur=%ldms", dur);
                         }
                     } else if (ev.value == 1 && qlen < 32) {
                         queue[qlen].code = ev.code;
                         queue[qlen].is_long_pwr = 0;
+                        queue[qlen].touch_x = dev->cur_x_scaled;
                         queue[qlen].touch_y = dev->cur_y_scaled;
                         qlen++;
-                        logmsg("key code=%d (0x%x)", ev.code, ev.code);
                     }
                 } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
-                    /* Commit touch event only after full coordinate frame arrives */
                     if (dev->touch_pending_syn && qlen < 32) {
                         queue[qlen].code = BTN_TOUCH;
                         queue[qlen].is_long_pwr = 0;
+                        queue[qlen].touch_x = dev->cur_x_scaled;
                         queue[qlen].touch_y = dev->cur_y_scaled;
                         qlen++;
-                        logmsg("touch tap scaled_y=%d (h=%u)", dev->cur_y_scaled, d.h);
+                        logmsg("touch tap (%d,%d)", dev->cur_x_scaled, dev->cur_y_scaled);
                     }
                     dev->touch_pending_syn = 0;
                 }
             }
         }
 
-        int force_redraw = 0;
+        /* Reload state before handling input so arm/flash checks are fresh */
+        load_net_state(&ns);
+        load_power_state(&ps);
+        load_flash_req(&fr);
+        if (memcmp(&fr, &prev_fr, sizeof(fr)) != 0)
+            flash_last_change_ms = now_ms();
+
+        flash_in_progress = (!strcmp(fr.status, "BACKING_UP") ||
+                             !strcmp(fr.status, "FLASHING") ||
+                             !strcmp(fr.status, "VERIFYING"));
+        flash_stale = (flash_in_progress && fr.progress == 0 &&
+                       (now_ms() - flash_last_change_ms) > 90000LL);
+
+        /* Auto-escape stale waiting-for-stream progress screen after 90s */
+        if (st.page == PAGE_FLASH_PROGRESS && flash_stale) {
+            logmsg("flash_progress: stream wait timed out after 90s; returning to HOME");
+            st.page = PAGE_HOME;
+            force_redraw = 1;
+        }
+
+        /* Auto-trigger Flash Confirmation or Progress screens from gw_httpd */
+        if (!strcmp(fr.status, "WAIT_CONFIRM") && *fr.id &&
+            strcmp(fr.id, st.last_flash_id) != 0 &&
+            st.page != PAGE_FLASH_CONFIRM) {
+            if (st.page != PAGE_ADB_PROMPT)
+                st.return_page = st.page;
+            st.flash_sel = 0; /* Safe default: NO - CANCEL */
+            st.page = PAGE_FLASH_CONFIRM;
+            last_input = now_ms();
+            if (st.blank) {
+                st.blank = 0;
+                set_brightness(1);
+            }
+            force_redraw = 1;
+        } else if (flash_in_progress && !flash_stale &&
+                   st.page != PAGE_FLASH_PROGRESS) {
+            st.page = PAGE_FLASH_PROGRESS;
+            last_input = now_ms();
+            if (st.blank) {
+                st.blank = 0;
+                set_brightness(1);
+            }
+            force_redraw = 1;
+        }
+
         for (int qi = 0; qi < qlen; qi++) {
-            int event_code = queue[qi].code;
-            int is_long_pwr = queue[qi].is_long_pwr;
-            int touch_y = queue[qi].touch_y;
+            int evc = queue[qi].code;
+            int is_long = queue[qi].is_long_pwr;
+            int tx = queue[qi].touch_x;
+            int ty = queue[qi].touch_y;
 
             last_input = now_ms();
             if (st.blank) {
@@ -1417,74 +2454,257 @@ int main(void)
                 continue;
             }
 
-            int act_confirm = (event_code == KEY_POWER && !is_long_pwr);
-            int act_back    = (event_code == KEY_POWER && is_long_pwr);
-            int act_next    = (event_code == KEY_APPSELECT || event_code == KEY_BACK || event_code == KEY_VOLUMEDOWN);
-            int act_prev    = (event_code == KEY_WINK || event_code == KEY_HOMEPAGE ||
-                               event_code == KEY_STEM_PRIMARY || event_code == KEY_VOLUMEUP);
-            if (event_code == BTN_TOUCH) {
-                if (touch_y < (int)d.h / 3) act_prev = 1;
-                else if (touch_y > (int)d.h * 2 / 3) act_next = 1;
-                else act_confirm = 1;
+            int is_touch    = (evc == BTN_TOUCH);
+            int act_confirm = (evc == KEY_POWER && !is_long);
+            int act_back    = (evc == KEY_POWER && is_long);
+            int act_next    = (evc == KEY_APPSELECT || evc == KEY_BACK || evc == KEY_VOLUMEDOWN);
+            int act_prev    = (evc == KEY_WINK || evc == KEY_HOMEPAGE ||
+                               evc == KEY_STEM_PRIMARY || evc == KEY_VOLUMEUP);
+
+            /* Modal pages first (no navbar escape while confirmation active) */
+            if (st.page == PAGE_ADB_PROMPT) {
+                if (is_touch) {
+                    if (hit_box(tx, ty, 80, 250, 320, 46)) finish_adb_prompt(0, adbd_fd, &st, &ap);
+                    else if (hit_box(tx, ty, 80, 298, 320, 46)) finish_adb_prompt(1, adbd_fd, &st, &ap);
+                    else if (hit_box(tx, ty, 80, 346, 320, 48)) finish_adb_prompt(2, adbd_fd, &st, &ap);
+                } else if (act_back) {
+                    finish_adb_prompt(0, adbd_fd, &st, &ap);
+                } else if (act_next) {
+                    st.adb_sel = (st.adb_sel + 1) % 3;
+                } else if (act_prev) {
+                    st.adb_sel = (st.adb_sel + 2) % 3;
+                } else if (act_confirm) {
+                    finish_adb_prompt(st.adb_sel, adbd_fd, &st, &ap);
+                }
+                continue;
+            }
+
+            if (st.page == PAGE_FLASH_CONFIRM) {
+                if (is_touch) {
+                    if (hit_box(tx, ty, 80, 282, 320, 48)) {
+                        snprintf(st.last_flash_id, sizeof(st.last_flash_id), "%s", fr.id);
+                        write_flash_ack(fr.id, "DENY");
+                        st.page = PAGE_WEB_FLASH;
+                    } else if (hit_box(tx, ty, 80, 334, 320, 48)) {
+                        snprintf(st.last_flash_id, sizeof(st.last_flash_id), "%s", fr.id);
+                        write_flash_ack(fr.id, "APPROVE");
+                        st.page = PAGE_FLASH_PROGRESS;
+                        st.prog_sel = 0;
+                    }
+                } else if (act_back) {
+                    snprintf(st.last_flash_id, sizeof(st.last_flash_id), "%s", fr.id);
+                    write_flash_ack(fr.id, "DENY");
+                    st.page = PAGE_WEB_FLASH;
+                } else if (act_next || act_prev) {
+                    st.flash_sel = !st.flash_sel;
+                } else if (act_confirm) {
+                    snprintf(st.last_flash_id, sizeof(st.last_flash_id), "%s", fr.id);
+                    if (st.flash_sel == 1) {
+                        write_flash_ack(fr.id, "APPROVE");
+                        st.page = PAGE_FLASH_PROGRESS;
+                        st.prog_sel = 0;
+                    } else {
+                        write_flash_ack(fr.id, "DENY");
+                        st.page = PAGE_WEB_FLASH;
+                    }
+                }
+                continue;
+            }
+
+            if (st.page == PAGE_FLASH_PROGRESS) {
+                int finished = (!strcmp(fr.status, "DONE") || !strcmp(fr.status, "ERROR") ||
+                                !strcmp(fr.status, "DENIED") || !strcmp(fr.status, "IDLE"));
+                /* Allow long-power escape if stream never started (>10s at 0%) */
+                if (!finished) {
+                    if (act_back && fr.progress == 0 && (now_ms() - flash_last_change_ms) > 10000LL) {
+                        logmsg("flash_progress: manual escape from stalled 0%% stream wait");
+                        st.page = PAGE_HOME;
+                    }
+                    continue;
+                }
+                if (is_touch) {
+                    if (hit_box(tx, ty, 80, 294, 158, 52)) {
+                        st.page = PAGE_HOME;
+                    } else if (hit_box(tx, ty, 242, 294, 158, 52)) {
+                        sync();
+                        setprop_val("sys.powerctl", "reboot,recovery");
+                    } else if (ty >= 356) {
+                        st.page = (tx > 290) ? PAGE_LOGS : PAGE_HOME;
+                    }
+                } else if (act_next || act_prev) {
+                    st.prog_sel = !st.prog_sel;
+                } else if (act_back) {
+                    st.page = PAGE_HOME;
+                } else if (act_confirm) {
+                    if (st.prog_sel == 1) {
+                        sync();
+                        setprop_val("sys.powerctl", "reboot,recovery");
+                    } else {
+                        st.page = PAGE_HOME;
+                    }
+                }
+                continue;
+            }
+
+            /* Global TWRP Bottom Navigation Bar hit-test on non-modal pages */
+            if (is_touch && ty >= 356) {
+                if (tx < 190) {
+                    /* Back */
+                    if (st.page == PAGE_CONFIRM) st.page = PAGE_MENU;
+                    else if (st.page == PAGE_BATTERY_INFO || st.page == PAGE_PARTITION_INFO ||
+                             st.page == PAGE_LOGS || st.page == PAGE_MENU)
+                        st.page = (st.return_page == PAGE_MORE) ? PAGE_MORE : PAGE_HOME;
+                    else st.page = PAGE_HOME;
+                } else if (tx <= 290) {
+                    /* Home */
+                    st.page = PAGE_HOME;
+                } else {
+                    /* Console Logs */
+                    st.return_page = st.page;
+                    st.page = PAGE_LOGS;
+                }
+                continue;
             }
 
             if (st.page == PAGE_HOME) {
-                if (act_confirm || act_next) st.page = PAGE_MENU;
-                else if (act_prev) st.page = PAGE_BATTERY_INFO;
+                if (is_touch) {
+                    if (hit_box(tx, ty, 70, 112, 164, 112))       { st.home_sel = 0; open_home_tile(0, &st); }
+                    else if (hit_box(tx, ty, 244, 112, 164, 112)) { st.home_sel = 1; open_home_tile(1, &st); }
+                    else if (hit_box(tx, ty, 70, 230, 164, 112))  { st.home_sel = 2; open_home_tile(2, &st); }
+                    else if (hit_box(tx, ty, 244, 230, 164, 112)) { st.home_sel = 3; open_home_tile(3, &st); }
+                } else if (act_next) {
+                    st.home_sel = (st.home_sel + 1) % 4;
+                } else if (act_prev) {
+                    st.home_sel = (st.home_sel + 3) % 4;
+                } else if (act_confirm) {
+                    open_home_tile(st.home_sel, &st);
+                }
+            } else if (st.page == PAGE_MORE) {
+                if (is_touch) {
+                    if (hit_box(tx, ty, 70, 112, 164, 112))       { st.more_sel = 0; open_more_tile(0, &st); }
+                    else if (hit_box(tx, ty, 244, 112, 164, 112)) { st.more_sel = 1; open_more_tile(1, &st); }
+                    else if (hit_box(tx, ty, 70, 230, 164, 112))  { st.more_sel = 2; open_more_tile(2, &st); }
+                    else if (hit_box(tx, ty, 244, 230, 164, 112)) { st.more_sel = 3; open_more_tile(3, &st); }
+                } else if (act_back) {
+                    st.page = PAGE_HOME;
+                } else if (act_next) {
+                    st.more_sel = (st.more_sel + 1) % 4;
+                } else if (act_prev) {
+                    st.more_sel = (st.more_sel + 3) % 4;
+                } else if (act_confirm) {
+                    open_more_tile(st.more_sel, &st);
+                }
+            } else if (st.page == PAGE_WEB_FLASH) {
+                if (is_touch) {
+                    if (hit_box(tx, ty, 70, 256, 340, 48)) {
+                        st.web_sel = 0;
+                        toggle_web_arm(&st, &ws, &ps);
+                    } else if (hit_box(tx, ty, 110, 306, 260, 44)) {
+                        st.web_sel = 1;
+                        generate_random_pin(ws.pin, sizeof(ws.pin));
+                        save_web_state(&ws);
+                        logmsg("web_flash: rotated PIN");
+                    }
+                } else if (act_back) {
+                    st.page = PAGE_HOME;
+                } else if (act_next || act_prev) {
+                    st.web_sel = !st.web_sel;
+                } else if (act_confirm) {
+                    if (st.web_sel == 0) {
+                        toggle_web_arm(&st, &ws, &ps);
+                    } else {
+                        generate_random_pin(ws.pin, sizeof(ws.pin));
+                        save_web_state(&ws);
+                    }
+                }
             } else if (st.page == PAGE_MENU) {
+                sync_menu_scroll(&st);
+                if (is_touch) {
+                    if (ty < 108) {
+                        st.menu_sel = (st.menu_sel + ACT_COUNT - 1) % ACT_COUNT;
+                        sync_menu_scroll(&st);
+                    } else if (ty >= 348) {
+                        st.menu_sel = (st.menu_sel + 1) % ACT_COUNT;
+                        sync_menu_scroll(&st);
+                    } else {
+                        int row = (ty - 108) / (FONT_H + 22);
+                        int idx = st.menu_scroll + row;
+                        if (row >= 0 && row < 6 && idx < ACT_COUNT) {
+                            if (idx == st.menu_sel) {
+                                act_confirm = 1; /* Second tap on focused item executes */
+                            } else {
+                                st.menu_sel = idx;
+                                sync_menu_scroll(&st);
+                            }
+                        }
+                    }
+                }
                 if (act_back) {
                     st.page = PAGE_HOME;
                 } else if (act_next) {
                     st.menu_sel = (st.menu_sel + 1) % ACT_COUNT;
+                    sync_menu_scroll(&st);
                 } else if (act_prev) {
                     st.menu_sel = (st.menu_sel + ACT_COUNT - 1) % ACT_COUNT;
+                    sync_menu_scroll(&st);
                 } else if (act_confirm) {
                     if (MENU_ITEMS[st.menu_sel].high_risk) {
                         st.pending_action = (menu_action_t)st.menu_sel;
-                        st.confirm_sel = 0; /* Safe default: Cancel */
+                        st.confirm_sel = 0;
                         st.page = PAGE_CONFIRM;
                     } else {
-                        if (execute_action((menu_action_t)st.menu_sel, &st))
+                        if (execute_action((menu_action_t)st.menu_sel, &st, &ws))
                             return 0;
                     }
                 }
             } else if (st.page == PAGE_CONFIRM) {
-                if (act_back) {
+                if (is_touch) {
+                    if (hit_box(tx, ty, 90, 262, 300, 46)) st.page = PAGE_MENU;
+                    else if (hit_box(tx, ty, 90, 312, 300, 46)) {
+                        if (execute_action(st.pending_action, &st, &ws))
+                            return 0;
+                        st.page = PAGE_MENU;
+                    }
+                } else if (act_back) {
                     st.page = PAGE_MENU;
                 } else if (act_next || act_prev) {
                     st.confirm_sel = !st.confirm_sel;
                 } else if (act_confirm) {
                     if (st.confirm_sel == 1) {
-                        if (execute_action(st.pending_action, &st))
+                        if (execute_action(st.pending_action, &st, &ws))
                             return 0;
                     }
                     st.page = PAGE_MENU;
                 }
             } else {
-                if (act_confirm || act_back || act_next || act_prev)
-                    st.page = PAGE_MENU;
+                if (act_confirm || act_back || act_next || act_prev || is_touch)
+                    st.page = PAGE_HOME;
             }
         }
 
-        if (qlen == 0 && !st.blank && (now_ms() - last_input > IDLE_BLANK_MS)) {
+        /* Never auto-blank while ADB prompt or active non-stale Flash is running */
+        int keep_awake = (st.page == PAGE_ADB_PROMPT ||
+                          st.page == PAGE_FLASH_CONFIRM ||
+                          (st.page == PAGE_FLASH_PROGRESS && !flash_stale));
+        if (!keep_awake && qlen == 0 && !st.blank && (now_ms() - last_input > IDLE_BLANK_MS)) {
             st.blank = 1;
             set_brightness(0);
             continue;
         }
 
         if (!st.blank) {
-            load_net_state(&ns);
-            load_power_state(&ps);
             int dirty = force_redraw ||
                         (memcmp(&st, &prev_st, sizeof(st)) != 0) ||
                         (memcmp(&ns, &prev_ns, sizeof(ns)) != 0) ||
-                        (memcmp(&ps, &prev_ps, sizeof(ps)) != 0);
+                        (memcmp(&ps, &prev_ps, sizeof(ps)) != 0) ||
+                        (memcmp(&ws, &prev_ws, sizeof(ws)) != 0) ||
+                        (memcmp(&fr, &prev_fr, sizeof(fr)) != 0) ||
+                        (memcmp(&ap, &prev_ap, sizeof(ap)) != 0);
             if (dirty) {
-                render_ui(&st, &ns, &ps);
+                render_ui(&st, &ns, &ps, &ws, &ap, &fr);
                 present();
-                prev_st = st;
-                prev_ns = ns;
-                prev_ps = ps;
+                prev_st = st; prev_ns = ns; prev_ps = ps;
+                prev_ws = ws; prev_fr = fr; prev_ap = ap;
             }
         }
     }

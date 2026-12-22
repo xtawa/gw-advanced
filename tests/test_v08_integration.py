@@ -40,7 +40,7 @@ def main():
                 ["bash", os.path.join(ROOT, "scripts/build_recovery.sh"),
                  "--stock", STOCK_RECOVERY,
                  "--out", out_dir,
-                 "--version", "v0.9-rc3",
+                 "--version", "v1.0-rc1",
                  "--avb-key", key_pem],
                 check=True,
             )
@@ -67,6 +67,7 @@ def main():
             "system/bin/gw_udhcp.sh",
             "system/bin/gw_powerd.sh",
             "system/bin/gw_ui",
+            "system/bin/gw_httpd",
             "vendor/etc/wifi/gw_ap.conf",
             "vendor/etc/wifi/gw_dhcpd.conf",
             "system/bin/wirelessd",
@@ -77,12 +78,14 @@ def main():
         ]:
             assert req in entries, f"Missing expected ramdisk entry: {req}"
 
-        # Confirm embedded gw_ui carries exact version string (not stale v0.9-rc1)
-        assert b"v0.9-rc3" in entries["system/bin/gw_ui"].data, "gw_ui missing v0.9-rc3 version string!"
+        # Confirm embedded gw_ui & gw_httpd carry exact v1.0-rc1 version string
+        assert b"v1.0-rc1" in entries["system/bin/gw_ui"].data, "gw_ui missing v1.0-rc1 version string!"
+        assert b"v1.0-rc1" in entries["system/bin/gw_httpd"].data, "gw_httpd missing v1.0-rc1 version string!"
 
-        # Confirm gw_recovery.rc starts gw_powerd directly on boot
+        # Confirm gw_recovery.rc starts gw_powerd on boot and defines gw_httpd
         rc_txt = entries["system/etc/init/gw_recovery.rc"].data.decode("utf-8", "replace")
         assert "start gw_powerd" in rc_txt
+        assert "service gw_httpd /system/bin/gw_httpd" in rc_txt
 
         # Confirm prop.default keeps ro.adb.secure=1 by default
         prop_txt = entries["prop.default"].data.decode("utf-8", "replace")
@@ -90,7 +93,7 @@ def main():
         assert "ro.debuggable=1" in prop_txt
         assert "ro.adb.secure=1" in prop_txt
 
-        # Verify embedded sepolicy inside candidate image (incl. P0-1, P0-3, and RC3 adbd->su rules)
+        # Verify embedded sepolicy inside candidate image (incl. v1.0 adbd_socket & gw_httpd TCP rules)
         sepol_p = os.path.join(td, "embedded_sepolicy")
         open(sepol_p, "wb").write(entries["sepolicy"].data)
         info = subprocess.check_output(["seinfo", sepol_p], text=True)
@@ -99,6 +102,11 @@ def main():
         for s, t, c, p in [
             ("recovery", "shell_exec", "file", "entrypoint"),
             ("recovery", "adbd_config_prop", "property_service", "set"),
+            ("recovery", "port", "tcp_socket", "name_bind"),
+            ("recovery", "node", "tcp_socket", "node_bind"),
+            ("recovery", "adbd_socket", "sock_file", "write"),
+            ("recovery", "su", "unix_stream_socket", "connectto"),
+            ("recovery", "tmpfs", "file", "lock"),
             ("adbd", "su", "process", "dyntransition"),
             ("su", "port", "tcp_socket", "name_bind"),
             ("su", "adb_keys_file", "file", "read"),
@@ -110,7 +118,7 @@ def main():
         ]:
             out = subprocess.check_output(["sesearch", "-A", "-s", s, "-t", t, "-c", c, "-p", p, sepol_p], text=True)
             assert p in out, f"Missing embedded sepolicy rule: {s} -> {t}:{c} {p}"
-        print("  PASS: embedded ramdisk files, v0.9-rc3 UI, ro.adb.secure=1, stock wirelessd, and RC3 SELinux policy verified")
+        print("  PASS: embedded ramdisk files, v1.0-rc1 gw_ui/gw_httpd, ro.adb.secure=1, stock wirelessd, and v1.0 SELinux policy verified")
 
         print("[3/4] Verifying AVB signature on candidate image...")
         avb_info = avb_tool.parse_avb_image(avb_img)

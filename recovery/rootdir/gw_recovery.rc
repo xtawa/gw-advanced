@@ -29,3 +29,10 @@ service gw_ui /system/bin/gw_ui
     user root
     group root
     seclabel u:r:recovery:s0
+
+service gw_httpd /system/bin/gw_httpd
+    disabled
+    user root
+    group root
+    seclabel u:r:recovery:s0
+

@@ -144,8 +144,8 @@ echo "  Device:   model=${MODEL} platform=${PLATFORM} board_api=${API_LVL} locke
 echo "  Userdata: ${USERDATA_GIB} GiB (${USERDATA_BYTES} bytes)"
 echo "============================================================"
 
-if [ "$PLATFORM" != "s5e5535" ]; then
-  echo "[WARN] Expected ro.board.platform=s5e5535, got '${PLATFORM}'!"
+if [ "$PLATFORM" != "s5e5535" ] && [ "$PLATFORM" != "erd5535" ]; then
+  echo "[WARN] Expected ro.board.platform=erd5535/s5e5535, got '${PLATFORM}'!"
 fi
 if [ "$LOCKED" = "1" ]; then
   echo "[ERROR] Bootloader reports locked (ro.boot.flash.locked=1). Refusing to install unsigned DSU." >&2

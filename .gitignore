@@ -1,5 +1,6 @@
 # Build outputs & binary artifacts (store large images in Google Drive, not GitHub)
 recovery/ui/build/
+recovery/web/build/
 out/
 dist/
 *.img

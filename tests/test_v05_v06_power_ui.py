@@ -148,49 +148,96 @@ def write_kv(path: str, kv: dict):
 
 
 def test_ui_scenarios():
-    print("[4/4] Rendering 480x480 circular UI previews across all scenarios...")
+    print("[4/4] Rendering 480x480 TWRP circular UI previews across all scenarios...")
     os.makedirs(PREVIEW_DIR, exist_ok=True)
     host_bin = os.path.join(UI_DIR, "build/gw_ui_host")
 
     scenarios = [
         ("01_home_sta_wireless_charging", "home", 0,
-         {"STATE": "CONNECTED", "MODE": "STA", "IFACE": "wlan0", "SSID": "Lab-5G", "IP": "192.168.10.42", "RSSI": "-54", "ADB_STATE": "READY", "ADB_PORT": "5555", "ADB_AUTH": "KEY_AUTH", "ADB_CLIENTS": "1", "NOTE": "STA online"},
-         {"CAPACITY": "78", "STATUS": "Charging", "HEALTH": "Good", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "WIRELESS_ONLINE": "1", "WPC_ONLINE_RAW": "1", "TEMP_C": "35.4", "TEMP_ALERT": "NONE", "UNIT_PROFILE": "sm-l705f-bzf4", "VOLT_UNIT": "uV", "VOLT_MV": "4180", "CURR_UNIT": "mA", "CURR_MA": "126", "BATT_EST_MW": "526", "BATT_ALERT": "NONE", "FLASH_SAFE": "OK"}),
+         {"STATE": "CONNECTED", "MODE": "STA", "IFACE": "wlan0", "SSID": "Lab-5G", "IP": "192.168.10.42", "RSSI": "-54", "ADB_STATE": "PROMPT_READY", "ADB_PORT": "5555", "ADB_AUTH": "INTERACTIVE", "ADB_CLIENTS": "1", "NOTE": "STA online"},
+         {"CAPACITY": "78", "STATUS": "Charging", "HEALTH": "Good", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "WIRELESS_ONLINE": "1", "WPC_ONLINE_RAW": "1", "TEMP_C": "35.4", "TEMP_ALERT": "NONE", "UNIT_PROFILE": "sm-l705f-bzf4", "VOLT_UNIT": "uV", "VOLT_MV": "4180", "CURR_UNIT": "mA", "CURR_MA": "126", "BATT_EST_MW": "526", "BATT_ALERT": "NONE", "FLASH_SAFE": "OK"},
+         {"ARMED": "0", "PIN": "482913", "PORT": "8080"}, None, None),
         ("02_home_ap_fallback_auth_wait", "home", 0,
-         {"STATE": "AP_ACTIVE", "MODE": "AP", "IFACE": "wlan0", "SSID": "GWULTRA-REC-9A4F", "AP_PASS": "k7m3p-x9w2r", "IP": "192.168.49.1", "ADB_STATE": "AUTH_WAIT", "ADB_PORT": "5555", "ADB_AUTH": "KEY_REQUIRED", "ADB_CLIENTS": "0", "NOTE": "WPA2 AP ready"},
-         {"CAPACITY": "100", "STATUS": "Full", "HEALTH": "Good", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "WIRELESS_ONLINE": "1", "WPC_ONLINE_RAW": "1", "TEMP_C": "33.1", "TEMP_ALERT": "NONE", "UNIT_PROFILE": "sm-l705f-bzf4", "VOLT_UNIT": "uV", "VOLT_MV": "4380", "CURR_UNIT": "mA", "CURR_MA": "12", "BATT_EST_MW": "52", "BATT_ALERT": "NONE", "FLASH_SAFE": "OK"}),
+         {"STATE": "AP_ACTIVE", "MODE": "AP", "IFACE": "wlan0", "SSID": "GWULTRA-REC-9A4F", "AP_PASS": "k7m3p-x9w2r", "IP": "192.168.49.1", "ADB_STATE": "PROMPT_READY", "ADB_PORT": "5555", "ADB_AUTH": "INTERACTIVE", "ADB_CLIENTS": "0", "NOTE": "WPA2 AP ready"},
+         {"CAPACITY": "100", "STATUS": "Full", "HEALTH": "Good", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "WIRELESS_ONLINE": "1", "WPC_ONLINE_RAW": "1", "TEMP_C": "33.1", "TEMP_ALERT": "NONE", "UNIT_PROFILE": "sm-l705f-bzf4", "VOLT_UNIT": "uV", "VOLT_MV": "4380", "CURR_UNIT": "mA", "CURR_MA": "12", "BATT_EST_MW": "52", "BATT_ALERT": "NONE", "FLASH_SAFE": "OK"},
+         {"ARMED": "1", "PIN": "739204", "PORT": "8080"}, None, None),
         ("03_home_reconnecting_low_batt", "home", 0,
-         {"STATE": "RECONNECTING", "MODE": "STA", "IFACE": "wlan0", "SSID": "Lab-5G", "IP": "N/A", "ADB_STATE": "READY", "ADB_PORT": "5555", "ADB_AUTH": "KEY_AUTH", "ADB_CLIENTS": "0", "NOTE": "Link lost (retry 2/3)"},
-         {"CAPACITY": "12", "STATUS": "Discharging", "HEALTH": "Good", "CHARGER_ONLINE": "0", "CHARGER_SOURCE": "None", "WIRELESS_ONLINE": "0", "WPC_ONLINE_RAW": "0", "TEMP_C": "30.2", "TEMP_ALERT": "NONE", "UNIT_PROFILE": "sm-l705f-bzf4", "VOLT_UNIT": "uV", "VOLT_MV": "3580", "CURR_UNIT": "mA", "CURR_MA": "-260", "BATT_EST_MW": "930", "BATT_ALERT": "LOW", "FLASH_SAFE": "LOW_BATT"}),
+         {"STATE": "RECONNECTING", "MODE": "STA", "IFACE": "wlan0", "SSID": "Lab-5G", "IP": "N/A", "ADB_STATE": "READY", "ADB_PORT": "5555", "ADB_AUTH": "KEY+PROMPT", "ADB_CLIENTS": "0", "NOTE": "Link lost (retry 2/3)"},
+         {"CAPACITY": "12", "STATUS": "Discharging", "HEALTH": "Good", "CHARGER_ONLINE": "0", "CHARGER_SOURCE": "None", "WIRELESS_ONLINE": "0", "WPC_ONLINE_RAW": "0", "TEMP_C": "30.2", "TEMP_ALERT": "NONE", "UNIT_PROFILE": "sm-l705f-bzf4", "VOLT_UNIT": "uV", "VOLT_MV": "3580", "CURR_UNIT": "mA", "CURR_MA": "-260", "BATT_EST_MW": "930", "BATT_ALERT": "LOW", "FLASH_SAFE": "LOW_BATT"},
+         {"ARMED": "0", "PIN": "482913", "PORT": "8080"}, None, None),
         ("04_home_high_temp_alert", "home", 0,
-         {"STATE": "CONNECTED", "MODE": "STA", "IFACE": "wlan0", "SSID": "Lab-5G", "IP": "192.168.10.99", "RSSI": "-61", "ADB_STATE": "READY", "ADB_PORT": "5555", "ADB_AUTH": "KEY_AUTH", "ADB_CLIENTS": "1", "NOTE": "IP changed"},
-         {"CAPACITY": "65", "STATUS": "Charging", "HEALTH": "Overheat", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "WIRELESS_ONLINE": "1", "WPC_ONLINE_RAW": "1", "TEMP_C": "46.8", "TEMP_ALERT": "HIGH", "UNIT_PROFILE": "sm-l705f-bzf4", "VOLT_UNIT": "uV", "VOLT_MV": "4140", "CURR_UNIT": "mA", "CURR_MA": "190", "BATT_EST_MW": "786", "BATT_ALERT": "NONE", "FLASH_SAFE": "BLOCK_TEMP"}),
+         {"STATE": "CONNECTED", "MODE": "STA", "IFACE": "wlan0", "SSID": "Lab-5G", "IP": "192.168.10.99", "RSSI": "-61", "ADB_STATE": "READY", "ADB_PORT": "5555", "ADB_AUTH": "KEY+PROMPT", "ADB_CLIENTS": "1", "NOTE": "IP changed"},
+         {"CAPACITY": "65", "STATUS": "Charging", "HEALTH": "Overheat", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "WIRELESS_ONLINE": "1", "WPC_ONLINE_RAW": "1", "TEMP_C": "46.8", "TEMP_ALERT": "HIGH", "UNIT_PROFILE": "sm-l705f-bzf4", "VOLT_UNIT": "uV", "VOLT_MV": "4140", "CURR_UNIT": "mA", "CURR_MA": "190", "BATT_EST_MW": "786", "BATT_ALERT": "NONE", "FLASH_SAFE": "BLOCK_TEMP"},
+         {"ARMED": "0", "PIN": "482913", "PORT": "8080"}, None, None),
         ("05_home_battery_unreadable", "home", 0,
-         {"STATE": "CONNECTED", "MODE": "STA", "IFACE": "wlan0", "SSID": "Lab-5G", "IP": "192.168.10.42", "RSSI": "-58", "ADB_STATE": "READY", "ADB_PORT": "5555", "ADB_AUTH": "KEY_AUTH", "ADB_CLIENTS": "0", "NOTE": "STA online"},
-         {"CAPACITY": "N/A", "STATUS": "Unknown", "HEALTH": "Unknown", "CHARGER_ONLINE": "Unknown", "CHARGER_SOURCE": "Unknown", "WIRELESS_ONLINE": "N/A", "WPC_ONLINE_RAW": "N/A", "TEMP_C": "N/A", "TEMP_ALERT": "NONE", "UNIT_PROFILE": "unverified", "VOLT_UNIT": "unknown", "VOLT_MV": "N/A", "CURR_UNIT": "unknown", "CURR_MA": "N/A", "BATT_EST_MW": "N/A", "BATT_ALERT": "NONE", "FLASH_SAFE": "UNKNOWN"}),
-        ("06_main_menu", "menu", 2,
+         {"STATE": "CONNECTED", "MODE": "STA", "IFACE": "wlan0", "SSID": "Lab-5G", "IP": "192.168.10.42", "RSSI": "-58", "ADB_STATE": "READY", "ADB_PORT": "5555", "ADB_AUTH": "KEY+PROMPT", "ADB_CLIENTS": "0", "NOTE": "STA online"},
+         {"CAPACITY": "N/A", "STATUS": "Unknown", "HEALTH": "Unknown", "CHARGER_ONLINE": "Unknown", "CHARGER_SOURCE": "Unknown", "WIRELESS_ONLINE": "N/A", "WPC_ONLINE_RAW": "N/A", "TEMP_C": "N/A", "TEMP_ALERT": "NONE", "UNIT_PROFILE": "unverified", "VOLT_UNIT": "unknown", "VOLT_MV": "N/A", "CURR_UNIT": "unknown", "CURR_MA": "N/A", "BATT_EST_MW": "N/A", "BATT_ALERT": "NONE", "FLASH_SAFE": "UNKNOWN"},
+         {"ARMED": "0", "PIN": "482913", "PORT": "8080"}, None, None),
+        ("06_main_menu", "menu", 8,
          {"STATE": "CONNECTED", "MODE": "STA", "IP": "192.168.10.42"},
-         {"CAPACITY": "78", "STATUS": "Charging", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless"}),
+         {"CAPACITY": "78", "STATUS": "Charging", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "TEMP_C": "35.4"},
+         {"ARMED": "0", "PIN": "482913", "PORT": "8080"}, None, None),
         ("07_confirm_wireless_download", "confirm", 0,
          {"STATE": "CONNECTED", "MODE": "STA", "IP": "192.168.10.42"},
-         {"CAPACITY": "14", "STATUS": "Discharging", "CHARGER_ONLINE": "0", "BATT_ALERT": "LOW"}),
+         {"CAPACITY": "14", "STATUS": "Discharging", "CHARGER_ONLINE": "0", "BATT_ALERT": "LOW", "TEMP_C": "31.0"},
+         {"ARMED": "0", "PIN": "482913", "PORT": "8080"}, None, None),
         ("08_battery_details", "battery", 0,
          {"STATE": "CONNECTED", "MODE": "STA", "IP": "192.168.10.42"},
-         {"CAPACITY": "78", "STATUS": "Charging", "HEALTH": "Good", "CHARGE_TYPE": "Fast", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "WIRELESS_ONLINE": "1", "WPC_ONLINE_RAW": "1", "TEMP_C": "35.4", "TEMP_ALERT": "NONE", "UNIT_PROFILE": "sm-l705f-bzf4", "VOLT_UNIT": "uV", "VOLT_MV": "4166", "CURR_UNIT": "mA", "CURR_MA": "126", "BATT_EST_MW": "524", "CHARGE_FULL": "590000", "CHARGE_FULL_DESIGN": "590000", "FLASH_SAFE": "OK"}),
+         {"CAPACITY": "78", "STATUS": "Charging", "HEALTH": "Good", "CHARGE_TYPE": "Fast", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "WIRELESS_ONLINE": "1", "WPC_ONLINE_RAW": "1", "TEMP_C": "35.4", "TEMP_ALERT": "NONE", "UNIT_PROFILE": "sm-l705f-bzf4", "VOLT_UNIT": "uV", "VOLT_MV": "4166", "CURR_UNIT": "mA", "CURR_MA": "126", "BATT_EST_MW": "524", "CHARGE_FULL": "590000", "CHARGE_FULL_DESIGN": "590000", "FLASH_SAFE": "OK"},
+         {"ARMED": "0", "PIN": "482913", "PORT": "8080"}, None, None),
+        ("09_twrp_more_tools", "more", 1,
+         {"STATE": "CONNECTED", "MODE": "STA", "IP": "192.168.10.42", "SSID": "Lab-5G"},
+         {"CAPACITY": "78", "STATUS": "Charging", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "TEMP_C": "35.4", "FLASH_SAFE": "OK"},
+         {"ARMED": "0", "PIN": "482913", "PORT": "8080"}, None, None),
+        ("10_twrp_web_flash_armed", "web", 0,
+         {"STATE": "CONNECTED", "MODE": "STA", "IP": "192.168.10.42", "SSID": "Lab-5G"},
+         {"CAPACITY": "78", "STATUS": "Charging", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "TEMP_C": "35.4", "FLASH_SAFE": "OK"},
+         {"ARMED": "1", "PIN": "739204", "PORT": "8080"}, None, None),
+        ("11_twrp_adb_auth_prompt", "adb_prompt", 1,
+         {"STATE": "CONNECTED", "MODE": "STA", "IP": "192.168.10.42", "SSID": "Lab-5G"},
+         {"CAPACITY": "78", "STATUS": "Charging", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "TEMP_C": "35.4", "FLASH_SAFE": "OK"},
+         {"ARMED": "0", "PIN": "482913", "PORT": "8080"}, None,
+         "QAAAAL1sampleRsaPublicKeyBodyForGalaxyWatchUltraRecoveryTest== alice@dev-laptop"),
+        ("12_twrp_flash_confirm_recovery", "flash_confirm", 0,
+         {"STATE": "CONNECTED", "MODE": "STA", "IP": "192.168.10.42"},
+         {"CAPACITY": "82", "STATUS": "Charging", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "TEMP_C": "34.8", "FLASH_SAFE": "OK"},
+         {"ARMED": "1", "PIN": "739204", "PORT": "8080"},
+         {"ID": "job1", "STATUS": "WAIT_CONFIRM", "PART": "recovery", "TIER": "standard", "MODE": "STAGED", "FORMAT": "RAW", "SIZE_BYTES": "117440512", "PART_BYTES": "117440512", "SHA256": "a9f38b12c40e71d59834ab21ff009812", "PROGRESS": "0", "MSG": "Awaiting watch approval"}, None),
+        ("13_twrp_flash_confirm_efs_danger", "flash_confirm", 0,
+         {"STATE": "CONNECTED", "MODE": "STA", "IP": "192.168.10.42"},
+         {"CAPACITY": "82", "STATUS": "Charging", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "TEMP_C": "34.8", "FLASH_SAFE": "OK"},
+         {"ARMED": "1", "PIN": "739204", "PORT": "8080"},
+         {"ID": "job2", "STATUS": "WAIT_CONFIRM", "PART": "efs", "TIER": "efs_danger", "MODE": "STAGED", "FORMAT": "RAW", "SIZE_BYTES": "20971520", "PART_BYTES": "20971520", "SHA256": "deadbeef1234567890abcdef", "PROGRESS": "0", "MSG": "CRITICAL EFS PARTITION"}, None),
+        ("14_twrp_flash_progress_sparse", "flash_progress", 0,
+         {"STATE": "CONNECTED", "MODE": "STA", "IP": "192.168.10.42"},
+         {"CAPACITY": "82", "STATUS": "Charging", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "TEMP_C": "36.1", "FLASH_SAFE": "OK"},
+         {"ARMED": "1", "PIN": "739204", "PORT": "8080"},
+         {"ID": "job3", "STATUS": "FLASHING", "PART": "super", "TIER": "standard", "MODE": "STREAM", "FORMAT": "SPARSE", "SIZE_BYTES": "2201170739", "PART_BYTES": "6123683840", "SHA256": "4b21c908e1f0a3421987", "PROGRESS": "68", "MSG": "Streaming sparse blocks..."}, None),
+        ("15_twrp_flash_done", "flash_progress", 1,
+         {"STATE": "CONNECTED", "MODE": "STA", "IP": "192.168.10.42"},
+         {"CAPACITY": "82", "STATUS": "Charging", "CHARGER_ONLINE": "1", "CHARGER_SOURCE": "Wireless", "TEMP_C": "36.0", "FLASH_SAFE": "OK"},
+         {"ARMED": "1", "PIN": "739204", "PORT": "8080"},
+         {"ID": "job1", "STATUS": "DONE", "PART": "recovery", "TIER": "standard", "MODE": "STAGED", "FORMAT": "RAW", "SIZE_BYTES": "117440512", "PART_BYTES": "117440512", "SHA256": "a9f38b12c40e71d59834ab21ff009812", "PROGRESS": "100", "MSG": "SHA-256 read-back VERIFIED!"}, None),
     ]
 
     with tempfile.TemporaryDirectory() as td:
-        for name, page, sel, net_kv, pwr_kv in scenarios:
+        for name, page, sel, net_kv, pwr_kv, web_kv, fr_kv, adb_pk in scenarios:
             nf = os.path.join(td, f"{name}.net")
             pf = os.path.join(td, f"{name}.pwr")
+            wf = os.path.join(td, f"{name}.web")
             ppm = os.path.join(td, f"{name}.ppm")
             png = os.path.join(PREVIEW_DIR, f"{name}.png")
             write_kv(nf, net_kv)
             write_kv(pf, pwr_kv)
-            subprocess.run(
-                [host_bin, "--net", nf, "--power", pf, "--page", page, "--sel", str(sel), "--out", ppm],
-                check=True,
-            )
+            write_kv(wf, web_kv)
+            cmd = [host_bin, "--net", nf, "--power", pf, "--web", wf, "--page", page, "--sel", str(sel), "--out", ppm]
+            if fr_kv:
+                ff = os.path.join(td, f"{name}.fr")
+                write_kv(ff, fr_kv)
+                cmd += ["--flash-req", ff]
+            if adb_pk:
+                cmd += ["--adb-pk", adb_pk]
+            subprocess.run(cmd, check=True)
             img = Image.open(ppm)
             assert img.size == (480, 480)
             # Corner pixel (0,0) must be black (outside circular display mask)

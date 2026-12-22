@@ -1,4 +1,4 @@
-# GW-Advanced SM-L705F Recovery UI Makefile
+# GW-Advanced SM-L705F Recovery UI Makefile (v1.0-rc1)
 #
 # Targets:
 #   target  - 32-bit ARM EABI5 static binary for SM-L705F recovery (/system/bin/gw_ui)
@@ -9,12 +9,13 @@ ARM_CC    ?= arm-linux-gnueabihf-gcc
 ARM_STRIP ?= arm-linux-gnueabihf-strip
 HOST_CC   ?= gcc
 
-GW_VERSION ?= v0.9-rc3
-CFLAGS_COMMON := -O2 -Wall -Wextra -std=gnu11 -DGW_VERSION=\"$(GW_VERSION)\"
+GW_VERSION ?= v1.0-rc1
+CFLAGS_COMMON := -O2 -Wall -Wextra -std=gnu11 -D_FILE_OFFSET_BITS=64 -DGW_VERSION=\"$(GW_VERSION)\"
 ARM_CFLAGS    := $(CFLAGS_COMMON) -march=armv7-a -mfpu=vfpv3-d16 -static
 HOST_CFLAGS   := $(CFLAGS_COMMON) -DGW_UI_HOST_TEST
 
 BUILD_DIR ?= build
+HEADERS   := font.h md5_b64.h twrp_gfx.h
 
 .PHONY: all target host clean
 
@@ -28,14 +29,14 @@ font.h: ../../tools/gen_font.py
 
 target: $(BUILD_DIR)/gw_ui
 
-$(BUILD_DIR)/gw_ui: gw_ui.c font.h | $(BUILD_DIR)
+$(BUILD_DIR)/gw_ui: gw_ui.c $(HEADERS) | $(BUILD_DIR)
 	$(ARM_CC) $(ARM_CFLAGS) -o $(BUILD_DIR)/gw_ui.unstripped gw_ui.c -lm
 	$(ARM_STRIP) -o $@ $(BUILD_DIR)/gw_ui.unstripped
 	rm -f $(BUILD_DIR)/gw_ui.unstripped
 
 host: $(BUILD_DIR)/gw_ui_host
 
-$(BUILD_DIR)/gw_ui_host: gw_ui.c font.h | $(BUILD_DIR)
+$(BUILD_DIR)/gw_ui_host: gw_ui.c $(HEADERS) | $(BUILD_DIR)
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ gw_ui.c -lm
 
 clean:

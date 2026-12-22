@@ -113,24 +113,30 @@ while pidof recovery >/dev/null 2>&1 && [ $w -lt 6 ]; do
     w=$((w + 1))
 done
 setprop ctl.start gw_ui || echo "gw_wifiadb: WARN failed starting gw_ui"
+setprop ctl.start gw_httpd || echo "gw_wifiadb: WARN failed starting gw_httpd"
 
+GW_CACHE_LOCK="${GW_CACHE_LOCK:-/tmp/gw_cache.lock}"
 # ---------- Stage Optional Configs & Authorized ADB Keys ----------
 HAS_WPA_CONF=0
 HAS_HOSTAPD_OVERRIDE=0
 HAS_ADB_KEYS=0
 
-if mount -t ext4 -o ro "$GW_CACHE_DEV" /tmp/gw-cache 2>/dev/null; then
-    for f in wpa.conf hostapd.conf adb_keys; do
-        if [ -f "/tmp/gw-cache/gw-recovery/$f" ]; then
-            cp "/tmp/gw-cache/gw-recovery/$f" "$GW_TMP/$f" 2>/dev/null
+(
+    exec 9>"$GW_CACHE_LOCK"
+    flock -x 9 2>/dev/null || true
+    if mount -t ext4 -o ro "$GW_CACHE_DEV" /tmp/gw-cache 2>/dev/null; then
+        for f in wpa.conf hostapd.conf adb_keys; do
+            if [ -f "/tmp/gw-cache/gw-recovery/$f" ]; then
+                cp "/tmp/gw-cache/gw-recovery/$f" "$GW_TMP/$f" 2>/dev/null
+            fi
+        done
+        # Backward compatibility with GW4 path /cache/wifi-adb/
+        if [ ! -f "$GW_TMP/wpa.conf" ] && [ -f /tmp/gw-cache/wifi-adb/wpa.conf ]; then
+            cp /tmp/gw-cache/wifi-adb/wpa.conf "$GW_TMP/wpa.conf" 2>/dev/null
         fi
-    done
-    # Backward compatibility with GW4 path /cache/wifi-adb/
-    if [ ! -f "$GW_TMP/wpa.conf" ] && [ -f /tmp/gw-cache/wifi-adb/wpa.conf ]; then
-        cp /tmp/gw-cache/wifi-adb/wpa.conf "$GW_TMP/wpa.conf" 2>/dev/null
+        umount /tmp/gw-cache 2>/dev/null
     fi
-    umount /tmp/gw-cache 2>/dev/null
-fi
+)
 
 # 1. Check build-time provisioned key already at /product/etc/security/adb_keys
 if [ -s "$GW_ADB_KEYS_PROD" ]; then
@@ -233,21 +239,27 @@ rand_chars() {
 ap_identity() {
     AP_ID=""
     AP_PASS=""
-    if mount -t ext4 "$GW_CACHE_DEV" /tmp/gw-cache 2>/dev/null; then
-        mkdir -p /tmp/gw-cache/gw-recovery && chmod 700 /tmp/gw-cache/gw-recovery
-        if [ ! -s /tmp/gw-cache/gw-recovery/ap-id ] || [ ! -s /tmp/gw-cache/gw-recovery/ap-pass ]; then
-            (
-                umask 077
-                od -An -tx1 -N2 /dev/urandom | tr -d ' \n' | tr a-f A-F > /tmp/gw-cache/gw-recovery/ap-id
-                echo "$(rand_chars 5)-$(rand_chars 5)" > /tmp/gw-cache/gw-recovery/ap-pass
-            )
-            echo "gw_wifiadb: persisted new AP identity to /cache/gw-recovery"
+    (
+        exec 9>"$GW_CACHE_LOCK"
+        flock -x 9 2>/dev/null || true
+        if mount -t ext4 "$GW_CACHE_DEV" /tmp/gw-cache 2>/dev/null; then
+            mkdir -p /tmp/gw-cache/gw-recovery && chmod 700 /tmp/gw-cache/gw-recovery
+            if [ ! -s /tmp/gw-cache/gw-recovery/ap-id ] || [ ! -s /tmp/gw-cache/gw-recovery/ap-pass ]; then
+                (
+                    umask 077
+                    od -An -tx1 -N2 /dev/urandom | tr -d ' \n' | tr a-f A-F > /tmp/gw-cache/gw-recovery/ap-id
+                    echo "$(rand_chars 5)-$(rand_chars 5)" > /tmp/gw-cache/gw-recovery/ap-pass
+                )
+                echo "gw_wifiadb: persisted new AP identity to /cache/gw-recovery"
+            fi
+            cp /tmp/gw-cache/gw-recovery/ap-id "$GW_TMP/ap-id" 2>/dev/null
+            cp /tmp/gw-cache/gw-recovery/ap-pass "$GW_TMP/ap-pass" 2>/dev/null
+            sync
+            umount /tmp/gw-cache 2>/dev/null
         fi
-        AP_ID="$(cat /tmp/gw-cache/gw-recovery/ap-id 2>/dev/null)"
-        AP_PASS="$(cat /tmp/gw-cache/gw-recovery/ap-pass 2>/dev/null)"
-        sync
-        umount /tmp/gw-cache 2>/dev/null
-    fi
+    )
+    AP_ID="$(cat "$GW_TMP/ap-id" 2>/dev/null)"
+    AP_PASS="$(cat "$GW_TMP/ap-pass" 2>/dev/null)"
     if [ -z "$AP_ID" ] || [ -z "$AP_PASS" ]; then
         AP_ID="$(od -An -tx1 -N2 /dev/urandom | tr -d ' \n' | tr a-f A-F)"
         AP_PASS="$(rand_chars 5)-$(rand_chars 5)"
@@ -255,18 +267,12 @@ ap_identity() {
     fi
 }
 
-# ---------- ADB Start with Real Security Enforcement ----------
+# ---------- ADB Start with Interactive On-Watch RSA Authorization (v1.0) ----------
+# ro.adb.secure=1 remains strictly enforced by stock adbd.
+# gw_ui connects to /dev/socket/adbd and displays the native-style RSA MD5 prompt
+# (DENY / ALLOW ONCE / ALWAYS ALLOW) for any host not yet in adb_keys, on both STA & AP.
 start_adb() {
     mode="$1"
-    # Never open TCP 5555 on a joined LAN (STA) without provisioned authorized keys
-    if [ "$HAS_ADB_KEYS" != "1" ] && [ "$mode" = "STA" ]; then
-        ADB_AUTH="KEY_REQUIRED"
-        ADB_STATE="BLOCKED_NO_KEY"
-        setprop ctl.stop adbd 2>&1
-        echo "gw_wifiadb: REFUSING Wi-Fi ADB on STA without adb_keys (provision /cache/gw-recovery/adb_keys)"
-        return 0
-    fi
-
     if ! setprop service.adb.tcp.port "$GW_ADB_PORT"; then
         echo "gw_wifiadb: ERROR setprop service.adb.tcp.port=$GW_ADB_PORT failed (check SELinux adbd_config_prop)"
         ADB_STATE="PORT_ERR"
@@ -278,14 +284,18 @@ start_adb() {
         return 1
     fi
 
+    if [ -s "$GW_ADB_KEYS_PROD" ] || [ -s "$GW_ADB_KEYS_DATA" ]; then
+        HAS_ADB_KEYS=1
+    fi
+
     if [ "$HAS_ADB_KEYS" = "1" ]; then
-        ADB_AUTH="KEY_AUTH"
+        ADB_AUTH="KEY+PROMPT"
         ADB_STATE="READY"
     else
-        # AP-only WPA2-protected network; stock adbd still requires RSA key authorization
-        ADB_AUTH="KEY_REQUIRED"
-        ADB_STATE="AUTH_WAIT"
+        ADB_AUTH="INTERACTIVE"
+        ADB_STATE="PROMPT_READY"
     fi
+    echo "gw_wifiadb: adbd TCP $GW_ADB_PORT started on $mode (auth=$ADB_AUTH state=$ADB_STATE)"
     return 0
 }
 
@@ -428,6 +438,20 @@ fi
 # Never exit: init kills the entire process group of a finished oneshot service.
 STA_FAILS=0
 while :; do
+    # Hot Wi-Fi reconfiguration triggered by gw_httpd (/api/wifi/connect)
+    if [ -f "$GW_TMP/wifi_reload.flag" ]; then
+        rm -f "$GW_TMP/wifi_reload.flag"
+        echo "gw_wifiadb: wifi_reload.flag detected; switching to updated wpa.conf"
+        if [ -f "$GW_TMP/wpa.conf" ]; then
+            HAS_WPA_CONF=1
+            if ! start_sta; then
+                echo "gw_wifiadb: updated STA failed; falling back to AP"
+                start_ap
+            fi
+            STA_FAILS=0
+        fi
+    fi
+
     if [ "$NET_MODE" = "STA" ]; then
         if [ -S "/tmp/wpa/$NET_IFACE" ]; then
             NET_RSSI="$(mf_cli -p /tmp/wpa -i "$NET_IFACE" signal_poll 2>/dev/null | sed -n 's/^RSSI=//p' | head -n 1)"
@@ -465,8 +489,23 @@ while :; do
         fi
     fi
 
+    # Refresh ADB state if user added or deleted keys via Watch or Web Portal
+    if [ -s "$GW_ADB_KEYS_PROD" ] || [ -s "$GW_ADB_KEYS_DATA" ]; then
+        HAS_ADB_KEYS=1
+        if [ "$ADB_STATE" = "PROMPT_READY" ]; then
+            ADB_AUTH="KEY+PROMPT"
+            ADB_STATE="READY"
+        fi
+    else
+        HAS_ADB_KEYS=0
+        if [ "$ADB_STATE" = "READY" ]; then
+            ADB_AUTH="INTERACTIVE"
+            ADB_STATE="PROMPT_READY"
+        fi
+    fi
+
     # Monitor adbd liveness only when ADB is supposed to be running
-    if [ "$ADB_STATE" != "BLOCKED_NO_KEY" ] && [ "$ADB_STATE" != "STOPPED" ]; then
+    if [ "$ADB_STATE" != "STOPPED" ]; then
         if ! pidof adbd >/dev/null 2>&1; then
             echo "gw_wifiadb: adbd not running, restarting"
             setprop ctl.restart adbd || echo "gw_wifiadb: WARN failed restarting adbd"
@@ -474,5 +513,5 @@ while :; do
     fi
     ADB_CLIENTS="$(count_adb_clients)"
     write_net_state
-    sleep 5
+    sleep 3
 done

@@ -20,7 +20,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 STOCK_IMG=""
 OUT_DIR=""
-VERSION="v0.9-rc3"
+VERSION="v1.0-rc1"
 AVB_KEY=""
 ADB_KEY=""
 KERNEL_OVERRIDE=""
@@ -54,18 +54,22 @@ echo "=== GW-Advanced SM-L705F Recovery Build ($VERSION) ==="
 echo "  Stock image   : $STOCK_IMG"
 echo "  Output dir    : $OUT_DIR"
 echo "  SELinux mode  : $SEPOLICY_MODE"
-echo "  ADB secure    : $( [[ "$INSECURE_ADB" == "1" ]] && echo "0 (LAB-ONLY INSECURE)" || echo "1 (KEY_AUTH ENFORCED)" )"
+echo "  ADB secure    : $( [[ "$INSECURE_ADB" == "1" ]] && echo "0 (LAB-ONLY INSECURE)" || echo "1 (INTERACTIVE RSA + KEY_AUTH)" )"
 
 # 1. Build native offline SELinux patcher (libsepol.a)
 echo "[1/7] Building offline libsepol SELinux patcher..."
 SEPOL_BIN="$WORK/sepolicy_patch"
 gcc -O2 -Wall -Wextra -o "$SEPOL_BIN" "$ROOT/tools/sepolicy_patch.c" /usr/lib/x86_64-linux-gnu/libsepol.a
 
-# 2. Cross-compile 32-bit ARMv7 static gw_ui with matching version string
-echo "[2/7] Cross-compiling static ARMv7 gw_ui ($VERSION)..."
+# 2. Cross-compile 32-bit ARMv7 static gw_ui and gw_httpd with matching version string
+echo "[2/7] Cross-compiling static ARMv7 gw_ui & gw_httpd ($VERSION)..."
 make -C "$ROOT/recovery/ui" clean target GW_VERSION="$VERSION" >/dev/null
 GW_UI_BIN="$ROOT/recovery/ui/build/gw_ui"
 file "$GW_UI_BIN" | grep -q "ELF 32-bit LSB executable, ARM" || { echo "ERROR: gw_ui wrong ELF ABI" >&2; exit 1; }
+
+make -C "$ROOT/recovery/web" clean target GW_VERSION="$VERSION" >/dev/null
+GW_HTTPD_BIN="$ROOT/recovery/web/build/gw_httpd"
+file "$GW_HTTPD_BIN" | grep -q "ELF 32-bit LSB executable, ARM" || { echo "ERROR: gw_httpd wrong ELF ABI" >&2; exit 1; }
 
 # 3. Unpack stock recovery.img
 echo "[3/7] Unpacking stock SM-L705F recovery.img..."
@@ -111,15 +115,16 @@ seinfo "$WORK/sepolicy.patched" > "$WORK/seinfo_patched.txt"
 
 # 5. Deterministic in-memory CPIO patch (preserves all 677 stock entries' uid/gid/mode)
 echo "[5/7] Applying SM-L705F Wi-Fi Recovery overlay to ramdisk CPIO..."
-python3 - "$ROOT" "$WORK" "$GW_UI_BIN" "$ADB_KEY" <<'PY'
+python3 - "$ROOT" "$WORK" "$GW_UI_BIN" "$GW_HTTPD_BIN" "$ADB_KEY" <<'PY'
 import json, os, sys
-root, work, gw_ui, adb_key = sys.argv[1:5]
+root, work, gw_ui, gw_httpd, adb_key = sys.argv[1:6]
 ops = [
     {"op": "add", "dst": "system/etc/init/gw_recovery.rc", "src": f"{root}/recovery/rootdir/gw_recovery.rc", "mode": "0644"},
     {"op": "add", "dst": "system/bin/gw_wifiadb.sh", "src": f"{root}/recovery/wifi/gw_wifiadb.sh", "mode": "0755"},
     {"op": "add", "dst": "system/bin/gw_udhcp.sh", "src": f"{root}/recovery/wifi/gw_udhcp.sh", "mode": "0755"},
     {"op": "add", "dst": "system/bin/gw_powerd.sh", "src": f"{root}/recovery/power/gw_powerd.sh", "mode": "0755"},
     {"op": "add", "dst": "system/bin/gw_ui", "src": gw_ui, "mode": "0755"},
+    {"op": "add", "dst": "system/bin/gw_httpd", "src": gw_httpd, "mode": "0755"},
     {"op": "add", "dst": "vendor/etc/wifi/gw_ap.conf", "src": f"{root}/recovery/wifi/gw_ap.conf", "mode": "0644"},
     {"op": "add", "dst": "vendor/etc/wifi/gw_dhcpd.conf", "src": f"{root}/recovery/wifi/gw_dhcpd.conf", "mode": "0644"},
     {"op": "add", "dst": "prop.default", "src": f"{work}/prop.default.patched", "mode": "0644"},
@@ -194,10 +199,13 @@ assert avb["vbmeta"]["descriptors"][0]["digest_verified"] is True, "AVB recovery
 avb["file"] = os.path.basename(avb["file"])
 open(f"{out_dir}/AVB_REPORT.json", "w").write(json.dumps(avb, indent=2) + "\n")
 
-git_rev = subprocess.check_output(["git", "-C", root, "rev-parse", "--short", "HEAD"], text=True).strip()
-git_dirty = subprocess.check_output(["git", "-C", root, "status", "--porcelain"], text=True).strip()
-if git_dirty:
-    git_rev += "-dirty"
+try:
+    git_rev = subprocess.check_output(["git", "-C", root, "rev-parse", "--short", "HEAD"], text=True, stderr=subprocess.DEVNULL).strip()
+    git_dirty = subprocess.check_output(["git", "-C", root, "status", "--porcelain"], text=True, stderr=subprocess.DEVNULL).strip()
+    if git_dirty:
+        git_rev += "-dirty"
+except Exception:
+    git_rev = "nogit"
 manifest = {
     "project": "GW-Advanced SM-L705F Wi-Fi Recovery",
     "version": version,
