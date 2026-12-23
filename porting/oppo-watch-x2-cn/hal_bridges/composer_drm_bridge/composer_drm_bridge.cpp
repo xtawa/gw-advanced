@@ -1,0 +1,1413 @@
+/*
+ * HIDL android.hardware.graphics.composer@2.1::IComposer/default DRM/KMS Bridge
+ * Target: OPPO Watch X2 (OWW251, Android 11) on Samsung Galaxy Watch Ultra (SM-L705F, Exynos W1000).
+ *
+ * Architecture:
+ *   - OWW251 SurfaceFlinger (libsurfaceflinger.so) requires HIDL composer@2.1::IComposer/default
+ *     (composer@2.2..2.4 & IQtiComposerClient are optional downcasts).
+ *   - SM-L705F ships AIDL composer3@4 only (vendor.hwcomposer-3), backed by exynos-drm.ko
+ *     (/dev/dri/card0, 480x480 circular Super AMOLED lx83805/lx83806, 340 dpi, RGBX/XBGR_8888).
+ *   - During Stage-1 bringup, gw_oww251_port.rc stops vendor.hwcomposer-3 so this service cleanly
+ *     acquires DRM master on /dev/dri/card0 and serves HIDL composer@2.1 to SurfaceFlinger.
+ *   - Forces Composition::CLIENT on validateDisplay() so SurfaceFlinger's Mali-G68 RenderEngine
+ *     (via SM-L705F libGLES_mali.so + allocator@4.0 bridge + mapper@4.0-impl.so) composites all
+ *     layers into a single 480x480 RGBA_8888 clientTarget buffer.
+ *   - On presentDisplay():
+ *       1. Waits on clientTarget acquireFence via sync_wait().
+ *       2. Primary path: imports clientTarget dma-buf FD via drmPrimeFDToHandle() + drmModeAddFB2().
+ *       3. Automatic fallback: locks clientTarget via HIDL IMapper@4.0 passthrough and copies
+ *          linear RGBA/XBGR pixels into a double-buffered DRM dumb buffer (exact same proven
+ *          Exynos DRM KMS atomic/CRTC path verified in SM-L705F TWRP).
+ *       4. Commits frame via DRM atomic commit (with drmModeSetCrtc fallback) and maintains
+ *          /sys/class/backlight/panel/brightness + 60 Hz CLOCK_MONOTONIC VSync callbacks.
+ *
+ * Standalone diagnostics:
+ *   --self-test    : Instantiates HIDL service & verifies linkage (runs under qemu-arm-static).
+ *   --drm-pattern  : Renders a 480x480 circular color-bar diagnostic frame directly to /dev/dri/card0.
+ */
+
+#define LOG_TAG "oww251-composer-drm"
+
+#include <android/hardware/graphics/common/1.0/types.h>
+#include <android/hardware/graphics/composer/2.1/IComposer.h>
+#include <android/hardware/graphics/composer/2.1/IComposerCallback.h>
+#include <android/hardware/graphics/composer/2.1/IComposerClient.h>
+#include <android/hardware/graphics/mapper/4.0/IMapper.h>
+#include <cutils/native_handle.h>
+#include <drm/drm.h>
+#include <drm/drm_fourcc.h>
+#include <drm/drm_mode.h>
+#include <fcntl.h>
+#include <fmq/MessageQueue.h>
+#include <hidl/HidlTransportSupport.h>
+#include <log/log.h>
+#include <sync/sync.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <xf86drm.h>
+#include <xf86drmMode.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+using android::sp;
+using android::hardware::hidl_handle;
+using android::hardware::hidl_string;
+using android::hardware::hidl_vec;
+using android::hardware::kSynchronizedReadWrite;
+using android::hardware::MessageQueue;
+using android::hardware::MQDescriptorSync;
+using android::hardware::Return;
+using android::hardware::Void;
+using android::hardware::graphics::common::V1_0::ColorMode;
+using android::hardware::graphics::common::V1_0::Dataspace;
+using android::hardware::graphics::common::V1_0::Hdr;
+using android::hardware::graphics::common::V1_0::PixelFormat;
+using android::hardware::graphics::composer::V2_1::Config;
+using android::hardware::graphics::composer::V2_1::Display;
+using android::hardware::graphics::composer::V2_1::Error;
+using android::hardware::graphics::composer::V2_1::IComposer;
+using android::hardware::graphics::composer::V2_1::IComposerCallback;
+using android::hardware::graphics::composer::V2_1::IComposerClient;
+using android::hardware::graphics::composer::V2_1::Layer;
+using Mapper4 = android::hardware::graphics::mapper::V4_0::IMapper;
+using Mapper4Error = android::hardware::graphics::mapper::V4_0::Error;
+
+/* AOSP 12 MessageQueueBase.h inline template calls details::errorWriteLog, which
+ * is absent from Android 11 libfmq.so; provide a clean logging implementation. */
+namespace android {
+namespace hardware {
+namespace details {
+void errorWriteLog(int tag, const char* msg) {
+    ALOGE("FMQ error tag=%d: %s", tag, msg ? msg : "");
+}
+}  // namespace details
+}  // namespace hardware
+}  // namespace android
+
+namespace {
+
+static constexpr Display kPrimaryDisplay = 1;
+static constexpr Config kPrimaryConfig = 1;
+static constexpr uint32_t kDefaultWidth = 480;
+static constexpr uint32_t kDefaultHeight = 480;
+static constexpr int32_t kDefaultDpiX1000 = 340000; /* 340 dpi on SM-L705F */
+static constexpr int32_t kVsyncPeriodNs = 16666667; /* 60 Hz */
+
+/* Gralloc4 StandardMetadataType::PLANE_LAYOUTS (value 15) binary decoder.
+ * Matches AOSP frameworks/native/libs/gralloc/types/Gralloc4.cpp wire format:
+ *   MetadataType { string name; int64 value; }
+ *   int64 numPlanes
+ *   PlaneLayout[0] {
+ *     int64 numComponents;
+ *     PlaneLayoutComponent[numComponents] {
+ *       ExtendableType { string name; int64 value; }
+ *       int64 offsetInBits;
+ *       int64 sizeInBits;
+ *     }
+ *     int64 offsetInBytes;
+ *     int64 sampleIncrementInBits;
+ *     int64 strideInBytes;
+ *     int64 widthInSamples;
+ *     int64 heightInSamples;
+ *     int64 totalSizeInBytes;
+ *     int64 horizontalSubsampling;
+ *     int64 verticalSubsampling;
+ *   }
+ */
+static constexpr const char* kGralloc4StandardMetadataType =
+    "android.hardware.graphics.common.StandardMetadataType";
+static constexpr int64_t kStandardMetadataPlaneLayouts = 15;
+
+static bool gralloc4ReadI64(const uint8_t* data, size_t size, size_t* off, int64_t* out) {
+    if (*off + sizeof(int64_t) > size) return false;
+    std::memcpy(out, data + *off, sizeof(int64_t));
+    *off += sizeof(int64_t);
+    return true;
+}
+
+static bool gralloc4SkipString(const uint8_t* data, size_t size, size_t* off, std::string* out_opt) {
+    int64_t len = 0;
+    if (!gralloc4ReadI64(data, size, off, &len) || len < 0 || static_cast<uint64_t>(len) > size - *off) {
+        return false;
+    }
+    if (out_opt) {
+        out_opt->assign(reinterpret_cast<const char*>(data + *off), static_cast<size_t>(len));
+    }
+    *off += static_cast<size_t>(len);
+    return true;
+}
+
+static bool decodePlaneLayoutsFirstStrideBytes(const hidl_vec<uint8_t>& encoded,
+                                               uint32_t* out_stride_bytes) {
+    if (!out_stride_bytes || encoded.size() == 0) return false;
+    const uint8_t* data = encoded.data();
+    const size_t size = encoded.size();
+    size_t off = 0;
+
+    std::string meta_name;
+    int64_t meta_val = 0;
+    if (!gralloc4SkipString(data, size, &off, &meta_name) ||
+        !gralloc4ReadI64(data, size, &off, &meta_val)) {
+        return false;
+    }
+    if (meta_name != kGralloc4StandardMetadataType || meta_val != kStandardMetadataPlaneLayouts) {
+        return false;
+    }
+
+    int64_t num_planes = 0;
+    if (!gralloc4ReadI64(data, size, &off, &num_planes) || num_planes < 1 || num_planes > 16) {
+        return false;
+    }
+
+    int64_t num_comps = 0;
+    if (!gralloc4ReadI64(data, size, &off, &num_comps) || num_comps < 0 || num_comps > 64) {
+        return false;
+    }
+    for (int64_t c = 0; c < num_comps; c++) {
+        int64_t comp_val = 0, off_bits = 0, sz_bits = 0;
+        if (!gralloc4SkipString(data, size, &off, nullptr) ||
+            !gralloc4ReadI64(data, size, &off, &comp_val) ||
+            !gralloc4ReadI64(data, size, &off, &off_bits) ||
+            !gralloc4ReadI64(data, size, &off, &sz_bits)) {
+            return false;
+        }
+    }
+
+    int64_t offset_bytes = 0, sample_inc_bits = 0, stride_bytes = 0;
+    if (!gralloc4ReadI64(data, size, &off, &offset_bytes) ||
+        !gralloc4ReadI64(data, size, &off, &sample_inc_bits) ||
+        !gralloc4ReadI64(data, size, &off, &stride_bytes)) {
+        return false;
+    }
+    if (stride_bytes <= 0 || stride_bytes > 65536) {
+        return false;
+    }
+    *out_stride_bytes = static_cast<uint32_t>(stride_bytes);
+    return true;
+}
+
+/* =========================================================================
+ * Exynos DRM / KMS Display Backend (/dev/dri/card0)
+ * ========================================================================= */
+struct DumbBuffer {
+    uint32_t handle = 0;
+    uint32_t fb_id = 0;
+    uint32_t pitch = 0;
+    uint64_t size = 0;
+    uint8_t* map = nullptr;
+};
+
+struct PrimeFbCache {
+    uint32_t gem_handle = 0;
+    uint32_t fb_id = 0;
+};
+
+class DrmDisplay {
+public:
+    DrmDisplay() = default;
+    ~DrmDisplay() { shutdown(); }
+
+    bool init() {
+        std::lock_guard<std::mutex> lock(mLock);
+        if (mFd >= 0) return true;
+
+        int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+        if (fd < 0) {
+            ALOGE("Failed to open /dev/dri/card0: %s", strerror(errno));
+            return false;
+        }
+        if (drmSetMaster(fd) != 0) {
+            ALOGW("drmSetMaster(/dev/dri/card0) warning: %s", strerror(errno));
+        }
+        drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
+        mAtomicSupported = (drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1) == 0);
+
+        drmModeRes* res = drmModeGetResources(fd);
+        if (!res) {
+            ALOGE("drmModeGetResources failed");
+            close(fd);
+            return false;
+        }
+
+        drmModeConnector* conn = nullptr;
+        for (int i = 0; i < res->count_connectors; i++) {
+            drmModeConnector* c = drmModeGetConnector(fd, res->connectors[i]);
+            if (!c) continue;
+            if (c->connection == DRM_MODE_CONNECTED && c->count_modes > 0) {
+                conn = c;
+                break;
+            }
+            drmModeFreeConnector(c);
+        }
+        if (!conn) {
+            ALOGE("No connected DRM connector found on /dev/dri/card0");
+            drmModeFreeResources(res);
+            close(fd);
+            return false;
+        }
+        mFd = fd;
+
+        mConnectorId = conn->connector_id;
+        /* Pick preferred mode or first mode (480x480 on SM-L705F) */
+        mMode = conn->modes[0];
+        for (int i = 0; i < conn->count_modes; i++) {
+            if (conn->modes[i].type & DRM_MODE_TYPE_PREFERRED) {
+                mMode = conn->modes[i];
+                break;
+            }
+        }
+        mWidth = mMode.hdisplay ? mMode.hdisplay : kDefaultWidth;
+        mHeight = mMode.vdisplay ? mMode.vdisplay : kDefaultHeight;
+        if (mMode.vrefresh > 0) {
+            mVsyncPeriodNs = static_cast<int32_t>(1000000000LL / mMode.vrefresh);
+        }
+
+        /* Find CRTC */
+        if (conn->encoder_id) {
+            drmModeEncoder* enc = drmModeGetEncoder(mFd, conn->encoder_id);
+            if (enc) {
+                mCrtcId = enc->crtc_id;
+                drmModeFreeEncoder(enc);
+            }
+        }
+        if (!mCrtcId && res->count_crtcs > 0) {
+            mCrtcId = res->crtcs[0];
+        }
+        for (int i = 0; i < res->count_crtcs; i++) {
+            if (res->crtcs[i] == mCrtcId) {
+                mCrtcIndex = static_cast<uint32_t>(i);
+                break;
+            }
+        }
+
+        drmModeFreeConnector(conn);
+        drmModeFreeResources(res);
+
+        /* Find primary plane + atomic property IDs */
+        if (mAtomicSupported) {
+            discoverAtomicProperties();
+        }
+
+        /* Allocate 2 linear dumb buffers for guaranteed fallback & diagnostic scanout */
+        for (int i = 0; i < 2; i++) {
+            if (!createDumbBuffer(&mDumb[i], mWidth, mHeight)) {
+                ALOGW("Dumb buffer %d allocation failed", i);
+            }
+        }
+
+        setBacklight(180);
+        ALOGI("Exynos DRM initialized: %ux%u @ %d ns (conn=%u crtc=%u plane=%u atomic=%d)",
+              mWidth, mHeight, mVsyncPeriodNs, mConnectorId, mCrtcId, mPrimaryPlaneId,
+              mAtomicSupported ? 1 : 0);
+        return true;
+    }
+
+    void shutdown() {
+        std::lock_guard<std::mutex> lock(mLock);
+        if (mFd < 0) return;
+        if (mPrevPrime.fb_id) {
+            drmModeRmFB(mFd, mPrevPrime.fb_id);
+            mPrevPrime.fb_id = 0;
+        }
+        if (mPrevPrime.gem_handle) {
+            struct drm_gem_close gc{};
+            gc.handle = mPrevPrime.gem_handle;
+            drmIoctl(mFd, DRM_IOCTL_GEM_CLOSE, &gc);
+            mPrevPrime.gem_handle = 0;
+        }
+        for (int i = 0; i < 2; i++) {
+            destroyDumbBuffer(&mDumb[i]);
+        }
+        if (mModeBlobId) {
+            drmModeDestroyPropertyBlob(mFd, mModeBlobId);
+            mModeBlobId = 0;
+        }
+        close(mFd);
+        mFd = -1;
+    }
+
+    int fd() const {
+        std::lock_guard<std::mutex> lock(mLock);
+        return mFd;
+    }
+    uint32_t width() const { return mWidth; }
+    uint32_t height() const { return mHeight; }
+    int32_t vsyncPeriodNs() const { return mVsyncPeriodNs; }
+
+    void setBacklight(int level) {
+        static const char* kPaths[] = {
+            "/sys/class/backlight/panel/brightness",
+            "/sys/class/backlight/panel0-backlight/brightness",
+        };
+        for (const char* p : kPaths) {
+            std::ofstream ofs(p);
+            if (ofs) {
+                ofs << level;
+                return;
+            }
+        }
+    }
+
+    /* Try direct zero-copy scanout of clientTarget dma-buf FD */
+    bool presentDmaBuf(int dmabuf_fd, uint32_t width, uint32_t height, uint32_t stride_bytes) {
+        std::lock_guard<std::mutex> lock(mLock);
+        if (mFd < 0 || dmabuf_fd < 0) return false;
+
+        uint32_t gem_handle = 0;
+        if (drmPrimeFDToHandle(mFd, dmabuf_fd, &gem_handle) != 0 || gem_handle == 0) {
+            return false;
+        }
+
+        uint32_t handles[4] = {gem_handle, 0, 0, 0};
+        uint32_t pitches[4] = {stride_bytes ? stride_bytes : width * 4, 0, 0, 0};
+        uint32_t offsets[4] = {0, 0, 0, 0};
+        uint32_t fb_id = 0;
+
+        int ret = drmModeAddFB2(mFd, width, height, DRM_FORMAT_XBGR8888, handles, pitches, offsets, &fb_id, 0);
+        if (ret != 0) {
+            ret = drmModeAddFB2(mFd, width, height, DRM_FORMAT_ABGR8888, handles, pitches, offsets, &fb_id, 0);
+        }
+        if (ret != 0 || fb_id == 0) {
+            struct drm_gem_close gc{};
+            gc.handle = gem_handle;
+            drmIoctl(mFd, DRM_IOCTL_GEM_CLOSE, &gc);
+            return false;
+        }
+
+        bool ok = commitFbLocked(fb_id, width, height);
+        if (ok) {
+            /* Release previously displayed prime FB now that new FB is scanned out */
+            if (mPrevPrime.fb_id) drmModeRmFB(mFd, mPrevPrime.fb_id);
+            if (mPrevPrime.gem_handle) {
+                struct drm_gem_close gc{};
+                gc.handle = mPrevPrime.gem_handle;
+                drmIoctl(mFd, DRM_IOCTL_GEM_CLOSE, &gc);
+            }
+            mPrevPrime.fb_id = fb_id;
+            mPrevPrime.gem_handle = gem_handle;
+        } else {
+            drmModeRmFB(mFd, fb_id);
+            struct drm_gem_close gc{};
+            gc.handle = gem_handle;
+            drmIoctl(mFd, DRM_IOCTL_GEM_CLOSE, &gc);
+        }
+        return ok;
+    }
+
+    /* Fallback: copy CPU-accessible RGBA_8888 pixels into linear dumb buffer & commit */
+    bool presentCpuBuffer(const uint8_t* src, uint32_t width, uint32_t height, uint32_t src_stride_bytes) {
+        std::lock_guard<std::mutex> lock(mLock);
+        if (mFd < 0 || !src) return false;
+        DumbBuffer& db = mDumb[mDumbIdx];
+        if (!db.map || db.fb_id == 0) return false;
+
+        uint32_t copy_w = std::min(width, mWidth);
+        uint32_t copy_h = std::min(height, mHeight);
+        uint32_t row_bytes = copy_w * 4;
+        for (uint32_t y = 0; y < copy_h; y++) {
+            std::memcpy(db.map + y * db.pitch, src + y * src_stride_bytes, row_bytes);
+        }
+
+        bool ok = commitFbLocked(db.fb_id, mWidth, mHeight);
+        if (ok) mDumbIdx ^= 1;
+        return ok;
+    }
+
+    /* Standalone bringup diagnostic pattern on /dev/dri/card0 */
+    bool drawDiagnosticPattern() {
+        std::lock_guard<std::mutex> lock(mLock);
+        if (mFd < 0 || !mDumb[0].map || mDumb[0].fb_id == 0) return false;
+        DumbBuffer& db = mDumb[0];
+        float cx = mWidth * 0.5f;
+        float cy = mHeight * 0.5f;
+        float r_outer = std::min(cx, cy) - 6.0f;
+        for (uint32_t y = 0; y < mHeight; y++) {
+            uint32_t* row = reinterpret_cast<uint32_t*>(db.map + y * db.pitch);
+            for (uint32_t x = 0; x < mWidth; x++) {
+                float dx = x - cx;
+                float dy = y - cy;
+                float dist = std::sqrt(dx * dx + dy * dy);
+                if (dist > r_outer) {
+                    row[x] = 0xFF101010; /* Dark bezel */
+                } else if (dist > r_outer - 8.0f) {
+                    row[x] = 0xFF00E676; /* Bright green OPPO/ColorOS ring */
+                } else {
+                    int band = static_cast<int>((y * 4) / mHeight);
+                    static const uint32_t kColors[4] = {
+                        0xFF2020D0, /* Red-ish (XBGR) */
+                        0xFF20B020, /* Green */
+                        0xFFD04020, /* Blue-ish */
+                        0xFFE8E8E8, /* White */
+                    };
+                    row[x] = kColors[band & 3];
+                }
+            }
+        }
+        return commitFbLocked(db.fb_id, mWidth, mHeight);
+    }
+
+private:
+    uint32_t findPropId(uint32_t obj_id, uint32_t obj_type, const char* name) {
+        drmModeObjectProperties* props = drmModeObjectGetProperties(mFd, obj_id, obj_type);
+        if (!props) return 0;
+        uint32_t result = 0;
+        for (uint32_t i = 0; i < props->count_props; i++) {
+            drmModePropertyRes* p = drmModeGetProperty(mFd, props->props[i]);
+            if (p) {
+                if (std::strcmp(p->name, name) == 0) {
+                    result = p->prop_id;
+                }
+                drmModeFreeProperty(p);
+            }
+            if (result) break;
+        }
+        drmModeFreeObjectProperties(props);
+        return result;
+    }
+
+    void discoverAtomicProperties() {
+        mPropConnCrtcId = findPropId(mConnectorId, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID");
+        mPropCrtcActive = findPropId(mCrtcId, DRM_MODE_OBJECT_CRTC, "ACTIVE");
+        mPropCrtcModeId = findPropId(mCrtcId, DRM_MODE_OBJECT_CRTC, "MODE_ID");
+        drmModeCreatePropertyBlob(mFd, &mMode, sizeof(mMode), &mModeBlobId);
+
+        drmModePlaneRes* pres = drmModeGetPlaneResources(mFd);
+        if (!pres) return;
+        for (uint32_t i = 0; i < pres->count_planes; i++) {
+            drmModePlane* pl = drmModeGetPlane(mFd, pres->planes[i]);
+            if (!pl) continue;
+            bool ok_crtc = (pl->possible_crtcs & (1u << mCrtcIndex)) != 0;
+            uint32_t type_val = 0;
+            drmModeObjectProperties* pprops =
+                drmModeObjectGetProperties(mFd, pl->plane_id, DRM_MODE_OBJECT_PLANE);
+            if (pprops) {
+                for (uint32_t j = 0; j < pprops->count_props; j++) {
+                    drmModePropertyRes* p = drmModeGetProperty(mFd, pprops->props[j]);
+                    if (p) {
+                        if (std::strcmp(p->name, "type") == 0) {
+                            type_val = static_cast<uint32_t>(pprops->prop_values[j]);
+                        }
+                        drmModeFreeProperty(p);
+                    }
+                }
+                drmModeFreeObjectProperties(pprops);
+            }
+            if (ok_crtc && (type_val == DRM_PLANE_TYPE_PRIMARY || mPrimaryPlaneId == 0)) {
+                mPrimaryPlaneId = pl->plane_id;
+                if (type_val == DRM_PLANE_TYPE_PRIMARY) {
+                    drmModeFreePlane(pl);
+                    break;
+                }
+            }
+            drmModeFreePlane(pl);
+        }
+        drmModeFreePlaneResources(pres);
+
+        if (mPrimaryPlaneId) {
+            mPropPlaneFbId = findPropId(mPrimaryPlaneId, DRM_MODE_OBJECT_PLANE, "FB_ID");
+            mPropPlaneCrtcId = findPropId(mPrimaryPlaneId, DRM_MODE_OBJECT_PLANE, "CRTC_ID");
+            mPropPlaneSrcX = findPropId(mPrimaryPlaneId, DRM_MODE_OBJECT_PLANE, "SRC_X");
+            mPropPlaneSrcY = findPropId(mPrimaryPlaneId, DRM_MODE_OBJECT_PLANE, "SRC_Y");
+            mPropPlaneSrcW = findPropId(mPrimaryPlaneId, DRM_MODE_OBJECT_PLANE, "SRC_W");
+            mPropPlaneSrcH = findPropId(mPrimaryPlaneId, DRM_MODE_OBJECT_PLANE, "SRC_H");
+            mPropPlaneCrtcX = findPropId(mPrimaryPlaneId, DRM_MODE_OBJECT_PLANE, "CRTC_X");
+            mPropPlaneCrtcY = findPropId(mPrimaryPlaneId, DRM_MODE_OBJECT_PLANE, "CRTC_Y");
+            mPropPlaneCrtcW = findPropId(mPrimaryPlaneId, DRM_MODE_OBJECT_PLANE, "CRTC_W");
+            mPropPlaneCrtcH = findPropId(mPrimaryPlaneId, DRM_MODE_OBJECT_PLANE, "CRTC_H");
+        }
+    }
+
+    bool createDumbBuffer(DumbBuffer* db, uint32_t w, uint32_t h) {
+        struct drm_mode_create_dumb creq{};
+        creq.width = w;
+        creq.height = h;
+        creq.bpp = 32;
+        if (drmIoctl(mFd, DRM_IOCTL_MODE_CREATE_DUMB, &creq) != 0) return false;
+        db->handle = creq.handle;
+        db->pitch = creq.pitch;
+        db->size = creq.size;
+
+        uint32_t handles[4] = {db->handle, 0, 0, 0};
+        uint32_t pitches[4] = {db->pitch, 0, 0, 0};
+        uint32_t offsets[4] = {0, 0, 0, 0};
+        if (drmModeAddFB2(mFd, w, h, DRM_FORMAT_XBGR8888, handles, pitches, offsets, &db->fb_id, 0) != 0) {
+            if (drmModeAddFB2(mFd, w, h, DRM_FORMAT_ABGR8888, handles, pitches, offsets, &db->fb_id, 0) != 0) {
+                destroyDumbBuffer(db);
+                return false;
+            }
+        }
+
+        struct drm_mode_map_dumb mreq{};
+        mreq.handle = db->handle;
+        if (drmIoctl(mFd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) != 0) {
+            destroyDumbBuffer(db);
+            return false;
+        }
+        void* p = mmap(nullptr, db->size, PROT_READ | PROT_WRITE, MAP_SHARED, mFd, mreq.offset);
+        if (p == MAP_FAILED) {
+            destroyDumbBuffer(db);
+            return false;
+        }
+        db->map = static_cast<uint8_t*>(p);
+        std::memset(db->map, 0, db->size);
+        return true;
+    }
+
+    void destroyDumbBuffer(DumbBuffer* db) {
+        if (db->map) {
+            munmap(db->map, db->size);
+            db->map = nullptr;
+        }
+        if (db->fb_id) {
+            drmModeRmFB(mFd, db->fb_id);
+            db->fb_id = 0;
+        }
+        if (db->handle) {
+            struct drm_mode_destroy_dumb dreq{};
+            dreq.handle = db->handle;
+            drmIoctl(mFd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+            db->handle = 0;
+        }
+    }
+
+    bool commitFbLocked(uint32_t fb_id, uint32_t w, uint32_t h) {
+        if (mAtomicSupported && mPrimaryPlaneId && mPropPlaneFbId) {
+            drmModeAtomicReq* req = drmModeAtomicAlloc();
+            if (req) {
+                if (!mModesetDone) {
+                    if (mPropConnCrtcId) drmModeAtomicAddProperty(req, mConnectorId, mPropConnCrtcId, mCrtcId);
+                    if (mPropCrtcActive) drmModeAtomicAddProperty(req, mCrtcId, mPropCrtcActive, 1);
+                    if (mPropCrtcModeId && mModeBlobId) drmModeAtomicAddProperty(req, mCrtcId, mPropCrtcModeId, mModeBlobId);
+                }
+                drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneFbId, fb_id);
+                drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneCrtcId, mCrtcId);
+                drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneSrcX, 0);
+                drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneSrcY, 0);
+                drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneSrcW, static_cast<uint64_t>(w) << 16);
+                drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneSrcH, static_cast<uint64_t>(h) << 16);
+                drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneCrtcX, 0);
+                drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneCrtcY, 0);
+                drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneCrtcW, mWidth);
+                drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneCrtcH, mHeight);
+
+                uint32_t flags = mModesetDone ? 0 : DRM_MODE_ATOMIC_ALLOW_MODESET;
+                int ret = drmModeAtomicCommit(mFd, req, flags, nullptr);
+                drmModeAtomicFree(req);
+                if (ret == 0) {
+                    mModesetDone = true;
+                    return true;
+                }
+                ALOGW("drmModeAtomicCommit failed (%d: %s), retrying with ALLOW_MODESET/SetCrtc",
+                      ret, strerror(errno));
+            }
+        }
+        /* Legacy CRTC commit fallback */
+        int ret = drmModeSetCrtc(mFd, mCrtcId, fb_id, 0, 0, &mConnectorId, 1, &mMode);
+        if (ret == 0) {
+            mModesetDone = true;
+            return true;
+        }
+        ALOGE("drmModeSetCrtc failed: %d (%s)", ret, strerror(errno));
+        return false;
+    }
+
+    mutable std::mutex mLock;
+    int mFd = -1;
+    bool mAtomicSupported = false;
+    bool mModesetDone = false;
+    uint32_t mConnectorId = 0;
+    uint32_t mCrtcId = 0;
+    uint32_t mCrtcIndex = 0;
+    uint32_t mPrimaryPlaneId = 0;
+    uint32_t mModeBlobId = 0;
+    drmModeModeInfo mMode{};
+    uint32_t mWidth = kDefaultWidth;
+    uint32_t mHeight = kDefaultHeight;
+    int32_t mVsyncPeriodNs = kVsyncPeriodNs;
+
+    uint32_t mPropConnCrtcId = 0;
+    uint32_t mPropCrtcActive = 0;
+    uint32_t mPropCrtcModeId = 0;
+    uint32_t mPropPlaneFbId = 0;
+    uint32_t mPropPlaneCrtcId = 0;
+    uint32_t mPropPlaneSrcX = 0, mPropPlaneSrcY = 0, mPropPlaneSrcW = 0, mPropPlaneSrcH = 0;
+    uint32_t mPropPlaneCrtcX = 0, mPropPlaneCrtcY = 0, mPropPlaneCrtcW = 0, mPropPlaneCrtcH = 0;
+
+    DumbBuffer mDumb[2];
+    int mDumbIdx = 0;
+    PrimeFbCache mPrevPrime;
+};
+
+/* =========================================================================
+ * HIDL IComposerClient@2.1 Implementation
+ * ========================================================================= */
+class ComposerDrmClient : public IComposerClient {
+public:
+    explicit ComposerDrmClient(std::shared_ptr<DrmDisplay> drm)
+        : mDrm(std::move(drm)),
+          mOutQueue(std::make_unique<CommandQueue>(65536, false)) {
+        mMapper = Mapper4::getService();
+        if (!mMapper) {
+            ALOGW("IMapper@4.0 passthrough unavailable (zero-copy dma-buf path only)");
+        }
+    }
+
+    ~ComposerDrmClient() override {
+        stopVsyncThread();
+        clearClientTargetSlots();
+    }
+
+    Return<void> registerCallback(const sp<IComposerCallback>& callback) override {
+        {
+            std::lock_guard<std::mutex> lock(mCbLock);
+            mCallback = callback;
+        }
+        if (callback) {
+            auto r = callback->onHotplug(kPrimaryDisplay, IComposerCallback::Connection::CONNECTED);
+            (void)r.isOk();
+        }
+        return Void();
+    }
+
+    Return<uint32_t> getMaxVirtualDisplayCount() override { return 0; }
+
+    Return<void> createVirtualDisplay(uint32_t, uint32_t, PixelFormat, uint32_t,
+                                      createVirtualDisplay_cb _hidl_cb) override {
+        _hidl_cb(Error::NO_RESOURCES, 0, PixelFormat::RGBA_8888);
+        return Void();
+    }
+
+    Return<Error> destroyVirtualDisplay(Display) override { return Error::BAD_DISPLAY; }
+
+    Return<void> createLayer(Display display, uint32_t, createLayer_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, 0);
+            return Void();
+        }
+        std::lock_guard<std::mutex> lock(mStateLock);
+        Layer id = mNextLayerId++;
+        mLayerComp[id] = Composition::INVALID;
+        _hidl_cb(Error::NONE, id);
+        return Void();
+    }
+
+    Return<Error> destroyLayer(Display display, Layer layer) override {
+        if (display != kPrimaryDisplay) return Error::BAD_DISPLAY;
+        std::lock_guard<std::mutex> lock(mStateLock);
+        mLayerComp.erase(layer);
+        return Error::NONE;
+    }
+
+    Return<void> getActiveConfig(Display display, getActiveConfig_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, 0);
+            return Void();
+        }
+        _hidl_cb(Error::NONE, kPrimaryConfig);
+        return Void();
+    }
+
+    Return<Error> getClientTargetSupport(Display display, uint32_t width, uint32_t height,
+                                         PixelFormat format, Dataspace) override {
+        if (display != kPrimaryDisplay) return Error::BAD_DISPLAY;
+        if (width != mDrm->width() || height != mDrm->height()) return Error::UNSUPPORTED;
+        if (format != PixelFormat::RGBA_8888 && format != PixelFormat::RGBX_8888) {
+            return Error::UNSUPPORTED;
+        }
+        return Error::NONE;
+    }
+
+    Return<void> getColorModes(Display display, getColorModes_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, {});
+            return Void();
+        }
+        hidl_vec<ColorMode> modes = {ColorMode::NATIVE};
+        _hidl_cb(Error::NONE, modes);
+        return Void();
+    }
+
+    Return<void> getDisplayAttribute(Display display, Config config, Attribute attr,
+                                     getDisplayAttribute_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, 0);
+            return Void();
+        }
+        if (config != kPrimaryConfig) {
+            _hidl_cb(Error::BAD_CONFIG, 0);
+            return Void();
+        }
+        switch (attr) {
+            case Attribute::WIDTH:
+                _hidl_cb(Error::NONE, static_cast<int32_t>(mDrm->width()));
+                break;
+            case Attribute::HEIGHT:
+                _hidl_cb(Error::NONE, static_cast<int32_t>(mDrm->height()));
+                break;
+            case Attribute::VSYNC_PERIOD:
+                _hidl_cb(Error::NONE, mDrm->vsyncPeriodNs());
+                break;
+            case Attribute::DPI_X:
+            case Attribute::DPI_Y:
+                _hidl_cb(Error::NONE, kDefaultDpiX1000);
+                break;
+            default:
+                _hidl_cb(Error::BAD_PARAMETER, 0);
+                break;
+        }
+        return Void();
+    }
+
+    Return<void> getDisplayConfigs(Display display, getDisplayConfigs_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, {});
+            return Void();
+        }
+        hidl_vec<Config> cfgs = {kPrimaryConfig};
+        _hidl_cb(Error::NONE, cfgs);
+        return Void();
+    }
+
+    Return<void> getDisplayName(Display display, getDisplayName_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, "");
+            return Void();
+        }
+        _hidl_cb(Error::NONE, "SM-L705F Exynos AMOLED 480x480");
+        return Void();
+    }
+
+    Return<void> getDisplayType(Display display, getDisplayType_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, DisplayType::INVALID);
+            return Void();
+        }
+        _hidl_cb(Error::NONE, DisplayType::PHYSICAL);
+        return Void();
+    }
+
+    Return<void> getDozeSupport(Display display, getDozeSupport_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, false);
+            return Void();
+        }
+        _hidl_cb(Error::NONE, false);
+        return Void();
+    }
+
+    Return<void> getHdrCapabilities(Display display, getHdrCapabilities_cb _hidl_cb) override {
+        if (display != kPrimaryDisplay) {
+            _hidl_cb(Error::BAD_DISPLAY, {}, 0.0f, 0.0f, 0.0f);
+            return Void();
+        }
+        _hidl_cb(Error::NONE, hidl_vec<Hdr>(), 0.0f, 0.0f, 0.0f);
+        return Void();
+    }
+
+    Return<Error> setClientTargetSlotCount(Display display, uint32_t count) override {
+        if (display != kPrimaryDisplay) return Error::BAD_DISPLAY;
+        std::lock_guard<std::mutex> qlock(mQueueLock);
+        std::lock_guard<std::mutex> lock(mStateLock);
+        clearClientTargetSlotsLocked();
+        mClientTargetSlots.resize(count);
+        return Error::NONE;
+    }
+
+    Return<Error> setActiveConfig(Display display, Config config) override {
+        if (display != kPrimaryDisplay) return Error::BAD_DISPLAY;
+        if (config != kPrimaryConfig) return Error::BAD_CONFIG;
+        return Error::NONE;
+    }
+
+    Return<Error> setColorMode(Display display, ColorMode mode) override {
+        if (display != kPrimaryDisplay) return Error::BAD_DISPLAY;
+        return (mode == ColorMode::NATIVE) ? Error::NONE : Error::UNSUPPORTED;
+    }
+
+    Return<Error> setPowerMode(Display display, PowerMode mode) override {
+        if (display != kPrimaryDisplay) return Error::BAD_DISPLAY;
+        if (mode == PowerMode::OFF) {
+            mDrm->setBacklight(0);
+        } else if (mode == PowerMode::DOZE || mode == PowerMode::DOZE_SUSPEND) {
+            mDrm->setBacklight(60);
+        } else {
+            mDrm->setBacklight(180);
+        }
+        return Error::NONE;
+    }
+
+    Return<Error> setVsyncEnabled(Display display, Vsync enabled) override {
+        if (display != kPrimaryDisplay) return Error::BAD_DISPLAY;
+        bool on = (enabled == Vsync::ENABLE);
+        mVsyncEnabled.store(on);
+        if (on) startVsyncThread();
+        return Error::NONE;
+    }
+
+    Return<Error> setInputCommandQueue(const MQDescriptorSync<uint32_t>& descriptor) override {
+        std::lock_guard<std::mutex> lock(mQueueLock);
+        mInQueue = std::make_unique<CommandQueue>(descriptor, false);
+        return mInQueue->isValid() ? Error::NONE : Error::NO_RESOURCES;
+    }
+
+    Return<void> getOutputCommandQueue(getOutputCommandQueue_cb _hidl_cb) override {
+        std::lock_guard<std::mutex> lock(mQueueLock);
+        if (!mOutQueue || !mOutQueue->isValid()) {
+            _hidl_cb(Error::NO_RESOURCES, MQDescriptorSync<uint32_t>());
+            return Void();
+        }
+        _hidl_cb(Error::NONE, *mOutQueue->getDesc());
+        return Void();
+    }
+
+    Return<void> executeCommands(uint32_t inLength,
+                                 const hidl_vec<hidl_handle>& inHandles,
+                                 executeCommands_cb _hidl_cb) override {
+        std::lock_guard<std::mutex> qlock(mQueueLock);
+        if (!mInQueue || !mOutQueue) {
+            _hidl_cb(Error::NO_RESOURCES, false, 0, {});
+            return Void();
+        }
+
+        std::vector<uint32_t> inBuf(inLength);
+        if (inLength > 0 && !mInQueue->read(inBuf.data(), inLength)) {
+            ALOGE("Failed to read %u command words from FMQ", inLength);
+            _hidl_cb(Error::NO_RESOURCES, false, 0, {});
+            return Void();
+        }
+
+        std::vector<uint32_t> outBuf;
+        std::vector<hidl_handle> outHandles;
+        processCommandBuffer(inBuf, inHandles, &outBuf, &outHandles);
+
+        bool outQueueChanged = false;
+        uint32_t outLength = static_cast<uint32_t>(outBuf.size());
+        if (outLength > 0) {
+            if (!mOutQueue->write(outBuf.data(), outLength)) {
+                ALOGE("Failed to write %u response words to output FMQ", outLength);
+                outLength = 0;
+            }
+        }
+
+        hidl_vec<hidl_handle> hidlOutHandles;
+        hidlOutHandles.resize(outHandles.size());
+        for (size_t i = 0; i < outHandles.size(); i++) {
+            hidlOutHandles[i] = outHandles[i];
+        }
+        _hidl_cb(Error::NONE, outQueueChanged, outLength, hidlOutHandles);
+        return Void();
+    }
+
+private:
+    using CommandQueue = MessageQueue<uint32_t, kSynchronizedReadWrite>;
+
+    struct ClientTargetSlot {
+        native_handle_t* handle = nullptr;
+        uint32_t stride_bytes = 0;
+        bool stride_queried = false;
+    };
+
+    static void pushWord(std::vector<uint32_t>* out, uint32_t w) { out->push_back(w); }
+    static void pushU64(std::vector<uint32_t>* out, uint64_t v) {
+        out->push_back(static_cast<uint32_t>(v & 0xffffffffu));
+        out->push_back(static_cast<uint32_t>(v >> 32));
+    }
+    static uint32_t makeCmdHeader(Command cmd, uint32_t payload_words) {
+        return static_cast<uint32_t>(cmd) | (payload_words & static_cast<uint32_t>(Command::LENGTH_MASK));
+    }
+
+    static const native_handle_t* getHandleAt(const hidl_vec<hidl_handle>& handles, int32_t idx) {
+        if (idx < 0 || static_cast<size_t>(idx) >= handles.size()) return nullptr;
+        return handles[static_cast<size_t>(idx)].getNativeHandle();
+    }
+
+    void clearClientTargetSlotsLocked() {
+        for (auto& s : mClientTargetSlots) {
+            if (s.handle) {
+                native_handle_close(s.handle);
+                native_handle_delete(s.handle);
+                s.handle = nullptr;
+            }
+            s.stride_bytes = 0;
+            s.stride_queried = false;
+        }
+        mClientTargetSlots.clear();
+        mCurrentClientTarget = nullptr;
+        mCurrentClientTargetSlot = -1;
+    }
+
+    void clearClientTargetSlots() {
+        std::lock_guard<std::mutex> qlock(mQueueLock);
+        std::lock_guard<std::mutex> lock(mStateLock);
+        clearClientTargetSlotsLocked();
+    }
+
+    uint32_t queryPlaneLayoutStrideBytes(void* imported, uint32_t fallback_stride) {
+        if (!mMapper || !imported) return fallback_stride;
+        Mapper4::MetadataType meta_type{kGralloc4StandardMetadataType, kStandardMetadataPlaneLayouts};
+        Mapper4Error get_err = Mapper4Error::UNSUPPORTED;
+        hidl_vec<uint8_t> encoded;
+        auto ret = mMapper->get(imported, meta_type, [&](Mapper4Error e, const hidl_vec<uint8_t>& out) {
+            get_err = e;
+            encoded = out;
+        });
+        if (!ret.isOk() || get_err != Mapper4Error::NONE) {
+            return fallback_stride;
+        }
+        uint32_t stride_bytes = 0;
+        if (decodePlaneLayoutsFirstStrideBytes(encoded, &stride_bytes) && stride_bytes >= fallback_stride) {
+            return stride_bytes;
+        }
+        return fallback_stride;
+    }
+
+    /* Called under mQueueLock from executeCommands(PRESENT_DISPLAY). */
+    bool presentClientTarget(int32_t slot_idx, const native_handle_t* h, int acquire_fence_fd) {
+        if (acquire_fence_fd >= 0) {
+            sync_wait(acquire_fence_fd, 3000);
+        }
+        if (mDrm->fd() < 0) {
+            mDrm->init();
+        }
+        if (mDrm->fd() < 0 || !h || h->numFds < 1) {
+            return false;
+        }
+
+        uint32_t w = mDrm->width();
+        uint32_t ht = mDrm->height();
+        uint32_t stride_bytes = w * 4;
+        bool need_stride_query = false;
+        {
+            std::lock_guard<std::mutex> lock(mStateLock);
+            if (slot_idx >= 0 && static_cast<size_t>(slot_idx) < mClientTargetSlots.size()) {
+                const auto& slot = mClientTargetSlots[static_cast<size_t>(slot_idx)];
+                if (slot.stride_queried && slot.stride_bytes > 0) {
+                    stride_bytes = slot.stride_bytes;
+                } else {
+                    need_stride_query = true;
+                }
+            } else {
+                need_stride_query = true;
+            }
+        }
+
+        if (!mMapper) {
+            mMapper = Mapper4::getService();
+        }
+
+        void* imported = nullptr;
+        auto importIfNeeded = [&]() -> bool {
+            if (imported) return true;
+            if (!mMapper) return false;
+            Mapper4Error imp_err = Mapper4Error::UNSUPPORTED;
+            auto imp_ret = mMapper->importBuffer(hidl_handle(h), [&](Mapper4Error e, void* buf) {
+                imp_err = e;
+                imported = buf;
+            });
+            if (!imp_ret.isOk() || imp_err != Mapper4Error::NONE || !imported) {
+                imported = nullptr;
+                return false;
+            }
+            return true;
+        };
+        auto releaseImported = [&]() {
+            if (imported && mMapper) {
+                auto free_ret = mMapper->freeBuffer(imported);
+                (void)free_ret.isOk();
+                imported = nullptr;
+            }
+        };
+
+        /* Query real aligned byte stride (e.g. 2048 B for 480x480 RGBA_8888 on SM-L705F Mali-G68)
+         * once per client-target buffer slot via Gralloc4 PLANE_LAYOUTS and cache it. */
+        if (need_stride_query && importIfNeeded()) {
+            stride_bytes = queryPlaneLayoutStrideBytes(imported, w * 4);
+            std::lock_guard<std::mutex> lock(mStateLock);
+            if (slot_idx >= 0 && static_cast<size_t>(slot_idx) < mClientTargetSlots.size()) {
+                auto& slot = mClientTargetSlots[static_cast<size_t>(slot_idx)];
+                slot.stride_bytes = stride_bytes;
+                slot.stride_queried = true;
+            }
+            ALOGI("ClientTarget slot %d resolved stride_bytes=%u (%ux%u)", slot_idx, stride_bytes, w, ht);
+        }
+
+        /* 1. Try direct zero-copy Exynos DRM PRIME scanout with exact aligned pitch */
+        if (!mForceCpuFallback && mDrm->presentDmaBuf(h->data[0], w, ht, stride_bytes)) {
+            releaseImported();
+            return true;
+        }
+
+        /* 2. Automatic fallback: lock via SM-L705F passthrough IMapper@4.0 -> copy to dumb FB */
+        if (importIfNeeded()) {
+            Mapper4::Rect region{0, 0, static_cast<int32_t>(w), static_cast<int32_t>(ht)};
+            void* mapped = nullptr;
+            Mapper4Error lock_err = Mapper4Error::UNSUPPORTED;
+            hidl_handle empty_fence;
+            auto lock_ret = mMapper->lock(
+                imported,
+                static_cast<uint64_t>(android::hardware::graphics::common::V1_0::BufferUsage::CPU_READ_OFTEN),
+                region, empty_fence,
+                [&](Mapper4Error e, void* data) {
+                    lock_err = e;
+                    mapped = data;
+                });
+            bool presented = false;
+            if (lock_ret.isOk() && lock_err == Mapper4Error::NONE && mapped) {
+                presented = mDrm->presentCpuBuffer(static_cast<const uint8_t*>(mapped), w, ht, stride_bytes);
+                /* Per HIDL IMapper::unlock contract (AOSP Gralloc4.cpp:377-393 & SM-L705F
+                 * arm::mapper::common::unlock), releaseFence lifetime is owned by the callee's
+                 * temporary hidl_handle; wait on any valid fence without closing the borrowed FD. */
+                auto unlock_ret = mMapper->unlock(imported, [&](Mapper4Error, const hidl_handle& releaseFence) {
+                    if (const native_handle_t* fh = releaseFence.getNativeHandle()) {
+                        if (fh->numFds >= 1 && fh->data[0] >= 0) {
+                            sync_wait(fh->data[0], 1000);
+                        }
+                    }
+                });
+                (void)unlock_ret.isOk();
+            }
+            releaseImported();
+            if (presented) {
+                mForceCpuFallback = true;
+                return true;
+            }
+        }
+        releaseImported();
+        return false;
+    }
+
+    void processCommandBuffer(const std::vector<uint32_t>& inBuf,
+                              const hidl_vec<hidl_handle>& inHandles,
+                              std::vector<uint32_t>* outBuf,
+                              std::vector<hidl_handle>* outHandles) {
+        (void)outHandles;
+        size_t pos = 0;
+        uint32_t cmd_idx = 0;
+        while (pos < inBuf.size()) {
+            uint32_t hdr = inBuf[pos++];
+            uint32_t len = hdr & static_cast<uint32_t>(Command::LENGTH_MASK);
+            Command op = static_cast<Command>(hdr & ~static_cast<uint32_t>(Command::LENGTH_MASK));
+            if (pos + len > inBuf.size()) {
+                ALOGE("Truncated composer command 0x%x (len=%u)", static_cast<uint32_t>(op), len);
+                break;
+            }
+            const uint32_t* p = inBuf.data() + pos;
+
+            switch (op) {
+                case Command::SELECT_DISPLAY:
+                    if (len >= 2) {
+                        mSelectedDisplay = static_cast<uint64_t>(p[0]) | (static_cast<uint64_t>(p[1]) << 32);
+                    }
+                    break;
+                case Command::SELECT_LAYER:
+                    if (len >= 2) {
+                        mSelectedLayer = static_cast<uint64_t>(p[0]) | (static_cast<uint64_t>(p[1]) << 32);
+                    }
+                    break;
+                case Command::SET_LAYER_COMPOSITION_TYPE:
+                    if (len >= 1) {
+                        std::lock_guard<std::mutex> lock(mStateLock);
+                        mLayerComp[mSelectedLayer] = static_cast<Composition>(p[0]);
+                    }
+                    break;
+                case Command::SET_CLIENT_TARGET:
+                    if (len >= 3) {
+                        uint32_t slot = p[0];
+                        int32_t h_idx = static_cast<int32_t>(p[1]);
+                        int32_t fence_idx = static_cast<int32_t>(p[2]);
+                        std::lock_guard<std::mutex> lock(mStateLock);
+                        if (slot >= mClientTargetSlots.size()) {
+                            mClientTargetSlots.resize(slot + 1);
+                        }
+                        if (h_idx >= 0) {
+                            const native_handle_t* src = getHandleAt(inHandles, h_idx);
+                            if (src) {
+                                if (mClientTargetSlots[slot].handle) {
+                                    native_handle_close(mClientTargetSlots[slot].handle);
+                                    native_handle_delete(mClientTargetSlots[slot].handle);
+                                }
+                                mClientTargetSlots[slot].handle = native_handle_clone(src);
+                                mClientTargetSlots[slot].stride_bytes = 0;
+                                mClientTargetSlots[slot].stride_queried = false;
+                            }
+                        }
+                        mCurrentClientTarget = mClientTargetSlots[slot].handle;
+                        mCurrentClientTargetSlot = static_cast<int32_t>(slot);
+                        if (mCurrentAcquireFence >= 0) {
+                            close(mCurrentAcquireFence);
+                            mCurrentAcquireFence = -1;
+                        }
+                        if (fence_idx >= 0) {
+                            const native_handle_t* fh = getHandleAt(inHandles, fence_idx);
+                            if (fh && fh->numFds > 0 && fh->data[0] >= 0) {
+                                mCurrentAcquireFence = dup(fh->data[0]);
+                            }
+                        }
+                    }
+                    break;
+                case Command::VALIDATE_DISPLAY: {
+                    /* Force CLIENT composition for all non-CLIENT layers so Mali-G68 composites */
+                    std::vector<Layer> changed;
+                    {
+                        std::lock_guard<std::mutex> lock(mStateLock);
+                        for (const auto& kv : mLayerComp) {
+                            if (kv.second != Composition::CLIENT) {
+                                changed.push_back(kv.first);
+                            }
+                        }
+                    }
+                    if (!changed.empty()) {
+                        pushWord(outBuf, makeCmdHeader(Command::SELECT_DISPLAY, 2));
+                        pushU64(outBuf, mSelectedDisplay);
+                        pushWord(outBuf, makeCmdHeader(Command::SET_CHANGED_COMPOSITION_TYPES,
+                                                       static_cast<uint32_t>(changed.size() * 3)));
+                        for (Layer l : changed) {
+                            pushU64(outBuf, l);
+                            pushWord(outBuf, static_cast<uint32_t>(Composition::CLIENT));
+                        }
+                    }
+                    pushWord(outBuf, makeCmdHeader(Command::SELECT_DISPLAY, 2));
+                    pushU64(outBuf, mSelectedDisplay);
+                    pushWord(outBuf, makeCmdHeader(Command::SET_DISPLAY_REQUESTS, 1));
+                    pushWord(outBuf, 0); /* No extra display/layer requests */
+                    break;
+                }
+                case Command::ACCEPT_DISPLAY_CHANGES: {
+                    std::lock_guard<std::mutex> lock(mStateLock);
+                    for (auto& kv : mLayerComp) {
+                        kv.second = Composition::CLIENT;
+                    }
+                    break;
+                }
+                case Command::PRESENT_DISPLAY: {
+                    const native_handle_t* target = nullptr;
+                    int32_t slot_idx = -1;
+                    int fence_fd = -1;
+                    {
+                        std::lock_guard<std::mutex> lock(mStateLock);
+                        target = mCurrentClientTarget;
+                        slot_idx = mCurrentClientTargetSlot;
+                        fence_fd = mCurrentAcquireFence;
+                        mCurrentAcquireFence = -1;
+                    }
+                    if (target) {
+                        presentClientTarget(slot_idx, target, fence_fd);
+                    }
+                    if (fence_fd >= 0) close(fence_fd);
+
+                    pushWord(outBuf, makeCmdHeader(Command::SELECT_DISPLAY, 2));
+                    pushU64(outBuf, mSelectedDisplay);
+                    pushWord(outBuf, makeCmdHeader(Command::SET_PRESENT_FENCE, 1));
+                    pushWord(outBuf, static_cast<uint32_t>(-1)); /* Immediate present */
+                    pushWord(outBuf, makeCmdHeader(Command::SET_RELEASE_FENCES, 0));
+                    break;
+                }
+                default:
+                    /* Safely acknowledge all other layer/display state commands */
+                    break;
+            }
+            pos += len;
+            cmd_idx++;
+        }
+    }
+
+    void startVsyncThread() {
+        std::lock_guard<std::mutex> lock(mVsyncLock);
+        if (mVsyncThreadRunning) return;
+        mVsyncThreadRunning = true;
+        mVsyncThread = std::thread([this]() {
+            const int64_t period = mDrm->vsyncPeriodNs();
+            while (mVsyncThreadRunning) {
+                struct timespec ts{};
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                int64_t now = static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+                if (mVsyncEnabled.load()) {
+                    sp<IComposerCallback> cb;
+                    {
+                        std::lock_guard<std::mutex> cblock(mCbLock);
+                        cb = mCallback;
+                    }
+                    if (cb) {
+                        auto r = cb->onVsync(kPrimaryDisplay, now);
+                        (void)r.isOk();
+                    }
+                }
+                usleep(static_cast<useconds_t>(period / 1000));
+            }
+        });
+    }
+
+    void stopVsyncThread() {
+        {
+            std::lock_guard<std::mutex> lock(mVsyncLock);
+            if (!mVsyncThreadRunning) return;
+            mVsyncThreadRunning = false;
+        }
+        if (mVsyncThread.joinable()) mVsyncThread.join();
+    }
+
+    std::shared_ptr<DrmDisplay> mDrm;
+    sp<Mapper4> mMapper;
+    std::mutex mCbLock;
+    sp<IComposerCallback> mCallback;
+    std::mutex mQueueLock;
+    std::unique_ptr<CommandQueue> mInQueue;
+    std::unique_ptr<CommandQueue> mOutQueue;
+
+    std::mutex mStateLock;
+    Layer mNextLayerId = 1;
+    std::map<Layer, Composition> mLayerComp;
+    std::vector<ClientTargetSlot> mClientTargetSlots;
+    native_handle_t* mCurrentClientTarget = nullptr;
+    int32_t mCurrentClientTargetSlot = -1;
+    int mCurrentAcquireFence = -1;
+    Display mSelectedDisplay = kPrimaryDisplay;
+    Layer mSelectedLayer = 0;
+    bool mForceCpuFallback = false;
+
+    std::mutex mVsyncLock;
+    std::atomic<bool> mVsyncEnabled{false};
+    std::atomic<bool> mVsyncThreadRunning{false};
+    std::thread mVsyncThread;
+};
+
+/* =========================================================================
+ * HIDL IComposer@2.1 Service Root
+ * ========================================================================= */
+class ComposerDrmService : public IComposer {
+public:
+    explicit ComposerDrmService(std::shared_ptr<DrmDisplay> drm) : mDrm(std::move(drm)) {}
+
+    Return<void> getCapabilities(getCapabilities_cb _hidl_cb) override {
+        _hidl_cb(hidl_vec<Capability>());
+        return Void();
+    }
+
+    Return<void> dumpDebugInfo(dumpDebugInfo_cb _hidl_cb) override {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "oww251-composer-drm: %ux%u @ %d ns (Exynos W1000 /dev/dri/card0, fd=%d)\n",
+                      mDrm->width(), mDrm->height(), mDrm->vsyncPeriodNs(), mDrm->fd());
+        _hidl_cb(hidl_string(buf));
+        return Void();
+    }
+
+    Return<void> createClient(createClient_cb _hidl_cb) override {
+        std::lock_guard<std::mutex> lock(mClientLock);
+        if (mDrm->fd() < 0) {
+            mDrm->init();
+        }
+        sp<ComposerDrmClient> client = new ComposerDrmClient(mDrm);
+        mClient = client;
+        _hidl_cb(Error::NONE, client);
+        return Void();
+    }
+
+private:
+    std::shared_ptr<DrmDisplay> mDrm;
+    std::mutex mClientLock;
+    android::wp<ComposerDrmClient> mClient;
+};
+
+static int runPlaneLayoutsDecodeSelfTest() {
+    /* Encode a canonical Gralloc4 PLANE_LAYOUTS payload representing SM-L705F Mali-G68
+     * 480x480 RGBA_8888 (256-byte aligned row pitch = 2048 B / 512 px). */
+    std::vector<uint8_t> raw;
+    auto pushI64 = [&](int64_t v) {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+        raw.insert(raw.end(), p, p + sizeof(v));
+    };
+    auto pushStr = [&](const char* s) {
+        int64_t len = static_cast<int64_t>(std::strlen(s));
+        pushI64(len);
+        raw.insert(raw.end(), s, s + len);
+    };
+
+    pushStr(kGralloc4StandardMetadataType);
+    pushI64(kStandardMetadataPlaneLayouts);
+    pushI64(1); /* 1 plane */
+    pushI64(4); /* R, G, B, A components */
+    for (int i = 0; i < 4; i++) {
+        pushStr("android.hardware.graphics.common.PlaneLayoutComponentType");
+        pushI64(10 + i);
+        pushI64(i * 8);
+        pushI64(8);
+    }
+    pushI64(0);          /* offsetInBytes */
+    pushI64(32);         /* sampleIncrementInBits */
+    pushI64(2048);       /* strideInBytes (SM-L705F 256B aligned 480*4 -> 2048) */
+    pushI64(480);        /* widthInSamples */
+    pushI64(480);        /* heightInSamples */
+    pushI64(2048 * 480); /* totalSizeInBytes */
+    pushI64(1);          /* horizontalSubsampling */
+    pushI64(1);          /* verticalSubsampling */
+
+    hidl_vec<uint8_t> vec;
+    vec.setToExternal(raw.data(), raw.size());
+    uint32_t got_stride = 0;
+    if (!decodePlaneLayoutsFirstStrideBytes(vec, &got_stride) || got_stride != 2048) {
+        std::fprintf(stderr, "[FAIL] decodePlaneLayoutsFirstStrideBytes got=%u want=2048\n", got_stride);
+        return 1;
+    }
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    auto drm = std::make_shared<DrmDisplay>();
+
+    if (argc > 1 && std::strcmp(argv[1], "--self-test") == 0) {
+        if (runPlaneLayoutsDecodeSelfTest() != 0) {
+            return 1;
+        }
+        sp<IComposer> svc = new ComposerDrmService(drm);
+        std::printf("[PASS] oww251 composer@2.1 DRM/KMS bridge instantiated (%p, %ux%u @ %d ns, Gralloc4 PLANE_LAYOUTS stride=2048 decode OK)\n",
+                    svc.get(), drm->width(), drm->height(), drm->vsyncPeriodNs());
+        return 0;
+    }
+
+    if (argc > 1 && std::strcmp(argv[1], "--drm-pattern") == 0) {
+        if (!drm->init()) {
+            std::fprintf(stderr, "[FAIL] DrmDisplay::init() failed on /dev/dri/card0\n");
+            return 1;
+        }
+        if (!drm->drawDiagnosticPattern()) {
+            std::fprintf(stderr, "[FAIL] drawDiagnosticPattern() failed\n");
+            return 2;
+        }
+        std::printf("[PASS] Rendered 480x480 circular test pattern to /dev/dri/card0; holding 5s\n");
+        sleep(5);
+        return 0;
+    }
+
+    ALOGI("Starting OWW251 HIDL composer@2.1 DRM/KMS bridge for SM-L705F");
+    if (!drm->init()) {
+        ALOGW("Initial /dev/dri/card0 open failed; will retry lazily on createClient/present");
+    }
+
+    android::hardware::configureRpcThreadpool(4, true);
+    sp<IComposer> service = new ComposerDrmService(drm);
+    android::status_t st = service->registerAsService("default");
+    if (st != android::OK) {
+        ALOGE("Failed to register android.hardware.graphics.composer@2.1::IComposer/default: %d", st);
+        return 1;
+    }
+    ALOGI("Registered android.hardware.graphics.composer@2.1::IComposer/default");
+    android::hardware::joinRpcThreadpool();
+    return 0;
+}

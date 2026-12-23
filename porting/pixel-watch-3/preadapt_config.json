@@ -84,8 +84,32 @@
           "selinux": "u:object_r:system_file:s0"
         },
         {
+          "path": "system/usr/keylayout/s2mpw05-power-keys.kl",
+          "source": "overlay_files/s2mpw05-power-keys.kl",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
           "path": "system/usr/idc/sec_touchscreen.idc",
           "source": "overlay_files/sec_touchscreen.idc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/usr/idc/detent_bezel.idc",
+          "source": "overlay_files/detent_bezel.idc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/audio_policy_configuration_a2dp_offload_disabled.xml",
+          "source": "overlay_files/audio_policy_configuration_a2dp_offload_disabled.xml",
           "mode": "0644",
           "uid": 0,
           "gid": 0,
@@ -101,19 +125,36 @@
             "telephony.lteOnCdmaDevice",
             "ril.subscription.types",
             "ro.wear.comms.offload.nanoappid",
-            "hwservicemanager.always_sets_disabled"
+            "hwservicemanager.always_sets_disabled",
+            "persist.vendor.cne.feature",
+            "ro.vendor.use_data_netmgrd",
+            "persist.data.netmgrd.qos.enable",
+            "persist.vendor.data.mode",
+            "persist.timed.enable",
+            "sys.qca1530",
+            "persist.debug.coresight.config",
+            "tunnel.audio.encode",
+            "av.offload.enable",
+            "audio.offload.gapless.enabled",
+            "audio.offload.buffer.size.kb",
+            "use.voice.path.for.pcm.voip"
           ],
           "remove_prefixes": [
             "persist.rild.nitz_"
           ],
           "set_keys": {
+            "media.settings.xml": "/vendor/etc/media_profiles_V1_0.xml",
             "ro.wear.comms.offload.enabled": "false",
+            "config.enable_wristorientation": "0",
             "persist.vendor.touch_offload": "0",
+            "persist.bluetooth.a2dp_offload.disabled": "true",
             "ro.adb.secure": "0",
             "persist.sys.usb.config": "mtp,adb",
+            "persist.adb.tcp.port": "5555",
             "service.adb.tcp.port": "5555",
             "ro.gw_port.donor": "pixel-watch-3-solios-cp1a.260305.014.w2",
-            "ro.gw_port.target": "sm-l705f-s5e5535-dsu"
+            "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
+            "ro.gw_port.version": "pw3-dsu-v0.3"
           }
         }
       }
@@ -124,17 +165,24 @@
         "priv-app/SSRestartDetector",
         "priv-app/qcrilmsgtunnel",
         "priv-app/grilservice",
+        "priv-app/FactoryOtaWearPrebuilt",
+        "priv-app/CccDkTimeSyncService",
         "app/QdcmFF",
         "app/colorservice",
-        "etc/init/init.sota.rc"
+        "etc/init/init.sota.rc",
+        "etc/init/bluetooth_gci.rc",
+        "etc/vintf/wrist_orientation_framework_compatibility_matrix.xml"
       ],
       "add_dirs": [],
       "add_files": [],
       "prop_patches": {
         "etc/build.prop": {
-          "remove_keys": [],
+          "remove_keys": [
+            "ro.audio.ihaladaptervendorextension_libname"
+          ],
           "remove_prefixes": [],
           "set_keys": {
+            "ro.audio.ihaladaptervendorextension_enabled": "false",
             "ro.adb.secure": "0",
             "config.enable_display_offload": "1"
           }
@@ -147,6 +195,13 @@
         "etc/init/init.qti.display.rc",
         "bin/init.qti.display.sh",
         "etc/init/ss_restart_detector.rc",
+        "etc/vintf/compatibility_matrix.xml",
+        "etc/felica",
+        "etc/sysconfig/felica_feature.xml",
+        "etc/sysconfig/vendor-apex-allowlist-mcudata.xml",
+        "etc/sysconfig/eos.xml",
+        "etc/sysconfig/ramdump_service_feature.xml",
+        "etc/sysconfig/adaptivecharging.xml",
         "priv-app/McuData_seluna",
         "priv-app/McuUpdater",
         "etc/permissions/McuData_permission.xml",
@@ -155,10 +210,17 @@
         "etc/permissions/com.qti.snapdragon.sdk.display.xml",
         "etc/permissions/privapp-permissions_com.google.android.apps.scone_wear.xml",
         "etc/permissions/privapp-permissions_fitbit_ecg.xml",
+        "etc/permissions/privapp-permissions_fitbit_app.xml",
         "etc/permissions/2024fitbit_wear_retail_app_feature.xml",
         "etc/permissions/fitbit_ecg_feature.xml",
+        "etc/permissions/fitbit_app_feature.xml",
+        "etc/permissions/telephony_product_privapp-permissions-qti.xml",
+        "etc/permissions/vendor.qti.hardware.data.connection-V1.0-java.xml",
+        "etc/permissions/vendor.qti.hardware.data.connection-V1.1-java.xml",
+        "etc/permissions/vendor.qti.hardware.data.connectionaidl-V1-java.xml",
         "priv-app/HotwordEnrollmentOKGoogleHEXAGON_WIDEBAND",
         "priv-app/HotwordEnrollmentXGoogleHEXAGON_WIDEBAND",
+        "priv-app/FitbitClockwork",
         "priv-app/FitbitRetailClockwork2024",
         "priv-app/FitbitEcgClockwork",
         "priv-app/SCONE-WEAR-v60982",
@@ -168,20 +230,61 @@
         "overlay/SconeCoexOverlayPixelWatch"
       ],
       "add_dirs": [],
-      "add_files": [],
+      "add_files": [
+        {
+          "path": "etc/build_s5e5535.prop",
+          "source": "overlay_files/build_s5e5535.prop",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "etc/build_erd5535.prop",
+          "source": "overlay_files/build_s5e5535.prop",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "etc/libnfc-nci.conf",
+          "source": "overlay_files/libnfc-nci.conf",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        }
+      ],
       "prop_patches": {
         "etc/build.prop": {
-          "remove_keys": [],
+          "remove_keys": [
+            "persist.vendor.bluetooth.bluetooth_hal.enabled",
+            "persist.vendor.bluetooth.cs_config_path",
+            "persist.vendor.bluetooth.enable_lpm",
+            "persist.vendor.bluetooth.enable_duration_tracker",
+            "vendor.bluetooth.wakelock_timeout",
+            "ro.product.ab_ota_partitions",
+            "bluetooth.device_id.product_id",
+            "persist.bluetooth.vendor.btsnoop",
+            "bluetooth.hfp.version.config"
+          ],
           "remove_prefixes": [
             "ro.vendor.qc_release."
           ],
           "set_keys": {
             "ro.bluetooth.leaudio_offload.supported": "false",
             "persist.bluetooth.leaudio_offload.disabled": "true",
+            "persist.bluetooth.a2dp_offload.disabled": "true",
             "persist.bluetooth.sniff_offload.enabled": "false",
             "bluetooth.profile.bap.broadcast.assist.enabled": "false",
             "bluetooth.profile.bap.broadcast.source.enabled": "false",
             "bluetooth.profile.bap.unicast.client.enabled": "false",
+            "bluetooth.profile.csip.set_coordinator.enabled": "false",
+            "bluetooth.profile.mcp.server.enabled": "false",
+            "bluetooth.profile.ccp.server.enabled": "false",
+            "bluetooth.profile.vcp.controller.enabled": "false",
+            "bluetooth.hfp.swb.supported": "false",
             "bluetooth.profile.a2dp.source.enabled": "true",
             "bluetooth.profile.avrcp.target.enabled": "true",
             "bluetooth.profile.gatt.enabled": "true",

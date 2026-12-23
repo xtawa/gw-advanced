@@ -15,6 +15,7 @@ GW_FLASH_ACK="${GW_FLASH_ACK:-/tmp/gw_flash_ack.state}"
 GW_PORT="${GW_PORT:-8080}"
 GW_ARM_TTL="${GW_ARM_TTL:-600}"
 
+export TMPDIR="${TMPDIR:-/tmp}"
 mkdir -p "$GW_TMP" 2>/dev/null || true
 
 # Read monotonic seconds since boot to match gw_httpd.c mono_sec() (CLOCK_MONOTONIC)
@@ -72,13 +73,8 @@ write_web_state() {
     armed_at="$3"
     tmp="${GW_WEB_STATE}.new.$$"
     umask 077
-    cat <<EOF > "$tmp"
-ARMED=$armed
-PIN=$pin
-PORT=$GW_PORT
-ARMED_AT=$armed_at
-ARM_TTL=$GW_ARM_TTL
-EOF
+    printf 'ARMED=%s\nPIN=%s\nPORT=%s\nARMED_AT=%s\nARM_TTL=%s\n' \
+        "$armed" "$pin" "$GW_PORT" "$armed_at" "$GW_ARM_TTL" > "$tmp"
     mv "$tmp" "$GW_WEB_STATE"
 }
 

@@ -1,0 +1,513 @@
+#!/usr/bin/env bash
+# Cross-compile and verify all 16 ARM32 (armeabi-v7a / Android 11 API 30) native
+# shims and HAL bridges (3 shims + 5 Stage-1 bridges + 8 Stage-2 bridges) for
+# China OPPO Watch X2 (OWW251) on Samsung Galaxy Watch Ultra (SM-L705F).
+#
+# Usage:
+#   ./build_bridges.sh \
+#     --oww-system  /path/to/oww251/system.img \
+#     --out-dir     /path/to/scratch/build/out \
+#     [--aosp-src   /home/antigravity/twrp_build/src] \
+#     [--vendor-root /path/to/l705f/vendor/root] \
+#     [--no-tests]
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+OWW_SYSTEM=""
+AOSP_SRC="/home/antigravity/twrp_build/src"
+OUT_DIR=""
+VENDOR_ROOT=""
+RUN_QEMU_TESTS=1
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --oww-system)  OWW_SYSTEM="$2"; shift 2 ;;
+        --aosp-src)    AOSP_SRC="$2"; shift 2 ;;
+        --out-dir)     OUT_DIR="$2"; shift 2 ;;
+        --vendor-root) VENDOR_ROOT="$2"; shift 2 ;;
+        --no-tests)    RUN_QEMU_TESTS=0; shift ;;
+        *) echo "Unknown arg: $1" >&2; exit 2 ;;
+    esac
+done
+
+if [ -z "$OWW_SYSTEM" ] || [ -z "$OUT_DIR" ]; then
+    echo "Usage: $0 --oww-system <system.img> --out-dir <dir> [--aosp-src <src>] [--vendor-root <dir>] [--no-tests]" >&2
+    exit 2
+fi
+
+CLANG_BIN="$AOSP_SRC/prebuilts/clang/host/linux-x86/clang-r416183b1/bin"
+CLANG="$CLANG_BIN/clang"
+CLANGPP="$CLANG_BIN/clang++"
+HIDL_GEN="$AOSP_SRC/out/soong/host/linux-x86/bin/hidl-gen"
+RT_BUILTINS="$AOSP_SRC/prebuilts/clang/host/linux-x86/clang-r416183b1/lib64/clang/12.0.7/lib/linux/libclang_rt.builtins-arm-android.a"
+CLANG_INC="$AOSP_SRC/prebuilts/clang/host/linux-x86/clang-r416183b1/lib64/clang/12.0.7/include"
+
+CRT_SO_BEG="$AOSP_SRC/out/soong/.intermediates/bionic/libc/crtbegin_so/android_arm_armv7-a-neon/crtbegin_so.o"
+CRT_SO_END="$AOSP_SRC/out/soong/.intermediates/bionic/libc/crtend_so/android_arm_armv7-a-neon/obj/bionic/libc/arch-common/bionic/crtend_so.o"
+CRT_EXE_BEG="$AOSP_SRC/out/soong/.intermediates/bionic/libc/crtbegin_dynamic/android_arm_armv7-a-neon/crtbegin_dynamic.o"
+CRT_EXE_END="$AOSP_SRC/out/soong/.intermediates/bionic/libc/crtend_android/android_arm_armv7-a-neon/obj/bionic/libc/arch-common/bionic/crtend.o"
+
+WORK="$OUT_DIR/work"
+SYSROOT="$WORK/sysroot"
+GEN="$WORK/gen_headers"
+GEN_AUDIO7="$WORK/gen_audio7_src"
+OBJ="$WORK/obj"
+OBJ_AUDIO7="$OBJ/audio7"
+BIN_OUT="$OUT_DIR/bin"
+LIB_OUT="$OUT_DIR/lib"
+
+mkdir -p "$SYSROOT/lib" "$SYSROOT/bin" "$GEN" "$GEN_AUDIO7" "$OBJ" "$OBJ_AUDIO7" "$BIN_OUT" "$LIB_OUT"
+
+echo "=== [1/5] Staging OWW251 ARM32 link sysroot from $OWW_SYSTEM ==="
+LINK_LIBS=(
+    libc++.so liblog.so libutils.so libcutils.so libbase.so libhidlbase.so
+    libbinder.so libbinder_ndk.so libnativewindow.so libsync.so libdrm.so
+    libfmq.so libvintf.so libtinyxml2.so libz.so libhardware.so libcrypto.so
+    libandroid_runtime_lazy.so libvndksupport.so libui.so libgralloctypes.so
+    libhidl-gen-utils.so libselinux.so libpcre2.so libpackagelistparser.so
+    libprocessgroup.so libcgrouprc.so libjsoncpp.so libbacktracenative.so
+    libunwindstack.so liblzma.so libdexfile_support.so libhidlmemory.so
+    android.hidl.memory@1.0.so
+    android.hidl.safe_union@1.0.so
+    android.hardware.graphics.allocator@2.0.so
+    android.hardware.graphics.allocator@3.0.so
+    android.hardware.graphics.allocator@4.0.so
+    android.hardware.graphics.mapper@2.0.so
+    android.hardware.graphics.mapper@2.1.so
+    android.hardware.graphics.mapper@3.0.so
+    android.hardware.graphics.mapper@4.0.so
+    android.hardware.graphics.composer@2.1.so
+    android.hardware.graphics.common@1.0.so
+    android.hardware.graphics.common@1.1.so
+    android.hardware.graphics.common@1.2.so
+    android.hardware.graphics.common-V1-ndk_platform.so
+    android.hardware.keymaster@3.0.so
+    android.hardware.keymaster@4.0.so
+    android.hardware.health@1.0.so
+    android.hardware.health@2.0.so
+    android.hardware.health@2.1.so
+    android.hardware.sensors@1.0.so
+    android.hardware.sensors@2.0.so
+    android.hardware.sensors@2.1.so
+    android.hardware.audio@6.0.so
+    android.hardware.audio.common@6.0.so
+    android.hardware.audio.effect@6.0.so
+    android.hardware.wifi@1.0.so
+    android.hardware.wifi@1.1.so
+    android.hardware.wifi@1.2.so
+    android.hardware.wifi@1.3.so
+    android.hardware.wifi@1.4.so
+    android.hardware.wifi.supplicant@1.0.so
+    android.hardware.wifi.supplicant@1.1.so
+    android.hardware.wifi.supplicant@1.2.so
+    android.hardware.wifi.supplicant@1.3.so
+    android.hardware.light@2.0.so
+    android.hardware.gatekeeper@1.0.so
+    android.hardware.nfc@1.0.so
+    android.hardware.nfc@1.1.so
+    android.hardware.nfc@1.2.so
+    android.hardware.thermal@1.0.so
+    android.hardware.thermal@1.1.so
+    android.hardware.thermal@2.0.so
+)
+for lib in "${LINK_LIBS[@]}"; do
+    if [ ! -s "$SYSROOT/lib/$lib" ]; then
+        debugfs -R "dump /system/lib/$lib $SYSROOT/lib/$lib" "$OWW_SYSTEM" >/dev/null 2>&1 || true
+        if [ ! -s "$SYSROOT/lib/$lib" ]; then
+            debugfs -R "dump /system/apex/com.android.vndk.current/lib/$lib $SYSROOT/lib/$lib" "$OWW_SYSTEM" >/dev/null 2>&1 || true
+        fi
+    fi
+done
+for lib in libc.so libm.so libdl.so libdl_android.so ld-android.so; do
+    if [ ! -s "$SYSROOT/lib/$lib" ]; then
+        debugfs -R "dump /system/apex/com.android.runtime/lib/bionic/$lib $SYSROOT/lib/$lib" "$OWW_SYSTEM" >/dev/null 2>&1 || true
+    fi
+done
+if [ ! -s "$SYSROOT/bin/linker" ]; then
+    debugfs -R "dump /system/apex/com.android.runtime/bin/linker $SYSROOT/bin/linker" "$OWW_SYSTEM" >/dev/null 2>&1
+    chmod +x "$SYSROOT/bin/linker"
+fi
+
+echo "=== [2/5] Generating HIDL C++ headers & audio@7.0 client proxy sources via hidl-gen ==="
+RFLAGS="-r android.hardware:$AOSP_SRC/hardware/interfaces -r android.hidl:$AOSP_SRC/system/libhidl/transport"
+for pkg in \
+    android.hidl.base@1.0 \
+    android.hidl.manager@1.0 \
+    android.hidl.manager@1.1 \
+    android.hidl.manager@1.2 \
+    android.hidl.safe_union@1.0 \
+    android.hardware.graphics.common@1.0 \
+    android.hardware.graphics.common@1.1 \
+    android.hardware.graphics.common@1.2 \
+    android.hardware.graphics.allocator@4.0 \
+    android.hardware.graphics.mapper@4.0 \
+    android.hardware.graphics.composer@2.1 \
+    android.hardware.keymaster@4.0 \
+    android.hardware.health@1.0 \
+    android.hardware.health@2.0 \
+    android.hardware.health@2.1 \
+    android.hardware.sensors@1.0 \
+    android.hardware.sensors@2.0 \
+    android.hardware.sensors@2.1 \
+    android.hardware.audio.common@6.0 \
+    android.hardware.audio.common@7.0 \
+    android.hardware.audio.effect@6.0 \
+    android.hardware.audio.effect@7.0 \
+    android.hardware.audio@6.0 \
+    android.hardware.audio@7.0 \
+    android.hardware.wifi@1.0 \
+    android.hardware.wifi@1.1 \
+    android.hardware.wifi@1.2 \
+    android.hardware.wifi@1.3 \
+    android.hardware.wifi@1.4 \
+    android.hardware.wifi.supplicant@1.0 \
+    android.hardware.wifi.supplicant@1.1 \
+    android.hardware.wifi.supplicant@1.2 \
+    android.hardware.wifi.supplicant@1.3 \
+    android.hardware.light@2.0 \
+    android.hardware.gatekeeper@1.0 \
+    android.hardware.nfc@1.0 \
+    android.hardware.nfc@1.1 \
+    android.hardware.nfc@1.2 \
+    android.hardware.thermal@1.0 \
+    android.hardware.thermal@1.1 \
+    android.hardware.thermal@2.0; do
+    "$HIDL_GEN" -o "$GEN" -L c++-headers $RFLAGS "$pkg"
+done
+
+# Generate C++ proxy/stub sources for HIDL audio@7.0 + audio.common@7.0 so audio60_bridge
+# compiles cleanly against OWW251's Android 11 libhidlbase.so with zero /vendor/lib deps.
+for pkg in android.hardware.audio.common@7.0 android.hardware.audio@7.0; do
+    "$HIDL_GEN" -o "$GEN_AUDIO7" -L c++-sources $RFLAGS "$pkg"
+done
+
+C_BASE_FLAGS=(
+    --target=armv7a-linux-androideabi30
+    -march=armv7-a -mfpu=neon -mfloat-abi=softfp
+    -fPIC -O2 -Wall -Wextra
+    -nostdinc
+    -isystem "$AOSP_SRC/bionic/libc/include"
+    -isystem "$AOSP_SRC/bionic/libc/kernel/uapi"
+    -isystem "$AOSP_SRC/bionic/libc/kernel/uapi/asm-arm"
+    -isystem "$AOSP_SRC/bionic/libc/kernel/android/uapi"
+    -isystem "$CLANG_INC"
+)
+
+CXX_BASE_FLAGS=(
+    --target=armv7a-linux-androideabi30
+    -march=armv7-a -mfpu=neon -mfloat-abi=softfp
+    -std=c++17 -fPIC -O2 -Wall -Wextra -Wno-inconsistent-missing-override -Wno-deprecated-copy
+    -fno-exceptions -fno-rtti
+    -nostdinc++ -nostdinc
+    -isystem "$AOSP_SRC/external/libcxx/include"
+    -isystem "$AOSP_SRC/bionic/libc/include"
+    -isystem "$AOSP_SRC/bionic/libc/kernel/uapi"
+    -isystem "$AOSP_SRC/bionic/libc/kernel/uapi/asm-arm"
+    -isystem "$AOSP_SRC/bionic/libc/kernel/android/uapi"
+    -isystem "$CLANG_INC"
+    -I"$GEN"
+    -I"$AOSP_SRC/system/libhidl/base/include"
+    -I"$AOSP_SRC/system/libhidl/transport/include"
+    -I"$AOSP_SRC/system/libhwbinder/include"
+    -I"$AOSP_SRC/system/libfmq/include"
+    -I"$AOSP_SRC/system/libfmq/base"
+    -I"$AOSP_SRC/system/core/libutils/include"
+    -I"$AOSP_SRC/system/core/libcutils/include"
+    -I"$AOSP_SRC/system/core/libsync/include"
+    -I"$AOSP_SRC/system/core/include"
+    -I"$AOSP_SRC/system/libbase/include"
+    -I"$AOSP_SRC/system/logging/liblog/include"
+    -I"$AOSP_SRC/frameworks/native/libs/binder/ndk/include_ndk"
+    -I"$AOSP_SRC/frameworks/native/libs/binder/ndk/include_platform"
+    -I"$AOSP_SRC/frameworks/native/libs/binder/include"
+    -I"$AOSP_SRC/external/libdrm"
+    -I"$AOSP_SRC/external/libdrm/include"
+    -I"$AOSP_SRC/external/libdrm/include/drm"
+    -I"$AOSP_SRC/external/boringssl/src/include"
+)
+
+echo "=== [3/5] Compiling 3 LLNDK/VINTF shims + 5 Stage-1 + 8 Stage-2 HAL bridges ==="
+
+# --- Shims (3) ---
+"$CLANG" "${C_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/shims/libbinder_ndk_shim.c" -o "$OBJ/libbinder_ndk_shim.o"
+"$CLANG" --target=armv7a-linux-androideabi30 -fuse-ld=lld -nostdlib -shared \
+    -Wl,-soname,libbinder_ndk.so \
+    -Wl,--version-script="$SCRIPT_DIR/shims/libbinder_ndk_shim.map" \
+    -Wl,--hash-style=gnu -Wl,--no-undefined \
+    "$CRT_SO_BEG" "$OBJ/libbinder_ndk_shim.o" \
+    -L"$SYSROOT/lib" -lc -ldl -lm "$RT_BUILTINS" "$CRT_SO_END" \
+    -o "$LIB_OUT/libbinder_ndk.so"
+python3 "$SCRIPT_DIR/shims/patch_soname.py" "$SYSROOT/lib/libbinder_ndk.so" "$LIB_OUT/libbinder_nd0.so" libbinder_ndk.so libbinder_nd0.so
+
+"$CLANG" "${C_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/shims/libnativewindow_shim.c" -o "$OBJ/libnativewindow_shim.o"
+"$CLANG" --target=armv7a-linux-androideabi30 -fuse-ld=lld -nostdlib -shared \
+    -Wl,-soname,libnativewindow.so \
+    -Wl,--version-script="$SCRIPT_DIR/shims/libnativewindow_shim.map" \
+    -Wl,--hash-style=gnu -Wl,--no-undefined \
+    "$CRT_SO_BEG" "$OBJ/libnativewindow_shim.o" \
+    -L"$SYSROOT/lib" -lc -ldl -lm "$RT_BUILTINS" "$CRT_SO_END" \
+    -o "$LIB_OUT/libnativewindow.so"
+python3 "$SCRIPT_DIR/shims/patch_soname.py" "$SYSROOT/lib/libnativewindow.so" "$LIB_OUT/libnativewindo0.so" libnativewindow.so libnativewindo0.so
+
+"$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/shims/libvintf_compat.cpp" -o "$OBJ/libvintf_compat.o"
+"$CLANGPP" --target=armv7a-linux-androideabi30 -fuse-ld=lld -nostdlib -shared \
+    -Wl,-soname,libvintf_compat.so -Wl,--hash-style=gnu -Wl,--no-undefined \
+    "$CRT_SO_BEG" "$OBJ/libvintf_compat.o" \
+    -L"$SYSROOT/lib" -lc++ -lc -ldl -lm "$RT_BUILTINS" "$CRT_SO_END" \
+    -o "$LIB_OUT/libvintf_compat.so"
+
+# Helper to link ARM32 Android 11 PIE executables
+link_exe() {
+    local obj="$1"
+    local out="$2"
+    shift 2
+    "$CLANGPP" --target=armv7a-linux-androideabi30 -fuse-ld=lld -nostdlib -pie \
+        -Wl,--dynamic-linker=/system/bin/linker \
+        -Wl,--hash-style=gnu -Wl,--no-undefined \
+        "$CRT_EXE_BEG" "$obj" \
+        -L"$LIB_OUT" -L"$SYSROOT/lib" "$@" \
+        -lc++ -lc -ldl -lm "$RT_BUILTINS" "$CRT_EXE_END" \
+        -o "$out"
+}
+
+# --- Stage-1 Bridges (5) ---
+"$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/hal_bridges/allocator_bridge/allocator_bridge.cpp" -o "$OBJ/allocator_bridge.o"
+link_exe "$OBJ/allocator_bridge.o" "$BIN_OUT/android.hardware.graphics.allocator@4.0-service.bridge" \
+    -l:android.hardware.graphics.allocator@4.0.so \
+    -l:android.hardware.graphics.mapper@4.0.so \
+    -lhidlbase -lbinder_ndk -lcutils -lutils -llog
+
+"$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/hal_bridges/composer_drm_bridge/composer_drm_bridge.cpp" -o "$OBJ/composer_drm_bridge.o"
+link_exe "$OBJ/composer_drm_bridge.o" "$BIN_OUT/android.hardware.graphics.composer@2.1-service.bridge" \
+    -l:android.hardware.graphics.composer@2.1.so \
+    -l:android.hardware.graphics.common@1.0.so \
+    -l:android.hardware.graphics.mapper@4.0.so \
+    -lhidlbase -lfmq -ldrm -lsync -lcutils -lutils -llog
+
+"$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/hal_bridges/keymaster_soft/keymaster4_soft_service.cpp" -o "$OBJ/keymaster4_soft.o"
+link_exe "$OBJ/keymaster4_soft.o" "$BIN_OUT/android.hardware.keymaster@4.0-service.soft" \
+    -l:android.hardware.keymaster@4.0.so \
+    -lhidlbase -lcrypto -lutils -llog
+
+"$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/hal_bridges/health_bridge/health21_bridge_service.cpp" -o "$OBJ/health21_bridge.o"
+link_exe "$OBJ/health21_bridge.o" "$BIN_OUT/android.hardware.health@2.1-service.bridge" \
+    -l:android.hardware.health@2.1.so \
+    -l:android.hardware.health@2.0.so \
+    -l:android.hardware.health@1.0.so \
+    -lhidlbase -lutils -llog
+
+"$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/hal_bridges/dcc_stub/dccservice_stub.cpp" -o "$OBJ/dccservice_stub.o"
+link_exe "$OBJ/dccservice_stub.o" "$BIN_OUT/dccservice_stub" \
+    -lbinder -lutils -llog
+
+# --- Stage-2 Bridges (8) ---
+
+# 6. HIDL light@2.0 -> AIDL ILights V2 + sysfs fallback
+"$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/hal_bridges/light_bridge/light20_bridge_service.cpp" -o "$OBJ/light20_bridge.o"
+link_exe "$OBJ/light20_bridge.o" "$BIN_OUT/android.hardware.light@2.0-service.bridge" \
+    -l:android.hardware.light@2.0.so \
+    -lhidlbase -lbinder_ndk -lutils -llog
+
+# 7. HIDL gatekeeper@1.0 -> AIDL IGatekeeper V1
+"$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/hal_bridges/gatekeeper_bridge/gatekeeper10_bridge_service.cpp" -o "$OBJ/gatekeeper10_bridge.o"
+link_exe "$OBJ/gatekeeper10_bridge.o" "$BIN_OUT/android.hardware.gatekeeper@1.0-service.bridge" \
+    -l:android.hardware.gatekeeper@1.0.so \
+    -lhidlbase -lbinder_ndk -lutils -llog
+
+# 8. HIDL nfc@1.2 -> AIDL INfc V1
+"$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/hal_bridges/nfc_bridge/nfc12_bridge_service.cpp" -o "$OBJ/nfc12_bridge.o"
+link_exe "$OBJ/nfc12_bridge.o" "$BIN_OUT/android.hardware.nfc@1.2-service.bridge" \
+    -l:android.hardware.nfc@1.2.so \
+    -l:android.hardware.nfc@1.1.so \
+    -l:android.hardware.nfc@1.0.so \
+    -lhidlbase -lbinder_ndk -lcutils -lutils -llog
+
+# 9. HIDL thermal@2.0 (+ @1.0) -> Linux thermal_zone/battery/cooling sysfs
+"$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/hal_bridges/thermal_bridge/thermal20_bridge_service.cpp" -o "$OBJ/thermal20_bridge.o"
+link_exe "$OBJ/thermal20_bridge.o" "$BIN_OUT/android.hardware.thermal@2.0-service.bridge" \
+    -l:android.hardware.thermal@2.0.so \
+    -l:android.hardware.thermal@1.0.so \
+    -lhidlbase -lutils -llog
+
+# 10. HIDL sensors@2.1 (+ @2.0) -> AIDL ISensors V3 multihal (memfd 96 B Event FMQ)
+"$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/hal_bridges/sensors_bridge/sensors21_bridge_service.cpp" -o "$OBJ/sensors21_bridge.o"
+link_exe "$OBJ/sensors21_bridge.o" "$BIN_OUT/android.hardware.sensors@2.1-service.bridge" \
+    -l:android.hardware.sensors@2.1.so \
+    -l:android.hardware.sensors@2.0.so \
+    -l:android.hardware.sensors@1.0.so \
+    -lhidlbase -lbinder_ndk -lfmq -lcutils -lutils -llog
+
+# 11. HIDL audio@6.0 -> HIDL audio@7.0 (compile generated audio@7.0 + audio.common@7.0 proxy objects)
+AUDIO7_SRCS=(
+    "$GEN_AUDIO7/android/hardware/audio/common/7.0/types.cpp"
+    "$GEN_AUDIO7/android/hardware/audio/7.0/types.cpp"
+    "$GEN_AUDIO7/android/hardware/audio/7.0/DeviceAll.cpp"
+    "$GEN_AUDIO7/android/hardware/audio/7.0/DevicesFactoryAll.cpp"
+    "$GEN_AUDIO7/android/hardware/audio/7.0/PrimaryDeviceAll.cpp"
+    "$GEN_AUDIO7/android/hardware/audio/7.0/StreamAll.cpp"
+    "$GEN_AUDIO7/android/hardware/audio/7.0/StreamInAll.cpp"
+    "$GEN_AUDIO7/android/hardware/audio/7.0/StreamOutAll.cpp"
+    "$GEN_AUDIO7/android/hardware/audio/7.0/StreamOutCallbackAll.cpp"
+    "$GEN_AUDIO7/android/hardware/audio/7.0/StreamOutEventCallbackAll.cpp"
+)
+AUDIO7_OBJS=()
+for src in "${AUDIO7_SRCS[@]}"; do
+    rel="$(echo "$src" | sed "s|$GEN_AUDIO7/android/hardware/audio/||; s|/|_|g; s|\.cpp$|.o|")"
+    obj="$OBJ_AUDIO7/$rel"
+    if [ ! -f "$obj" ] || [ "$src" -nt "$obj" ]; then
+        "$CLANGPP" "${CXX_BASE_FLAGS[@]}" -Wno-unused-parameter -c "$src" -o "$obj"
+    fi
+    AUDIO7_OBJS+=("$obj")
+done
+"$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/hal_bridges/audio_bridge/audio60_bridge_service.cpp" -o "$OBJ/audio60_bridge.o"
+"$CLANGPP" --target=armv7a-linux-androideabi30 -fuse-ld=lld -nostdlib -pie \
+    -Wl,--dynamic-linker=/system/bin/linker \
+    -Wl,--hash-style=gnu -Wl,--no-undefined \
+    "$CRT_EXE_BEG" "$OBJ/audio60_bridge.o" "${AUDIO7_OBJS[@]}" \
+    -L"$LIB_OUT" -L"$SYSROOT/lib" \
+    -l:android.hardware.audio@6.0.so \
+    -l:android.hardware.audio.common@6.0.so \
+    -lhidlbase -lcutils -lutils -llog \
+    -lc++ -lc -ldl -lm "$RT_BUILTINS" "$CRT_EXE_END" \
+    -o "$BIN_OUT/android.hardware.audio@6.0-service.bridge"
+
+# 12. HIDL wifi@1.4 -> AIDL IWifi V3
+"$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/hal_bridges/wifi_bridge/wifi14_bridge_service.cpp" -o "$OBJ/wifi14_bridge.o"
+link_exe "$OBJ/wifi14_bridge.o" "$BIN_OUT/android.hardware.wifi@1.4-service.bridge" \
+    -l:android.hardware.wifi@1.4.so \
+    -l:android.hardware.wifi@1.3.so \
+    -l:android.hardware.wifi@1.2.so \
+    -l:android.hardware.wifi@1.1.so \
+    -l:android.hardware.wifi@1.0.so \
+    -lhidlbase -lbinder_ndk -lutils -llog
+
+# 13. HIDL wifi.supplicant@1.3 -> AIDL ISupplicant V4
+"$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/hal_bridges/supplicant_bridge/supplicant13_bridge_service.cpp" -o "$OBJ/supplicant13_bridge.o"
+link_exe "$OBJ/supplicant13_bridge.o" "$BIN_OUT/android.hardware.wifi.supplicant@1.3-service.bridge" \
+    -l:android.hardware.wifi.supplicant@1.3.so \
+    -l:android.hardware.wifi.supplicant@1.2.so \
+    -l:android.hardware.wifi.supplicant@1.1.so \
+    -l:android.hardware.wifi.supplicant@1.0.so \
+    -lhidlbase -lbinder_ndk -lcutils -lutils -llog
+
+echo "=== Built Artifacts (3 shims + 13 bridge binaries) ==="
+ls -lh "$LIB_OUT" "$BIN_OUT"
+
+if [ "$RUN_QEMU_TESTS" -eq 1 ] && command -v qemu-arm-static >/dev/null 2>&1; then
+    echo "=== [4/5] Running ARM32 --self-test verification on all 13 bridges under qemu-arm-static ==="
+    QROOT="$WORK/qemu_test_root"
+    rm -rf "$QROOT"
+    mkdir -p "$QROOT/system/bin" "$QROOT/system/lib" "$QROOT/tmp"
+    cp "$SYSROOT/bin/linker" "$QROOT/system/bin/linker"
+    cp "$SYSROOT/lib/"*.so "$QROOT/system/lib/"
+    cp "$LIB_OUT/"*.so "$QROOT/system/lib/"
+
+    # QEMU-only helper (NEVER installed in DSU image): stubs android::ProcessState::self()
+    # returning empty sp<ProcessState> so Parcel::writeObject(BINDER_TYPE_FD) does not abort
+    # opening /dev/binder inside offline qemu-arm-static.
+    cat > "$WORK/qemu_mock_procstate.cpp" <<'EOF'
+namespace android {
+class ProcessState {
+public:
+    struct SpNull {
+        void* m_ptr;
+        SpNull() : m_ptr(nullptr) {}
+        ~SpNull() {}
+    };
+    static SpNull self();
+};
+ProcessState::SpNull ProcessState::self() { return SpNull(); }
+}  // namespace android
+EOF
+    "$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$WORK/qemu_mock_procstate.cpp" -o "$OBJ/qemu_mock_procstate.o"
+    "$CLANGPP" --target=armv7a-linux-androideabi30 -fuse-ld=lld -nostdlib -shared \
+        -Wl,-soname,libqemu_mock_procstate.so -Wl,--hash-style=gnu -Wl,--no-undefined \
+        "$CRT_SO_BEG" "$OBJ/qemu_mock_procstate.o" \
+        -L"$SYSROOT/lib" -lc++ -lc -ldl -lm "$RT_BUILTINS" "$CRT_SO_END" \
+        -o "$QROOT/system/lib/libqemu_mock_procstate.so"
+
+    for exe in \
+        android.hardware.graphics.allocator@4.0-service.bridge \
+        android.hardware.graphics.composer@2.1-service.bridge \
+        android.hardware.keymaster@4.0-service.soft \
+        android.hardware.health@2.1-service.bridge \
+        dccservice_stub \
+        android.hardware.light@2.0-service.bridge \
+        android.hardware.gatekeeper@1.0-service.bridge \
+        android.hardware.nfc@1.2-service.bridge \
+        android.hardware.thermal@2.0-service.bridge \
+        android.hardware.sensors@2.1-service.bridge \
+        android.hardware.audio@6.0-service.bridge \
+        android.hardware.wifi@1.4-service.bridge \
+        android.hardware.wifi.supplicant@1.3-service.bridge; do
+        PRELOAD_ARGS=()
+        if [ "$exe" = "android.hardware.graphics.allocator@4.0-service.bridge" ] || \
+           [ "$exe" = "android.hardware.sensors@2.1-service.bridge" ]; then
+            PRELOAD_ARGS=(LD_PRELOAD=/system/lib/libqemu_mock_procstate.so)
+        fi
+        unshare -Urpf env LD_LIBRARY_PATH=/system/lib "${PRELOAD_ARGS[@]}" \
+            qemu-arm-static -L "$QROOT" "$BIN_OUT/$exe" --self-test
+    done
+    echo "=== ALL 13/13 BRIDGE BINARIES PASSED ARM32 QEMU SELF-TEST ==="
+
+    if [ -n "$VENDOR_ROOT" ] && [ -d "$VENDOR_ROOT/lib" ]; then
+        echo "=== [5/5] Running 7/7 SM-L705F Real Vendor .so Cross-Binary Wire Tests in QEMU ==="
+        QVROOT="$WORK/qemu_vendor_root"
+        rm -rf "$QVROOT"
+        mkdir -p "$QVROOT/system/bin" "$QVROOT/system/lib" "$QVROOT/vendor/lib" "$QVROOT/linkerconfig" "$QVROOT/tmp"
+        cp "$SYSROOT/bin/linker" "$QVROOT/system/bin/linker"
+        cp "$SYSROOT/lib/"*.so "$QVROOT/system/lib/"
+        cp "$LIB_OUT/"*.so "$QVROOT/system/lib/"
+        cp "$QROOT/system/lib/libqemu_mock_procstate.so" "$QVROOT/system/lib/"
+
+        for vlib in \
+            libc++.so libbase.so libcutils.so libutils.so libhidlbase.so libz.so libxml2.so \
+            android.hardware.common-V2-ndk.so \
+            android.hardware.common.fmq-V1-ndk.so \
+            android.hardware.light-V2-ndk.so \
+            android.hardware.gatekeeper-V1-ndk.so \
+            android.hardware.security.keymint-V1-ndk.so \
+            android.hardware.security.keymint-V3-ndk.so \
+            android.hardware.security.keymint-V4-ndk.so \
+            android.hardware.security.rkp-V3-ndk.so \
+            android.hardware.security.secureclock-V1-ndk.so \
+            android.hardware.security.sharedsecret-V1-ndk.so \
+            android.hardware.nfc-V1-ndk.so \
+            android.hardware.sensors-V3-ndk.so \
+            android.hardware.wifi.common-V2-ndk.so \
+            android.hardware.wifi-V1-ndk.so \
+            android.hardware.wifi-V3-ndk.so \
+            android.hardware.wifi.hostapd-V3-ndk.so \
+            android.hardware.wifi.supplicant-V4-ndk.so \
+            android.hardware.audio@7.0.so \
+            android.hardware.audio.common@7.0.so \
+            android.hardware.audio.common@7.0-enums.so; do
+            [ -f "$VENDOR_ROOT/lib/$vlib" ] && cp "$VENDOR_ROOT/lib/$vlib" "$QVROOT/vendor/lib/"
+        done
+
+        cat > "$QVROOT/linkerconfig/ld.config.txt" <<EOF
+dir.system = ${QVROOT}/system/bin/
+
+[system]
+additional.namespaces = sphal
+namespace.default.isolated = true
+namespace.default.search.paths = /system/lib
+namespace.default.permitted.paths = /system/lib:/vendor/lib
+namespace.default.links = sphal
+namespace.default.link.sphal.allow_all_shared_libs = true
+
+namespace.sphal.isolated = true
+namespace.sphal.visible = true
+namespace.sphal.search.paths = /vendor/lib
+namespace.sphal.permitted.paths = /vendor/lib
+namespace.sphal.links = default
+namespace.sphal.link.default.shared_libs = libc.so:libm.so:libdl.so:liblog.so:libbinder_ndk.so:libbinder.so
+EOF
+
+        "$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/hal_bridges/stage2_vendor_wire_test.cpp" -o "$OBJ/stage2_vendor_wire_test.o"
+        link_exe "$OBJ/stage2_vendor_wire_test.o" "$QVROOT/system/bin/stage2_vendor_wire_test" \
+            -lbinder_ndk -llog
+        unshare -Urpf env LD_PRELOAD=/system/lib/libqemu_mock_procstate.so \
+            qemu-arm-static -L "$QVROOT" "$QVROOT/system/bin/stage2_vendor_wire_test"
+    fi
+fi

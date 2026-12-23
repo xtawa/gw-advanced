@@ -1,0 +1,469 @@
+{
+  "schema_version": 1,
+  "donor": {
+    "name": "OPPO Watch X2 China Domestic (OWW251 / ColorOS Watch)",
+    "build_id": "OWW251_11_A.125 (RKQ1.220916.001)",
+    "android_release": "11",
+    "sdk": 30,
+    "abi": "armeabi-v7a"
+  },
+  "target": {
+    "model": "SM-L705F",
+    "hardware_origin": "SM-L705U",
+    "firmware": "L705FXXS3BZF4",
+    "soc": "Exynos W1000 (s5e5535)",
+    "gpu": "ARM Mali-G68 MP2",
+    "board_api_level": "202504",
+    "display": "480x480 @ 340dpi circular (Exynos DRM/KMS)",
+    "erofs_compress": "lz4hc,9"
+  },
+  "partitions": {
+    "system": {
+      "label": "system",
+      "delete_paths": [
+        "system/etc/init/dccservice.rc",
+        "system/etc/init/hw/init.monaco.at.rc",
+        "system/etc/init/hw/init.wlan.monaco.rc",
+        "system/etc/bluetooth/bt_vendor.conf"
+      ],
+      "add_dirs": [
+        {
+          "path": "system_dlkm",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0",
+          "rationale": "SM-L705F fstab.s5e5535 first_stage_mount target /system_dlkm"
+        },
+        {
+          "path": "vendor_dlkm",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:vendor_file:s0",
+          "rationale": "SM-L705F fstab.s5e5535 first_stage_mount target /vendor_dlkm (exynos-drm, scsc_wlan, etc.)"
+        },
+        {
+          "path": "efs",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:efs_file:s0",
+          "rationale": "SM-L705F fstab.s5e5535 mounts /dev/block/by-name/sec_efs on /efs"
+        },
+        {
+          "path": "prism",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0",
+          "rationale": "SM-L705F fstab.s5e5535 first_stage_mount target /prism"
+        },
+        {
+          "path": "optics",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:vendor_file:s0",
+          "rationale": "SM-L705F fstab.s5e5535 first_stage_mount target /optics"
+        },
+        {
+          "path": "omr",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0",
+          "rationale": "SM-L705F root mount stub /omr (labeled system_file since omr_file is absent from API 30 plat_sepolicy)"
+        }
+      ],
+      "add_files": [
+        {
+          "path": "system/etc/selinux/plat_sepolicy.cil",
+          "source": "@BUILD_SELINUX_DIR@/plat_sepolicy.cil",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:sepolicy_file:s0"
+        },
+        {
+          "path": "system/etc/selinux/plat_file_contexts",
+          "source": "@BUILD_SELINUX_DIR@/plat_file_contexts",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:file_contexts_file:s0"
+        },
+        {
+          "path": "system/etc/selinux/mapping/202504.cil",
+          "source": "@BUILD_SELINUX_DIR@/202504.cil",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:sepolicy_file:s0"
+        },
+        {
+          "path": "system/lib/libbinder_ndk.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libbinder_ndk.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/lib/libbinder_nd0.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libbinder_nd0.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/lib/libnativewindow.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libnativewindow.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/lib/libnativewindo0.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libnativewindo0.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/lib/libvintf_compat.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libvintf_compat.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.graphics.allocator@4.0-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.graphics.allocator@4.0-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.graphics.composer@2.1-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.graphics.composer@2.1-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.keymaster@4.0-service.soft",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.keymaster@4.0-service.soft",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.health@2.1-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.health@2.1-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.sensors@2.1-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.sensors@2.1-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.audio@6.0-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.audio@6.0-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.wifi@1.4-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.wifi@1.4-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.wifi.supplicant@1.3-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.wifi.supplicant@1.3-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.light@2.0-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.light@2.0-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.gatekeeper@1.0-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.gatekeeper@1.0-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.nfc@1.2-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.nfc@1.2-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/hw/android.hardware.thermal@2.0-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.thermal@2.0-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/bin/dccservice_stub",
+          "source": "@BUILD_BRIDGES_DIR@/bin/dccservice_stub",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/etc/init/hwservicemanager.rc",
+          "source": "overlay_files/hwservicemanager.rc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/init/servicemanager.rc",
+          "source": "overlay_files/servicemanager.rc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/init/gw_oww251_port.rc",
+          "source": "overlay_files/gw_oww251_port.rc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/init/gw_oww251_diag.rc",
+          "source": "overlay_files/gw_oww251_diag.rc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/bin/gw_oww251_diag.sh",
+          "source": "overlay_files/gw_oww251_diag.sh",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/etc/vintf/manifest/oww251_bridges.xml",
+          "source": "overlay_files/oww251_bridges.xml",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/audio_policy_configuration_a2dp_offload_disabled.xml",
+          "source": "overlay_files/audio_policy_configuration_a2dp_offload_disabled.xml",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/audio_policy_configuration_bluetooth_legacy_hal.xml",
+          "source": "overlay_files/audio_policy_configuration_a2dp_offload_disabled.xml",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/usr/idc/sec_touchscreen.idc",
+          "source": "overlay_files/sec_touchscreen.idc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/usr/idc/detent_bezel.idc",
+          "source": "overlay_files/detent_bezel.idc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/usr/keylayout/gpio_keys.kl",
+          "source": "overlay_files/gpio_keys.kl",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/usr/keylayout/s2mpw05-power-keys.kl",
+          "source": "overlay_files/s2mpw05-power-keys.kl",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        }
+      ],
+      "prop_patches": {
+        "system/etc/prop.default": {
+          "remove_keys": [],
+          "remove_prefixes": [],
+          "set_keys": {
+            "ro.vndk.version": "30",
+            "ro.apex.updatable": "false",
+            "sys.use_memfd": "true",
+            "ro.crypto.dm_default_key.options_format.version": "2",
+            "ro.crypto.set_dun": "true",
+            "ro.adb.secure": "0",
+            "ro.debuggable": "0",
+            "service.adb.tcp.port": "5555",
+            "persist.adb.tcp.port": "5555",
+            "persist.sys.usb.config": "adb",
+            "persist.bluetooth.a2dp_offload.disabled": "true",
+            "persist.bluetooth.bluetooth_audio_hal.disabled": "true",
+            "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.125",
+            "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
+            "ro.gw_port.version": "oww251-stage2-v0.2"
+          }
+        },
+        "system/build.prop": {
+          "remove_keys": [
+            "rild.libpath",
+            "qcom.hw.aac.encoder",
+            "vendor.mm.enable.qcom_parser",
+            "vendor.bluetooth.soc",
+            "ro.bluetooth.library_name",
+            "persist.vendor.btstack.enable.splita2dp",
+            "persist.vendor.btstack.a2dp_offload_cap",
+            "ro.bluetooth.emb_wp_mode",
+            "ro.bluetooth.wipower",
+            "ro.vendor.bt.enablelazyhal",
+            "persist.debug.coresight.config",
+            "ro.product.qti.qcom_watch",
+            "ro.vendor.qti.va_aosp.support",
+            "tunnel.audio.encode",
+            "audio.offload.buffer.size.kb",
+            "audio.offload.gapless.enabled"
+          ],
+          "remove_prefixes": [
+            "persist.rild.nitz_",
+            "ro.vendor.qti.sys.fw.",
+            "ro.qc.sdk.audio.",
+            "persist.audio.fluence."
+          ],
+          "set_keys": {
+            "ro.sf.lcd_density": "340",
+            "ro.hardware.egl": "mali",
+            "ro.hwui.use_vulkan": "false",
+            "debug.sf.enable_hwc_vds": "0",
+            "debug.sf.latch_unsignaled": "1",
+            "ro.surface_flinger.use_color_management": "false",
+            "ro.surface_flinger.has_wide_color_display": "false",
+            "ro.surface_flinger.has_HDR_display": "false",
+            "sys.use_memfd": "true",
+            "persist.bluetooth.a2dp_offload.disabled": "true",
+            "persist.bluetooth.bluetooth_audio_hal.disabled": "true",
+            "ro.adb.secure": "0",
+            "service.adb.tcp.port": "5555",
+            "persist.adb.tcp.port": "5555",
+            "persist.sys.usb.config": "adb",
+            "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.125",
+            "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
+            "ro.gw_port.version": "oww251-stage2-v0.2"
+          }
+        }
+      }
+    },
+    "system_ext": {
+      "label": "system_ext",
+      "delete_paths": [
+        "etc/init/init.qti.bt.logger.rc",
+        "etc/init/perfservice.rc",
+        "priv-app/qcrilmsgtunnel",
+        "app/QtiTelephonyService"
+      ],
+      "add_dirs": [],
+      "add_files": [
+        {
+          "path": "etc/selinux/system_ext_file_contexts",
+          "source": "@BUILD_SELINUX_DIR@/system_ext_file_contexts",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:file_contexts_file:s0"
+        }
+      ],
+      "prop_patches": {
+        "build.prop": {
+          "remove_keys": [],
+          "remove_prefixes": [],
+          "set_keys": {
+            "ro.adb.secure": "0",
+            "ro.gw_port.version": "oww251-stage2-v0.2"
+          }
+        }
+      }
+    },
+    "product": {
+      "label": "product",
+      "delete_paths": [
+        "etc/init/init.qti.display.rc",
+        "bin/init.qti.display.sh"
+      ],
+      "add_dirs": [],
+      "add_files": [],
+      "prop_patches": {
+        "build.prop": {
+          "remove_keys": [],
+          "remove_prefixes": [],
+          "set_keys": {
+            "persist.sys.usb.config": "adb",
+            "persist.adb.tcp.port": "5555",
+            "persist.bluetooth.a2dp_offload.disabled": "true",
+            "persist.bluetooth.bluetooth_audio_hal.disabled": "true",
+            "sys.use_memfd": "true",
+            "ro.gw_port.version": "oww251-stage2-v0.2"
+          }
+        }
+      }
+    }
+  }
+}

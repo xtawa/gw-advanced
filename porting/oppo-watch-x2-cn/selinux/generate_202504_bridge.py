@@ -1,0 +1,549 @@
+#!/usr/bin/env python3
+"""
+Generate Android 11 (OWW251 / API 30) -> Android 16 (SM-L705F / 202504) SELinux CIL bridge.
+
+Produces:
+  1. Patched plat_sepolicy.cil adding Linux 5.10+/Android 12+ `anon_inode` class
+     (inherited from `file` common perms) so SM-L705F vendor_sepolicy.cil resolves cleanly.
+  2. /system/etc/selinux/mapping/202504.cil mapping all *_202504 platform attributes
+     from SM-L705F plat_pub_versioned.cil, declaring missing vendor context/genfs types,
+     binding roletype object_r, declaring the `gw_oww251_bridge` domain for HAL bridges,
+     and enabling Stage-1 bringup permissive/allow bridge rules (honored via stock kernel
+     `policydb.permissive_map` + explicit allow rules for defense-in-depth).
+
+Optionally verifies the output with host `secilc`, target ARM32 `secilc` (via qemu-arm-static),
+and `checkfc` against combined file_contexts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import List, Set
+
+# Core domains participating in Stage-1 + Stage-2 bringup across the API 30 <-> 202504 boundary.
+STAGE1_PERMISSIVE_DOMAINS = [
+    "init",
+    "vendor_init",
+    "vendor_insmod",
+    "vendor_modprobe",
+    "ueventd",
+    "watchdogd",
+    "vold",
+    "vold_prepare_subdirs",
+    "apexd",
+    "hwservicemanager",
+    "servicemanager",
+    "vndservicemanager",
+    "netd",
+    "wificond",
+    "wlbtd",
+    "hal_wifi_default",
+    "hal_wifi_supplicant_default",
+    "surfaceflinger",
+    "bootanim",
+    "gpuservice",
+    "zygote",
+    "system_server",
+    "keystore",
+    "gatekeeperd",
+    "adbd",
+    "shell",
+    "hal_graphics_composer_default",
+    "hal_graphics_allocator_default",
+    "hal_keymaster_default",
+    "hal_health_default",
+    "hal_power_default",
+    "hal_light_default",
+    "hal_vibrator_default",
+    "platform_app",
+    "priv_app",
+    "system_app",
+    "untrusted_app",
+    "untrusted_app_29",
+    "untrusted_app_27",
+    "untrusted_app_25",
+    "gw_oww251_bridge",
+]
+
+# Additional hardware/subsystem domains activated in Stage-2 (emitted only if defined in policy).
+STAGE2_PERMISSIVE_DOMAINS = [
+    "audioserver",
+    "bluetooth",
+    "nfc",
+    "mediadrmserver",
+    "mediaserver",
+    "mediaextractor",
+    "cameraserver",
+    "hal_sensors_default",
+    "hal_audio_default",
+    "hal_gatekeeper_default",
+    "hal_nfc_default",
+    "hal_thermal_default",
+    "hal_bluetooth_default",
+    "hal_gnss_default",
+    "airoha_gnss_hal",
+    "airoha_anld",
+    "mtk_agpsd",
+    "abox",
+    "vendor_sensordebug",
+]
+
+
+def patch_plat_sepolicy(plat_txt: str) -> str:
+    """Add anon_inode class (common file) to OWW251 plat_sepolicy.cil if absent."""
+    if "(class anon_inode " in plat_txt:
+        return plat_txt
+    m_order = re.search(r"\(classorder \(([^\)]+)\)\)", plat_txt)
+    if not m_order:
+        raise RuntimeError("Could not locate (classorder (...)) in plat_sepolicy.cil")
+    patched = plat_txt.replace(
+        m_order.group(0),
+        f"(classorder ({m_order.group(1)} anon_inode))",
+        1,
+    )
+    patched += "\n; Added for SM-L705F Android 16 (202504) vendor_sepolicy.cil compatibility\n"
+    patched += "(class anon_inode ())\n"
+    patched += "(classcommon anon_inode file)\n"
+    return patched
+
+
+def collect_context_types(vendor_selinux_dir: Path) -> Set[str]:
+    ctx_types: Set[str] = set()
+    for fn in [
+        "vendor_file_contexts",
+        "vendor_property_contexts",
+        "vendor_service_contexts",
+        "vendor_hwservice_contexts",
+        "vendor_seapp_contexts",
+    ]:
+        p = vendor_selinux_dir / fn
+        if p.exists():
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            ctx_types |= set(re.findall(r"u:(?:object_r|r):([A-Za-z0-9_\-]+):", txt))
+            ctx_types |= set(re.findall(r"(?:domain|type)=([A-Za-z0-9_\-]+)", txt))
+    return ctx_types
+
+
+def generate_bridge(
+    oww_plat_cil: Path,
+    oww_sext_cil: Path,
+    oww_prod_cil: Path,
+    vendor_selinux_dir: Path,
+    odm_selinux_dir: Path,
+    out_dir: Path,
+    permissive_bringup: bool = True,
+) -> tuple[Path, Path]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    plat_txt = oww_plat_cil.read_text(encoding="utf-8")
+    sext_txt = oww_sext_cil.read_text(encoding="utf-8") if oww_sext_cil.exists() else ""
+    prod_txt = oww_prod_cil.read_text(encoding="utf-8") if oww_prod_cil.exists() else ""
+
+    pub_txt = (vendor_selinux_dir / "plat_pub_versioned.cil").read_text(encoding="utf-8")
+    vend_txt = (vendor_selinux_dir / "vendor_sepolicy.cil").read_text(encoding="utf-8")
+    odm_cil = odm_selinux_dir / "odm_sepolicy.cil"
+    odm_txt = odm_cil.read_text(encoding="utf-8") if odm_cil.exists() else ""
+
+    plat_patched = patch_plat_sepolicy(plat_txt)
+
+    all_plat_txt = plat_patched + "\n" + sext_txt + "\n" + prod_txt
+    all_vend_txt = pub_txt + "\n" + vend_txt + "\n" + odm_txt
+
+    plat_types = set(re.findall(r"\(type\s+([^\s\)]+)\)", all_plat_txt))
+    plat_attrs = set(re.findall(r"\(typeattribute\s+([^\s\)]+)\)", all_plat_txt))
+    vend_types = set(re.findall(r"\(type\s+([^\s\)]+)\)", all_vend_txt))
+    vend_attrs = set(re.findall(r"\(typeattribute\s+([^\s\)]+)\)", all_vend_txt))
+
+    existing_types = plat_types | vend_types
+    existing_attrs = plat_attrs | vend_attrs
+
+    genfs_types = set(
+        re.findall(
+            r'\(genfscon\s+\S+\s+"[^"]*"\s+\(u\s+object_r\s+([^\s\)]+)',
+            vend_txt + "\n" + odm_txt,
+        )
+    )
+    ctx_types = collect_context_types(vendor_selinux_dir)
+
+    missing_types = sorted((genfs_types | ctx_types) - existing_types - existing_attrs)
+
+    lines: List[str] = [
+        "; =============================================================================",
+        "; OWW251 (Android 11 / API 30) -> SM-L705F (Android 16 / 202504) SEPolicy Bridge",
+        "; Auto-generated by porting/oppo-watch-x2-cn/selinux/generate_202504_bridge.py",
+        "; =============================================================================",
+        "",
+        "; --- 1. Missing vendor context / genfs types ---",
+    ]
+    for t in missing_types:
+        lines.append(f"(type {t})")
+        lines.append(f"(roletype object_r {t})")
+        existing_types.add(t)
+
+    v_fc_types = set()
+    v_pc_types = set()
+    v_sc_types = set()
+    v_hwsc_types = set()
+    for fn, target_set in [
+        ("vendor_file_contexts", v_fc_types),
+        ("vendor_property_contexts", v_pc_types),
+        ("vendor_service_contexts", v_sc_types),
+        ("vendor_hwservice_contexts", v_hwsc_types),
+    ]:
+        p = vendor_selinux_dir / fn
+        if p.exists():
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            target_set |= set(re.findall(r"u:(?:object_r|r):([A-Za-z0-9_\-]+):", txt))
+
+    lines.append("")
+    lines.append("; --- 2. Ensure object_r role & base attribute bindings for vendor genfscon/context types ---")
+    for t in sorted(genfs_types | ctx_types):
+        if t in existing_types:
+            lines.append(f"(roletype object_r {t})")
+    for t in sorted(v_fc_types):
+        if t in existing_types:
+            lines.append(f"(typeattributeset file_type ({t}))")
+    for t in sorted(v_pc_types):
+        if t in existing_types:
+            lines.append(f"(typeattributeset property_type ({t}))")
+    for t in sorted(v_sc_types):
+        if t in existing_types:
+            lines.append(f"(typeattributeset service_manager_type ({t}))")
+    for t in sorted(v_hwsc_types):
+        if t in existing_types:
+            lines.append(f"(typeattributeset hwservice_manager_type ({t}))")
+
+    lines.append("")
+    lines.append("; --- 3. Map SM-L705F plat_pub_versioned *_202504 typeattributes to OWW251 ---")
+    pub_202504 = sorted(set(re.findall(r"\(typeattribute\s+([^\s\)]+_202504)\)", pub_txt)))
+    mapped_count = 0
+    for attr in pub_202504:
+        base = attr[: -len("_202504")]
+        if base in plat_types or base in plat_attrs or base in missing_types:
+            lines.append(f"(typeattributeset {attr} ({base}))")
+            mapped_count += 1
+
+    lines.append("")
+    lines.append("; --- 4. Dedicated Stage-1 HAL bridge & diagnostic domain ---")
+    lines.extend(
+        [
+            "(type gw_oww251_bridge)",
+            "(type gw_oww251_bridge_exec)",
+            "(roletype r gw_oww251_bridge)",
+            "(roletype object_r gw_oww251_bridge)",
+            "(roletype object_r gw_oww251_bridge_exec)",
+            "(typeattributeset domain (gw_oww251_bridge))",
+            "(typeattributeset file_type (gw_oww251_bridge_exec))",
+            "(typeattributeset exec_type (gw_oww251_bridge_exec))",
+            "(typeattributeset system_file_type (gw_oww251_bridge_exec))",
+            "(typeattributeset mlstrustedsubject (gw_oww251_bridge))",
+            "(typeattributeset binder_in_vendor_violators (gw_oww251_bridge))",
+            "(typeattributeset coredomain (gw_oww251_bridge))",
+            "(typetransition init gw_oww251_bridge_exec process gw_oww251_bridge)",
+            "(allow init gw_oww251_bridge_exec (file (read getattr map execute open)))",
+            "(allow init gw_oww251_bridge (process (transition rlimitinh siginh noatsecure)))",
+            "(allow init hwservicemanager (process (noatsecure)))",
+            "(allow init servicemanager (process (noatsecure)))",
+            "(allow gw_oww251_bridge gw_oww251_bridge_exec (file (read getattr map execute entrypoint open)))",
+            "; Explicit IPC / DRM / Gralloc / Binder / Cache allow rules for defense-in-depth",
+            "(allow gw_oww251_bridge servicemanager (binder (call transfer)))",
+            "(allow gw_oww251_bridge hwservicemanager (binder (call transfer)))",
+            "(allow gw_oww251_bridge surfaceflinger (binder (call transfer)))",
+            "(allow surfaceflinger gw_oww251_bridge (binder (call transfer)))",
+            "(allow gw_oww251_bridge surfaceflinger (fd (use)))",
+            "(allow surfaceflinger gw_oww251_bridge (fd (use)))",
+            "(allow gw_oww251_bridge hal_graphics_allocator_default (binder (call transfer)))",
+            "(allow hal_graphics_allocator_default gw_oww251_bridge (binder (call transfer)))",
+            "(allow gw_oww251_bridge hal_graphics_allocator_default (fd (use)))",
+            "(allow hal_graphics_allocator_default gw_oww251_bridge (fd (use)))",
+            "(allow gw_oww251_bridge vold (binder (call transfer)))",
+            "(allow vold gw_oww251_bridge (binder (call transfer)))",
+            "(allow gw_oww251_bridge system_server (binder (call transfer)))",
+            "(allow system_server gw_oww251_bridge (binder (call transfer)))",
+            "(allow gw_oww251_bridge bootanim (binder (call transfer)))",
+            "(allow bootanim gw_oww251_bridge (binder (call transfer)))",
+            "(allow gw_oww251_bridge gpu_device (chr_file (ioctl read write getattr map open)))",
+            "(allow gw_oww251_bridge graphics_device (chr_file (ioctl read write getattr map open)))",
+            "(allow gw_oww251_bridge graphics_device (dir (search getattr open read)))",
+            "(allow gw_oww251_bridge device (chr_file (ioctl read write getattr map open)))",
+            "(allow gw_oww251_bridge sysfs (file (read write getattr open)))",
+            "(allow gw_oww251_bridge sysfs (dir (search read open getattr)))",
+            "(allow gw_oww251_bridge cache_file (dir (create read write add_name remove_name search getattr open)))",
+            "(allow gw_oww251_bridge cache_file (file (create read write append unlink getattr setattr open)))",
+            "(allow gw_oww251_bridge self (capability (sys_admin sys_nice dac_override dac_read_search net_admin)))",
+            "; Allow SurfaceFlinger / bootanim / apps to call SM-L705F AIDL allocator & Mali GPU",
+            "(allow surfaceflinger hal_graphics_allocator_default (binder (call transfer)))",
+            "(allow hal_graphics_allocator_default surfaceflinger (binder (call transfer)))",
+            "(allow surfaceflinger gpu_device (chr_file (ioctl read write getattr map open)))",
+            "(allow bootanim gpu_device (chr_file (ioctl read write getattr map open)))",
+            "(allow system_server gpu_device (chr_file (ioctl read write getattr map open)))",
+            "(allow appdomain gpu_device (chr_file (ioctl read write getattr map open)))",
+            "(allow hwservicemanager gw_oww251_bridge (binder (call transfer)))",
+            "(allow hwservicemanager gw_oww251_bridge (dir (search)))",
+            "(allow hwservicemanager gw_oww251_bridge (file (read open getattr)))",
+            "(allow hwservicemanager gw_oww251_bridge (process (getattr)))",
+            "(allow servicemanager gw_oww251_bridge (dir (search)))",
+            "(allow servicemanager gw_oww251_bridge (file (read open getattr)))",
+            "(allow servicemanager gw_oww251_bridge (process (getattr)))",
+            "(allow gw_oww251_bridge hal_graphics_allocator_hwservice (hwservice_manager (add find)))",
+            "(allow gw_oww251_bridge hal_graphics_composer_hwservice (hwservice_manager (add find)))",
+            "(allow gw_oww251_bridge hal_keymaster_hwservice (hwservice_manager (add find)))",
+            "(allow gw_oww251_bridge hal_health_hwservice (hwservice_manager (add find)))",
+            "(allow gw_oww251_bridge hidl_base_hwservice (hwservice_manager (add)))",
+            "(allow gw_oww251_bridge default_android_service (service_manager (add find)))",
+            "; Explicit Stage-1 Wi-Fi ADB (:5555) defense-in-depth allow rules",
+            "(allow adbd self (tcp_socket (create ioctl read write getattr setattr lock append bind connect listen accept getopt setopt shutdown)))",
+            "(allow adbd port (tcp_socket (name_bind)))",
+            "(allow adbd node (tcp_socket (node_bind)))",
+            "(allow adbd cache_file (dir (search getattr open read)))",
+            "(allow adbd cache_file (file (read getattr open)))",
+            "(allow gw_oww251_bridge adb_keys_file (dir (create read write add_name remove_name search getattr setattr open)))",
+            "(allow gw_oww251_bridge adb_keys_file (file (create read write unlink getattr setattr open)))",
+            "(allow gw_oww251_bridge system_data_file (dir (search getattr open read)))",
+            "; Explicit Stage-2 HAL bridge hwservice, ctl.start, and direct vendor HAL rules",
+            "(allow gw_oww251_bridge hal_sensors_hwservice (hwservice_manager (add find)))",
+            "(allow gw_oww251_bridge hal_audio_hwservice (hwservice_manager (add find)))",
+            "(allow gw_oww251_bridge hal_wifi_hwservice (hwservice_manager (add find)))",
+            "(allow gw_oww251_bridge hal_wifi_supplicant_hwservice (hwservice_manager (add find)))",
+            "(allow gw_oww251_bridge hal_light_hwservice (hwservice_manager (add find)))",
+            "(allow gw_oww251_bridge hal_gatekeeper_hwservice (hwservice_manager (add find)))",
+            "(allow gw_oww251_bridge hal_nfc_hwservice (hwservice_manager (add find)))",
+            "(allow gw_oww251_bridge hal_thermal_hwservice (hwservice_manager (add find)))",
+            "(allow gw_oww251_bridge ctl_start_prop (property_service (set)))",
+            "(allow gw_oww251_bridge ctl_default_prop (property_service (set)))",
+            "(allow gw_oww251_bridge property_socket (sock_file (write)))",
+            "(allow gw_oww251_bridge init (unix_stream_socket (connectto)))",
+            "(allow gw_oww251_bridge self (capability (net_raw)))",
+            "(allow gw_oww251_bridge self (capability2 (block_suspend)))",
+            "(allow gw_oww251_bridge self (netlink_generic_socket (create bind getattr setopt read write)))",
+        ]
+    )
+
+    all_known_types = existing_types | {"gw_oww251_bridge"}
+
+    # Bidirectional Binder + FD rules between gw_oww251_bridge and Stage-2 platform/vendor peers
+    stage2_bridge_peers = [
+        "audioserver",
+        "bluetooth",
+        "nfc",
+        "wificond",
+        "gatekeeperd",
+        "hal_sensors_default",
+        "hal_audio_default",
+        "hal_wifi_default",
+        "hal_wifi_supplicant_default",
+        "hal_light_default",
+        "hal_gatekeeper_default",
+        "hal_nfc_default",
+        "hal_vibrator_default",
+    ]
+    for peer in stage2_bridge_peers:
+        if peer in all_known_types:
+            lines.append(f"(allow gw_oww251_bridge {peer} (binder (call transfer)))")
+            lines.append(f"(allow {peer} gw_oww251_bridge (binder (call transfer)))")
+            lines.append(f"(allow gw_oww251_bridge {peer} (fd (use)))")
+            lines.append(f"(allow {peer} gw_oww251_bridge (fd (use)))")
+
+    # Direct Stage-2 HAL IPC (bluetooth@1.0, gnss@2.1, vibrator AIDL, audio FMQ FD sharing)
+    direct_ipc_pairs = [
+        ("bluetooth", "hal_bluetooth_default"),
+        ("system_server", "hal_gnss_default"),
+        ("system_server", "hal_vibrator_default"),
+        ("audioserver", "hal_audio_default"),
+    ]
+    for src_dom, dst_dom in direct_ipc_pairs:
+        if src_dom in all_known_types and dst_dom in all_known_types:
+            lines.append(f"(allow {src_dom} {dst_dom} (binder (call transfer)))")
+            lines.append(f"(allow {dst_dom} {src_dom} (binder (call transfer)))")
+            lines.append(f"(allow {src_dom} {dst_dom} (fd (use)))")
+            lines.append(f"(allow {dst_dom} {src_dom} (fd (use)))")
+
+    if permissive_bringup:
+        lines.append("")
+        lines.append("; --- 5. Stage-1 + Stage-2 bringup per-domain permissive (honored by SM-L705F permissive_map) ---")
+        seen_perm: Set[str] = set()
+        for dom in STAGE1_PERMISSIVE_DOMAINS + STAGE2_PERMISSIVE_DOMAINS:
+            if dom in all_known_types and dom not in seen_perm:
+                lines.append(f"(typepermissive {dom})")
+                seen_perm.add(dom)
+
+    out_plat = out_dir / "plat_sepolicy.cil"
+    out_map = out_dir / "202504.cil"
+    out_plat.write_text(plat_patched, encoding="utf-8")
+    out_map.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    print(
+        f"[SELinux Bridge] Generated {out_plat.name} ({out_plat.stat().st_size} B) "
+        f"and {out_map.name} ({out_map.stat().st_size} B): "
+        f"{mapped_count}/{len(pub_202504)} *_202504 attrs mapped, "
+        f"{len(missing_types)} missing types declared, "
+        f"permissive_bringup={permissive_bringup}"
+    )
+    return out_plat, out_map
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Generate OWW251 -> SM-L705F 202504 SELinux bridge CIL")
+    ap.add_argument("--oww-plat", required=True, type=Path)
+    ap.add_argument("--oww-sext", required=True, type=Path)
+    ap.add_argument("--oww-prod", required=True, type=Path)
+    ap.add_argument("--vendor-selinux", required=True, type=Path)
+    ap.add_argument("--odm-selinux", required=True, type=Path)
+    ap.add_argument("--out-dir", required=True, type=Path)
+    ap.add_argument("--no-permissive", action="store_true")
+    ap.add_argument("--secilc", type=Path, help="Optional host secilc path to compile-verify")
+    ap.add_argument("--checkfc", type=Path, help="Optional host checkfc path to verify file_contexts")
+    ap.add_argument("--oww-plat-fc", type=Path, help="Optional OWW251 plat_file_contexts for checkfc")
+    ap.add_argument("--oww-sext-fc", type=Path, help="Optional OWW251 system_ext_file_contexts to clean & checkfc")
+    ap.add_argument("--oww-prod-fc", type=Path, help="Optional OWW251 product_file_contexts for 5-partition checkfc")
+    args = ap.parse_args()
+
+    out_plat, out_map = generate_bridge(
+        oww_plat_cil=args.oww_plat,
+        oww_sext_cil=args.oww_sext,
+        oww_prod_cil=args.oww_prod,
+        vendor_selinux_dir=args.vendor_selinux,
+        odm_selinux_dir=args.odm_selinux,
+        out_dir=args.out_dir,
+        permissive_bringup=not args.no_permissive,
+    )
+
+    if args.oww_plat_fc:
+        vfc = args.vendor_selinux / "vendor_file_contexts"
+        vendor_regexes: Set[str] = set()
+        vfc_txt = ""
+        if vfc.exists():
+            vfc_txt = vfc.read_text(encoding="utf-8")
+            for line in vfc_txt.splitlines():
+                s = line.strip()
+                if s and not s.startswith("#"):
+                    vendor_regexes.add(s.split()[0])
+
+        plat_fc_lines: List[str] = []
+        seen_regexes: Set[str] = set(vendor_regexes)
+        for line in args.oww_plat_fc.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if s and not s.startswith("#"):
+                rx = s.split()[0]
+                if rx in seen_regexes:
+                    continue
+                seen_regexes.add(rx)
+            plat_fc_lines.append(line)
+
+        plat_fc_lines.extend(
+            [
+                "",
+                "# --- SM-L705F OWW251 Stage-1 + Stage-2 HAL bridge & diagnostic executables ---",
+                "/system/bin/hw/android\\.hardware\\.graphics\\.allocator@4\\.0-service\\.bridge   u:object_r:gw_oww251_bridge_exec:s0",
+                "/system/bin/hw/android\\.hardware\\.graphics\\.composer@2\\.1-service\\.bridge    u:object_r:gw_oww251_bridge_exec:s0",
+                "/system/bin/hw/android\\.hardware\\.keymaster@4\\.0-service\\.soft               u:object_r:gw_oww251_bridge_exec:s0",
+                "/system/bin/hw/android\\.hardware\\.health@2\\.1-service\\.bridge                u:object_r:gw_oww251_bridge_exec:s0",
+                "/system/bin/hw/android\\.hardware\\.sensors@2\\.1-service\\.bridge               u:object_r:gw_oww251_bridge_exec:s0",
+                "/system/bin/hw/android\\.hardware\\.audio@6\\.0-service\\.bridge                 u:object_r:gw_oww251_bridge_exec:s0",
+                "/system/bin/hw/android\\.hardware\\.wifi@1\\.4-service\\.bridge                  u:object_r:gw_oww251_bridge_exec:s0",
+                "/system/bin/hw/android\\.hardware\\.wifi\\.supplicant@1\\.3-service\\.bridge     u:object_r:gw_oww251_bridge_exec:s0",
+                "/system/bin/hw/android\\.hardware\\.light@2\\.0-service\\.bridge                 u:object_r:gw_oww251_bridge_exec:s0",
+                "/system/bin/hw/android\\.hardware\\.gatekeeper@1\\.0-service\\.bridge            u:object_r:gw_oww251_bridge_exec:s0",
+                "/system/bin/hw/android\\.hardware\\.nfc@1\\.2-service\\.bridge                   u:object_r:gw_oww251_bridge_exec:s0",
+                "/system/bin/hw/android\\.hardware\\.thermal@2\\.0-service\\.bridge               u:object_r:gw_oww251_bridge_exec:s0",
+                "/system/bin/dccservice_stub                                                      u:object_r:gw_oww251_bridge_exec:s0",
+                "/system/bin/gw_oww251_diag\\.sh                                                  u:object_r:gw_oww251_bridge_exec:s0",
+            ]
+        )
+        out_plat_fc = args.out_dir / "plat_file_contexts"
+        out_plat_fc.write_text("\n".join(plat_fc_lines) + "\n", encoding="utf-8")
+
+        sext_fc_txt = ""
+        if args.oww_sext_fc and args.oww_sext_fc.exists():
+            sext_fc_lines: List[str] = []
+            stripped_sext = 0
+            for line in args.oww_sext_fc.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if s and not s.startswith("#"):
+                    rx = s.split()[0]
+                    # Strip dead Qualcomm qti_qbg_main (vendor_sysfs_battery_supply) and
+                    # deduplicate regexes already declared in plat/vendor (e.g. /data/nfc).
+                    if "vendor_sysfs_battery_supply" in s or "/sys/module/qti_qbg_main" in rx or rx in seen_regexes:
+                        stripped_sext += 1
+                        continue
+                    seen_regexes.add(rx)
+                sext_fc_lines.append(line)
+            out_sext_fc = args.out_dir / "system_ext_file_contexts"
+            sext_fc_txt = "\n".join(sext_fc_lines) + "\n"
+            out_sext_fc.write_text(sext_fc_txt, encoding="utf-8")
+            print(f"[SELinux Bridge] Cleaned system_ext_file_contexts ({stripped_sext} QTI/duplicate lines removed)")
+
+        prod_fc_txt = ""
+        if args.oww_prod_fc and args.oww_prod_fc.exists():
+            prod_fc_txt = args.oww_prod_fc.read_text(encoding="utf-8")
+
+        odm_fc = args.odm_selinux / "odm_file_contexts"
+        odm_fc_txt = odm_fc.read_text(encoding="utf-8") if odm_fc.exists() else ""
+
+    if args.secilc:
+        out_bin = args.out_dir / "sepolicy_verified.bin"
+        cmd = [
+            str(args.secilc),
+            "-m",
+            "-M",
+            "true",
+            "-G",
+            "-N",
+            "-c",
+            "30",
+            str(out_plat),
+            str(out_map),
+            str(args.oww_sext),
+            str(args.oww_prod),
+            str(args.vendor_selinux / "plat_pub_versioned.cil"),
+            str(args.vendor_selinux / "vendor_sepolicy.cil"),
+        ]
+        odm_cil = args.odm_selinux / "odm_sepolicy.cil"
+        if odm_cil.exists():
+            cmd.append(str(odm_cil))
+        cmd.extend(["-o", str(out_bin), "-f", "/dev/null"])
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.stderr.write(f"[FAIL] secilc failed (rc={r.returncode}):\n{r.stderr}\n")
+            sys.exit(r.returncode)
+        print(f"[PASS] secilc compiled {out_bin} ({out_bin.stat().st_size} B, policy ver 30)")
+
+        if args.oww_plat_fc and args.checkfc:
+            combined_parts = [out_plat_fc.read_text(encoding="utf-8")]
+            part_names = ["plat"]
+            if sext_fc_txt:
+                combined_parts.append(sext_fc_txt)
+                part_names.append("system_ext")
+            if prod_fc_txt:
+                combined_parts.append(prod_fc_txt)
+                part_names.append("product")
+            if vfc_txt:
+                combined_parts.append(vfc_txt)
+                part_names.append("vendor")
+            if odm_fc.exists():
+                combined_parts.append(odm_fc_txt)
+                part_names.append("odm")
+
+            combined_fc = args.out_dir / "combined_file_contexts"
+            combined_fc.write_text("\n".join(combined_parts) + "\n", encoding="utf-8")
+            rc = subprocess.run(
+                [str(args.checkfc), str(out_bin), str(combined_fc)],
+                capture_output=True,
+                text=True,
+            )
+            if rc.returncode != 0:
+                sys.stderr.write(f"[FAIL] checkfc failed (rc={rc.returncode}):\n{rc.stderr}\n{rc.stdout}\n")
+                sys.exit(rc.returncode)
+            print(
+                f"[PASS] checkfc verified {len(part_names)}-partition file_contexts "
+                f"({'+'.join(part_names)}: 0 invalid, 0 duplicate)"
+            )
+
+
+if __name__ == "__main__":
+    main()

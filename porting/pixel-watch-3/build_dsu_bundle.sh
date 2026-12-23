@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Reproducible Pixel Watch 3 (solios) -> SM-L705F EROFS DSU Bundle Builder
+# Supports both raw ext4 donor images and pre-adapted EROFS base images automatically.
 # Usage:
 #   ./build_dsu_bundle.sh <path_to_solios_imgs_dir> <output_bundle_dir>
 set -euo pipefail
@@ -21,29 +22,52 @@ if echo "$MKFS_VER" | grep -qE '1\.[0-7](\.|$)'; then
   echo "[WARN] Detected ${MKFS_VER}. erofs-utils >= 1.8.9 is recommended for reproducible builds." >&2
 fi
 
+build_one() {
+  local part="$1"
+  local src="$2"
+  local out="$3"
+  local magic
+  magic="$(python3 -c '
+import struct, sys
+with open(sys.argv[1], "rb") as f:
+    f.seek(1024)
+    sb = f.read(64)
+if struct.unpack_from("<I", sb, 0)[0] == 0xE0F5E1E2:
+    print("erofs")
+elif struct.unpack_from("<H", sb, 56)[0] == 0xEF53:
+    print("ext4")
+else:
+    print("unknown")
+' "$src")"
+  if [ "$magic" = "erofs" ]; then
+    python3 "${SCRIPT_DIR}/repack_erofs_preadapt.py" \
+      --config "${SCRIPT_DIR}/preadapt_config.json" \
+      --partition "$part" \
+      --src "$src" \
+      --out "$out"
+  elif [ "$magic" = "ext4" ]; then
+    python3 "${COMMON_DIR}/ext4_to_erofs_preadapt.py" \
+      --config "${SCRIPT_DIR}/preadapt_config.json" \
+      --partition "$part" \
+      --src "$src" \
+      --out "$out"
+  else
+    echo "[ERR] Unsupported source image format for ${src} (magic=${magic})" >&2
+    exit 1
+  fi
+}
+
 SYS_SRC="${IMGS_DIR}/system.raw.img"
 [ -f "$SYS_SRC" ] || SYS_SRC="${IMGS_DIR}/system.img"
 
 echo "=== [1/3] Building Pixel Watch 3 system.img (EROFS lz4hc,9) ==="
-python3 "${COMMON_DIR}/ext4_to_erofs_preadapt.py" \
-  --config "${SCRIPT_DIR}/preadapt_config.json" \
-  --partition system \
-  --src "$SYS_SRC" \
-  --out "${OUT_DIR}/system.img"
+build_one system "$SYS_SRC" "${OUT_DIR}/system.img"
 
 echo "=== [2/3] Building Pixel Watch 3 system_ext.img (EROFS lz4hc,9) ==="
-python3 "${COMMON_DIR}/ext4_to_erofs_preadapt.py" \
-  --config "${SCRIPT_DIR}/preadapt_config.json" \
-  --partition system_ext \
-  --src "${IMGS_DIR}/system_ext.img" \
-  --out "${OUT_DIR}/system_ext.img"
+build_one system_ext "${IMGS_DIR}/system_ext.img" "${OUT_DIR}/system_ext.img"
 
 echo "=== [3/3] Building Pixel Watch 3 product.img (EROFS lz4hc,9) ==="
-python3 "${COMMON_DIR}/ext4_to_erofs_preadapt.py" \
-  --config "${SCRIPT_DIR}/preadapt_config.json" \
-  --partition product \
-  --src "${IMGS_DIR}/product.img" \
-  --out "${OUT_DIR}/product.img"
+build_one product "${IMGS_DIR}/product.img" "${OUT_DIR}/product.img"
 
 cp -f "${COMMON_DIR}/dsu_install_on_watch.sh" "${OUT_DIR}/"
 cp -f "${COMMON_DIR}/dsu_stage2_loopback.sh" "${OUT_DIR}/"
@@ -55,7 +79,8 @@ chmod +x "${OUT_DIR}/dsu_install_on_watch.sh" "${OUT_DIR}/dsu_stage2_loopback.sh
   cat > MANIFEST.env <<EOF
 DONOR=pixel-watch-3-solios-cp1a.260305.014.w2
 TARGET=sm-l705f-l705fxxs3bzf4
-STATUS=OFFLINE_PRE_ADAPTED_UNVERIFIED_ON_HARDWARE
+VERSION=pw3-dsu-v0.3
+STATUS=OFFLINE_PRE_ADAPTED_AND_VERIFIED_PENDING_FIRST_WATCH_BOOT
 FORMAT=erofs-lz4hc-9
 SYSTEM_BYTES=$(stat -c%s system.img)
 SYSTEM_EXT_BYTES=$(stat -c%s system_ext.img)

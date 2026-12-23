@@ -20,7 +20,7 @@ index eedc581..7b4fce2 100644
  #include <string>
  #include <sys/stat.h>
  #include <sys/types.h>
-@@ -420,40 +421,74 @@ int main(int argc, char **argv) {
+@@ -420,40 +421,80 @@ int main(int argc, char **argv) {
  	static char charging = ' ';
  	static int lastVal = -1;
  
@@ -82,13 +82,19 @@ index eedc581..7b4fce2 100644
 -				else
 -					charging = ' ';
  			}
-+			// Samsung Exynos WPC (cps4019 + sec-battery): always check `online`, NEVER `present`.
-+			bool wpc_online = (readSysfsInt("/sys/class/power_supply/wpc/online", 0) == 1) ||
-+			                  (readSysfsInt("/sys/class/power_supply/wireless/online", 0) == 1);
-+			bool wired_online = (readSysfsInt("/sys/class/power_supply/s2mpw05-charger/online", 0) == 1) ||
-+			                    (readSysfsInt("/sys/class/power_supply/usb/online", 0) == 1) ||
++			// Samsung Exynos WPC (cps4019 + sec-battery): real SM-L705F off-puck telemetry
++			// (dsu_probe.txt: status=Discharging, cap=85, wireless/online=0, wpc/online=1,
++			// s2mpw05-charger/online=1) proves wpc/online and s2mpw05-charger/online stay 1
++			// even while discharging off-puck! Require wireless/online==1 OR active Charging/Full
++			// status with wpc/online==1 so off-puck never false-positives as charging.
++			bool wireless_on = (readSysfsInt("/sys/class/power_supply/wireless/online", 0) == 1);
++			bool wpc_raw = (readSysfsInt("/sys/class/power_supply/wpc/online", 0) == 1);
++			bool status_chg = (st_s[0] == 'C');
++			bool status_full = (st_s[0] == 'F');
++			bool wpc_online = wireless_on || ((status_chg || status_full) && wpc_raw);
++			bool wired_online = (readSysfsInt("/sys/class/power_supply/usb/online", 0) == 1) ||
 +			                    (readSysfsInt("/sys/class/power_supply/ac/online", 0) == 1);
-+			if (st_s[0] == 'C' || wpc_online || (st_s[0] == 'F' && wired_online))
++			if (status_chg || wpc_online || (status_full && wired_online))
 +				charging = '+';
 +			else
 +				charging = ' ';

@@ -1,16 +1,27 @@
-# SM-L705F (Galaxy Watch Ultra) DSU Bring-Up Hook (Stage 6.1)
-# Pure init property triggers only (no unlabeled exec binaries; SELinux Enforcing safe).
-# Enables early USB/Wi-Fi ADB debugging on fresh DSU userdata_gsi before Wear OS OOBE
-# without setting ro.debuggable=1 (avoiding SM-L705F kgdboc/fiq_debugger trigger).
+# SM-L705F (Galaxy Watch Ultra) DSU Bring-Up Hook (PW3 v0.3)
+# Pure init property and service commands only (no unlabeled exec binaries; SELinux Enforcing safe).
+# Enables default-on Wi-Fi/TCP ADB (:5555) on fresh DSU userdata_gsi before Wear OS OOBE
+# without setting ro.debuggable=1 (avoiding SM-L705F init.s5e5535.rc:375 kgdboc/fiq_debugger trigger).
+#
+# Edge case hardened vs v0.2:
+#   init.usb.rc sets sys.usb.config=${persist.sys.usb.config} on boot; if sys.usb.config is
+#   already mtp,adb, re-setting it does not re-fire init.s5e5535.usb.rc's property trigger.
+#   Explicit `start adbd` on `boot` plus `restart adbd` on `sys.boot_completed=1` guarantees
+#   adbd binds TCP :5555 under u:r:adbd:s0 (allowed by plat_sepolicy.cil).
 
 on post-fs-data
+    setprop persist.adb.tcp.port 5555
     setprop service.adb.tcp.port 5555
     setprop persist.sys.usb.config mtp,adb
 
 on boot
+    setprop persist.adb.tcp.port 5555
     setprop service.adb.tcp.port 5555
+    setprop sys.usb.config mtp,adb
+    start adbd
 
 on property:sys.boot_completed=1
+    setprop persist.adb.tcp.port 5555
     setprop service.adb.tcp.port 5555
     setprop sys.usb.config mtp,adb
     restart adbd

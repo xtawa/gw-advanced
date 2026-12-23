@@ -1,0 +1,6 @@
+# Samsung Galaxy Watch Ultra (SM-L705F / s5e5535) s2mpw05-power-keys mapping (PW3 v0.3)
+# Proven from DTBO (dtb_002_000.dts) & live watch probe.txt:
+#   /dev/input/event4 s2mpw05-power-keys: linux,code = 0x74 (116 = KEY_POWER)
+# Top-right physical button maps to Pixel Watch 3 primary crown button (POWER):
+#   1x = Home / App Launcher, 2x = Google Wallet, very-long-press = Power Menu, 2s hold = Exit Water Lock.
+key 116   POWER             WAKE

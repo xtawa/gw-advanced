@@ -222,10 +222,14 @@ static void eval_battery(const std::string& root, char& charging, bool& wpc_onli
         if (!fgets(st_s, sizeof(st_s), f)) st_s[0] = '\0';
         fclose(f);
     }
-    wpc_online = (readSysfsInt(root + "/wpc/online", 0) == 1) ||
-                 (readSysfsInt(root + "/wireless/online", 0) == 1);
-    bool wired = (readSysfsInt(root + "/s2mpw05-charger/online", 0) == 1);
-    charging = (st_s[0] == 'C' || wpc_online || (st_s[0] == 'F' && wired)) ? '+' : ' ';
+    bool wireless_on = (readSysfsInt(root + "/wireless/online", 0) == 1);
+    bool wpc_raw = (readSysfsInt(root + "/wpc/online", 0) == 1);
+    bool status_chg = (st_s[0] == 'C');
+    bool status_full = (st_s[0] == 'F');
+    wpc_online = wireless_on || ((status_chg || status_full) && wpc_raw);
+    bool wired = (readSysfsInt(root + "/usb/online", 0) == 1) ||
+                 (readSysfsInt(root + "/ac/online", 0) == 1);
+    charging = (status_chg || wpc_online || (status_full && wired)) ? '+' : ' ';
     int raw_t = readSysfsInt(root + "/battery/temp", -9999);
     char tbuf[24] = "N/A";
     if (raw_t > -500 && raw_t < 1200) {
@@ -293,18 +297,21 @@ int main(int argc, char** argv) {
     sl.sCurTouchX = sl.mRenderX + (((sl.mRenderW - sl.sTouchW) * 82) / 100);
     assert(sl.release());
 
-    // D. Samsung WPC battery tests using fixture dir argv[1]
-    assert(argc == 4);
+    // D. Samsung WPC battery tests using fixture dirs argv[1..4]
+    assert(argc == 5);
     char chg; bool wpc; std::string detail, alert;
-    // Case 1: probe.txt real state (cap=100, status=Discharging, wpc/online=1, temp=334)
+    // Case 1: on-puck Full with wpc/online=1
     eval_battery(argv[1], chg, wpc, detail, alert);
     assert(chg == '+' && wpc == true && detail == "100%+ WPC 33.4C" && alert == "0");
-    // Case 2: high coil temp >= 44.0C alert
+    // Case 2: high coil temp >= 44.0C alert during active WPC charging
     eval_battery(argv[2], chg, wpc, detail, alert);
     assert(chg == '+' && wpc == true && detail == "74%+ WPC 45.2C" && alert == "1");
-    // Case 3: off puck (wpc/present=1 MUST NOT fool wpc/online=0!)
+    // Case 3: real dsu_probe.txt off-puck state (Discharging, cap=85, wireless/online=0, wpc/online=1!)
     eval_battery(argv[3], chg, wpc, detail, alert);
-    assert(chg == ' ' && wpc == false && detail == "62% 29.5C" && alert == "0");
+    assert(chg == ' ' && wpc == false && detail == "85% 34.1C" && alert == "0");
+    // Case 4: on-puck wireless/online=1 trickle even if status=Discharging
+    eval_battery(argv[4], chg, wpc, detail, alert);
+    assert(chg == '+' && wpc == true && detail == "100%+ WPC 32.0C" && alert == "0");
 
     printf("ALL C++ UNIT TESTS PASSED!\n");
     return 0;
@@ -320,21 +327,24 @@ int main(int argc, char** argv) {
                 check=True,
             )
 
-            def mk_case(name, cap, status, temp, wpc_online, wpc_present=1):
+            def mk_case(name, cap, status, temp, wpc_online, wireless_online=0, wpc_present=1):
                 cdir = tdp / name
                 (cdir / "battery").mkdir(parents=True)
                 (cdir / "wpc").mkdir(parents=True)
+                (cdir / "wireless").mkdir(parents=True)
                 (cdir / "battery" / "capacity").write_text(f"{cap}\n")
                 (cdir / "battery" / "status").write_text(f"{status}\n")
                 (cdir / "battery" / "temp").write_text(f"{temp}\n")
                 (cdir / "wpc" / "online").write_text(f"{wpc_online}\n")
                 (cdir / "wpc" / "present").write_text(f"{wpc_present}\n")
+                (cdir / "wireless" / "online").write_text(f"{wireless_online}\n")
                 return str(cdir)
 
-            c1 = mk_case("case1_probe_trickle", 100, "Discharging", 334, 1)
-            c2 = mk_case("case2_hot_wpc", 74, "Charging", 452, 1)
-            c3 = mk_case("case3_bat_only", 62, "Discharging", 295, 0, wpc_present=1)
-            res = subprocess.run([str(exe), c1, c2, c3], capture_output=True, text=True, check=True)
+            c1 = mk_case("case1_full_wpc", 100, "Full", 334, 1, wireless_online=0)
+            c2 = mk_case("case2_hot_wpc", 74, "Charging", 452, 1, wireless_online=1)
+            c3 = mk_case("case3_dsu_probe_off_puck", 85, "Discharging", 341, 1, wireless_online=0, wpc_present=1)
+            c4 = mk_case("case4_trickle_wireless", 100, "Discharging", 320, 1, wireless_online=1)
+            res = subprocess.run([str(exe), c1, c2, c3, c4], capture_output=True, text=True, check=True)
             self.assertIn("ALL C++ UNIT TESTS PASSED!", res.stdout)
 
     def test_03_theme_geometry_and_soong_compat(self):

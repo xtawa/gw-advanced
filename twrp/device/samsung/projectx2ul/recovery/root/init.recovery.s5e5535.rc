@@ -13,6 +13,7 @@ import /init.recovery.gw_wifi.rc
 
 on init
     export LD_LIBRARY_PATH /system/lib:/vendor/lib:/vendor/lib/hw
+    export TMPDIR /tmp
     write /proc/sys/kernel/hung_task_timeout_secs 0
     start watchdogd
 

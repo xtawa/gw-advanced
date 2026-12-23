@@ -1,0 +1,13 @@
+# =============================================================================
+# OWW251 on SM-L705F Stage-1 Early Boot Diagnostics & Persistent /cache Logger
+# Captures dmesg, logcat, service/HAL status, SurfaceFlinger, DRM, tombstones,
+# and TCP 5555 adbd socket state to /cache/oww251_boot.log (survives reboot
+# back into stock One UI Watch or TWRP!).
+# =============================================================================
+
+service gw_oww251_diag /system/bin/sh /system/bin/gw_oww251_diag.sh
+    class core
+    user root
+    group root system log graphics readproc inet
+    oneshot
+    seclabel u:r:gw_oww251_bridge:s0

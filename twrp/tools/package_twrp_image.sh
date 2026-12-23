@@ -87,6 +87,22 @@ fi
 # Clean build-only helper files from /twres
 rm -rf "$STAGE/twres/generate_assets.py" "$STAGE/twres/__pycache__"
 
+# Always sync latest repo GW scripts and recovery init rc files so incremental mka never ships stale copies
+cp -f "$REPO_ROOT/recovery/wifi/gw_wifiadb.sh" "$STAGE/system/bin/gw_wifiadb.sh"
+cp -f "$REPO_ROOT/recovery/power/gw_powerd.sh" "$STAGE/system/bin/gw_powerd.sh"
+cp -f "$REPO_ROOT/twrp/device/samsung/projectx2ul/recovery/root/system/bin/gw_twrp_ctl.sh" "$STAGE/system/bin/gw_twrp_ctl.sh"
+for rcfile in init.recovery.s5e5535.rc init.recovery.samsung.rc init.recovery.gw_wifi.rc; do
+    cp -f "$REPO_ROOT/twrp/device/samsung/projectx2ul/recovery/root/$rcfile" "$STAGE/$rcfile"
+done
+
+# Guard: Android mksh heredocs (<<EOF) fail in recovery when /data/local/tmp does not exist
+for sc in gw_wifiadb.sh gw_powerd.sh gw_twrp_ctl.sh; do
+    if grep -q '<<' "$STAGE/system/bin/$sc"; then
+        echo "ERROR: Forbidden mksh heredoc (<<) found in $sc!" >&2
+        exit 1
+    fi
+done
+
 # Ensure executable permissions on all recovery scripts and stock16 binaries
 chmod 0755 "$STAGE/system/bin/"* 2>/dev/null || true
 chmod 0755 "$STAGE/system/stock16/bin/"* 2>/dev/null || true

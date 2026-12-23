@@ -1,0 +1,18 @@
+# Samsung Galaxy Watch Ultra (SM-L705F, Exynos W1000 s5e5535/erd5535) hardware properties (PW3 v0.3)
+# Imported by /product/etc/build.prop via: import /product/etc/build_${ro.boot.hardware}.prop
+# Installed at both /product/etc/build_s5e5535.prop and /product/etc/build_erd5535.prop.
+# Scaled cleanly from build_sol.prop (456x456) to SM-L705F 480x480 circular 340 dpi (center 240,240; r=240).
+ro.product.device_for_attestation=sol
+ro.product.name_for_attestation=sol
+# Top-right Home/Power button (s2mpw05-power-keys, KEY_POWER 116, ~2 o'clock / -30 deg)
+ro.power.location.x=448
+ro.power.location.y=120
+ro.power.rotated.x=32
+ro.power.rotated.y=360
+# Bottom-right Side button (gpio_keys, KEY_APPSELECT 580 -> STEM_PRIMARY, ~4 o'clock / +30 deg)
+ro.stem_primary.location.x=448
+ro.stem_primary.location.y=360
+ro.stem_primary.rotated.x=32
+ro.stem_primary.rotated.y=120
+# Pixel Watch 3 45mm circular boot animation (/product/media/bootanimation-456.zip)
+ro.product.bootanim.file=bootanimation-456.zip

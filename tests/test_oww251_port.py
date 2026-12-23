@@ -1,0 +1,328 @@
+"""Unit tests for the China OPPO Watch X2 (OWW251) -> SM-L705F Stage-1 + Stage-2 port."""
+
+from __future__ import annotations
+
+import json
+import re
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PORT_DIR = REPO_ROOT / "porting" / "oppo-watch-x2-cn"
+OVERLAY_DIR = PORT_DIR / "overlay_files"
+BRIDGES_DIR = PORT_DIR / "hal_bridges"
+SELINUX_SCRIPT = PORT_DIR / "selinux" / "generate_202504_bridge.py"
+
+EXPECTED_STAGE1_BINS = [
+    "system/bin/hw/android.hardware.graphics.allocator@4.0-service.bridge",
+    "system/bin/hw/android.hardware.graphics.composer@2.1-service.bridge",
+    "system/bin/hw/android.hardware.keymaster@4.0-service.soft",
+    "system/bin/hw/android.hardware.health@2.1-service.bridge",
+    "system/bin/dccservice_stub",
+]
+
+EXPECTED_STAGE2_BINS = [
+    "system/bin/hw/android.hardware.sensors@2.1-service.bridge",
+    "system/bin/hw/android.hardware.audio@6.0-service.bridge",
+    "system/bin/hw/android.hardware.wifi@1.4-service.bridge",
+    "system/bin/hw/android.hardware.wifi.supplicant@1.3-service.bridge",
+    "system/bin/hw/android.hardware.light@2.0-service.bridge",
+    "system/bin/hw/android.hardware.gatekeeper@1.0-service.bridge",
+    "system/bin/hw/android.hardware.nfc@1.2-service.bridge",
+    "system/bin/hw/android.hardware.thermal@2.0-service.bridge",
+]
+
+EXPECTED_MANIFEST_HALS = {
+    ("android.hardware.graphics.allocator", "4.0", "IAllocator"),
+    ("android.hardware.graphics.composer", "2.1", "IComposer"),
+    ("android.hardware.keymaster", "4.0", "IKeymasterDevice"),
+    ("android.hardware.health", "2.1", "IHealth"),
+    ("android.hardware.sensors", "2.1", "ISensors"),
+    ("android.hardware.audio", "6.0", "IDevicesFactory"),
+    ("android.hardware.wifi", "1.4", "IWifi"),
+    ("android.hardware.wifi.supplicant", "1.3", "ISupplicant"),
+    ("android.hardware.light", "2.0", "ILight"),
+    ("android.hardware.gatekeeper", "1.0", "IGatekeeper"),
+    ("android.hardware.nfc", "1.2", "INfc"),
+    ("android.hardware.thermal", "2.0", "IThermal"),
+}
+
+
+def test_no_binary_blobs_in_port_directory() -> None:
+    """Repository must contain zero compiled ELF binaries or disk images."""
+    forbidden_exts = {".so", ".img", ".o", ".a", ".bin", ".apk", ".jar", ".zip"}
+    for p in PORT_DIR.rglob("*"):
+        if not p.is_file():
+            continue
+        assert p.suffix.lower() not in forbidden_exts, f"Forbidden binary artifact in git tree: {p}"
+        header = p.read_bytes()[:4]
+        assert header != b"\x7fELF", f"ELF binary found in git tree: {p}"
+
+
+def test_preadapt_config_stage1_and_stage2_invariants() -> None:
+    cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+    sys_part = cfg["partitions"]["system"]
+    prod_part = cfg["partitions"]["product"]
+
+    added_paths = {entry["path"] for entry in sys_part["add_files"]}
+    for b in EXPECTED_STAGE1_BINS + EXPECTED_STAGE2_BINS:
+        assert b in added_paths, f"Missing bridge executable in preadapt_config.json: {b}"
+
+    for shim in [
+        "system/lib/libbinder_ndk.so",
+        "system/lib/libbinder_nd0.so",
+        "system/lib/libnativewindow.so",
+        "system/lib/libnativewindo0.so",
+        "system/lib/libvintf_compat.so",
+    ]:
+        assert shim in added_paths, f"Missing shim in preadapt_config.json: {shim}"
+
+    for overlay in [
+        "system/etc/audio_policy_configuration_a2dp_offload_disabled.xml",
+        "system/etc/audio_policy_configuration_bluetooth_legacy_hal.xml",
+        "system/usr/idc/sec_touchscreen.idc",
+        "system/usr/idc/detent_bezel.idc",
+        "system/usr/keylayout/gpio_keys.kl",
+        "system/usr/keylayout/s2mpw05-power-keys.kl",
+        "system/etc/vintf/manifest/oww251_bridges.xml",
+        "system/etc/init/gw_oww251_port.rc",
+    ]:
+        assert overlay in added_paths, f"Missing overlay file in preadapt_config.json: {overlay}"
+
+    # Verify Qualcomm bt_vendor.conf is stripped
+    assert "system/etc/bluetooth/bt_vendor.conf" in sys_part["delete_paths"]
+
+    # Verify Stage-1 safety & ADB :5555 invariants
+    prop_def = sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]
+    build_prop = sys_part["prop_patches"]["system/build.prop"]["set_keys"]
+    prod_prop = prod_part["prop_patches"]["build.prop"]["set_keys"]
+
+    assert prop_def["ro.debuggable"] == "0", "ro.debuggable MUST remain 0 to avoid kgdboc on ttyFIQ1"
+    assert prop_def["ro.adb.secure"] == "0"
+    assert prop_def["service.adb.tcp.port"] == "5555"
+    assert prop_def["persist.adb.tcp.port"] == "5555"
+    assert prop_def["sys.use_memfd"] == "true"
+
+    # Verify Stage-2 audio policy overrides win over vendor/build.prop via product/build.prop too
+    for pset in (prop_def, build_prop, prod_prop):
+        assert pset["persist.bluetooth.a2dp_offload.disabled"] == "true"
+        assert pset["persist.bluetooth.bluetooth_audio_hal.disabled"] == "true"
+        assert pset["sys.use_memfd"] == "true"
+
+    # Verify QTI audio props are stripped from system/build.prop
+    rm_keys = set(sys_part["prop_patches"]["system/build.prop"]["remove_keys"])
+    rm_pref = set(sys_part["prop_patches"]["system/build.prop"]["remove_prefixes"])
+    assert {"tunnel.audio.encode", "audio.offload.buffer.size.kb", "audio.offload.gapless.enabled"} <= rm_keys
+    assert {"ro.qc.sdk.audio.", "persist.audio.fluence."} <= rm_pref
+
+
+def test_vintf_bridges_manifest_declares_all_12_hidl_hals() -> None:
+    root = ET.parse(OVERLAY_DIR / "oww251_bridges.xml").getroot()
+    assert root.tag == "manifest"
+    assert root.attrib.get("type") == "framework"
+
+    found = set()
+    for hal in root.findall("hal"):
+        assert hal.attrib.get("format") == "hidl"
+        name = hal.findtext("name")
+        transport = hal.findtext("transport")
+        version = hal.findtext("version")
+        iface = hal.find("interface")
+        assert transport == "hwbinder"
+        assert iface is not None
+        assert iface.findtext("instance") == "default"
+        found.add((name, version, iface.findtext("name")))
+
+    assert found == EXPECTED_MANIFEST_HALS
+
+
+def test_audio_policy_v10_xml_self_contained_and_valid() -> None:
+    xml_path = OVERLAY_DIR / "audio_policy_configuration_a2dp_offload_disabled.xml"
+    raw = xml_path.read_text(encoding="utf-8")
+    assert "<xi:include" not in raw, "Audio policy XML must be 100% self-contained with zero xi:include"
+
+    root = ET.parse(xml_path).getroot()
+    assert root.tag == "audioPolicyConfiguration"
+    assert root.attrib.get("version") == "1.0"
+
+    modules = {m.attrib["name"]: m for m in root.findall("./modules/module")}
+    assert {"primary", "bluetooth", "r_submix"} <= set(modules.keys())
+
+    # Validate v1.0 syntax on every profile and mixPort (comma-separated rates/masks, |-separated flags)
+    for prof in root.findall(".//profile"):
+        rates = prof.attrib.get("samplingRates", "")
+        masks = prof.attrib.get("channelMasks", "")
+        if rates:
+            assert " " not in rates, f"v1.0 samplingRates must be comma-separated, got: {rates!r}"
+        if masks:
+            assert " " not in masks, f"v1.0 channelMasks must be comma-separated, got: {masks!r}"
+
+    for mp in root.findall(".//mixPort"):
+        flags = mp.attrib.get("flags", "")
+        if flags:
+            assert " " not in flags, f"v1.0 flags must be '|'-separated, got: {flags!r}"
+
+    # Verify primary module declares Speaker and Built-In Mic
+    pri_devices = {dp.attrib["type"] for dp in modules["primary"].findall("./devicePorts/devicePort")}
+    assert "AUDIO_DEVICE_OUT_SPEAKER" in pri_devices
+    assert "AUDIO_DEVICE_IN_BUILTIN_MIC" in pri_devices
+
+    # Verify every <volume ref="..."> resolves to a defined <reference name="...">
+    refs_defined = {r.attrib["name"] for r in root.findall("./volumes/reference")}
+    refs_used = {v.attrib["ref"] for v in root.findall("./volumes/volume") if "ref" in v.attrib}
+    missing_refs = refs_used - refs_defined
+    assert not missing_refs, f"Undefined volume curve references: {missing_refs}"
+
+
+def test_init_rc_services_and_invariants() -> None:
+    rc_txt = (OVERLAY_DIR / "gw_oww251_port.rc").read_text(encoding="utf-8")
+
+    # Stock composer3 & displayoffload2 preemption
+    assert "service vendor.hwcomposer-3 /system/bin/true" in rc_txt
+    assert "service exynosdisplayoffload2 /system/bin/true" in rc_txt
+
+    # All 13 bridge executables registered
+    for b in EXPECTED_STAGE1_BINS + EXPECTED_STAGE2_BINS:
+        assert f"/{b}" in rc_txt, f"Bridge executable missing from gw_oww251_port.rc: /{b}"
+
+    # ADB :5555 default-on & safety invariants
+    assert "setprop service.adb.tcp.port 5555" in rc_txt
+    assert "setprop persist.adb.tcp.port 5555" in rc_txt
+    assert "start adbd" in rc_txt
+    assert "ro.debuggable 1" not in rc_txt
+
+    # Stage-2 audio & memfd overrides
+    assert "setprop sys.use_memfd true" in rc_txt
+    assert "setprop persist.bluetooth.a2dp_offload.disabled true" in rc_txt
+    assert "setprop persist.bluetooth.bluetooth_audio_hal.disabled true" in rc_txt
+
+
+def test_input_overlays_match_sm_l705f_hardware() -> None:
+    bezel = (OVERLAY_DIR / "detent_bezel.idc").read_text(encoding="utf-8")
+    assert "device.internal = 1" in bezel
+    assert "device.type = rotaryEncoder" in bezel
+    assert "device.res = 3.82" in bezel
+    assert "device.scalingFactor = -1.0" in bezel
+
+    pwr = (OVERLAY_DIR / "s2mpw05-power-keys.kl").read_text(encoding="utf-8")
+    assert re.search(r"key\s+116\s+POWER\s+WAKE", pwr)
+
+    gpio = (OVERLAY_DIR / "gpio_keys.kl").read_text(encoding="utf-8")
+    assert re.search(r"key\s+580\s+BACK\s+WAKE", gpio)
+
+    ts = (OVERLAY_DIR / "sec_touchscreen.idc").read_text(encoding="utf-8")
+    assert "touch.deviceType = touchScreen" in ts
+
+
+def test_selinux_bridge_generator_covers_all_bridges_and_anon_inode() -> None:
+    src = SELINUX_SCRIPT.read_text(encoding="utf-8")
+    for b in EXPECTED_STAGE1_BINS + EXPECTED_STAGE2_BINS:
+        exe_name = Path(b).name.replace(".", "\\\\.")
+        assert exe_name in src, f"Missing file_contexts entry in generate_202504_bridge.py for {b}"
+
+    for hw in [
+        "hal_sensors_hwservice",
+        "hal_audio_hwservice",
+        "hal_wifi_hwservice",
+        "hal_wifi_supplicant_hwservice",
+        "hal_light_hwservice",
+        "hal_gatekeeper_hwservice",
+        "hal_nfc_hwservice",
+        "hal_thermal_hwservice",
+    ]:
+        assert hw in src, f"Missing Stage-2 hwservice allow rule: {hw}"
+
+    assert "ctl_start_prop" in src
+
+    # Import and test patch_plat_sepolicy directly
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("gen_202504", SELINUX_SCRIPT)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    sample = "(classorder (file dir))\n"
+    patched = mod.patch_plat_sepolicy(sample)
+    assert "(classorder (file dir anon_inode))" in patched
+    assert "(class anon_inode ())" in patched
+    assert "(classcommon anon_inode file)" in patched
+    # Idempotence
+    assert mod.patch_plat_sepolicy(patched) == patched
+
+
+def test_critical_wire_format_regression_guards() -> None:
+    """Guard against wire-format regressions proven against SM-L705F vendor .so binaries."""
+    # 1. Sensors AIDL Event must be 96 bytes (0x60) and use memfd_create
+    sensors_src = (BRIDGES_DIR / "sensors_bridge" / "sensors21_bridge_service.cpp").read_text(encoding="utf-8")
+    assert "static_assert(sizeof(AidlSensorEvent) == 96" in sensors_src
+    assert "SYS_memfd_create" in sensors_src or "memfd_create" in sensors_src
+
+    # 2. SupplicantStateChangeData reads ssid BEFORE 6-byte fixed bssid
+    sup_src = (BRIDGES_DIR / "supplicant_bridge" / "supplicant13_bridge_service.cpp").read_text(encoding="utf-8")
+    case34 = sup_src.split("case 34:", 1)[1].split("break;", 1)[0]
+    ssid_pos = case34.find("AParcel_readByteArray(in, &ssid")
+    bssid_pos = case34.find("AParcel_readByteArray(in, &bssid")
+    assert 0 < ssid_pos < bssid_pos, "SupplicantStateChangeData must read ssid before bssid (verified vs supplicant-V4-ndk.so)"
+
+    # 3. Allocator bridge NativeHandle must NOT read stray outer non_null before AParcel_readParcelFileDescriptor
+    alloc_src = (BRIDGES_DIR / "allocator_bridge" / "allocator_bridge.cpp").read_text(encoding="utf-8")
+    assert "AParcel_readParcelFileDescriptor" in alloc_src
+    assert "AParcel_readInt32(parcel, &non_null)" not in alloc_src.split("for (int32_t i = 0; i < num_fds", 1)[1].split("}", 1)[0]
+
+
+def test_aidl_binder_class_lifecycle_and_safety_invariants() -> None:
+    """Enforce P0-1, P0-2, P1-1, P1-2, P1-3, P2-1 invariants across all AIDL bridges."""
+    sensors_src = (BRIDGES_DIR / "sensors_bridge" / "sensors21_bridge_service.cpp").read_text(encoding="utf-8")
+    wifi_src = (BRIDGES_DIR / "wifi_bridge" / "wifi14_bridge_service.cpp").read_text(encoding="utf-8")
+    sup_src = (BRIDGES_DIR / "supplicant_bridge" / "supplicant13_bridge_service.cpp").read_text(encoding="utf-8")
+
+    # P0-1: All 7 remote AIDL proxy interfaces must define their descriptor and call AIBinder_associateClass
+    assert '"android.hardware.sensors.ISensors"' in sensors_src
+    assert "AIBinder_associateClass(b, sensorsProxyClass())" in sensors_src
+
+    for desc, fn in [
+        ('"android.hardware.wifi.IWifi"', "wifiProxyClass()"),
+        ('"android.hardware.wifi.IWifiChip"', "wifiChipProxyClass()"),
+        ('"android.hardware.wifi.IWifiStaIface"', "wifiStaIfaceProxyClass()"),
+    ]:
+        assert desc in wifi_src
+        assert f"AIBinder_associateClass(" in wifi_src and fn in wifi_src
+
+    for desc, fn in [
+        ('"android.hardware.wifi.supplicant.ISupplicant"', "supplicantProxyClass()"),
+        ('"android.hardware.wifi.supplicant.ISupplicantStaIface"', "staIfaceProxyClass()"),
+        ('"android.hardware.wifi.supplicant.ISupplicantStaNetwork"', "staNetworkProxyClass()"),
+    ]:
+        assert desc in sup_src
+        assert f"AIBinder_associateClass(" in sup_src and fn in sup_src
+
+    # P0-2 & P1-2: Across ALL bridge .cpp files, every AIBinder_Class_define must be function-local static,
+    # and AIBinder_new must NEVER pass raw &mCbCtx or `this`
+    for cpp in sorted(BRIDGES_DIR.rglob("*.cpp")):
+        if cpp.name == "stage2_vendor_wire_test.cpp":
+            continue
+        txt = cpp.read_text(encoding="utf-8")
+        for m in re.finditer(r"^(.*)AIBinder_Class_define\(", txt, re.MULTILINE):
+            prefix = m.group(1)
+            assert "static AIBinder_Class*" in prefix, (
+                f"Non-static AIBinder_Class_define in {cpp.name}: {m.group(0)!r}"
+            )
+        assert not re.search(r"AIBinder_new\([^,]+,\s*(?:&mCbCtx|this)\s*\)", txt), (
+            f"Raw pointer (&mCbCtx / this) passed to AIBinder_new in {cpp.name} (heap UAF risk!)"
+        )
+
+    # P1-1: WifiChip14Bridge remaps AIDL FeatureSetMask bits 0..5 -> HIDL ChipCapabilityMask bits 8..13
+    assert "(static_cast<uint32_t>(aidlFeatureSet) & 0x3fu) << 8" in wifi_src
+    assert wifi_src.count("aidlChipFeatureSetToHidlCapabilities(caps)") >= 2
+
+    # P1-3: getBackend() returns refcounted ScopedAIBinder in sensors21, wifi14, supplicant13
+    assert "ScopedAIBinder getBackend()" in sensors_src
+    assert "ScopedAIBinder getBackend()" in wifi_src
+    assert "ScopedAIBinder getBackend(bool startIfMissing)" in sup_src
+
+    # P2-1: sensors21 maps -12 (ENOMEM) to Result::NO_MEMORY
+    assert "case -12: return V1_0::Result::NO_MEMORY;" in sensors_src
+    assert "case -2: return V1_0::Result::NO_MEMORY;" not in sensors_src
+

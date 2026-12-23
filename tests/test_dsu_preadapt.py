@@ -50,25 +50,77 @@ class TestDsuPreAdaptConfigs(unittest.TestCase):
         self.assertEqual(sys_bp["set_keys"]["ro.adb.secure"], "0")
         self.assertEqual(sys_bp["set_keys"]["service.adb.tcp.port"], "5555")
         self.assertEqual(sys_bp["set_keys"]["ro.wear.comms.offload.enabled"], "false")
+        self.assertEqual(sys_bp["set_keys"]["config.enable_wristorientation"], "0")
+        self.assertEqual(sys_bp["set_keys"]["persist.bluetooth.a2dp_offload.disabled"], "true")
+        self.assertEqual(sys_bp["set_keys"]["ro.gw_port.version"], "pw3-dsu-v0.3")
 
-        # 4. All overlay files must exist & match hardware contracts
-        for fspec in sys_cfg["add_files"]:
-            src = os.path.join(PW3_DIR, fspec["source"])
-            self.assertTrue(os.path.isfile(src), f"Missing overlay file: {src}")
+        # 4. All overlay files across every partition must exist & match hardware contracts
+        for pname, pcfg in cfg["partitions"].items():
+            for fspec in pcfg.get("add_files", []):
+                src = os.path.join(PW3_DIR, fspec["source"])
+                self.assertTrue(os.path.isfile(src), f"Missing overlay file ({pname}): {src}")
+                self.assertTrue(fspec["selinux"].startswith("u:object_r:"))
 
         with open(os.path.join(PW3_DIR, "overlay_files", "gpio_keys.kl"), encoding="utf-8") as fp:
             kl = fp.read()
         self.assertIn("key 580", kl)
-        self.assertIn("BACK", kl)
+        self.assertIn("STEM_PRIMARY", kl)
+
+        with open(os.path.join(PW3_DIR, "overlay_files", "s2mpw05-power-keys.kl"), encoding="utf-8") as fp:
+            pkl = fp.read()
+        self.assertIn("key 116", pkl)
+        self.assertIn("POWER", pkl)
 
         with open(os.path.join(PW3_DIR, "overlay_files", "sec_touchscreen.idc"), encoding="utf-8") as fp:
             idc = fp.read()
         self.assertIn("touch.deviceType = touchScreen", idc)
 
+        with open(os.path.join(PW3_DIR, "overlay_files", "detent_bezel.idc"), encoding="utf-8") as fp:
+            bidc = fp.read()
+        self.assertIn("device.type = rotaryEncoder", bidc)
+        self.assertIn("device.scalingFactor = -1.0", bidc)
+
         with open(os.path.join(PW3_DIR, "overlay_files", "gw_l705f_port.rc"), encoding="utf-8") as fp:
             rc = fp.read()
         self.assertIn("setprop sys.usb.config mtp,adb", rc)
+        self.assertIn("start adbd", rc)
         self.assertIn("restart adbd", rc)
+
+        with open(os.path.join(PW3_DIR, "overlay_files", "build_s5e5535.prop"), encoding="utf-8") as fp:
+            hwprop = fp.read()
+        self.assertIn("ro.product.bootanim.file=bootanimation-456.zip", hwprop)
+        self.assertIn("ro.power.location.x=448", hwprop)
+        self.assertIn("ro.stem_primary.location.x=448", hwprop)
+
+        with open(os.path.join(PW3_DIR, "overlay_files", "libnfc-nci.conf"), encoding="utf-8") as fp:
+            nfc = fp.read()
+        self.assertIn("POLLING_TECH_MASK=0xCF", nfc)
+        self.assertIn("HOST_LISTEN_TECH_MASK=0x07", nfc)
+        self.assertIn("OFFHOST_LISTEN_TECH_MASK=0x07", nfc)
+
+        with open(
+            os.path.join(PW3_DIR, "overlay_files", "audio_policy_configuration_a2dp_offload_disabled.xml"),
+            encoding="utf-8",
+        ) as fp:
+            audio_xml = fp.read()
+        self.assertIn('version="7.0"', audio_xml)
+        self.assertNotIn("xi:include", audio_xml)
+        self.assertNotIn("AUDIO_DEVICE_IN_2MIC", audio_xml)
+
+        prod_cfg = cfg["partitions"]["product"]
+        prod_added = {f["path"] for f in prod_cfg["add_files"]}
+        self.assertIn("etc/build_s5e5535.prop", prod_added)
+        self.assertIn("etc/build_erd5535.prop", prod_added)
+        self.assertIn("etc/libnfc-nci.conf", prod_added)
+        for dead in (
+            "etc/sysconfig/felica_feature.xml",
+            "etc/sysconfig/vendor-apex-allowlist-mcudata.xml",
+            "etc/sysconfig/eos.xml",
+            "etc/sysconfig/ramdump_service_feature.xml",
+        ):
+            self.assertIn(dead, prod_cfg["delete_paths"])
+        self.assertIn("ro.product.ab_ota_partitions", prod_cfg["prop_patches"]["etc/build.prop"]["remove_keys"])
+
 
     def test_l7050_chc_config_safety_invariants(self) -> None:
         cfg = self._load_cfg(os.path.join(L7050_DIR, "preadapt_config.json"))

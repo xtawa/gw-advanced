@@ -28,6 +28,7 @@ service gw_powerd /system/bin/sh /system/bin/gw_powerd.sh
     disabled
     user root
     group root
+    setenv TMPDIR /tmp
     seclabel u:r:recovery:s0
 
 service gw_wifiadb /system/bin/sh /system/bin/gw_wifiadb.sh
@@ -35,6 +36,7 @@ service gw_wifiadb /system/bin/sh /system/bin/gw_wifiadb.sh
     oneshot
     user root
     group root
+    setenv TMPDIR /tmp
     setenv GW_TWRP_MODE 1
     seclabel u:r:recovery:s0
 
@@ -42,4 +44,5 @@ service gw_httpd /system/bin/gw_httpd
     disabled
     user root
     group root
+    setenv TMPDIR /tmp
     seclabel u:r:recovery:s0

@@ -1,0 +1,4 @@
+# Samsung Galaxy Watch Ultra (SM-L705F / s5e5535) gpio_keys mapping
+# s2mpw05-keys button@1: linux,code = 0x74  (116 = KEY_POWER) -> Home / Power
+# gpio_keys    button@1: linux,code = 0x244 (580 = KEY_APPSELECT, pin key-back) -> Back
+key 580   BACK              WAKE

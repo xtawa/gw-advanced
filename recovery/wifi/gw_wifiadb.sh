@@ -23,26 +23,17 @@ GW_ADB_KEYS_DATA="${GW_ADB_KEYS_DATA:-/data/misc/adb/adb_keys}"
 GW_ADB_PORT="${GW_ADB_PORT:-5555}"
 GW_ONCE="${GW_ONCE:-0}"
 
+export TMPDIR="${TMPDIR:-/tmp}"
 mkdir -p "$GW_TMP" /tmp/wpa /tmp/hostapd /tmp/gw-cache 2>/dev/null
 exec >>"$GW_LOG" 2>&1
 echo "gw_wifiadb: start $(date 2>/dev/null || echo boot)"
 
-# Atomic key=value state file read by gw_ui
+# Atomic key=value state file read by gw_ui & TWRP (use printf, never heredoc: Android mksh heredocs require /data/local/tmp)
 write_net_state() {
-    cat <<EOF > "${GW_NET_STATE}.new"
-STATE=$NET_STATE
-MODE=$NET_MODE
-IFACE=$NET_IFACE
-SSID=$NET_SSID
-IP=$NET_IP
-RSSI=$NET_RSSI
-AP_PASS=$NET_AP_PASS
-ADB_STATE=$ADB_STATE
-ADB_PORT=$GW_ADB_PORT
-ADB_AUTH=$ADB_AUTH
-ADB_CLIENTS=$ADB_CLIENTS
-NOTE=$NET_NOTE
-EOF
+    printf 'STATE=%s\nMODE=%s\nIFACE=%s\nSSID=%s\nIP=%s\nRSSI=%s\nAP_PASS=%s\nADB_STATE=%s\nADB_PORT=%s\nADB_AUTH=%s\nADB_CLIENTS=%s\nNOTE=%s\n' \
+        "$NET_STATE" "$NET_MODE" "$NET_IFACE" "$NET_SSID" "$NET_IP" "$NET_RSSI" \
+        "$NET_AP_PASS" "$ADB_STATE" "$GW_ADB_PORT" "$ADB_AUTH" "$ADB_CLIENTS" "$NET_NOTE" \
+        > "${GW_NET_STATE}.new"
     mv "${GW_NET_STATE}.new" "$GW_NET_STATE"
     echo "gw_wifiadb: state=$NET_STATE mode=$NET_MODE iface=$NET_IFACE ip=$NET_IP adb=$ADB_STATE($ADB_AUTH) clients=$ADB_CLIENTS note=$NET_NOTE"
 }
@@ -348,15 +339,33 @@ start_sta() {
     NET_NOTE="Joining Wi-Fi..."
     write_net_state
 
-    # Ensure ctrl_interface=/tmp/wpa exists in runtime copy
-    if grep -q '^ctrl_interface=' "$GW_TMP/wpa.conf" 2>/dev/null; then
-        cp "$GW_TMP/wpa.conf" "$GW_TMP/wpa.run.conf"
-    else
-        { echo "ctrl_interface=/tmp/wpa"; cat "$GW_TMP/wpa.conf"; } > "$GW_TMP/wpa.run.conf"
-    fi
+    # Ensure ctrl_interface=/tmp/wpa and ap_scan=1 exist in runtime copy
+    {
+        grep -q '^ctrl_interface=' "$GW_TMP/wpa.conf" 2>/dev/null || echo "ctrl_interface=/tmp/wpa"
+        grep -q '^ap_scan=' "$GW_TMP/wpa.conf" 2>/dev/null || echo "ap_scan=1"
+        grep -q '^eapol_version=' "$GW_TMP/wpa.conf" 2>/dev/null || echo "eapol_version=1"
+        cat "$GW_TMP/wpa.conf"
+    } > "$GW_TMP/wpa.run.conf"
     chmod 600 "$GW_TMP/wpa.run.conf"
 
     mf_supplicant -B -i wlan0 -D nl80211 -c "$GW_TMP/wpa.run.conf" -P /tmp/wpa/pid -f /tmp/wpa/mf_supplicant.log 2>&1
+    NET_NOTE="Waiting Wi-Fi auth..."
+    write_net_state
+
+    # If live supplicant control socket appears, wait briefly for WPA association before DHCP
+    w=0
+    while [ $w -lt 10 ]; do
+        if [ -S /tmp/wpa/wlan0 ]; then
+            if mf_cli -p /tmp/wpa -i wlan0 status 2>/dev/null | grep -q '^wpa_state=COMPLETED'; then
+                break
+            fi
+            sleep 1
+            w=$((w + 1))
+        else
+            break
+        fi
+    done
+
     NET_NOTE="Waiting DHCP..."
     write_net_state
 
@@ -406,20 +415,31 @@ start_ap() {
     NET_SSID="$(sed -n 's/^ssid=//p' "$AP_RUN" | head -n 1)"
     NET_AP_PASS="$(sed -n 's/^wpa_passphrase=//p' "$AP_RUN" | head -n 1)"
 
-    hostapd -B -P /tmp/hostapd/pid "$AP_RUN"
+    hostapd -B -P /tmp/hostapd/pid "$AP_RUN" >/tmp/gw_hostapd.log 2>&1
     rc=$?
+    # SCSC wlan0 may refuse AP mode switch while already UP in STA mode; retry after down
+    if [ $rc -ne 0 ] && [ "$NET_IFACE" = "wlan0" ]; then
+        echo "gw_wifiadb: hostapd on up wlan0 failed (rc=$rc); retrying after ip link down"
+        cat /tmp/gw_hostapd.log 2>/dev/null
+        ip link set wlan0 down 2>/dev/null
+        sleep 1
+        hostapd -B -P /tmp/hostapd/pid "$AP_RUN" >/tmp/gw_hostapd.log 2>&1
+        rc=$?
+    fi
     # Fallback for SCSC driver if CONFIG_SCSC_AP_INTERFACE_NAME="wlan1" is required
     if [ $rc -ne 0 ] && [ "$NET_IFACE" = "wlan0" ] && [ -d "$GW_SYS_NET/wlan1" ]; then
         echo "gw_wifiadb: hostapd failed on wlan0 (rc=$rc), retrying on wlan1"
+        cat /tmp/gw_hostapd.log 2>/dev/null
         NET_IFACE="wlan1"
         sed 's/^interface=wlan0/interface=wlan1/' "$AP_RUN" > "${AP_RUN}.tmp" && mv "${AP_RUN}.tmp" "$AP_RUN"
         chmod 600 "$AP_RUN"
         ip link set wlan1 up 2>&1
-        hostapd -B -P /tmp/hostapd/pid "$AP_RUN"
+        hostapd -B -P /tmp/hostapd/pid "$AP_RUN" >/tmp/gw_hostapd.log 2>&1
         rc=$?
     fi
 
     if [ $rc -ne 0 ]; then
+        cat /tmp/gw_hostapd.log 2>/dev/null
         NET_STATE="ERROR"
         NET_NOTE="hostapd failed (rc=$rc)"
         write_net_state
@@ -427,6 +447,7 @@ start_ap() {
     fi
 
     sleep 2
+    ip link set "$NET_IFACE" up 2>/dev/null
     ip addr flush dev "$NET_IFACE" 2>/dev/null
     ip addr add 192.168.49.1/24 brd 192.168.49.255 dev "$NET_IFACE"
     NET_IP="192.168.49.1"
@@ -437,6 +458,7 @@ start_ap() {
     else
         sed "s/^interface[[:space:]].*/interface $NET_IFACE/" /vendor/etc/wifi/dhcpd.conf > "$DHCPD_RUN"
     fi
+    : > /tmp/gw_udhcpd.leases
     dhcpd -f -S "$DHCPD_RUN" >/tmp/gw_dhcpd.log 2>&1 &
     echo "$!" > /tmp/gw_dhcpd.pid
 
