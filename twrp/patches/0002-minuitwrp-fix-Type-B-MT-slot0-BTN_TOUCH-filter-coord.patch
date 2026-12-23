@@ -1,13 +1,13 @@
-From a80cc3c778097d66c28e35e921653d5b1916b3a4 Mon Sep 17 00:00:00 2001
+From 680f39ac3b5cd2acf3dbac1991c1464814a749e3 Mon Sep 17 00:00:00 2001
 From: GW-Advanced <gw-advanced@users.noreply.github.com>
-Date: Tue, 22 Dec 2026 16:11:30 +0000
+Date: Tue, 22 Dec 2026 23:27:42 +0000
 Subject: [PATCH] minuitwrp: fix Type-B MT slot0, BTN_TOUCH filter, coord
- retention, and KEY_APPSELECT
+ retention, blacklist parser, and KEY_APPSELECT
 
 ---
  gui/hardwarekeyboard.cpp |  6 ++++
- minuitwrp/events.cpp     | 64 ++++++++++++++++++++++++++--------------
- 2 files changed, 48 insertions(+), 22 deletions(-)
+ minuitwrp/events.cpp     | 68 ++++++++++++++++++++++++++--------------
+ 2 files changed, 50 insertions(+), 24 deletions(-)
 
 diff --git a/gui/hardwarekeyboard.cpp b/gui/hardwarekeyboard.cpp
 index 12c4737..f6b5a4a 100644
@@ -32,7 +32,7 @@ index 12c4737..f6b5a4a 100644
  	return key_code;
  }
 diff --git a/minuitwrp/events.cpp b/minuitwrp/events.cpp
-index e497df6..b99e99f 100644
+index e497df6..85dd3f2 100644
 --- a/minuitwrp/events.cpp
 +++ b/minuitwrp/events.cpp
 @@ -120,6 +120,7 @@ struct ev {
@@ -43,7 +43,25 @@ index e497df6..b99e99f 100644
  };
  
  static struct pollfd ev_fds[MAX_DEVICES];
-@@ -499,8 +500,21 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+@@ -247,14 +248,15 @@ static int vk_init(struct ev *e)
+     }
+ #else
+     char* bl = strdup(EXPAND(TW_INPUT_BLACKLIST));
+-    char* blacklist = strtok(bl, "\n");
++    /* Support comma, colon, and newline delimiters and strip quotes added by Soong EXPAND(). */
++    char* blacklist = strtok(bl, "\n,:\"");
+ 
+     while (blacklist != NULL) {
+         if (strcmp(e->deviceName, blacklist) == 0) {
+             LOGI("Blacklisting input device: %s\n", blacklist);
+             e->ignored = 1;
+         }
+-        blacklist = strtok(NULL, "\n");
++        blacklist = strtok(NULL, "\n,:\"");
+     }
+     free(bl);
+ #endif
+@@ -499,8 +501,20 @@ static int vk_modify(struct ev *e, struct input_event *ev)
      printf("EV: %s => type: %x  code: %x  value: %d\n", e->deviceName, ev->type, ev->code, ev->value);
  #endif
  
@@ -58,8 +76,7 @@ index e497df6..b99e99f 100644
 +		    ev->code == BTN_TOOL_DOUBLETAP ||
 +		    ev->code == BTN_TOOL_TRIPLETAP ||
 +		    ev->code == BTN_TOOL_QUADTAP ||
-+		    ev->code == BTN_TOOL_QUINTTAP ||
-+		    ev->code == BTN_TOOL_PALM) {
++		    ev->code == BTN_TOOL_QUINTTAP) {
 +			return 1;
 +		}
 +#endif

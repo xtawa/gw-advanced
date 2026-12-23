@@ -445,11 +445,15 @@ int main(int argc, char** argv) {
             self.assertTrue((tdp / "gw" / "wifi_reload.flag").exists())
             self.assertFalse((tdp / "gw" / "force_ap.flag").exists())
 
-            Path(env["GW_FLASH_REQ"]).write_text("ID=deadbeef1234\nSTATUS=PENDING_CONFIRM\n")
+            Path(env["GW_FLASH_REQ"]).write_text("ID=deadbeef1234\nSTATUS=WAIT_CONFIRM\n")
             run_ctl("approve_flash")
             ack = parse_kv(env["GW_FLASH_ACK"])
             self.assertEqual(ack["ID"], "deadbeef1234")
             self.assertEqual(ack["DECISION"], "APPROVE")
+            # Enforce status string parity between gw_httpd.c and Patch 0005
+            p5_txt = (PATCH_DIR / "0005-twrp-add-GW-Wi-Fi-ADB-Web-Portal-UI-telemetry-gw_wif.patch").read_text()
+            self.assertIn("WAIT_CONFIRM", p5_txt)
+            self.assertNotIn("PENDING_CONFIRM", p5_txt)
 
     def test_06_blob_extractor_live_and_defex_gate(self):
         if not (STOCK_REC.exists() and BAKASU_IMG.exists()):

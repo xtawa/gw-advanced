@@ -8,6 +8,8 @@
 
 on boot
     mkdir /tmp/gw-recovery 0700 root root
+    mkdir /product/etc 0755 root root
+    mkdir /product/etc/security 0755 root root
     # Initialize default disarmed Web Portal state with fresh 6-digit PIN so TWRP UI displays it immediately
     exec u:r:recovery:s0 -- /system/bin/sh /system/bin/gw_twrp_ctl.sh init_web
     start gw_powerd
@@ -33,6 +35,7 @@ service gw_wifiadb /system/bin/sh /system/bin/gw_wifiadb.sh
     oneshot
     user root
     group root
+    setenv GW_TWRP_MODE 1
     seclabel u:r:recovery:s0
 
 service gw_httpd /system/bin/gw_httpd

@@ -28,6 +28,7 @@
 /system_ext_image   emmc    /dev/block/mapper/system_ext        flags=display="System_Ext Image";backup=0;flashimg=1
 /odm_image          emmc    /dev/block/mapper/odm               flags=display="ODM Image";backup=0;flashimg=1
 /vendor_dlkm_image  emmc    /dev/block/mapper/vendor_dlkm       flags=display="Vendor_DLKM Image";backup=0;flashimg=1
+/system_dlkm_image  emmc    /dev/block/mapper/system_dlkm       flags=display="System_DLKM Image";backup=0;flashimg=1
 
 # Critical Samsung calibration / modem / CSC partitions (backupable, NOT casually wipeable)
 /efs                ext4    /dev/block/by-name/efs              flags=display="EFS";backup=1

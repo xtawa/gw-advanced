@@ -99,21 +99,29 @@ if check_wireless_download; then
 fi
 
 # ---------- Switch from Stock Recovery UI to GW-Advanced Services ----------
-NET_STATE="STARTING"
-NET_NOTE="Stopping stock UI, starting services"
-write_net_state
+if [ "${GW_TWRP_MODE:-0}" = "1" ] || [ -x /system/bin/recovery_twrp ]; then
+    # TWRP owns the DRM display (/system/bin/recovery_twrp); NEVER stop recovery or start gw_ui!
+    NET_STATE="STARTING"
+    NET_NOTE="Starting Wi-Fi & Web Portal (TWRP)"
+    write_net_state
+    setprop ctl.start gw_httpd || echo "gw_wifiadb: WARN failed starting gw_httpd"
+else
+    NET_STATE="STARTING"
+    NET_NOTE="Stopping stock UI, starting services"
+    write_net_state
 
-if ! setprop ctl.stop recovery; then
-    echo "gw_wifiadb: WARN setprop ctl.stop recovery returned $?"
+    if ! setprop ctl.stop recovery; then
+        echo "gw_wifiadb: WARN setprop ctl.stop recovery returned $?"
+    fi
+    # Wait up to 3s for stock recovery to release DRM master cleanly
+    w=0
+    while pidof recovery >/dev/null 2>&1 && [ $w -lt 6 ]; do
+        usleep 500000 2>/dev/null || sleep 1
+        w=$((w + 1))
+    done
+    setprop ctl.start gw_ui || echo "gw_wifiadb: WARN failed starting gw_ui"
+    setprop ctl.start gw_httpd || echo "gw_wifiadb: WARN failed starting gw_httpd"
 fi
-# Wait up to 3s for stock recovery to release DRM master cleanly
-w=0
-while pidof recovery >/dev/null 2>&1 && [ $w -lt 6 ]; do
-    usleep 500000 2>/dev/null || sleep 1
-    w=$((w + 1))
-done
-setprop ctl.start gw_ui || echo "gw_wifiadb: WARN failed starting gw_ui"
-setprop ctl.start gw_httpd || echo "gw_wifiadb: WARN failed starting gw_httpd"
 
 GW_CACHE_LOCK="${GW_CACHE_LOCK:-/tmp/gw_cache.lock}"
 # ---------- Stage Optional Configs & Authorized ADB Keys ----------
@@ -124,17 +132,25 @@ HAS_ADB_KEYS=0
 (
     exec 9>"$GW_CACHE_LOCK"
     flock -x 9 2>/dev/null || true
-    if mount -t ext4 -o ro "$GW_CACHE_DEV" /tmp/gw-cache 2>/dev/null; then
+    CACHE_SRC=""
+    DID_MOUNT=0
+    if grep -q '[[:space:]]/cache[[:space:]]' /proc/mounts 2>/dev/null && [ -d /cache ]; then
+        CACHE_SRC="/cache"
+    elif mount -t ext4 -o ro "$GW_CACHE_DEV" /tmp/gw-cache 2>/dev/null; then
+        CACHE_SRC="/tmp/gw-cache"
+        DID_MOUNT=1
+    fi
+    if [ -n "$CACHE_SRC" ]; then
         for f in wpa.conf hostapd.conf adb_keys; do
-            if [ -f "/tmp/gw-cache/gw-recovery/$f" ]; then
-                cp "/tmp/gw-cache/gw-recovery/$f" "$GW_TMP/$f" 2>/dev/null
+            if [ -f "$CACHE_SRC/gw-recovery/$f" ]; then
+                cp "$CACHE_SRC/gw-recovery/$f" "$GW_TMP/$f" 2>/dev/null
             fi
         done
         # Backward compatibility with GW4 path /cache/wifi-adb/
-        if [ ! -f "$GW_TMP/wpa.conf" ] && [ -f /tmp/gw-cache/wifi-adb/wpa.conf ]; then
-            cp /tmp/gw-cache/wifi-adb/wpa.conf "$GW_TMP/wpa.conf" 2>/dev/null
+        if [ ! -f "$GW_TMP/wpa.conf" ] && [ -f "$CACHE_SRC/wifi-adb/wpa.conf" ]; then
+            cp "$CACHE_SRC/wifi-adb/wpa.conf" "$GW_TMP/wpa.conf" 2>/dev/null
         fi
-        umount /tmp/gw-cache 2>/dev/null
+        [ "$DID_MOUNT" = "1" ] && umount /tmp/gw-cache 2>/dev/null
     fi
 )
 
@@ -242,20 +258,28 @@ ap_identity() {
     (
         exec 9>"$GW_CACHE_LOCK"
         flock -x 9 2>/dev/null || true
-        if mount -t ext4 "$GW_CACHE_DEV" /tmp/gw-cache 2>/dev/null; then
-            mkdir -p /tmp/gw-cache/gw-recovery && chmod 700 /tmp/gw-cache/gw-recovery
-            if [ ! -s /tmp/gw-cache/gw-recovery/ap-id ] || [ ! -s /tmp/gw-cache/gw-recovery/ap-pass ]; then
+        CACHE_DST=""
+        DID_MOUNT=0
+        if grep -E '[[:space:]]/cache[[:space:]].*([[:space:]]|,)rw(,|[[:space:]])' /proc/mounts >/dev/null 2>&1 && [ -d /cache ]; then
+            CACHE_DST="/cache"
+        elif mount -t ext4 "$GW_CACHE_DEV" /tmp/gw-cache 2>/dev/null; then
+            CACHE_DST="/tmp/gw-cache"
+            DID_MOUNT=1
+        fi
+        if [ -n "$CACHE_DST" ]; then
+            mkdir -p "$CACHE_DST/gw-recovery" && chmod 700 "$CACHE_DST/gw-recovery"
+            if [ ! -s "$CACHE_DST/gw-recovery/ap-id" ] || [ ! -s "$CACHE_DST/gw-recovery/ap-pass" ]; then
                 (
                     umask 077
-                    od -An -tx1 -N2 /dev/urandom | tr -d ' \n' | tr a-f A-F > /tmp/gw-cache/gw-recovery/ap-id
-                    echo "$(rand_chars 5)-$(rand_chars 5)" > /tmp/gw-cache/gw-recovery/ap-pass
+                    od -An -tx1 -N2 /dev/urandom | tr -d ' \n' | tr a-f A-F > "$CACHE_DST/gw-recovery/ap-id"
+                    echo "$(rand_chars 5)-$(rand_chars 5)" > "$CACHE_DST/gw-recovery/ap-pass"
                 )
-                echo "gw_wifiadb: persisted new AP identity to /cache/gw-recovery"
+                echo "gw_wifiadb: persisted new AP identity to $CACHE_DST/gw-recovery"
             fi
-            cp /tmp/gw-cache/gw-recovery/ap-id "$GW_TMP/ap-id" 2>/dev/null
-            cp /tmp/gw-cache/gw-recovery/ap-pass "$GW_TMP/ap-pass" 2>/dev/null
+            cp "$CACHE_DST/gw-recovery/ap-id" "$GW_TMP/ap-id" 2>/dev/null
+            cp "$CACHE_DST/gw-recovery/ap-pass" "$GW_TMP/ap-pass" 2>/dev/null
             sync
-            umount /tmp/gw-cache 2>/dev/null
+            [ "$DID_MOUNT" = "1" ] && umount /tmp/gw-cache 2>/dev/null
         fi
     )
     AP_ID="$(cat "$GW_TMP/ap-id" 2>/dev/null)"
@@ -497,7 +521,14 @@ while :; do
         fi
     fi
 
-    # Refresh ADB state if user added or deleted keys via Watch or Web Portal
+    # Refresh ADB state and hot-reload adbd if user added/removed keys via Web Portal
+    CUR_ADB_SIG="$(sha256sum "$GW_ADB_KEYS_PROD" "$GW_ADB_KEYS_DATA" 2>/dev/null | tr '\n' '|')"
+    if [ -n "${LAST_ADB_SIG+x}" ] && [ "$CUR_ADB_SIG" != "$LAST_ADB_SIG" ] && [ "$ADB_STATE" != "STOPPED" ]; then
+        echo "gw_wifiadb: adb_keys changed; restarting adbd to load updated authorized keys"
+        setprop ctl.restart adbd || echo "gw_wifiadb: WARN failed restarting adbd after key update"
+    fi
+    LAST_ADB_SIG="$CUR_ADB_SIG"
+
     if [ -s "$GW_ADB_KEYS_PROD" ] || [ -s "$GW_ADB_KEYS_DATA" ]; then
         HAS_ADB_KEYS=1
         if [ "$ADB_STATE" = "PROMPT_READY" ]; then

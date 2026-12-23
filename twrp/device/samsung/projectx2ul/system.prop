@@ -9,8 +9,10 @@
 ro.product.manufacturer=samsung
 ro.product.brand=samsung
 ro.product.model=SM-L705F
+ro.product.system.model=SM-L705F
 ro.product.device=projectx2ul
 ro.product.name=projectx2ulxx
+ro.gw.firmware_baseline=L705FXXS3BZF4
 ro.board.platform=erd5535
 ro.hardware=s5e5535
 ro.hardware.chipname=s5e5535

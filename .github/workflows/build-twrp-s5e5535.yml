@@ -112,80 +112,27 @@ jobs:
           lunch twrp_projectx2ul-eng
           mka recoveryimage -j"$(nproc)"
 
-      - name: Post-process ramdisk (NetOdin dispatch + /charger symlink), AVB sign & Odin wrap
+      - name: Post-process ramdisk (NetOdin dispatch + /charger + bootimg_v2 parity), AVB sign & Odin wrap
         env:
           SIGN_AVB: ${{ inputs.sign_avb }}
         run: |
           set -euo pipefail
-          OUT_DIR="$GITHUB_WORKSPACE/twrp_src/out/target/product/projectx2ul"
-          ROOT_DIR="$OUT_DIR/recovery/root"
-          PREBUILT="$GITHUB_WORKSPACE/gw-advanced/twrp/device/samsung/projectx2ul/prebuilt"
-          DIST="$GITHUB_WORKSPACE/dist"
-          mkdir -p "$DIST"
-
-          # Install dual-mode NetOdin dispatcher at /system/bin/recovery, moving real TWRP to recovery_twrp
-          if [ ! -f "$ROOT_DIR/system/bin/recovery_twrp" ]; then
-            mv "$ROOT_DIR/system/bin/recovery" "$ROOT_DIR/system/bin/recovery_twrp"
-          fi
-          cp -f "$ROOT_DIR/system/bin/gw_recovery_dispatch.sh" "$ROOT_DIR/system/bin/recovery"
-          chmod 0755 "$ROOT_DIR/system/bin/recovery" "$ROOT_DIR/system/bin/recovery_twrp"
-
-          # Preserve offline power-off WPC charger via /charger -> /system/bin/gw_charger
-          rm -f "$ROOT_DIR/charger"
-          ln -s /system/bin/gw_charger "$ROOT_DIR/charger"
-
-          # Repack ramdisk using Samsung stock LZ4 legacy format (magic 02 21 4c 18)
-          (cd "$ROOT_DIR" && find . | LC_ALL=C sort | cpio -o -H newc --owner=0:0 | lz4 -l -9) > /tmp/twrp_ramdisk.cpio.lz4
-
-          MKBOOTIMG="$(find "$GITHUB_WORKSPACE/twrp_src/out/host/linux-x86/bin" -name mkbootimg | head -n 1)"
-          "$MKBOOTIMG" \
-            --header_version 2 \
-            --pagesize 2048 \
-            --base 0x10000000 \
-            --kernel_offset 0x00008000 \
-            --ramdisk_offset 0x00000000 \
-            --tags_offset 0x00000000 \
-            --board SRPXC18C003 \
-            --cmdline "bootconfig buildtime_bootconfig=enable androidboot.serialconsole=0 loop.max_part=7" \
-            --kernel "$PREBUILT/kernel" \
-            --ramdisk /tmp/twrp_ramdisk.cpio.lz4 \
-            --recovery_dtbo "$PREBUILT/dtbo.img" \
-            --dtb "$PREBUILT/dtb.img" \
-            -o "$DIST/recovery.img"
-
-          if [ "$SIGN_AVB" = "true" ]; then
-            AVBTOOL="$(find "$GITHUB_WORKSPACE/twrp_src/out/host/linux-x86/bin" "$GITHUB_WORKSPACE/twrp_src/external/avb" \( -name avbtool -o -name avbtool.py \) | head -n 1)"
-            KEY="$GITHUB_WORKSPACE/twrp_src/external/avb/test/data/testkey_rsa4096.pem"
-            if [[ "$AVBTOOL" == *.py ]]; then
-              AVB_CMD=(python3 "$AVBTOOL")
-            else
-              AVB_CMD=("$AVBTOOL")
-            fi
-            "${AVB_CMD[@]}" add_hash_footer \
-              --image "$DIST/recovery.img" \
-              --partition_name recovery \
-              --partition_size 117440512 \
-              --algorithm SHA256_RSA4096 \
-              --key "$KEY" \
-              --rollback_index 0
-          fi
-
-          # Wrap into Samsung Odin/NetOdin flashable .tar.md5
-          (
-            cd "$DIST"
-            tar --format=ustar -cf AP_twrp-sm-l705f-L705FXXS3BZF4.tar recovery.img
-            md5sum -t AP_twrp-sm-l705f-L705FXXS3BZF4.tar >> AP_twrp-sm-l705f-L705FXXS3BZF4.tar
-            mv AP_twrp-sm-l705f-L705FXXS3BZF4.tar AP_twrp-sm-l705f-L705FXXS3BZF4.tar.md5
-            sha256sum recovery.img AP_twrp-sm-l705f-L705FXXS3BZF4.tar.md5 > SHA256SUMS.txt
-          )
-          ls -lh "$DIST"
+          chmod +x gw-advanced/twrp/tools/package_twrp_image.sh
+          TWRP_SRC="$GITHUB_WORKSPACE/twrp_src" \
+          STOCK_RECOVERY="/tmp/blobs_in/stock_recovery.img" \
+          PREBUILT="$GITHUB_WORKSPACE/gw-advanced/twrp/device/samsung/projectx2ul/prebuilt" \
+          OUT_DIST="$GITHUB_WORKSPACE/dist" \
+          SIGN_AVB="$( [ "$SIGN_AVB" = "true" ] && echo 1 || echo 0 )" \
+            gw-advanced/twrp/tools/package_twrp_image.sh
 
       - name: Upload flashable TWRP recovery artifacts
         uses: actions/upload-artifact@v4
         with:
           name: twrp-sm-l705f-projectx2ul
           path: |
-            dist/recovery.img
-            dist/AP_twrp-sm-l705f-L705FXXS3BZF4.tar.md5
+            dist/recovery-sm-l705f-twrp-v1.0-rc1-avb.img
+            dist/recovery-sm-l705f-twrp-v1.0-rc1-unsigned.img
+            dist/AP_twrp-sm-l705f-v1.0-rc1-avb.tar.md5
+            dist/AVB_REPORT.json
             dist/SHA256SUMS.txt
           retention-days: 30

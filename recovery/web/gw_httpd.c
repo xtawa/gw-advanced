@@ -642,31 +642,57 @@ static int persist_to_cache_file(const char *rel_name, const char *content, mode
         return rc;
     }
 #ifndef GW_HTTPD_HOST_TEST
-    mkdir("/tmp/gw-cache-web", 0700);
-    pid_t p = fork();
-    if (p == 0) {
-        execl("/system/bin/mount", "mount", "-t", "ext4", g_cache_dev, "/tmp/gw-cache-web", (char *)NULL);
-        _exit(127);
+    /* Under TWRP, /cache is already mounted rw; write directly to avoid ext4 EBUSY. */
+    int cache_mounted_rw = 0;
+    {
+        FILE *mf = fopen("/proc/mounts", "r");
+        if (mf) {
+            char mline[512];
+            while (fgets(mline, sizeof(mline), mf)) {
+                char dev[128], mnt[128], fs[64], opts[192];
+                if (sscanf(mline, "%127s %127s %63s %191s", dev, mnt, fs, opts) == 4 &&
+                    strcmp(mnt, "/cache") == 0 &&
+                    (strncmp(opts, "rw", 2) == 0 || strstr(opts, ",rw") != NULL)) {
+                    cache_mounted_rw = 1;
+                    break;
+                }
+            }
+            fclose(mf);
+        }
     }
-    int st = 1;
-    if (p > 0 && waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
-        mkdir("/tmp/gw-cache-web/gw-recovery", 0700);
+    if (cache_mounted_rw) {
+        mkdir("/cache/gw-recovery", 0700);
         char dst[320];
-        snprintf(dst, sizeof(dst), "/tmp/gw-cache-web/gw-recovery/%s", rel_name);
+        snprintf(dst, sizeof(dst), "/cache/gw-recovery/%s", rel_name);
         rc = write_file_atomic(dst, content, mode);
         sync();
-        pid_t u = fork();
-        if (u == 0) {
-            execl("/system/bin/umount", "umount", "/tmp/gw-cache-web", (char *)NULL);
+    } else {
+        mkdir("/tmp/gw-cache-web", 0700);
+        pid_t p = fork();
+        if (p == 0) {
+            execl("/system/bin/mount", "mount", "-t", "ext4", g_cache_dev, "/tmp/gw-cache-web", (char *)NULL);
             _exit(127);
         }
-        int ust = 1;
-        if (u > 0 && waitpid(u, &ust, 0) == u) {
-            if (!WIFEXITED(ust) || WEXITSTATUS(ust) != 0)
-                hlog("cache_persist: WARN umount /tmp/gw-cache-web failed");
+        int st = 1;
+        if (p > 0 && waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+            mkdir("/tmp/gw-cache-web/gw-recovery", 0700);
+            char dst[320];
+            snprintf(dst, sizeof(dst), "/tmp/gw-cache-web/gw-recovery/%s", rel_name);
+            rc = write_file_atomic(dst, content, mode);
+            sync();
+            pid_t u = fork();
+            if (u == 0) {
+                execl("/system/bin/umount", "umount", "/tmp/gw-cache-web", (char *)NULL);
+                _exit(127);
+            }
+            int ust = 1;
+            if (u > 0 && waitpid(u, &ust, 0) == u) {
+                if (!WIFEXITED(ust) || WEXITSTATUS(ust) != 0)
+                    hlog("cache_persist: WARN umount /tmp/gw-cache-web failed");
+            }
+        } else {
+            hlog("cache_persist: WARN mount %s failed for %s", g_cache_dev, rel_name);
         }
-    } else {
-        hlog("cache_persist: WARN mount %s failed for %s", g_cache_dev, rel_name);
     }
 #endif
     if (lfd >= 0) { flock(lfd, LOCK_UN); close(lfd); }

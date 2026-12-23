@@ -19,7 +19,7 @@ system_dlkm     /system_dlkm    erofs   ro              wait,logical,first_stage
 # Physical partitions
 /dev/block/by-name/metadata     /metadata       ext4    noatime,nosuid,nodev,discard            wait,check,formattable
 /dev/block/by-name/cache        /cache          ext4    noatime,nosuid,nodev,discard            wait,check,formattable
-/dev/block/by-name/userdata     /data           f2fs    noatime,nosuid,nodev,discard,fsync_mode=nobarrier   wait,check,formattable,length=-20480
+/dev/block/by-name/userdata     /data           f2fs    noatime,nosuid,nodev,discard,fsync_mode=nobarrier   wait,check,formattable,length=-20480,fscompress
 /dev/block/by-name/efs          /efs            ext4    noatime,nosuid,nodev                    wait,check
 /dev/block/by-name/sec_efs      /sec_efs        ext4    noatime,nosuid,nodev                    wait,check
 /dev/block/by-name/prism        /prism          ext4    ro                                      wait

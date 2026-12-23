@@ -11,6 +11,7 @@ DEVICE_PATH := device/samsung/projectx2ul
 
 # Minimal TWRP manifest compatibility
 ALLOW_MISSING_DEPENDENCIES := true
+BUILD_BROKEN_ELF_PREBUILT_PRODUCT_COPY_FILES := true
 
 # Architecture: ARM64 kernel (6.1.134) + pure 32-bit armeabi-v7a recovery userspace
 # Matches stock SM-L705F /system/bin/wirelessd (NetOdin), /system/bin/charger, /vendor/bin/mf_cli
@@ -68,9 +69,13 @@ BOARD_SYSTEMIMAGE_PARTITION_TYPE := erofs
 BOARD_VENDORIMAGE_FILE_SYSTEM_TYPE := erofs
 BOARD_PRODUCTIMAGE_FILE_SYSTEM_TYPE := erofs
 BOARD_SYSTEM_EXTIMAGE_FILE_SYSTEM_TYPE := erofs
+BOARD_ODMIMAGE_FILE_SYSTEM_TYPE := erofs
 BOARD_USERDATAIMAGE_FILE_SYSTEM_TYPE := f2fs
 BOARD_CACHEIMAGE_FILE_SYSTEM_TYPE := ext4
 TARGET_COPY_OUT_VENDOR := vendor
+TARGET_COPY_OUT_PRODUCT := product
+TARGET_COPY_OUT_SYSTEM_EXT := system_ext
+TARGET_COPY_OUT_ODM := odm
 TARGET_USERIMAGES_USE_EXT4 := true
 TARGET_USERIMAGES_USE_F2FS := true
 TARGET_USES_MKE2FS := true
@@ -79,7 +84,9 @@ TARGET_USES_MKE2FS := true
 BOARD_SUPER_PARTITION_SIZE := 6123683840
 BOARD_SUPER_PARTITION_GROUPS := group_basic
 BOARD_GROUP_BASIC_SIZE := 6119489536
-BOARD_GROUP_BASIC_PARTITION_LIST := system vendor vendor_dlkm system_dlkm system_ext product odm
+# Android 12.1 build config validates against {system vendor product system_ext odm vendor_dlkm odm_dlkm};
+# runtime liblp still reads system_dlkm dynamically from super metadata via recovery.fstab.
+BOARD_GROUP_BASIC_PARTITION_LIST := system vendor vendor_dlkm system_ext product odm
 TW_INCLUDE_LPTOOLS := true
 TW_INCLUDE_REPACKTOOLS := true
 
@@ -122,7 +129,8 @@ TW_EXTRA_LANGUAGES := true
 # Touchscreen (zinitix_ts_ztm730.ko + /vendor/firmware/ztm730_projectx2.bin):
 # Blacklist LPM_MOTION, ssp_hotkey, and detent_bezel (which registers EV_ABS and would
 # otherwise inject ghost coordinates whenever the user's finger brushes the outer bezel!).
-TW_INPUT_BLACKLIST := "LPM_MOTION\x0assp_hotkey\x0adetent_bezel\x0ahbtp_vm"
+# Comma-separated format (parsed by Patch 0002) avoids Android 12.1 Soong EXPAND() \x0a corruption.
+TW_INPUT_BLACKLIST := "LPM_MOTION,ssp_hotkey,detent_bezel,hbtp_vm"
 TW_IGNORE_MAJOR_AXIS_0 := true
 
 # Display & Brightness (verified from vendor/etc/init/init.projectx2ul.rc:86)

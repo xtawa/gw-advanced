@@ -43,8 +43,12 @@ note_hex() {
     power_cmd od -An -v -tx1 "$1" 2>/dev/null | power_cmd tr -d ' \r\n\t'
 }
 BZF4_IDENTITY=0
-if [ "$(get_stock_prop ro.product.system.model 2>/dev/null)" = "SM-L705F" ] &&
-   [ "$(get_stock_prop ro.build.version.incremental 2>/dev/null)" = "L705FXXS3BZF4" ]; then
+_gw_model="$(get_stock_prop ro.product.system.model 2>/dev/null)"
+[ -n "$_gw_model" ] || _gw_model="$(get_stock_prop ro.product.model 2>/dev/null)"
+_gw_inc="$(get_stock_prop ro.build.version.incremental 2>/dev/null)"
+_gw_base="$(get_stock_prop ro.gw.firmware_baseline 2>/dev/null)"
+if [ "$_gw_model" = "SM-L705F" ] &&
+   { [ "$_gw_inc" = "L705FXXS3BZF4" ] || [ "$_gw_base" = "L705FXXS3BZF4" ]; }; then
     BZF4_IDENTITY=1
 fi
 # The complete GNU ELF note (header + build ID) from each exact stock module.

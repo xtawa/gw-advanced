@@ -1,21 +1,21 @@
-From 7361f0c4e1c3eee99ded095f4178ac0332610992 Mon Sep 17 00:00:00 2001
+From f110273a33fff89167bd626dc00f844a179f7e70 Mon Sep 17 00:00:00 2001
 From: GW-Advanced <gw-advanced@users.noreply.github.com>
-Date: Tue, 22 Dec 2026 15:53:17 +0000
-Subject: [PATCH 5/5] twrp: add GW Wi-Fi/ADB/Web Portal UI telemetry, gw_wifi
- page, and NetOdin wireless_download reboot
+Date: Tue, 22 Dec 2026 23:53:17 +0000
+Subject: [PATCH] twrp: add GW Wi-Fi/ADB/Web Portal UI telemetry, on-watch
+ flash APPROVE/DENY, and NetOdin reboot
 
 ---
- gui/theme/common/watch.xml | 88 +++++++++++++++++++++++++++++++++-----
- twrp-functions.cpp         |  3 ++
- twrp-functions.hpp         |  3 +-
- twrp.cpp                   | 48 +++++++++++++++++++++
- 4 files changed, 130 insertions(+), 12 deletions(-)
+ gui/theme/common/watch.xml | 122 +++++++++++++++++++++++++++++++++----
+ twrp-functions.cpp         |   3 +
+ twrp-functions.hpp         |   3 +-
+ twrp.cpp                   |  59 ++++++++++++++++++
+ 4 files changed, 175 insertions(+), 12 deletions(-)
 
 diff --git a/gui/theme/common/watch.xml b/gui/theme/common/watch.xml
-index 9e3a232..628905b 100755
+index 9e3a232..2010f2d 100755
 --- a/gui/theme/common/watch.xml
 +++ b/gui/theme/common/watch.xml
-@@ -257,6 +257,73 @@
+@@ -257,6 +257,107 @@
  			</button>
  		</page>
  
@@ -24,26 +24,35 @@ index 9e3a232..628905b 100755
 +
 +			<text style="text_m_accent">
 +				<placement x="%center_x%" y="%row1_y%" placement="5"/>
-+				<text>Wi-Fi ADB &amp; Web Portal (:8080)</text>
++				<text>Wi-Fi ADB &amp; Web (:8080)</text>
 +			</text>
 +
 +			<text style="text_m">
 +				<placement x="%center_x%" y="%row3_y%" placement="5"/>
-+				<text>%tw_gw_wifi_mode%: %tw_gw_wifi_ip%  (%tw_gw_wifi_ssid%)</text>
++				<text>%tw_gw_wifi_mode% %tw_gw_wifi_ip%</text>
 +			</text>
 +
 +			<text style="text_m">
 +				<placement x="%center_x%" y="%row5_y%" placement="5"/>
-+				<text>ADB:5555 [%tw_gw_adb_state%]  PIN: %tw_gw_web_pin%</text>
++				<text>ADB:%tw_gw_adb_state% PIN:%tw_gw_web_pin%</text>
 +			</text>
 +
 +			<text style="text_s">
++				<condition var1="tw_gw_flash_pending" op="!=" var2="1"/>
 +				<condition var1="tw_gw_wifi_mode" var2="AP"/>
 +				<placement x="%center_x%" y="%row6a_y%" placement="5"/>
 +				<text>AP PW: %tw_gw_ap_pass%</text>
 +			</text>
 +
++			<text style="text_m_fail">
++				<condition var1="tw_gw_flash_pending" var2="1"/>
++				<placement x="%center_x%" y="%row6a_y%" placement="5"/>
++				<text>FLASH %tw_gw_flash_part% [%tw_gw_flash_tier%]?</text>
++			</text>
++
++			<!-- Normal Wi-Fi / Web controls when no flash confirmation is pending -->
 +			<button style="main_button">
++				<condition var1="tw_gw_flash_pending" op="!=" var2="1"/>
 +				<condition var1="tw_gw_web_armed" var2="0"/>
 +				<placement x="%col1_x_left%" y="%row8_y%"/>
 +				<text>Arm Web</text>
@@ -51,6 +60,7 @@ index 9e3a232..628905b 100755
 +			</button>
 +
 +			<button style="main_button">
++				<condition var1="tw_gw_flash_pending" op="!=" var2="1"/>
 +				<condition var1="tw_gw_web_armed" var2="1"/>
 +				<placement x="%col1_x_left%" y="%row8_y%"/>
 +				<text>Disarm Web</text>
@@ -58,22 +68,46 @@ index 9e3a232..628905b 100755
 +			</button>
 +
 +			<button style="main_button">
++				<condition var1="tw_gw_flash_pending" op="!=" var2="1"/>
 +				<placement x="%col1_x_right%" y="%row8_y%"/>
 +				<text>New PIN</text>
 +				<action function="cmd">/system/bin/gw_twrp_ctl.sh rotate_pin</action>
 +			</button>
 +
 +			<button style="main_button">
++				<condition var1="tw_gw_flash_pending" op="!=" var2="1"/>
 +				<placement x="%col1_x_left%" y="%row11_y%"/>
 +				<text>Wi-Fi Reconn</text>
 +				<action function="cmd">/system/bin/gw_twrp_ctl.sh reconnect_wifi</action>
 +			</button>
 +
 +			<button style="main_button">
++				<condition var1="tw_gw_flash_pending" op="!=" var2="1"/>
 +				<placement x="%col1_x_right%" y="%row11_y%"/>
 +				<text>AP Mode</text>
 +				<action function="cmd">/system/bin/gw_twrp_ctl.sh toggle_ap</action>
 +			</button>
++
++			<!-- Physical on-watch approval controls when Web Portal requests partition flash -->
++			<button style="main_button">
++				<condition var1="tw_gw_flash_pending" var2="1"/>
++				<placement x="%col1_x_left%" y="%row8_y%"/>
++				<text>APPROVE</text>
++				<action function="cmd">/system/bin/gw_twrp_ctl.sh approve_flash</action>
++			</button>
++
++			<button style="main_button">
++				<condition var1="tw_gw_flash_pending" var2="1"/>
++				<placement x="%col1_x_right%" y="%row8_y%"/>
++				<text>DENY</text>
++				<action function="cmd">/system/bin/gw_twrp_ctl.sh deny_flash</action>
++			</button>
++
++			<text style="text_s">
++				<condition var1="tw_gw_flash_pending" var2="1"/>
++				<placement x="%center_x%" y="%row12_y%" placement="5"/>
++				<text>Tap APPROVE to confirm :8080 flash</text>
++			</text>
 +
 +			<action>
 +				<touch key="back"/>
@@ -89,7 +123,7 @@ index 9e3a232..628905b 100755
  		<page name="copylog">
  			<template name="page"/>
  
-@@ -318,8 +385,8 @@
+@@ -318,8 +419,8 @@
  
  			<button style="main_button">
  				<placement x="%col1_x_right%" y="%row6_y%"/>
@@ -100,7 +134,7 @@ index 9e3a232..628905b 100755
  			</button>
  
  			<button style="main_button">
-@@ -3565,20 +3632,19 @@
+@@ -3565,20 +3666,19 @@
  			</button>
  
  			<button style="main_button">
@@ -158,7 +192,7 @@ index 203638a..f15db87 100644
  
  enum Archive_Type {
 diff --git a/twrp.cpp b/twrp.cpp
-index 7b4fce2..236ed9a 100644
+index 7b4fce2..c0dd8ab 100644
 --- a/twrp.cpp
 +++ b/twrp.cpp
 @@ -338,6 +338,8 @@ static void reboot() {
@@ -170,7 +204,7 @@ index 7b4fce2..236ed9a 100644
  	else
  		TWFunc::tw_reboot(rb_system);
  }
-@@ -502,6 +504,52 @@ int main(int argc, char **argv) {
+@@ -502,6 +504,63 @@ int main(int argc, char **argv) {
  			value = std::to_string(lastVal) + "%" + charging;
  			DataManager::SetValue("tw_battery", value);
  
@@ -219,6 +253,17 @@ index 7b4fce2..236ed9a 100644
 +				                       : "Wi-Fi Starting...";
 +				DataManager::SetValue("tw_gw_wifi_summary", wsum);
 +			}
++			// Poll pending Web Portal flash confirmation every 1s so watch UI pops APPROVE/DENY immediately
++			std::string fstatus, fpart, ftier;
++			bool fpending = false;
++			if (readKvFile("/tmp/gw_flash_req.state", "STATUS", fstatus) && fstatus == "WAIT_CONFIRM") {
++				readKvFile("/tmp/gw_flash_req.state", "PART", fpart);
++				readKvFile("/tmp/gw_flash_req.state", "TIER", ftier);
++				fpending = !fpart.empty();
++			}
++			DataManager::SetValue("tw_gw_flash_pending", fpending ? "1" : "0");
++			DataManager::SetValue("tw_gw_flash_part", fpending ? fpart : "");
++			DataManager::SetValue("tw_gw_flash_tier", fpending ? ftier : "");
 +
  			// Sleep for a specified interval (e.g., 1 second) before checking again
  			std::this_thread::sleep_for(std::chrono::seconds(1));
