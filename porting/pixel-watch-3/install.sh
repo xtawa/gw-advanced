@@ -77,10 +77,12 @@ if ! match_dir "$DIR"; then
     DIR="$(pwd)"
   else
     FOUND=""
-    # Prefer OWW251 Stage-2 if present, else PW3 v0.3, else any valid DSU folder
+    # Prefer PW3 if present, else OWW251 Stage-2, else any valid DSU folder
     for cand in \
-      /sdcard/oww251_stage2_v0.2 /sdcard/Download/oww251_stage2_v0.2 \
+      /sdcard/pw3_dsu_v0.3.1 /sdcard/Download/pw3_dsu_v0.3.1 \
       /sdcard/pw3_dsu_v0.3 /sdcard/Download/pw3_dsu_v0.3 \
+      /sdcard/oww251_stage2_v0.2.1 /sdcard/Download/oww251_stage2_v0.2.1 \
+      /sdcard/oww251_stage2_v0.2 /sdcard/Download/oww251_stage2_v0.2 \
       /sdcard /sdcard/Download /sdcard/* /sdcard/Download/* /sdcard/*/* /data/local/tmp /data/local/tmp/*; do
       if match_dir "$cand"; then
         FOUND="$cand"
@@ -89,7 +91,7 @@ if ! match_dir "$DIR"; then
     done
     if [ -z "$FOUND" ]; then
       echo "[ERROR] 找不到包含 system.img + system_ext.img + product.img + SHA256SUMS.txt + dsu_install_on_watch.sh 的目录！" >&2
-      echo "[HINT]  请把 install_fix.sh 放到解压后的目录（如 oww251_stage2_v0.2/ 或 pw3_dsu_v0.3/）里直接执行。" >&2
+      echo "[HINT]  请确认已完整解压压缩包，并在解压后的目录里直接点击执行 install.sh。" >&2
       exit 1
     fi
     DIR="$FOUND"

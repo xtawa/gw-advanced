@@ -326,3 +326,17 @@ def test_aidl_binder_class_lifecycle_and_safety_invariants() -> None:
     assert "case -12: return V1_0::Result::NO_MEMORY;" in sensors_src
     assert "case -2: return V1_0::Result::NO_MEMORY;" not in sensors_src
 
+
+def test_build_script_avb_hashtree_and_onetap_installer() -> None:
+    """Verify OWW251 builder enforces AVB hashtree footers (fixes dm-verity -E2BIG) and ships install.sh."""
+    build_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
+    assert "add_avb_hashtree_footer.sh" in build_sh
+    assert "install.sh" in build_sh
+    assert "wipe_dsu.sh" in build_sh
+
+    avb_helper = (REPO_ROOT / "porting" / "common" / "add_avb_hashtree_footer.sh").read_text(encoding="utf-8")
+    assert "add_hashtree_footer" in avb_helper
+    assert "--hash_algorithm sha256" in avb_helper
+    assert "--algorithm SHA256_RSA4096" in avb_helper
+    assert "verify_image" in avb_helper
+

@@ -45,6 +45,12 @@ python3 "${COMMON_DIR}/erofs_to_erofs_preadapt.py" \
   --src "${IMGS_DIR}/product.img" \
   --out "${OUT_DIR}/product.img"
 
+echo "=== [4/4] Appending & verifying AVB SHA-256 + FEC + RSA-4096 hashtree footers ==="
+for part in system system_ext product; do
+  bash "${COMMON_DIR}/add_avb_hashtree_footer.sh" "${OUT_DIR}/${part}.img" "${part}"
+  fsck.erofs "${OUT_DIR}/${part}.img" >/dev/null
+done
+
 cp -f "${COMMON_DIR}/dsu_install_on_watch.sh" "${OUT_DIR}/"
 cp -f "${COMMON_DIR}/dsu_stage2_loopback.sh" "${OUT_DIR}/"
 chmod +x "${OUT_DIR}/dsu_install_on_watch.sh" "${OUT_DIR}/dsu_stage2_loopback.sh"
@@ -56,7 +62,7 @@ chmod +x "${OUT_DIR}/dsu_install_on_watch.sh" "${OUT_DIR}/dsu_stage2_loopback.sh
 DONOR=sm-l7050-chc-l7050zcs3bzf4
 TARGET=sm-l705f-l705fxxs3bzf4
 STATUS=OFFLINE_PRE_ADAPTED_UNVERIFIED_ON_HARDWARE
-FORMAT=erofs-lz4hc-9
+FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-fec2-rsa4096
 SYSTEM_BYTES=$(stat -c%s system.img)
 SYSTEM_EXT_BYTES=$(stat -c%s system_ext.img)
 PRODUCT_BYTES=$(stat -c%s product.img)

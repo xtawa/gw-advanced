@@ -140,12 +140,42 @@ class TestDsuPreAdaptConfigs(unittest.TestCase):
             self.assertTrue(os.path.isfile(src), f"Missing overlay file: {src}")
 
     def test_shell_scripts_posix_syntax_and_safety_guards(self) -> None:
-        for rel in ("porting/common/dsu_install_on_watch.sh", "porting/common/dsu_stage2_loopback.sh"):
+        for rel in (
+            "porting/common/dsu_install_on_watch.sh",
+            "porting/common/dsu_stage2_loopback.sh",
+            "porting/pixel-watch-3/install.sh",
+            "porting/pixel-watch-3/wipe_dsu.sh",
+            "porting/oppo-watch-x2-cn/install.sh",
+            "porting/oppo-watch-x2-cn/wipe_dsu.sh",
+        ):
             full = os.path.join(REPO_ROOT, rel)
             subprocess.run(["sh", "-n", full], check=True)
-        for rel in ("porting/pixel-watch-3/build_dsu_bundle.sh", "porting/l7050-chc/build_dsu_bundle.sh"):
+        for rel in (
+            "porting/common/add_avb_hashtree_footer.sh",
+            "porting/pixel-watch-3/build_dsu_bundle.sh",
+            "porting/l7050-chc/build_dsu_bundle.sh",
+            "porting/oppo-watch-x2-cn/build_dsu_bundle.sh",
+        ):
             full = os.path.join(REPO_ROOT, rel)
             subprocess.run(["bash", "-n", full], check=True)
+
+        # Ensure all 3 DSU builders append verified AVB hashtree footers (prevents dm-verity -E2BIG panic!)
+        for rel in (
+            "porting/pixel-watch-3/build_dsu_bundle.sh",
+            "porting/l7050-chc/build_dsu_bundle.sh",
+            "porting/oppo-watch-x2-cn/build_dsu_bundle.sh",
+        ):
+            with open(os.path.join(REPO_ROOT, rel), encoding="utf-8") as fp:
+                btxt = fp.read()
+            self.assertIn("add_avb_hashtree_footer.sh", btxt, f"Missing AVB hashtree footer step in {rel}")
+
+        # Ensure one-tap install.sh includes the SELinux gsid Binder-FD workaround + restore trap
+        for rel in ("porting/pixel-watch-3/install.sh", "porting/oppo-watch-x2-cn/install.sh"):
+            with open(os.path.join(REPO_ROOT, rel), encoding="utf-8") as fp:
+                itxt = fp.read()
+            self.assertIn("setenforce 0", itxt)
+            self.assertIn("trap restore_selinux EXIT INT TERM", itxt)
+            self.assertIn("gsi_tool cancel", itxt)
 
         with open(os.path.join(COMMON_DIR, "dsu_install_on_watch.sh"), encoding="utf-8") as fp:
             installer = fp.read()

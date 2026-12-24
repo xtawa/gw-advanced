@@ -244,9 +244,11 @@ python3 "${COMMON_DIR}/ext4_to_erofs_preadapt.py" \
     --out       "${OUT_DIR}/product.img"
 
 echo "========================================================================"
-echo "STEP 6/6: Dual fsck.erofs + 4096-byte alignment + SHA256SUMS + MANIFEST"
+echo "STEP 6/6: AVB hashtree+FEC footers + Dual fsck.erofs + SHA256SUMS + MANIFEST"
 echo "========================================================================"
-for img in system.img system_ext.img product.img; do
+for part in system system_ext product; do
+    img="${part}.img"
+    bash "${COMMON_DIR}/add_avb_hashtree_footer.sh" "${OUT_DIR}/${img}" "${part}" "$AOSP_SRC"
     sz="$(stat -c%s "${OUT_DIR}/${img}")"
     if [ $((sz % 4096)) -ne 0 ] || [ "$sz" -le 0 ]; then
         echo "[ERROR] ${img} size (${sz}) is not 4096-byte aligned!" >&2
@@ -256,11 +258,11 @@ for img in system.img system_ext.img product.img; do
     if [ -x /usr/bin/fsck.erofs ] && [ "$(command -v fsck.erofs)" != "/usr/bin/fsck.erofs" ]; then
         /usr/bin/fsck.erofs --extract "${OUT_DIR}/${img}" >/dev/null
     fi
-    echo "[PASS] ${img}: ${sz} B (4096-aligned, dual fsck.erofs OK)"
+    echo "[PASS] ${img}: ${sz} B (4096-aligned, AVB hashtree+FEC verified, dual fsck.erofs OK)"
 done
 
-cp -f "${SCRIPT_DIR}/dsu_install_on_watch.sh" "${OUT_DIR}/"
-chmod +x "${OUT_DIR}/dsu_install_on_watch.sh"
+cp -f "${SCRIPT_DIR}/dsu_install_on_watch.sh" "${SCRIPT_DIR}/install.sh" "${SCRIPT_DIR}/wipe_dsu.sh" "${OUT_DIR}/"
+chmod +x "${OUT_DIR}/dsu_install_on_watch.sh" "${OUT_DIR}/install.sh" "${OUT_DIR}/wipe_dsu.sh"
 if [ -f "${COMMON_DIR}/dsu_stage2_loopback.sh" ]; then
     cp -f "${COMMON_DIR}/dsu_stage2_loopback.sh" "${OUT_DIR}/"
     chmod +x "${OUT_DIR}/dsu_stage2_loopback.sh"
@@ -272,9 +274,10 @@ fi
     cat > MANIFEST.env <<EOF
 DONOR=oppo-watch-x2-cn-oww251-11-a.125
 TARGET=sm-l705f-l705fxxs3bzf4
-MILESTONE=STAGE2_FULL_HARDWARE_SENSORS_WIFI_AUDIO_ADB5555
-STATUS=STAGE2_OFFLINE_BUILT_QEMU_VENDOR_WIRE_VERIFIED_PENDING_HARDWARE_BRINGUP
-FORMAT=erofs-lz4hc-9
+VERSION=oww251-stage2-v0.2.1
+MILESTONE=STAGE2_FULL_HARDWARE_SENSORS_WIFI_AUDIO_ADB5555_AVB_HASHTREE
+STATUS=STAGE2_AVB_FIXED_OFFLINE_VERIFIED_PENDING_WATCH_RETEST
+FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-fec2-rsa4096
 SYSTEM_BYTES=$(stat -c%s system.img)
 SYSTEM_EXT_BYTES=$(stat -c%s system_ext.img)
 PRODUCT_BYTES=$(stat -c%s product.img)

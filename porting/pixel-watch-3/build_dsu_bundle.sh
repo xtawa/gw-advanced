@@ -69,9 +69,17 @@ build_one system_ext "${IMGS_DIR}/system_ext.img" "${OUT_DIR}/system_ext.img"
 echo "=== [3/3] Building Pixel Watch 3 product.img (EROFS lz4hc,9) ==="
 build_one product "${IMGS_DIR}/product.img" "${OUT_DIR}/product.img"
 
+echo "=== [4/4] Appending & verifying AVB SHA-256 + FEC + RSA-4096 hashtree footers ==="
+for part in system system_ext product; do
+  bash "${COMMON_DIR}/add_avb_hashtree_footer.sh" "${OUT_DIR}/${part}.img" "${part}"
+  fsck.erofs "${OUT_DIR}/${part}.img" >/dev/null
+done
+
 cp -f "${COMMON_DIR}/dsu_install_on_watch.sh" "${OUT_DIR}/"
 cp -f "${COMMON_DIR}/dsu_stage2_loopback.sh" "${OUT_DIR}/"
-chmod +x "${OUT_DIR}/dsu_install_on_watch.sh" "${OUT_DIR}/dsu_stage2_loopback.sh"
+cp -f "${SCRIPT_DIR}/install.sh" "${SCRIPT_DIR}/wipe_dsu.sh" "${OUT_DIR}/"
+chmod +x "${OUT_DIR}/dsu_install_on_watch.sh" "${OUT_DIR}/dsu_stage2_loopback.sh" \
+         "${OUT_DIR}/install.sh" "${OUT_DIR}/wipe_dsu.sh"
 
 (
   cd "$OUT_DIR"
@@ -79,9 +87,9 @@ chmod +x "${OUT_DIR}/dsu_install_on_watch.sh" "${OUT_DIR}/dsu_stage2_loopback.sh
   cat > MANIFEST.env <<EOF
 DONOR=pixel-watch-3-solios-cp1a.260305.014.w2
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=pw3-dsu-v0.3
-STATUS=OFFLINE_PRE_ADAPTED_AND_VERIFIED_PENDING_FIRST_WATCH_BOOT
-FORMAT=erofs-lz4hc-9
+VERSION=pw3-dsu-v0.3.1
+STATUS=AVB_FIXED_OFFLINE_PRE_ADAPTED_AND_VERIFIED_PENDING_FIRST_WATCH_BOOT
+FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-fec2-rsa4096
 SYSTEM_BYTES=$(stat -c%s system.img)
 SYSTEM_EXT_BYTES=$(stat -c%s system_ext.img)
 PRODUCT_BYTES=$(stat -c%s product.img)
