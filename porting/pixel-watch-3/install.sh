@@ -1,8 +1,10 @@
 #!/system/bin/sh
-# One-Tap Zero-Argument DSU Installer (Pixel Watch 3 v0.3)
-# Tap in MT Manager (check Root) or run: sh install.sh
+# One-Tap Zero-Argument DSU Installer (SELinux gsid Binder-FD Fix for SM-L705F + BakaSU)
+# Fixes: "IPCThreadState: Binder transaction failure ... error: -1 (Operation not permitted)
+#         Could not commit live image data" caused by SELinux Enforcing blocking gsid from
+# receiving a Binder FD (< system.img) from su/fuse.
 set -eu
-export PATH=/system/bin:/vendor/bin
+export PATH=/system/bin:/vendor/bin:/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk
 unset LD_LIBRARY_PATH
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -10,45 +12,91 @@ if [ "$(id -u)" -ne 0 ]; then
   exec su -c "/system/bin/sh '$0'"
 fi
 
-EXPECT_SHA="66ff1762850bb5c174cb04e99ea5a35f76ff5cd371dfd42da29ea6fc943962ec"
-DIR="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)"
+ORIG_ENFORCE="$(getenforce 2>/dev/null || echo Unknown)"
+CUR_CTX="$(cat /proc/self/attr/current 2>/dev/null | tr -d '\0' || id -Z 2>/dev/null || echo unknown)"
+CUR_DOM="$(echo "$CUR_CTX" | sed -n 's/^[^:]*:[^:]*:\([^:]*\):.*/\1/p')"
+[ -n "$CUR_DOM" ] || CUR_DOM="su"
+echo "[*] SELinux=$ORIG_ENFORCE ctx=$CUR_CTX domain=$CUR_DOM"
 
+restore_selinux() {
+  if [ "$ORIG_ENFORCE" = "Enforcing" ]; then
+    setenforce 1 2>/dev/null || true
+    echo "[*] Restored SELinux -> $(getenforce 2>/dev/null || echo Unknown)"
+  fi
+}
+trap restore_selinux EXIT INT TERM
+
+# Clean up any half-open partial DSU session from a prior failed run
+gsi_tool cancel 2>/dev/null || true
+
+# Step A: Temporarily switch SELinux to Permissive for gsid Binder FD transfer
+if [ "$ORIG_ENFORCE" = "Enforcing" ]; then
+  echo "[*] Setting SELinux Permissive temporarily for gsid Binder FD..."
+  setenforce 0 2>/dev/null || true
+fi
+
+NOW_ENFORCE="$(getenforce 2>/dev/null || echo Unknown)"
+echo "[*] Active SELinux mode: $NOW_ENFORCE"
+
+# Step B: If Samsung RKP keeps SELinux Enforcing, live-patch gsid policy via BakaSU/ksud/magiskpolicy
+if [ "$NOW_ENFORCE" = "Enforcing" ]; then
+  echo "[*] SELinux stayed Enforcing; injecting live gsid Binder-FD SELinux policy..."
+  RULES="allow gsid $CUR_DOM fd use; allow gsid $CUR_DOM fifo_file { read getattr ioctl }; allow gsid fuse file { read getattr ioctl }; allow gsid media_rw_data_file file { read getattr ioctl }; allow gsid shell_data_file file { read getattr ioctl }; allow gsid sdcardfs file { read getattr ioctl }; allow gsid vfat file { read getattr ioctl }; allow gsid tmpfs file { read getattr ioctl }; allow $CUR_DOM gsid binder { call transfer }; allow gsid $CUR_DOM binder { call transfer }"
+  PATCHED=0
+  for tool in /data/adb/ksud /data/adb/ksu/bin/ksud /data/adb/apd /data/adb/ap/bin/magiskpolicy /system/bin/ksud /vendor/bin/ksud; do
+    if [ -x "$tool" ]; then
+      echo "[*] Running live sepolicy patch via $tool ..."
+      case "$(basename "$tool")" in
+        ksud|apd)
+          "$tool" sepolicy patch "$RULES" && PATCHED=1 && break || true
+          ;;
+        magiskpolicy)
+          "$tool" --live "$RULES" && PATCHED=1 && break || true
+          ;;
+      esac
+    fi
+  done
+  if [ "$PATCHED" -eq 0 ] && command -v ksud >/dev/null 2>&1; then
+    ksud sepolicy patch "$RULES" && PATCHED=1 || true
+  fi
+  if [ "$PATCHED" -eq 0 ] && command -v magiskpolicy >/dev/null 2>&1; then
+    magiskpolicy --live "$RULES" && PATCHED=1 || true
+  fi
+  echo "[*] Live sepolicy patch status: $PATCHED"
+fi
+
+# Locate DSU bundle folder automatically (prefers script dir, then cwd, then newest/matching folder)
 match_dir() {
   d="$1"
   [ -f "$d/system.img" ] && [ -f "$d/system_ext.img" ] && [ -f "$d/product.img" ] && [ -f "$d/SHA256SUMS.txt" ] && [ -f "$d/dsu_install_on_watch.sh" ]
 }
 
+DIR="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)"
 if ! match_dir "$DIR"; then
   if match_dir "$(pwd)"; then
     DIR="$(pwd)"
   else
     FOUND=""
-    # First pass: match exact bundle SHA256SUMS.txt (safe even if multiple ROMs exist on /sdcard)
-    for cand in /sdcard /sdcard/Download /sdcard/* /sdcard/Download/* /data/local/tmp /data/local/tmp/*; do
-      if match_dir "$cand" && grep -q "$EXPECT_SHA" "$cand/SHA256SUMS.txt" 2>/dev/null; then
+    # Prefer OWW251 Stage-2 if present, else PW3 v0.3, else any valid DSU folder
+    for cand in \
+      /sdcard/oww251_stage2_v0.2 /sdcard/Download/oww251_stage2_v0.2 \
+      /sdcard/pw3_dsu_v0.3 /sdcard/Download/pw3_dsu_v0.3 \
+      /sdcard /sdcard/Download /sdcard/* /sdcard/Download/* /sdcard/*/* /data/local/tmp /data/local/tmp/*; do
+      if match_dir "$cand"; then
         FOUND="$cand"
         break
       fi
     done
-    # Second pass: any single valid DSU directory if EXPECT_SHA not matched
     if [ -z "$FOUND" ]; then
-      for cand in /sdcard /sdcard/Download /sdcard/* /sdcard/Download/* /data/local/tmp /data/local/tmp/*; do
-        if match_dir "$cand"; then
-          FOUND="$cand"
-          break
-        fi
-      done
-    fi
-    if [ -z "$FOUND" ]; then
-      echo "[ERROR] Cannot find system.img + system_ext.img + product.img + SHA256SUMS.txt + dsu_install_on_watch.sh!" >&2
-      echo "[HINT]  Put all 5 files + install.sh together in one folder (e.g. /sdcard/Download/ or /sdcard/dsu/)." >&2
+      echo "[ERROR] 找不到包含 system.img + system_ext.img + product.img + SHA256SUMS.txt + dsu_install_on_watch.sh 的目录！" >&2
+      echo "[HINT]  请把 install_fix.sh 放到解压后的目录（如 oww251_stage2_v0.2/ 或 pw3_dsu_v0.3/）里直接执行。" >&2
       exit 1
     fi
     DIR="$FOUND"
   fi
 fi
 
-echo "[*] Found Pixel Watch 3 v0.3 bundle in: $DIR"
+echo "[*] Installing DSU bundle from: $DIR"
 /system/bin/sh "$DIR/dsu_install_on_watch.sh" --dir "$DIR" --userdata-gib 4 --wipe-existing
 echo ""
-echo "[DONE] 安装完成！请现在手动重启手表（或在终端输入 reboot）。"
+echo "[DONE] 安装成功！请放无线充（电量 >= 50%）后重启手表。"
