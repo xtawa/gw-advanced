@@ -324,11 +324,17 @@ typedef struct {
 typedef void (*fn_Parcel_ctor)(void*);
 typedef void (*fn_Parcel_freeData)(void*);
 typedef size_t (*fn_Parcel_dataSize)(const void*);
+typedef void* (*fn_IPCThreadState_self)(void);
+typedef int32_t (*fn_IPCThreadState_setupPolling)(void*, int*);
+typedef int32_t (*fn_IPCThreadState_handlePolledCommands)(void*);
 
 static pthread_once_t g_binder_once = PTHREAD_ONCE_INIT;
 static fn_Parcel_ctor g_Parcel_ctor = NULL;
 static fn_Parcel_freeData g_Parcel_freeData = NULL;
 static fn_Parcel_dataSize g_Parcel_dataSize = NULL;
+static fn_IPCThreadState_self g_IPCThreadState_self = NULL;
+static fn_IPCThreadState_setupPolling g_IPCThreadState_setupPolling = NULL;
+static fn_IPCThreadState_handlePolledCommands g_IPCThreadState_handlePolledCommands = NULL;
 
 static void bnd_load_parcel_syms_locked(void) {
     void* h = dlopen("libbinder.so", RTLD_NOW | RTLD_LOCAL);
@@ -337,10 +343,36 @@ static void bnd_load_parcel_syms_locked(void) {
     g_Parcel_ctor = (fn_Parcel_ctor)dlsym(h, "_ZN7android6ParcelC1Ev");
     g_Parcel_freeData = (fn_Parcel_freeData)dlsym(h, "_ZN7android6Parcel8freeDataEv");
     g_Parcel_dataSize = (fn_Parcel_dataSize)dlsym(h, "_ZNK7android6Parcel8dataSizeEv");
+    g_IPCThreadState_self = (fn_IPCThreadState_self)dlsym(h, "_ZN7android14IPCThreadState4selfEv");
+    g_IPCThreadState_setupPolling = (fn_IPCThreadState_setupPolling)dlsym(
+        h, "_ZN7android14IPCThreadState12setupPollingEPi");
+    g_IPCThreadState_handlePolledCommands = (fn_IPCThreadState_handlePolledCommands)dlsym(
+        h, "_ZN7android14IPCThreadState20handlePolledCommandsEv");
 }
 
 static inline void bnd_ensure_parcel_syms(void) {
     pthread_once(&g_binder_once, bnd_load_parcel_syms_locked);
+}
+
+__attribute__((visibility("default")))
+binder_status_t ABinderProcess_setupPolling(int* fd) {
+    bnd_ensure_init();
+    bnd_ensure_parcel_syms();
+    if (!fd) return -EINVAL;
+    if (!g_IPCThreadState_self || !g_IPCThreadState_setupPolling) return -ENOSYS;
+    void* ipc = g_IPCThreadState_self();
+    if (!ipc) return -ENOMEM;
+    return g_IPCThreadState_setupPolling(ipc, fd);
+}
+
+__attribute__((visibility("default")))
+binder_status_t ABinderProcess_handlePolledCommands(void) {
+    bnd_ensure_init();
+    bnd_ensure_parcel_syms();
+    if (!g_IPCThreadState_self || !g_IPCThreadState_handlePolledCommands) return -ENOSYS;
+    void* ipc = g_IPCThreadState_self();
+    if (!ipc) return -ENOMEM;
+    return g_IPCThreadState_handlePolledCommands(ipc);
 }
 
 __attribute__((visibility("default")))

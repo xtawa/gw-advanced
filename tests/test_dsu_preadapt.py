@@ -52,13 +52,22 @@ class TestDsuPreAdaptConfigs(unittest.TestCase):
         self.assertEqual(sys_bp["set_keys"]["ro.wear.comms.offload.enabled"], "false")
         self.assertEqual(sys_bp["set_keys"]["config.enable_wristorientation"], "0")
         self.assertEqual(sys_bp["set_keys"]["persist.bluetooth.a2dp_offload.disabled"], "true")
-        self.assertEqual(sys_bp["set_keys"]["ro.gw_port.version"], "pw3-dsu-v0.3")
+        self.assertEqual(sys_bp["set_keys"]["ro.gw_port.version"], "pw3-dsu-v0.3.2")
+        self.assertIn("persist.sys.force_sw_gles", sys_bp["remove_keys"])
 
-        # 4. All overlay files across every partition must exist & match hardware contracts
+        # 3b. Must inject patched 202504.cil, plat_sepolicy_and_mapping.sha256, and deduped system_ext_file_contexts
+        sys_added = {f["path"] for f in sys_cfg["add_files"]}
+        self.assertIn("system/etc/selinux/mapping/202504.cil", sys_added)
+        self.assertIn("system/etc/selinux/plat_sepolicy_and_mapping.sha256", sys_added)
+        sext_added = {f["path"] for f in cfg["partitions"]["system_ext"]["add_files"]}
+        self.assertIn("etc/selinux/system_ext_file_contexts", sext_added)
+
+        # 4. All overlay files across every partition must exist (or use @BUILD_SELINUX_DIR@) & match hardware contracts
         for pname, pcfg in cfg["partitions"].items():
             for fspec in pcfg.get("add_files", []):
-                src = os.path.join(PW3_DIR, fspec["source"])
-                self.assertTrue(os.path.isfile(src), f"Missing overlay file ({pname}): {src}")
+                if "@BUILD_SELINUX_DIR@" not in fspec["source"]:
+                    src = os.path.join(PW3_DIR, fspec["source"])
+                    self.assertTrue(os.path.isfile(src), f"Missing overlay file ({pname}): {src}")
                 self.assertTrue(fspec["selinux"].startswith("u:object_r:"))
 
         with open(os.path.join(PW3_DIR, "overlay_files", "gpio_keys.kl"), encoding="utf-8") as fp:
@@ -271,6 +280,46 @@ class TestDsuPreAdaptConfigs(unittest.TestCase):
                 self.assertEqual(eimg.read_data(link), b"/system/bin/sh")
             finally:
                 eimg.close()
+
+    def test_pw3_selinux_patcher_unit(self) -> None:
+        import importlib.util
+
+        patcher_path = os.path.join(PW3_DIR, "selinux", "patch_pw3_selinux.py")
+        spec = importlib.util.spec_from_file_location("patch_pw3_selinux", patcher_path)
+        self.assertIsNotNone(spec)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        pw3_map = "(typeattributeset init_202504 (init))\n"
+        pub = (
+            "(type init)\n(typeattribute init_202504)\n"
+            "(type tzdaemon_prop)\n(typeattribute tzdaemon_prop_202504)\n"
+            "(type hal_tee_service)\n(typeattribute hal_tee_service_202504)\n"
+            "(typeattribute base_typeattr_1_202504)\n"
+        )
+        patched, added = mod.patch_202504_mapping(pw3_map, pub)
+        self.assertEqual(added, ["hal_tee_service_202504", "tzdaemon_prop_202504"])
+        self.assertIn("(typeattributeset tzdaemon_prop_202504 (tzdaemon_prop))", patched)
+        self.assertIn("(typeattributeset hal_tee_service_202504 (hal_tee_service))", patched)
+        self.assertNotIn("base_typeattr_1_202504", patched)
+        # Idempotent
+        patched2, added2 = mod.patch_202504_mapping(patched, pub)
+        self.assertEqual(added2, [])
+        self.assertEqual(patched2, patched)
+
+        # File contexts dedup removes /data/nfc(/.*)? present in vendor_file_contexts
+        sext_fc = "# header\n/data/nfc(/.*)? u:object_r:nfc_data_file:s0\n/system_ext/bin/foo u:object_r:system_file:s0\n"
+        vend_fc = "/data/nfc(/.*)? u:object_r:nfc_data_file:s0\n"
+        cleaned, removed = mod.deduplicate_file_contexts(sext_fc, [vend_fc])
+        self.assertEqual(removed, ["/data/nfc(/.*)?"])
+        self.assertNotIn("/data/nfc(/.*)?", cleaned)
+        self.assertIn("/system_ext/bin/foo", cleaned)
+
+        # SHA-256 matches concatenation of plat_sepolicy.cil + 202504.cil
+        import hashlib
+        expected = hashlib.sha256(b"PLAT" + b"MAP").hexdigest() + "\n"
+        self.assertEqual(mod.compute_plat_sepolicy_and_mapping_sha256(b"PLAT", b"MAP"), expected)
 
 
 if __name__ == "__main__":

@@ -74,6 +74,38 @@
           "gid": 0,
           "selinux": "u:object_r:system_file:s0",
           "rationale": "SM-L705F root mount stub /omr (labeled system_file since omr_file is absent from API 30 plat_sepolicy)"
+        },
+        {
+          "path": "second_stage_resources",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:tmpfs:s0",
+          "rationale": "MANDATORY: SM-L705F Android 16 first_stage_init SwitchRoot() executes mount(/second_stage_resources, /system/second_stage_resources, MS_MOVE) and PLOG(FATAL)s if absent on RO EROFS /system"
+        },
+        {
+          "path": "postinstall",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:postinstall_mnt_dir:s0",
+          "rationale": "Android 12+ root mountpoint parity with SM-L705F stock rootfs"
+        },
+        {
+          "path": "bootstrap-apex",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:apex_mnt_dir:s0",
+          "rationale": "Android 14+ bootstrap APEX mountpoint parity with SM-L705F stock rootfs"
+        },
+        {
+          "path": "odm_dlkm",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:vendor_file:s0",
+          "rationale": "Android 12+ odm_dlkm root mountpoint parity with SM-L705F stock rootfs"
         }
       ],
       "add_files": [
@@ -132,6 +164,22 @@
           "uid": 0,
           "gid": 0,
           "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/lib/libapexsupport.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libapexsupport.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/apex/com.android.vndk.current/etc/llndk.libraries.30.txt",
+          "source": "overlay_files/llndk.libraries.30.txt",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
         },
         {
           "path": "system/lib/libvintf_compat.so",
@@ -278,6 +326,14 @@
           "selinux": "u:object_r:system_file:s0"
         },
         {
+          "path": "system/etc/init/bpfloader.rc",
+          "source": "overlay_files/bpfloader.rc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
           "path": "system/bin/gw_oww251_diag.sh",
           "source": "overlay_files/gw_oww251_diag.sh",
           "mode": "0755",
@@ -361,7 +417,7 @@
             "persist.bluetooth.bluetooth_audio_hal.disabled": "true",
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.125",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
-            "ro.gw_port.version": "oww251-stage2-v0.2"
+            "ro.gw_port.version": "oww251-stage2-v0.2.2"
           }
         },
         "system/build.prop": {
@@ -407,7 +463,7 @@
             "persist.sys.usb.config": "adb",
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.125",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
-            "ro.gw_port.version": "oww251-stage2-v0.2"
+            "ro.gw_port.version": "oww251-stage2-v0.2.2"
           }
         }
       }
@@ -437,7 +493,7 @@
           "remove_prefixes": [],
           "set_keys": {
             "ro.adb.secure": "0",
-            "ro.gw_port.version": "oww251-stage2-v0.2"
+            "ro.gw_port.version": "oww251-stage2-v0.2.2"
           }
         }
       }
@@ -460,7 +516,7 @@
             "persist.bluetooth.a2dp_offload.disabled": "true",
             "persist.bluetooth.bluetooth_audio_hal.disabled": "true",
             "sys.use_memfd": "true",
-            "ro.gw_port.version": "oww251-stage2-v0.2"
+            "ro.gw_port.version": "oww251-stage2-v0.2.2"
           }
         }
       }

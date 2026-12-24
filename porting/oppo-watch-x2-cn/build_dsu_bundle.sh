@@ -183,6 +183,7 @@ if [ -x "$HOST_INIT_VERIFIER" ]; then
        "${SCRIPT_DIR}/overlay_files/gw_oww251_diag.rc" \
        "${SCRIPT_DIR}/overlay_files/hwservicemanager.rc" \
        "${SCRIPT_DIR}/overlay_files/servicemanager.rc" \
+       "${SCRIPT_DIR}/overlay_files/bpfloader.rc" \
        "$HIV_DIR/system/etc/init/"
     debugfs -R "dump /system/etc/passwd ${HIV_DIR}/passwd" "$SYS_SRC" >/dev/null 2>&1 || true
     debugfs -R "dump /system/etc/group ${HIV_DIR}/group" "$SYS_SRC" >/dev/null 2>&1 || true
@@ -190,10 +191,10 @@ if [ -x "$HOST_INIT_VERIFIER" ]; then
     HIV_ARGS=(--property-contexts="${HIV_DIR}/plat_property_contexts")
     [ -s "${HIV_DIR}/passwd" ] && HIV_ARGS+=(-p "${HIV_DIR}/passwd")
     [ -s "${HIV_DIR}/group" ] && HIV_ARGS+=(-g "${HIV_DIR}/group")
-    for rc in gw_oww251_port.rc gw_oww251_diag.rc hwservicemanager.rc servicemanager.rc; do
+    for rc in gw_oww251_port.rc gw_oww251_diag.rc hwservicemanager.rc servicemanager.rc bpfloader.rc; do
         "$HOST_INIT_VERIFIER" "${HIV_ARGS[@]}" "$HIV_DIR/system/etc/init/$rc"
     done
-    echo "[PASS] host_init_verifier verified all 4 init .rc scripts with 0 errors"
+    echo "[PASS] host_init_verifier verified all 5 init .rc scripts with 0 errors"
 fi
 
 echo "========================================================================"
@@ -274,9 +275,9 @@ fi
     cat > MANIFEST.env <<EOF
 DONOR=oppo-watch-x2-cn-oww251-11-a.125
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=oww251-stage2-v0.2.1
-MILESTONE=STAGE2_FULL_HARDWARE_SENSORS_WIFI_AUDIO_ADB5555_AVB_HASHTREE
-STATUS=STAGE2_AVB_FIXED_OFFLINE_VERIFIED_PENDING_WATCH_RETEST
+VERSION=oww251-stage2-v0.2.2
+MILESTONE=STAGE2_FULL_HARDWARE_SENSORS_WIFI_AUDIO_ADB5555_AVB_SWITCHROOT_SELINUX_BPF
+STATUS=STAGE2_P0_FIXED_QEMU_VERIFIED
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-fec2-rsa4096
 SYSTEM_BYTES=$(stat -c%s system.img)
 SYSTEM_EXT_BYTES=$(stat -c%s system_ext.img)

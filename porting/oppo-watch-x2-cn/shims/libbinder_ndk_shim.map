@@ -114,6 +114,8 @@ LIBBINDER_NDK30 {
 
 LIBBINDER_NDK31 {
   global:
+    ABinderProcess_handlePolledCommands;
+    ABinderProcess_setupPolling;
     AIBinder_Class_getDescriptor;
     AParcel_appendFrom;
     AParcel_create;

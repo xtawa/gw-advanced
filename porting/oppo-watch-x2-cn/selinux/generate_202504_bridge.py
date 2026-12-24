@@ -57,9 +57,21 @@ STAGE1_PERMISSIVE_DOMAINS = [
     "hal_graphics_allocator_default",
     "hal_keymaster_default",
     "hal_health_default",
+    "hal_health_storage_default",
     "hal_power_default",
+    "hal_power_stats_default",
     "hal_light_default",
     "hal_vibrator_default",
+    "hal_keymint_default",
+    "hal_memtrack_default",
+    "tzdaemon",
+    "tzts_daemon",
+    "init-insmod-sh",
+    "vendor_misc_writer",
+    "lmkd",
+    "storaged",
+    "installd",
+    "iorapd",
     "platform_app",
     "priv_app",
     "system_app",
@@ -86,6 +98,9 @@ STAGE2_PERMISSIVE_DOMAINS = [
     "hal_thermal_default",
     "hal_bluetooth_default",
     "hal_gnss_default",
+    "hal_drm_clearkey_aidl",
+    "hal_secure_element_default",
+    "hal_hyper_default",
     "airoha_gnss_hal",
     "airoha_anld",
     "mtk_agpsd",
@@ -224,7 +239,7 @@ def generate_bridge(
     mapped_count = 0
     for attr in pub_202504:
         base = attr[: -len("_202504")]
-        if base in plat_types or base in plat_attrs or base in missing_types:
+        if base in plat_types or base in plat_attrs or base in missing_types or base in vend_types:
             lines.append(f"(typeattributeset {attr} ({base}))")
             mapped_count += 1
 
@@ -543,6 +558,33 @@ def main() -> None:
                 f"[PASS] checkfc verified {len(part_names)}-partition file_contexts "
                 f"({'+'.join(part_names)}: 0 invalid, 0 duplicate)"
             )
+
+            vsc = args.vendor_selinux / "vendor_service_contexts"
+            if vsc.exists() and vsc.stat().st_size > 0:
+                rcs = subprocess.run(
+                    [str(args.checkfc), "-s", str(out_bin), str(vsc)],
+                    capture_output=True,
+                    text=True,
+                )
+                if rcs.returncode != 0:
+                    sys.stderr.write(f"[FAIL] checkfc -s vendor_service_contexts (rc={rcs.returncode}):\n{rcs.stderr}\n{rcs.stdout}\n")
+                    sys.exit(rcs.returncode)
+                print("[PASS] checkfc -s verified vendor_service_contexts (0 errors)")
+
+            for pctx in (
+                args.vendor_selinux / "vendor_property_contexts",
+                args.odm_selinux / "odm_property_contexts",
+            ):
+                if pctx.exists() and pctx.stat().st_size > 0:
+                    rcp = subprocess.run(
+                        [str(args.checkfc), "-p", str(out_bin), str(pctx)],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if rcp.returncode != 0:
+                        sys.stderr.write(f"[FAIL] checkfc -p {pctx.name} (rc={rcp.returncode}):\n{rcp.stderr}\n{rcp.stdout}\n")
+                        sys.exit(rcp.returncode)
+                    print(f"[PASS] checkfc -p verified {pctx.name} (0 errors)")
 
 
 if __name__ == "__main__":

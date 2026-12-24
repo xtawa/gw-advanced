@@ -114,6 +114,22 @@
           "uid": 0,
           "gid": 0,
           "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/selinux/mapping/202504.cil",
+          "source": "@BUILD_SELINUX_DIR@/202504.cil",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:sepolicy_file:s0"
+        },
+        {
+          "path": "system/etc/selinux/plat_sepolicy_and_mapping.sha256",
+          "source": "@BUILD_SELINUX_DIR@/plat_sepolicy_and_mapping.sha256",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:sepolicy_file:s0"
         }
       ],
       "prop_patches": {
@@ -137,7 +153,8 @@
             "av.offload.enable",
             "audio.offload.gapless.enabled",
             "audio.offload.buffer.size.kb",
-            "use.voice.path.for.pcm.voip"
+            "use.voice.path.for.pcm.voip",
+            "persist.sys.force_sw_gles"
           ],
           "remove_prefixes": [
             "persist.rild.nitz_"
@@ -154,7 +171,7 @@
             "service.adb.tcp.port": "5555",
             "ro.gw_port.donor": "pixel-watch-3-solios-cp1a.260305.014.w2",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
-            "ro.gw_port.version": "pw3-dsu-v0.3"
+            "ro.gw_port.version": "pw3-dsu-v0.3.2"
           }
         }
       }
@@ -174,7 +191,16 @@
         "etc/vintf/wrist_orientation_framework_compatibility_matrix.xml"
       ],
       "add_dirs": [],
-      "add_files": [],
+      "add_files": [
+        {
+          "path": "etc/selinux/system_ext_file_contexts",
+          "source": "@BUILD_SELINUX_DIR@/system_ext_file_contexts",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:file_contexts_file:s0"
+        }
+      ],
       "prop_patches": {
         "etc/build.prop": {
           "remove_keys": [

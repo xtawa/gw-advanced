@@ -226,9 +226,9 @@ CXX_BASE_FLAGS=(
     -I"$AOSP_SRC/external/boringssl/src/include"
 )
 
-echo "=== [3/5] Compiling 3 LLNDK/VINTF shims + 5 Stage-1 + 8 Stage-2 HAL bridges ==="
+echo "=== [3/5] Compiling 4 LLNDK/VINTF shims + 5 Stage-1 + 8 Stage-2 HAL bridges ==="
 
-# --- Shims (3) ---
+# --- Shims (4) ---
 "$CLANG" "${C_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/shims/libbinder_ndk_shim.c" -o "$OBJ/libbinder_ndk_shim.o"
 "$CLANG" --target=armv7a-linux-androideabi30 -fuse-ld=lld -nostdlib -shared \
     -Wl,-soname,libbinder_ndk.so \
@@ -248,6 +248,14 @@ python3 "$SCRIPT_DIR/shims/patch_soname.py" "$SYSROOT/lib/libbinder_ndk.so" "$LI
     -L"$SYSROOT/lib" -lc -ldl -lm "$RT_BUILTINS" "$CRT_SO_END" \
     -o "$LIB_OUT/libnativewindow.so"
 python3 "$SCRIPT_DIR/shims/patch_soname.py" "$SYSROOT/lib/libnativewindow.so" "$LIB_OUT/libnativewindo0.so" libnativewindow.so libnativewindo0.so
+
+"$CLANG" "${C_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/shims/libapexsupport_shim.c" -o "$OBJ/libapexsupport_shim.o"
+"$CLANG" --target=armv7a-linux-androideabi30 -fuse-ld=lld -nostdlib -shared \
+    -Wl,-soname,libapexsupport.so \
+    -Wl,--hash-style=gnu -Wl,--no-undefined \
+    "$CRT_SO_BEG" "$OBJ/libapexsupport_shim.o" \
+    -L"$SYSROOT/lib" -lc -ldl "$RT_BUILTINS" "$CRT_SO_END" \
+    -o "$LIB_OUT/libapexsupport.so"
 
 "$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/shims/libvintf_compat.cpp" -o "$OBJ/libvintf_compat.o"
 "$CLANGPP" --target=armv7a-linux-androideabi30 -fuse-ld=lld -nostdlib -shared \

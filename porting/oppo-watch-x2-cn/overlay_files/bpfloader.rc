@@ -1,0 +1,20 @@
+# SM-L705F (Linux 6.1) adaptation of OWW251 Android 11 bpfloader.rc
+# Stock Android 11 bpfloader.rc specifies `reboot_on_failure reboot,bpfloader-failed`,
+# which triggers an immediate kernel reboot if any 2020-era legacy Android 11 BPF ELF
+# (.o in /system/etc/bpf/) is rejected by Linux 6.1's stricter eBPF verifier/libbpf.
+# Running bpfloader best-effort without `reboot_on_failure` and ensuring
+# `bpf.progs_loaded=1` once bpfloader exits prevents both reboot-loops and netd hangs.
+#
+on load_bpf_programs
+    write /proc/sys/net/core/bpf_jit_enable 1
+    write /proc/sys/net/core/bpf_jit_kallsyms 1
+    start bpfloader
+
+on property:init.svc.bpfloader=stopped
+    setprop bpf.progs_loaded 1
+
+service bpfloader /system/bin/bpfloader
+    capabilities CHOWN SYS_ADMIN
+    rlimit memlock 1073741824 1073741824
+    oneshot
+    updatable

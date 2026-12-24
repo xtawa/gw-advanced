@@ -75,11 +75,13 @@ def test_preadapt_config_stage1_and_stage2_invariants() -> None:
         "system/lib/libbinder_nd0.so",
         "system/lib/libnativewindow.so",
         "system/lib/libnativewindo0.so",
+        "system/lib/libapexsupport.so",
         "system/lib/libvintf_compat.so",
     ]:
         assert shim in added_paths, f"Missing shim in preadapt_config.json: {shim}"
 
     for overlay in [
+        "system/apex/com.android.vndk.current/etc/llndk.libraries.30.txt",
         "system/etc/audio_policy_configuration_a2dp_offload_disabled.xml",
         "system/etc/audio_policy_configuration_bluetooth_legacy_hal.xml",
         "system/usr/idc/sec_touchscreen.idc",
@@ -88,8 +90,31 @@ def test_preadapt_config_stage1_and_stage2_invariants() -> None:
         "system/usr/keylayout/s2mpw05-power-keys.kl",
         "system/etc/vintf/manifest/oww251_bridges.xml",
         "system/etc/init/gw_oww251_port.rc",
+        "system/etc/init/bpfloader.rc",
     ]:
         assert overlay in added_paths, f"Missing overlay file in preadapt_config.json: {overlay}"
+
+    llndk_txt = (OVERLAY_DIR / "llndk.libraries.30.txt").read_text(encoding="utf-8").splitlines()
+    assert "libapexsupport.so" in llndk_txt, "llndk.libraries.30.txt must expose libapexsupport.so to SM-L705F /vendor/lib/libbinder.so"
+    assert "libbinder_ndk.so" in llndk_txt
+    assert "libselinux.so" in llndk_txt
+
+    bndk_map = (PORT_DIR / "shims" / "libbinder_ndk_shim.map").read_text(encoding="utf-8")
+    bndk_c = (PORT_DIR / "shims" / "libbinder_ndk_shim.c").read_text(encoding="utf-8")
+    for sym in ("ABinderProcess_setupPolling", "ABinderProcess_handlePolledCommands"):
+        assert sym in bndk_map, f"{sym} must be exported in libbinder_ndk_shim.map for wpa_supplicant/health-service"
+        assert sym in bndk_c, f"{sym} must be implemented in libbinder_ndk_shim.c"
+
+    # Verify mandatory Android 16 SwitchRoot() & SM-L705F root mountpoints exist
+    added_dirs = {entry["path"] for entry in sys_part["add_dirs"]}
+    for req_dir in ("second_stage_resources", "postinstall", "bootstrap-apex", "odm_dlkm", "system_dlkm", "vendor_dlkm", "efs", "prism", "optics", "omr"):
+        assert req_dir in added_dirs, f"Missing required root mountpoint in preadapt_config.json: /{req_dir}"
+
+    # Verify bpfloader.rc removes reboot_on_failure (Linux 6.1 compatibility)
+    bpf_rc = (OVERLAY_DIR / "bpfloader.rc").read_text(encoding="utf-8")
+    bpf_rc_code = "\n".join(ln for ln in bpf_rc.splitlines() if not ln.lstrip().startswith("#"))
+    assert "reboot_on_failure" not in bpf_rc_code, "bpfloader.rc MUST NOT reboot_on_failure on Linux 6.1"
+    assert "setprop bpf.progs_loaded 1" in bpf_rc_code
 
     # Verify Qualcomm bt_vendor.conf is stripped
     assert "system/etc/bluetooth/bt_vendor.conf" in sys_part["delete_paths"]
@@ -235,6 +260,8 @@ def test_selinux_bridge_generator_covers_all_bridges_and_anon_inode() -> None:
         assert hw in src, f"Missing Stage-2 hwservice allow rule: {hw}"
 
     assert "ctl_start_prop" in src
+    assert "or base in vend_types" in src, "generate_202504_bridge.py must map SM-L705F plat_pub_versioned vend_types to *_202504"
+    assert '"tzdaemon"' in src and '"init-insmod-sh"' in src
 
     # Import and test patch_plat_sepolicy directly
     import importlib.util
