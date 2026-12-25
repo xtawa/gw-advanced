@@ -40,10 +40,12 @@
 #include <fcntl.h>
 #include <fmq/MessageQueue.h>
 #include <hidl/HidlTransportSupport.h>
+#include <linux/memfd.h>
 #include <log/log.h>
 #include <sync/sync.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -740,6 +742,46 @@ private:
     PrimeFbCache mPrevPrime;
 };
 
+/* Safe FMQ allocator: tries Android ashmem_create_region() first, then falls back
+ * to memfd_create() on Linux 6.1 GKI / QEMU environments without /dev/ashmem,
+ * preventing libfmq's MessageQueueBase::initMemory() from aborting on fd == -1. */
+using ComposerCommandQueue = MessageQueue<uint32_t, kSynchronizedReadWrite>;
+
+static std::unique_ptr<ComposerCommandQueue> createCommandQueue(size_t numWords) {
+    const size_t queueBytes = numWords * sizeof(uint32_t);
+    const size_t metaBytes = 2 * sizeof(android::hardware::details::RingBufferPosition);
+    const size_t pageSize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const size_t alignedBytes =
+        (android::hardware::details::alignToWordBoundary(queueBytes) + metaBytes + pageSize - 1) &
+        ~(pageSize - 1);
+
+    int fd = ashmem_create_region("MessageQueue", alignedBytes);
+    if (fd >= 0) {
+        ashmem_set_prot_region(fd, PROT_READ | PROT_WRITE);
+    } else {
+        fd = static_cast<int>(syscall(__NR_memfd_create, "MessageQueue", MFD_CLOEXEC));
+        if (fd < 0 || ftruncate(fd, static_cast<off_t>(alignedBytes)) != 0) {
+            if (fd >= 0) close(fd);
+            return nullptr;
+        }
+    }
+
+    native_handle_t* mqHandle = native_handle_create(1, 0);
+    if (!mqHandle) {
+        close(fd);
+        return nullptr;
+    }
+    mqHandle->data[0] = fd;
+
+    /* MQDescriptor takes ownership of mqHandle; CommandQueue(desc, true) dups FDs and zeroes ptrs. */
+    MQDescriptorSync<uint32_t> desc(queueBytes, mqHandle, sizeof(uint32_t), false);
+    auto q = std::make_unique<ComposerCommandQueue>(desc, true);
+    if (!q || !q->isValid()) {
+        return nullptr;
+    }
+    return q;
+}
+
 /* =========================================================================
  * HIDL IComposerClient@2.1 Implementation
  * ========================================================================= */
@@ -747,7 +789,7 @@ class ComposerDrmClient : public IComposerClient {
 public:
     explicit ComposerDrmClient(std::shared_ptr<DrmDisplay> drm)
         : mDrm(std::move(drm)),
-          mOutQueue(std::make_unique<CommandQueue>(65536, false)) {
+          mOutQueue(createCommandQueue(65536)) {
         mMapper = Mapper4::getService();
         if (!mMapper) {
             ALOGW("IMapper@4.0 passthrough unavailable (zero-copy dma-buf path only)");
@@ -966,14 +1008,20 @@ public:
                                  const hidl_vec<hidl_handle>& inHandles,
                                  executeCommands_cb _hidl_cb) override {
         std::lock_guard<std::mutex> qlock(mQueueLock);
-        if (!mInQueue || !mOutQueue) {
+        if (inLength == 0) {
+            _hidl_cb(Error::NONE, false, 0, {});
+            return Void();
+        }
+        if (!mInQueue || !mInQueue->isValid()) {
+            ALOGE("executeCommands: input FMQ not configured or invalid");
             _hidl_cb(Error::NO_RESOURCES, false, 0, {});
             return Void();
         }
 
         std::vector<uint32_t> inBuf(inLength);
-        if (inLength > 0 && !mInQueue->read(inBuf.data(), inLength)) {
-            ALOGE("Failed to read %u command words from FMQ", inLength);
+        if (!mInQueue->read(inBuf.data(), inLength)) {
+            ALOGE("Failed to read %u command words from input FMQ (avail=%zu)",
+                  inLength, mInQueue->availableToRead());
             _hidl_cb(Error::NO_RESOURCES, false, 0, {});
             return Void();
         }
@@ -985,9 +1033,40 @@ public:
         bool outQueueChanged = false;
         uint32_t outLength = static_cast<uint32_t>(outBuf.size());
         if (outLength > 0) {
+            if (!mOutQueue || !mOutQueue->isValid() || mOutQueue->getQuantumCount() < outLength) {
+                size_t newCap = std::max<size_t>(65536, static_cast<size_t>(outLength) * 2);
+                mOutQueue = createCommandQueue(newCap);
+                mOutQueueSent = false;
+                if (!mOutQueue || !mOutQueue->isValid()) {
+                    ALOGE("Failed to allocate output FMQ (%zu words)", newCap);
+                    _hidl_cb(Error::NO_RESOURCES, false, 0, {});
+                    return Void();
+                }
+            }
+            /* Drain any stale unread data from output FMQ before writing (matches AOSP
+             * ComposerCommandBuffer.h::writeQueue), preventing ring-buffer stalls. */
+            size_t stale = mOutQueue->availableToRead();
+            if (stale > 0) {
+                CommandQueue::MemTransaction tx;
+                if (mOutQueue->beginRead(stale, &tx)) {
+                    mOutQueue->commitRead(stale);
+                }
+            }
             if (!mOutQueue->write(outBuf.data(), outLength)) {
-                ALOGE("Failed to write %u response words to output FMQ", outLength);
-                outLength = 0;
+                ALOGE("Failed to write %u response words to output FMQ (availWrite=%zu)",
+                      outLength, mOutQueue->availableToWrite());
+                _hidl_cb(Error::NO_RESOURCES, false, 0, {});
+                return Void();
+            }
+            /* Per IComposerClient@2.1::executeCommands contract, SurfaceFlinger ONLY calls
+             * getOutputCommandQueue() when outQueueChanged == true! Without signaling true on
+             * the first output queue delivery, SF's CommandReaderBase::mQueue remains null
+             * and every validate/present fails with Error::NO_RESOURCES (6). */
+            if (!mOutQueueSent) {
+                outQueueChanged = true;
+                mOutQueueSent = true;
+                ALOGI("Signaling outQueueChanged=true to SurfaceFlinger (first %u response words)",
+                      outLength);
             }
         }
 
@@ -999,6 +1078,11 @@ public:
         _hidl_cb(Error::NONE, outQueueChanged, outLength, hidlOutHandles);
         return Void();
     }
+
+    uint64_t presentedFrames() const { return mPresentedFrames.load(); }
+    uint64_t failedFrames() const { return mFailedFrames.load(); }
+    uint32_t lastStrideBytes() const { return mLastStrideBytes.load(); }
+    bool usingCpuFallback() const { return mForceCpuFallback; }
 
 private:
     using CommandQueue = MessageQueue<uint32_t, kSynchronizedReadWrite>;
@@ -1063,6 +1147,31 @@ private:
         return fallback_stride;
     }
 
+    void emitValidateDisplayResponse(std::vector<uint32_t>* outBuf) {
+        /* Force CLIENT composition for all non-CLIENT layers so Mali-G68 composites */
+        std::vector<Layer> changed;
+        {
+            std::lock_guard<std::mutex> lock(mStateLock);
+            for (const auto& kv : mLayerComp) {
+                if (kv.second != Composition::CLIENT) {
+                    changed.push_back(kv.first);
+                }
+            }
+        }
+        pushWord(outBuf, makeCmdHeader(Command::SELECT_DISPLAY, 2));
+        pushU64(outBuf, mSelectedDisplay);
+        if (!changed.empty()) {
+            pushWord(outBuf, makeCmdHeader(Command::SET_CHANGED_COMPOSITION_TYPES,
+                                           static_cast<uint32_t>(changed.size() * 3)));
+            for (Layer l : changed) {
+                pushU64(outBuf, l);
+                pushWord(outBuf, static_cast<uint32_t>(Composition::CLIENT));
+            }
+        }
+        pushWord(outBuf, makeCmdHeader(Command::SET_DISPLAY_REQUESTS, 1));
+        pushWord(outBuf, 0); /* No extra display/layer requests */
+    }
+
     /* Called under mQueueLock from executeCommands(PRESENT_DISPLAY). */
     bool presentClientTarget(int32_t slot_idx, const native_handle_t* h, int acquire_fence_fd) {
         if (acquire_fence_fd >= 0) {
@@ -1072,6 +1181,7 @@ private:
             mDrm->init();
         }
         if (mDrm->fd() < 0 || !h || h->numFds < 1) {
+            mFailedFrames.fetch_add(1);
             return false;
         }
 
@@ -1132,10 +1242,16 @@ private:
             }
             ALOGI("ClientTarget slot %d resolved stride_bytes=%u (%ux%u)", slot_idx, stride_bytes, w, ht);
         }
+        mLastStrideBytes.store(stride_bytes);
 
         /* 1. Try direct zero-copy Exynos DRM PRIME scanout with exact aligned pitch */
         if (!mForceCpuFallback && mDrm->presentDmaBuf(h->data[0], w, ht, stride_bytes)) {
             releaseImported();
+            uint64_t n = mPresentedFrames.fetch_add(1) + 1;
+            if (n <= 3 || (n % 300) == 0) {
+                ALOGI("Presented frame #%llu via PRIME zero-copy (slot=%d stride=%u)",
+                      static_cast<unsigned long long>(n), slot_idx, stride_bytes);
+            }
             return true;
         }
 
@@ -1171,10 +1287,21 @@ private:
             releaseImported();
             if (presented) {
                 mForceCpuFallback = true;
+                uint64_t n = mPresentedFrames.fetch_add(1) + 1;
+                if (n <= 3 || (n % 300) == 0) {
+                    ALOGI("Presented frame #%llu via CPU dumb-FB fallback (slot=%d stride=%u)",
+                          static_cast<unsigned long long>(n), slot_idx, stride_bytes);
+                }
                 return true;
             }
         }
         releaseImported();
+        uint64_t fail_n = mFailedFrames.fetch_add(1) + 1;
+        if (fail_n <= 5 || (fail_n % 120) == 0) {
+            ALOGE("presentClientTarget failed #%llu (slot=%d fd=%d stride=%u mapper=%p)",
+                  static_cast<unsigned long long>(fail_n), slot_idx, h->data[0], stride_bytes,
+                  mMapper.get());
+        }
         return false;
     }
 
@@ -1232,9 +1359,16 @@ private:
                                 mClientTargetSlots[slot].stride_bytes = 0;
                                 mClientTargetSlots[slot].stride_queried = false;
                             }
+                            mCurrentClientTarget = mClientTargetSlots[slot].handle;
+                            mCurrentClientTargetSlot = static_cast<int32_t>(slot);
+                        } else if (h_idx == static_cast<int32_t>(HandleIndex::CACHED)) {
+                            mCurrentClientTarget = mClientTargetSlots[slot].handle;
+                            mCurrentClientTargetSlot = static_cast<int32_t>(slot);
+                        } else {
+                            /* HandleIndex::EMPTY (-1): clear active client target */
+                            mCurrentClientTarget = nullptr;
+                            mCurrentClientTargetSlot = -1;
                         }
-                        mCurrentClientTarget = mClientTargetSlots[slot].handle;
-                        mCurrentClientTargetSlot = static_cast<int32_t>(slot);
                         if (mCurrentAcquireFence >= 0) {
                             close(mCurrentAcquireFence);
                             mCurrentAcquireFence = -1;
@@ -1248,30 +1382,17 @@ private:
                     }
                     break;
                 case Command::VALIDATE_DISPLAY: {
-                    /* Force CLIENT composition for all non-CLIENT layers so Mali-G68 composites */
-                    std::vector<Layer> changed;
-                    {
-                        std::lock_guard<std::mutex> lock(mStateLock);
-                        for (const auto& kv : mLayerComp) {
-                            if (kv.second != Composition::CLIENT) {
-                                changed.push_back(kv.first);
-                            }
-                        }
-                    }
-                    if (!changed.empty()) {
-                        pushWord(outBuf, makeCmdHeader(Command::SELECT_DISPLAY, 2));
-                        pushU64(outBuf, mSelectedDisplay);
-                        pushWord(outBuf, makeCmdHeader(Command::SET_CHANGED_COMPOSITION_TYPES,
-                                                       static_cast<uint32_t>(changed.size() * 3)));
-                        for (Layer l : changed) {
-                            pushU64(outBuf, l);
-                            pushWord(outBuf, static_cast<uint32_t>(Composition::CLIENT));
-                        }
-                    }
-                    pushWord(outBuf, makeCmdHeader(Command::SELECT_DISPLAY, 2));
-                    pushU64(outBuf, mSelectedDisplay);
-                    pushWord(outBuf, makeCmdHeader(Command::SET_DISPLAY_REQUESTS, 1));
-                    pushWord(outBuf, 0); /* No extra display/layer requests */
+                    emitValidateDisplayResponse(outBuf);
+                    break;
+                }
+                case Command::PRESENT_OR_VALIDATE_DISPLAY: {
+                    /* Android 11 SurfaceFlinger sends PRESENT_OR_VALIDATE_DISPLAY instead of
+                     * VALIDATE_DISPLAY. Since we composite all layers via CLIENT (Mali-G68),
+                     * emit the validate response followed by SET_PRESENT_OR_VALIDATE_DISPLAY_RESULT(0)
+                     * (0 = Validated, instructing SF to composite clientTarget and call PRESENT_DISPLAY). */
+                    emitValidateDisplayResponse(outBuf);
+                    pushWord(outBuf, makeCmdHeader(Command::SET_PRESENT_OR_VALIDATE_DISPLAY_RESULT, 1));
+                    pushWord(outBuf, 0u);
                     break;
                 }
                 case Command::ACCEPT_DISPLAY_CHANGES: {
@@ -1300,7 +1421,7 @@ private:
                     pushWord(outBuf, makeCmdHeader(Command::SELECT_DISPLAY, 2));
                     pushU64(outBuf, mSelectedDisplay);
                     pushWord(outBuf, makeCmdHeader(Command::SET_PRESENT_FENCE, 1));
-                    pushWord(outBuf, static_cast<uint32_t>(-1)); /* Immediate present */
+                    pushWord(outBuf, static_cast<uint32_t>(HandleIndex::EMPTY)); /* Immediate present */
                     pushWord(outBuf, makeCmdHeader(Command::SET_RELEASE_FENCES, 0));
                     break;
                 }
@@ -1355,6 +1476,7 @@ private:
     std::mutex mQueueLock;
     std::unique_ptr<CommandQueue> mInQueue;
     std::unique_ptr<CommandQueue> mOutQueue;
+    bool mOutQueueSent = false;
 
     std::mutex mStateLock;
     Layer mNextLayerId = 1;
@@ -1366,6 +1488,9 @@ private:
     Display mSelectedDisplay = kPrimaryDisplay;
     Layer mSelectedLayer = 0;
     bool mForceCpuFallback = false;
+    std::atomic<uint64_t> mPresentedFrames{0};
+    std::atomic<uint64_t> mFailedFrames{0};
+    std::atomic<uint32_t> mLastStrideBytes{0};
 
     std::mutex mVsyncLock;
     std::atomic<bool> mVsyncEnabled{false};
@@ -1386,10 +1511,27 @@ public:
     }
 
     Return<void> dumpDebugInfo(dumpDebugInfo_cb _hidl_cb) override {
-        char buf[256];
+        uint64_t ok_frames = 0, fail_frames = 0;
+        uint32_t stride = 0;
+        bool cpu_fb = false;
+        {
+            std::lock_guard<std::mutex> lock(mClientLock);
+            sp<ComposerDrmClient> c = mClient.promote();
+            if (c) {
+                ok_frames = c->presentedFrames();
+                fail_frames = c->failedFrames();
+                stride = c->lastStrideBytes();
+                cpu_fb = c->usingCpuFallback();
+            }
+        }
+        char buf[320];
         std::snprintf(buf, sizeof(buf),
-                      "oww251-composer-drm: %ux%u @ %d ns (Exynos W1000 /dev/dri/card0, fd=%d)\n",
-                      mDrm->width(), mDrm->height(), mDrm->vsyncPeriodNs(), mDrm->fd());
+                      "oww251-composer-drm: %ux%u @ %d ns (Exynos W1000 /dev/dri/card0, fd=%d, "
+                      "frames=%llu, failed=%llu, stride=%u, path=%s)\n",
+                      mDrm->width(), mDrm->height(), mDrm->vsyncPeriodNs(), mDrm->fd(),
+                      static_cast<unsigned long long>(ok_frames),
+                      static_cast<unsigned long long>(fail_frames),
+                      stride, cpu_fb ? "cpu-dumb" : "prime-zc");
         _hidl_cb(hidl_string(buf));
         return Void();
     }
@@ -1454,6 +1596,183 @@ static int runPlaneLayoutsDecodeSelfTest() {
     return 0;
 }
 
+static int runFmqProtocolSelfTest(const std::shared_ptr<DrmDisplay>& drm) {
+    using Cmd = IComposerClient::Command;
+    using Comp = IComposerClient::Composition;
+    using Q = MessageQueue<uint32_t, kSynchronizedReadWrite>;
+
+    sp<ComposerDrmClient> client = new ComposerDrmClient(drm);
+    auto inQ = createCommandQueue(4096);
+    if (!inQ || !inQ->isValid()) {
+        std::fprintf(stderr, "[FAIL] FMQ input queue creation failed\n");
+        return 1;
+    }
+    if (client->setInputCommandQueue(*inQ->getDesc()) != Error::NONE) {
+        std::fprintf(stderr, "[FAIL] setInputCommandQueue failed\n");
+        return 1;
+    }
+
+    /* Create a layer and mark it DEVICE composition */
+    Layer layer = 0;
+    Error layer_err = Error::NO_RESOURCES;
+    client->createLayer(kPrimaryDisplay, 4, [&](Error e, Layer l) {
+        layer_err = e;
+        layer = l;
+    });
+    if (layer_err != Error::NONE || layer == 0) {
+        std::fprintf(stderr, "[FAIL] createLayer failed err=%d\n", static_cast<int>(layer_err));
+        return 1;
+    }
+
+    auto mkHdr = [](Cmd c, uint32_t n) -> uint32_t {
+        return static_cast<uint32_t>(c) | (n & static_cast<uint32_t>(Cmd::LENGTH_MASK));
+    };
+    auto appendU64 = [](std::vector<uint32_t>* v, uint64_t x) {
+        v->push_back(static_cast<uint32_t>(x & 0xffffffffu));
+        v->push_back(static_cast<uint32_t>(x >> 32));
+    };
+
+    /* Step 1: Send PRESENT_OR_VALIDATE_DISPLAY for DEVICE layer; verify outQueueChanged == true */
+    std::vector<uint32_t> cmd1;
+    cmd1.push_back(mkHdr(Cmd::SELECT_DISPLAY, 2));
+    appendU64(&cmd1, kPrimaryDisplay);
+    cmd1.push_back(mkHdr(Cmd::SELECT_LAYER, 2));
+    appendU64(&cmd1, layer);
+    cmd1.push_back(mkHdr(Cmd::SET_LAYER_COMPOSITION_TYPE, 1));
+    cmd1.push_back(static_cast<uint32_t>(Comp::DEVICE));
+    cmd1.push_back(mkHdr(Cmd::PRESENT_OR_VALIDATE_DISPLAY, 0));
+
+    if (!inQ->write(cmd1.data(), cmd1.size())) {
+        std::fprintf(stderr, "[FAIL] inQ->write(cmd1) failed\n");
+        return 1;
+    }
+
+    Error exec_err = Error::NO_RESOURCES;
+    bool out_changed = false;
+    uint32_t out_len = 0;
+    client->executeCommands(static_cast<uint32_t>(cmd1.size()), {},
+                            [&](Error e, bool changed, uint32_t len, const hidl_vec<hidl_handle>&) {
+                                exec_err = e;
+                                out_changed = changed;
+                                out_len = len;
+                            });
+    if (exec_err != Error::NONE || !out_changed || out_len == 0) {
+        std::fprintf(stderr, "[FAIL] cmd1 executeCommands err=%d outChanged=%d outLen=%u\n",
+                     static_cast<int>(exec_err), out_changed ? 1 : 0, out_len);
+        return 1;
+    }
+
+    /* Emulate SurfaceFlinger: call getOutputCommandQueue() ONLY after outQueueChanged == true */
+    std::unique_ptr<Q> readerQ;
+    Error outq_err = Error::NO_RESOURCES;
+    client->getOutputCommandQueue([&](Error e, const MQDescriptorSync<uint32_t>& desc) {
+        outq_err = e;
+        if (e == Error::NONE) {
+            readerQ = std::make_unique<Q>(desc, false);
+        }
+    });
+    if (outq_err != Error::NONE || !readerQ || !readerQ->isValid()) {
+        std::fprintf(stderr, "[FAIL] getOutputCommandQueue failed err=%d\n", static_cast<int>(outq_err));
+        return 1;
+    }
+
+    std::vector<uint32_t> resp1(out_len);
+    if (!readerQ->read(resp1.data(), out_len)) {
+        std::fprintf(stderr, "[FAIL] readerQ->read(resp1, %u) failed\n", out_len);
+        return 1;
+    }
+    bool saw_changed_client = false;
+    bool saw_pov_validated = false;
+    for (size_t pos = 0; pos < resp1.size();) {
+        uint32_t h = resp1[pos++];
+        uint32_t l = h & static_cast<uint32_t>(Cmd::LENGTH_MASK);
+        Cmd op = static_cast<Cmd>(h & ~static_cast<uint32_t>(Cmd::LENGTH_MASK));
+        if (pos + l > resp1.size()) {
+            std::fprintf(stderr, "[FAIL] malformed resp1 opcode=0x%x len=%u\n", static_cast<uint32_t>(op), l);
+            return 1;
+        }
+        if (op == Cmd::SET_CHANGED_COMPOSITION_TYPES && l == 3) {
+            uint64_t rl = static_cast<uint64_t>(resp1[pos]) | (static_cast<uint64_t>(resp1[pos + 1]) << 32);
+            uint32_t rc = resp1[pos + 2];
+            if (rl == layer && rc == static_cast<uint32_t>(Comp::CLIENT)) saw_changed_client = true;
+        } else if (op == Cmd::SET_PRESENT_OR_VALIDATE_DISPLAY_RESULT && l == 1) {
+            if (resp1[pos] == 0u) saw_pov_validated = true;
+        }
+        pos += l;
+    }
+    if (!saw_changed_client || !saw_pov_validated) {
+        std::fprintf(stderr, "[FAIL] resp1 missing expected commands (changed=%d pov=%d)\n",
+                     saw_changed_client ? 1 : 0, saw_pov_validated ? 1 : 0);
+        return 1;
+    }
+
+    /* Step 2: ACCEPT_DISPLAY_CHANGES + PRESENT_DISPLAY -> outQueueChanged must be false */
+    std::vector<uint32_t> cmd2;
+    cmd2.push_back(mkHdr(Cmd::SELECT_DISPLAY, 2));
+    appendU64(&cmd2, kPrimaryDisplay);
+    cmd2.push_back(mkHdr(Cmd::ACCEPT_DISPLAY_CHANGES, 0));
+    cmd2.push_back(mkHdr(Cmd::PRESENT_DISPLAY, 0));
+    if (!inQ->write(cmd2.data(), cmd2.size())) {
+        std::fprintf(stderr, "[FAIL] inQ->write(cmd2) failed\n");
+        return 1;
+    }
+    client->executeCommands(static_cast<uint32_t>(cmd2.size()), {},
+                            [&](Error e, bool changed, uint32_t len, const hidl_vec<hidl_handle>&) {
+                                exec_err = e;
+                                out_changed = changed;
+                                out_len = len;
+                            });
+    if (exec_err != Error::NONE || out_changed || out_len == 0) {
+        std::fprintf(stderr, "[FAIL] cmd2 executeCommands err=%d outChanged=%d outLen=%u\n",
+                     static_cast<int>(exec_err), out_changed ? 1 : 0, out_len);
+        return 1;
+    }
+    /* Deliberately leave resp2 unread, then run cmd3 to verify stale ring-buffer draining */
+    std::vector<uint32_t> cmd3;
+    cmd3.push_back(mkHdr(Cmd::SELECT_DISPLAY, 2));
+    appendU64(&cmd3, kPrimaryDisplay);
+    cmd3.push_back(mkHdr(Cmd::PRESENT_OR_VALIDATE_DISPLAY, 0));
+    if (!inQ->write(cmd3.data(), cmd3.size())) {
+        std::fprintf(stderr, "[FAIL] inQ->write(cmd3) failed\n");
+        return 1;
+    }
+    client->executeCommands(static_cast<uint32_t>(cmd3.size()), {},
+                            [&](Error e, bool changed, uint32_t len, const hidl_vec<hidl_handle>&) {
+                                exec_err = e;
+                                out_changed = changed;
+                                out_len = len;
+                            });
+    if (exec_err != Error::NONE || out_changed || out_len == 0) {
+        std::fprintf(stderr, "[FAIL] cmd3 executeCommands err=%d outChanged=%d outLen=%u\n",
+                     static_cast<int>(exec_err), out_changed ? 1 : 0, out_len);
+        return 1;
+    }
+    std::vector<uint32_t> resp3(out_len);
+    if (!readerQ->read(resp3.data(), out_len) || readerQ->availableToRead() != 0) {
+        std::fprintf(stderr, "[FAIL] stale-drain readerQ->read(resp3, %u) failed (rem=%zu)\n",
+                     out_len, readerQ->availableToRead());
+        return 1;
+    }
+    bool resp3_pov = false, resp3_changed = false;
+    for (size_t pos = 0; pos < resp3.size();) {
+        uint32_t h = resp3[pos++];
+        uint32_t l = h & static_cast<uint32_t>(Cmd::LENGTH_MASK);
+        Cmd op = static_cast<Cmd>(h & ~static_cast<uint32_t>(Cmd::LENGTH_MASK));
+        if (pos + l > resp3.size()) return 1;
+        if (op == Cmd::SET_CHANGED_COMPOSITION_TYPES) resp3_changed = true;
+        if (op == Cmd::SET_PRESENT_OR_VALIDATE_DISPLAY_RESULT && l == 1 && resp3[pos] == 0u) {
+            resp3_pov = true;
+        }
+        pos += l;
+    }
+    if (!resp3_pov || resp3_changed) {
+        std::fprintf(stderr, "[FAIL] resp3 unexpected (pov=%d changed=%d)\n",
+                     resp3_pov ? 1 : 0, resp3_changed ? 1 : 0);
+        return 1;
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1463,8 +1782,12 @@ int main(int argc, char** argv) {
         if (runPlaneLayoutsDecodeSelfTest() != 0) {
             return 1;
         }
+        if (runFmqProtocolSelfTest(drm) != 0) {
+            return 1;
+        }
         sp<IComposer> svc = new ComposerDrmService(drm);
-        std::printf("[PASS] oww251 composer@2.1 DRM/KMS bridge instantiated (%p, %ux%u @ %d ns, Gralloc4 PLANE_LAYOUTS stride=2048 decode OK)\n",
+        std::printf("[PASS] oww251 composer@2.1 DRM/KMS bridge instantiated (%p, %ux%u @ %d ns, "
+                    "Gralloc4 PLANE_LAYOUTS stride=2048 + FMQ outQueueChanged/PRESENT_OR_VALIDATE_DISPLAY OK)\n",
                     svc.get(), drm->width(), drm->height(), drm->vsyncPeriodNs());
         return 0;
     }

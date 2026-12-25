@@ -521,8 +521,8 @@ def test_v025_erofs_symlink_and_bootconfig_fixes() -> None:
     assert "system/bin/init" in added_sys
     assert "system/lib/libbacktrac0.so" in added_sys
     assert "system/lib/libbacktrace.so" not in added_sys, "Stock libbacktrace.so must stay untouched for com.android.art APEX!"
-    assert cfg["partitions"]["system"]["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.gw_port.patch"] == "v0.2.5"
-    assert cfg["partitions"]["system"]["prop_patches"]["system/build.prop"]["set_keys"]["ro.gw_port.patch"] == "v0.2.5"
+    assert cfg["partitions"]["system"]["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.gw_port.patch"] == "v0.2.6"
+    assert cfg["partitions"]["system"]["prop_patches"]["system/build.prop"]["set_keys"]["ro.gw_port.patch"] == "v0.2.6"
 
     se_src = SELINUX_SCRIPT.read_text(encoding="utf-8")
     assert '(genfscon proc "/bootconfig"' in se_src
@@ -539,5 +539,25 @@ def test_v025_erofs_symlink_and_bootconfig_fixes() -> None:
     assert 'gsi_tool wipe' in apply_sh
 
 
+def test_v026_composer_fmq_display_fixes() -> None:
+    """Guard real-watch v0.2.6 P0 display fixes: composer@2.1 outQueueChanged + PRESENT_OR_VALIDATE_DISPLAY."""
+    comp_cpp = (PORT_DIR / "hal_bridges" / "composer_drm_bridge" / "composer_drm_bridge.cpp").read_text(
+        encoding="utf-8"
+    )
+    assert "bool mOutQueueSent = false;" in comp_cpp
+    assert "outQueueChanged = true;" in comp_cpp
+    assert "mOutQueue->availableToRead()" in comp_cpp
+    assert "case Command::PRESENT_OR_VALIDATE_DISPLAY:" in comp_cpp
+    assert "Command::SET_PRESENT_OR_VALIDATE_DISPLAY_RESULT" in comp_cpp
+    assert "HandleIndex::CACHED" in comp_cpp
+    assert "HandleIndex::EMPTY" in comp_cpp
+    assert "runFmqProtocolSelfTest(" in comp_cpp
+    assert "createCommandQueue(" in comp_cpp
+    assert "__NR_memfd_create" in comp_cpp
 
+    apply_v26 = (PORT_DIR / "apply_patch_v026.sh").read_text(encoding="utf-8")
+    assert "system_v024_to_v025.bdp" in apply_v26
+    assert "system_v025_to_v026.bdp" in apply_v26
+    assert "gsi_tool wipe" in apply_v26
+    assert "oww251-stage2-v0.2.6" in apply_v26
 
