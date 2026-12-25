@@ -521,8 +521,8 @@ def test_v025_erofs_symlink_and_bootconfig_fixes() -> None:
     assert "system/bin/init" in added_sys
     assert "system/lib/libbacktrac0.so" in added_sys
     assert "system/lib/libbacktrace.so" not in added_sys, "Stock libbacktrace.so must stay untouched for com.android.art APEX!"
-    assert cfg["partitions"]["system"]["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.gw_port.patch"] == "v0.2.9"
-    assert cfg["partitions"]["system"]["prop_patches"]["system/build.prop"]["set_keys"]["ro.gw_port.patch"] == "v0.2.9"
+    assert cfg["partitions"]["system"]["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.gw_port.patch"].startswith("v0.2.")
+    assert cfg["partitions"]["system"]["prop_patches"]["system/build.prop"]["set_keys"]["ro.gw_port.patch"].startswith("v0.2.")
 
     se_src = SELINUX_SCRIPT.read_text(encoding="utf-8")
     assert '(genfscon proc "/bootconfig"' in se_src
@@ -589,7 +589,7 @@ def test_v028_oaf_bt_and_nfc_fixes() -> None:
         sk = sys_part["prop_patches"][prop_file]["set_keys"]
         assert sk["persist.sys.oaf.support"] == "true"
         assert sk["persist.sys.oaflog.enable"] == "false"
-        assert sk["ro.gw_port.patch"] in ("v0.2.8", "v0.2.9")
+        assert sk["ro.gw_port.patch"].startswith("v0.2.")
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
 
     rc_txt = (OVERLAY_DIR / "gw_oww251_port.rc").read_text(encoding="utf-8")
@@ -626,7 +626,7 @@ def test_v029_pairing_identity_and_reboot_script() -> None:
         assert sk["ro.separate.soft"] == "24908"
         assert sk["ro.boot.prjname"] == "24908"
         assert sk["net.bt.name"] == "OPPO Watch X2"
-        assert sk["ro.gw_port.patch"] == "v0.2.9"
+        assert sk["ro.gw_port.patch"].startswith("v0.2.")
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
 
     bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
@@ -649,6 +649,46 @@ def test_v029_pairing_identity_and_reboot_script() -> None:
     assert "oww251-stage2-v0.2.9" in apply_v29
 
 
+def test_v0210_bt_state_on_name_retry() -> None:
+    """Guard v0.2.10 fixes: BDNAME retry on BT_STATE_ON, OPPO/ColorOS Watch identity props, Wi-Fi /system/lib/modules symlink + loader, and pre-wipe SHA check in apply_patch_v0210.sh."""
+    cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+    sys_part = cfg["partitions"]["system"]
+    for prop_file in ("system/etc/prop.default", "system/build.prop"):
+        sk = sys_part["prop_patches"][prop_file]["set_keys"]
+        assert sk["ro.gw_port.patch"] == "v0.2.10"
+        assert sk["ro.product.brand"] == "OPPO"
+        assert sk["ro.product.system.brand"] == "OPPO"
+        assert sk["ro.product.manufacturer"] == "OPPO"
+        assert sk["ro.product.system.manufacturer"] == "OPPO"
+        assert sk["ro.build.version.opporom"] == "V14.0"
+        assert sk["ro.build.version.ota"].startswith("OWW251_11.A.125")
+        assert sk["ro.build.display.full_id"] == "OWW251_11_A.125"
+    assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.product.system.device"] == "projectx2ul"
+    assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
 
+    symlinks = {s["path"]: s["target"] for s in sys_part.get("add_symlinks", [])}
+    assert symlinks.get("system/lib/modules") == "/system_dlkm/lib/modules"
+    erofs_py = (REPO_ROOT / "porting" / "common" / "ext4_to_erofs_preadapt.py").read_text(encoding="utf-8")
+    assert '"add_symlinks"' in erofs_py
+    assert 'stats["added_symlinks"]' in erofs_py
 
+    bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
+    assert "BT_CB_SLOT_ADAPTER_STATE_CHANGED    1u" in bt_shim
+    assert "shim_adapter_state_changed_cb" in bt_shim
+    assert "shim_set_adapter_property" in bt_shim
+    assert 'try_commit_watch_bdname("BT_STATE_ON")' in bt_shim
+    assert "if (rc == 0 && state_on)" in bt_shim
 
+    diag_sh = (OVERLAY_DIR / "gw_oww251_diag.sh").read_text(encoding="utf-8")
+    assert "ensure_wifi_modules()" in diag_sh
+    assert "rfkill.ko" in diag_sh
+    assert "cfg80211.ko scsc_wlan.ko" in diag_sh
+
+    apply_v210 = (PORT_DIR / "apply_patch_v0210.sh").read_text(encoding="utf-8")
+    assert "system_v024_to_v0210.bdp" in apply_v210
+    assert "system_v029_to_v0210.bdp" in apply_v210
+    assert "reboot_to_dsu.sh" in apply_v210
+    assert "oww251-stage2-v0.2.10" in apply_v210
+    assert apply_v210.index("\nCUR_SHA=") < apply_v210.index("\ngsi_tool wipe"), (
+        "apply_patch_v0210.sh must validate CUR_SHA before calling gsi_tool wipe!"
+    )

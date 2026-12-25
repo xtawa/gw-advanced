@@ -109,6 +109,14 @@
           "rationale": "Android 12+ odm_dlkm root mountpoint parity with SM-L705F stock rootfs"
         }
       ],
+      "add_symlinks": [
+        {
+          "path": "system/lib/modules",
+          "target": "/system_dlkm/lib/modules",
+          "selinux": "u:object_r:system_file:s0",
+          "rationale": "SM-L705F init.insmod.sh system_dlkm and vendor_dlkm/modules.dep resolve /system/lib/modules/rfkill.ko required by cfg80211.ko and scsc_wlan.ko (Wi-Fi wlan0 + wificond nl80211)"
+        }
+      ],
       "add_files": [
         {
           "path": "system/etc/selinux/plat_sepolicy.cil",
@@ -478,6 +486,10 @@
             "persist.sys.timezone": "Asia/Shanghai",
             "keyguard.no_require_sim": "true",
             "ro.com.google.clientidbase": "android-oppo",
+            "ro.product.brand": "OPPO",
+            "ro.product.system.brand": "OPPO",
+            "ro.product.manufacturer": "OPPO",
+            "ro.product.system.manufacturer": "OPPO",
             "ro.product.model": "OWW251",
             "ro.product.system.model": "OWW251",
             "ro.hw.phone.color": "00000011",
@@ -489,6 +501,9 @@
             "ro.oppo.region": "CN",
             "ro.oppo.country": "CN",
             "ro.vendor.oplus.regionmark": "CN",
+            "ro.build.version.opporom": "V14.0",
+            "ro.build.version.ota": "OWW251_11.A.125_0125_202504302341",
+            "ro.build.display.full_id": "OWW251_11_A.125",
             "net.bt.name": "OPPO Watch X2",
             "ro.config.ringtone": "Calm.ogg",
             "ro.config.alarm_alert": "Holiday.ogg",
@@ -498,7 +513,7 @@
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.125",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
             "ro.gw_port.version": "oww251-stage2-v0.2.4",
-            "ro.gw_port.patch": "v0.2.9"
+            "ro.gw_port.patch": "v0.2.10"
           }
         },
         "system/build.prop": {
@@ -530,6 +545,10 @@
           ],
           "set_keys": {
             "ro.product.system.device": "projectx2ul",
+            "ro.product.brand": "OPPO",
+            "ro.product.system.brand": "OPPO",
+            "ro.product.manufacturer": "OPPO",
+            "ro.product.system.manufacturer": "OPPO",
             "ro.product.model": "OWW251",
             "ro.product.system.model": "OWW251",
             "ro.hw.phone.color": "00000011",
@@ -541,6 +560,9 @@
             "ro.oppo.region": "CN",
             "ro.oppo.country": "CN",
             "ro.vendor.oplus.regionmark": "CN",
+            "ro.build.version.opporom": "V14.0",
+            "ro.build.version.ota": "OWW251_11.A.125_0125_202504302341",
+            "ro.build.display.full_id": "OWW251_11_A.125",
             "net.bt.name": "OPPO Watch X2",
             "ro.sf.lcd_density": "340",
             "ro.hardware.egl": "mali",
@@ -572,7 +594,7 @@
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.125",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
             "ro.gw_port.version": "oww251-stage2-v0.2.4",
-            "ro.gw_port.patch": "v0.2.9"
+            "ro.gw_port.patch": "v0.2.10"
           }
         }
       }

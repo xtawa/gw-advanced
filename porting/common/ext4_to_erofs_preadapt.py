@@ -462,8 +462,10 @@ def build_partition(
     }
     add_dirs: List[dict] = part_cfg.get("add_dirs", [])
     add_files: List[dict] = part_cfg.get("add_files", [])
+    add_symlinks: List[dict] = part_cfg.get("add_symlinks", [])
     replace_files_set = {f["path"].strip("/") for f in add_files}
     replace_dirs_set = {d["path"].strip("/") for d in add_dirs}
+    replace_symlinks_set = {s["path"].strip("/") for s in add_symlinks}
     vol_label = part_cfg.get("label", "")
 
     img = Ext4Image(src_ext4)
@@ -477,6 +479,7 @@ def build_partition(
         "patched_props": [],
         "added_dirs": [],
         "added_files": [],
+        "added_symlinks": [],
         "capabilities_preserved": 0,
     }
 
@@ -508,8 +511,8 @@ def build_partition(
                     if is_deleted(rel, delete_set, delete_prefixes):
                         stats["deleted_count"] += 1
                         continue
-                    # Skip original entry if explicitly replaced by add_dirs or add_files
-                    if rel in replace_dirs_set or rel in replace_files_set:
+                    # Skip original entry if explicitly replaced by add_dirs, add_files, or add_symlinks
+                    if rel in replace_dirs_set or rel in replace_files_set or rel in replace_symlinks_set:
                         stats["deleted_count"] += 1
                         continue
 
@@ -607,6 +610,26 @@ def build_partition(
                 stats["added_files"].append(rel)
                 stats["files_written"] += 1
 
+            # 5. Emit added / replaced symlinks (e.g. /system/lib/modules -> /system_dlkm/lib/modules)
+            for sspec in add_symlinks:
+                rel = sspec["path"].strip("/")
+                target = str(sspec["target"])
+                mode = int(str(sspec.get("mode", "0777")), 8) if isinstance(sspec.get("mode", "0777"), str) else int(sspec["mode"])
+                xattrs = {b"security.selinux": sspec["selinux"].encode("utf-8")}
+                write_pax_entry(
+                    out_fp,
+                    rel,
+                    mode=mode,
+                    uid=int(sspec.get("uid", 0)),
+                    gid=int(sspec.get("gid", 0)),
+                    typeflag=b"2",
+                    linkname=target,
+                    xattrs=xattrs,
+                    mtime=0,
+                )
+                stats["added_symlinks"].append(rel)
+                stats["symlinks_written"] += 1
+
             # Standard tar end-of-archive 2 zero blocks
             out_fp.write(b"\x00" * 1024)
 
@@ -626,8 +649,8 @@ def build_partition(
             subprocess.run(["fsck.erofs", "--extract", out_erofs], check=True, stdout=subprocess.DEVNULL)
             sb_out = subprocess.check_output(["dump.erofs", "-s", out_erofs], text=True)
             stats["erofs_superblock"] = sb_out.strip()
-            # Verify added dirs & files exist in EROFS
-            for rel in stats["added_dirs"] + stats["added_files"]:
+            # Verify added dirs, files, & symlinks exist in EROFS with SELinux xattrs
+            for rel in stats["added_dirs"] + stats["added_files"] + stats["added_symlinks"]:
                 out = subprocess.check_output(["dump.erofs", f"--path=/{rel}", out_erofs], text=True)
                 if "Xattr size: 0" in out:
                     raise RuntimeError(f"Verification failed: /{rel} has 0 xattrs in {out_erofs}")

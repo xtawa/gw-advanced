@@ -681,36 +681,55 @@ EOF
     unshare -Urpf env LD_LIBRARY_PATH=/system/lib \
         qemu-arm-static -L "$QROOT" "$WORK/qemu_bt_shim_test"
 
-    echo "=== [4d/5] Verifying libbluetooth.so BDNAME 'hello' -> 'OPPO Watch X2 XXXX' override in QEMU ==="
+    echo "=== [4d/5] Verifying libbluetooth.so BDNAME BT_STATUS_NOT_READY -> BT_STATE_ON retry in QEMU ==="
     cat > "$WORK/mock_libbluetoot0.c" <<'EOF'
 #include <stdint.h>
 #include <string.h>
 
 typedef struct { int type; int len; void* val; } prop_t;
+typedef void (*adapter_state_cb_t)(int);
 typedef void (*adapter_props_cb_t)(int, int, prop_t*);
 
+static adapter_state_cb_t g_state_cb = 0;
 static adapter_props_cb_t g_cb = 0;
+static int g_ready = 0;
+static int g_mode = 0; /* 0 = placeholder "hello", 1 = persisted custom "My Watch" */
 static char g_persisted_name[64];
 
 static int mock_init(void* cbs, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5) {
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
     uint32_t* w = (uint32_t*)cbs;
     if (!w || w[0] != 56u) return 1;
+    g_state_cb = (adapter_state_cb_t)(uintptr_t)w[1];
     g_cb = (adapter_props_cb_t)(uintptr_t)w[2];
+    g_ready = 0;
+    if (g_mode == 1) {
+        strcpy(g_persisted_name, "My Watch");
+    } else {
+        g_persisted_name[0] = '\0';
+    }
     return 0;
 }
-static int mock_get_props(void) {
-    if (!g_cb) return 1;
+static int mock_enable(void) {
+    if (!g_cb || !g_state_cb) return 1;
+    /* Phase 1: controller NOT ready yet -> set_adapter_property returns 2 (BT_STATUS_NOT_READY)! */
     uint8_t mac[6] = { 0x24, 0x24, 0xB7, 0x33, 0xAB, 0xCD };
-    char bad_name[] = "hello";
+    char name_buf[32];
+    strcpy(name_buf, g_mode == 1 ? "My Watch" : "hello");
     prop_t props[2] = {
         { 2, 6, mac },
-        { 1, 5, bad_name },
+        { 1, (int)strlen(name_buf), name_buf },
     };
+    g_ready = 0;
     g_cb(0, 2, props);
+    if (g_mode == 0 && g_persisted_name[0] != '\0') return 10;
+    /* Phase 2: controller becomes ready and fires BT_STATE_ON (1)! */
+    g_ready = 1;
+    g_state_cb(1);
     return 0;
 }
 static int mock_set_prop(const prop_t* p) {
+    if (!g_ready) return 2; /* BT_STATUS_NOT_READY */
     if (!p || p->type != 1 || !p->val || p->len <= 0 || p->len >= (int)sizeof(g_persisted_name)) return 1;
     memcpy(g_persisted_name, p->val, (size_t)p->len);
     g_persisted_name[p->len] = '\0';
@@ -722,6 +741,9 @@ __attribute__((visibility("default")))
 const char* mock_get_persisted_name(void) { return g_persisted_name; }
 
 __attribute__((visibility("default")))
+void mock_set_mode(int mode) { g_mode = mode; }
+
+__attribute__((visibility("default")))
 uint32_t bluetoothInterface[36];
 
 __attribute__((constructor))
@@ -729,7 +751,7 @@ static void mock_ctor(void) {
     bluetoothInterface[0] = 144u;
     for (unsigned i = 1; i < 36u; ++i) bluetoothInterface[i] = (uint32_t)(uintptr_t)&mock_noop;
     bluetoothInterface[1] = (uint32_t)(uintptr_t)&mock_init;
-    bluetoothInterface[5] = (uint32_t)(uintptr_t)&mock_get_props;
+    bluetoothInterface[2] = (uint32_t)(uintptr_t)&mock_enable;
     bluetoothInterface[7] = (uint32_t)(uintptr_t)&mock_set_prop;
 }
 EOF
@@ -747,11 +769,24 @@ EOF
 
 typedef struct { int type; int len; void* val; } prop_t;
 typedef int (*bt_init_fn)(void*, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
-typedef int (*bt_get_props_fn)(void);
+typedef int (*bt_enable_fn)(void);
 typedef const char* (*get_persisted_fn)(void);
+typedef void (*set_mode_fn)(int);
 
 static char g_seen_name[64];
+static int g_seen_state_on = 0;
+static char g_persisted_at_state_on[64];
 static void dummy_cb(void) {}
+static void on_state_changed(int state) {
+    if (state == 1) {
+        g_seen_state_on = 1;
+        void* mh = dlopen("libbluetoot0.so", RTLD_NOLOAD | RTLD_NOW);
+        get_persisted_fn gp = mh ? (get_persisted_fn)dlsym(mh, "mock_get_persisted_name") : NULL;
+        if (gp) {
+            snprintf(g_persisted_at_state_on, sizeof(g_persisted_at_state_on), "%s", gp());
+        }
+    }
+}
 static void on_adapter_props(int status, int n, prop_t* props) {
     (void)status;
     for (int i = 0; i < n; ++i) {
@@ -768,18 +803,37 @@ int main(void) {
     uint32_t oppo_cb[17];
     oppo_cb[0] = sizeof(oppo_cb);
     for (unsigned i = 1; i < 17u; ++i) oppo_cb[i] = (uint32_t)(uintptr_t)&dummy_cb;
+    oppo_cb[1] = (uint32_t)(uintptr_t)&on_state_changed;
     oppo_cb[2] = (uint32_t)(uintptr_t)&on_adapter_props;
+
+    /* Case 1: placeholder "hello" -> retried after BT_STATUS_NOT_READY, persisted on BT_STATE_ON */
     if (((bt_init_fn)(uintptr_t)iface[1])(oppo_cb, 0, 0, 0, 0, 0) != 0) return 2;
-    if (((bt_get_props_fn)(uintptr_t)iface[5])() != 0) return 3;
-    void* mh = dlopen("libbluetoot0.so", RTLD_NOLOAD | RTLD_NOW);
-    get_persisted_fn gp = mh ? (get_persisted_fn)dlsym(mh, "mock_get_persisted_name") : NULL;
-    const char* persisted = gp ? gp() : "";
-    if (strcmp(g_seen_name, "OPPO Watch X2 ABCD") != 0 || strcmp(persisted, "OPPO Watch X2 ABCD") != 0) {
-        fprintf(stderr, "FAIL: seen='%s' persisted='%s'\n", g_seen_name, persisted);
+    if (((bt_enable_fn)(uintptr_t)iface[2])() != 0) return 3;
+    if (!g_seen_state_on || strcmp(g_seen_name, "OPPO Watch X2 ABCD") != 0 ||
+        strcmp(g_persisted_at_state_on, "OPPO Watch X2 ABCD") != 0) {
+        fprintf(stderr, "FAIL case1: state_on=%d seen='%s' persisted='%s'\n",
+                g_seen_state_on, g_seen_name, g_persisted_at_state_on);
         return 4;
     }
-    printf("PASS: libbluetooth.so BDNAME hook rewrote 'hello' -> '%s' and persisted '%s'\n",
-           g_seen_name, persisted);
+
+    /* Case 2: persisted user custom name "My Watch" survives BT restart / BT_STATE_ON */
+    void* mh = dlopen("libbluetoot0.so", RTLD_NOLOAD | RTLD_NOW);
+    set_mode_fn sm = mh ? (set_mode_fn)dlsym(mh, "mock_set_mode") : NULL;
+    if (!sm) return 5;
+    sm(1);
+    g_seen_state_on = 0;
+    g_seen_name[0] = '\0';
+    g_persisted_at_state_on[0] = '\0';
+    if (((bt_init_fn)(uintptr_t)iface[1])(oppo_cb, 0, 0, 0, 0, 0) != 0) return 6;
+    if (((bt_enable_fn)(uintptr_t)iface[2])() != 0) return 7;
+    if (!g_seen_state_on || strcmp(g_seen_name, "My Watch") != 0 ||
+        strcmp(g_persisted_at_state_on, "My Watch") != 0) {
+        fprintf(stderr, "FAIL case2: state_on=%d seen='%s' persisted='%s'\n",
+                g_seen_state_on, g_seen_name, g_persisted_at_state_on);
+        return 8;
+    }
+
+    printf("PASS: libbluetooth.so persisted 'OPPO Watch X2 ABCD' on BT_STATE_ON AND preserved custom 'My Watch' across restart\n");
     return 0;
 }
 EOF

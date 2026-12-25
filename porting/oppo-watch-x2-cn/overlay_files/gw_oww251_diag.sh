@@ -52,7 +52,7 @@ snapshot() {
             ro.crypto.state ro.crypto.type \
             ro.crypto.dm_default_key.options_format.version ro.crypto.set_dun \
             apexd.status vold.post_fs_data_done sys.boot_completed \
-            vendor.vendor_dlkm.modules.ready hwservicemanager.ready \
+            vendor.system_dlkm.modules.ready vendor.vendor_dlkm.modules.ready hwservicemanager.ready \
             init.svc.hwservicemanager init.svc.servicemanager init.svc.vold \
             init.svc.adbd init.svc.surfaceflinger init.svc.bootanim init.svc.zygote \
             init.svc.audioserver init.svc.wificond init.svc.wlbtd \
@@ -71,9 +71,11 @@ snapshot() {
             printf "  %s=%s\n" "$p" "$(getprop "$p" 2>/dev/null)"
         done
 
-        echo "--- DRM / Backlight / APEX / Input ---"
-        ls -la /dev/dri /sys/class/drm /sys/class/backlight/panel /apex 2>&1 || true
+        echo "--- DRM / Backlight / APEX / Input / WiFi & BT ---"
+        ls -la /dev/dri /sys/class/drm /sys/class/backlight/panel /apex /system/lib/modules 2>&1 || true
         echo "backlight_brightness=$(cat /sys/class/backlight/panel/brightness 2>&1 || true)"
+        lsmod 2>&1 | grep -iE "rfkill|cfg80211|scsc" || true
+        grep -E "^(Name|Address) = " /data/misc/bluedroid/bt_config.conf 2>/dev/null || true
 
         echo "--- TCP 5555 (0x15B3) listening sockets & net ---"
         grep -i "15B3" /proc/net/tcp /proc/net/tcp6 2>&1 || echo "(port 5555 not listening yet)"
@@ -104,6 +106,36 @@ snapshot() {
 
 OOBE_LOCK_DIR="/dev/.oww251_oobe_lock"
 NFC_DONE_FLAG="/dev/.oww251_nfc_disabled"
+WIFI_MODS_FLAG="/dev/.oww251_wifi_mods_checked"
+
+ensure_wifi_modules() {
+    [ -f "$WIFI_MODS_FLAG" ] && return 0
+    if [ -d /sys/class/net/wlan0 ]; then
+        touch "$WIFI_MODS_FLAG" 2>/dev/null || true
+        return 0
+    fi
+    if [ -x /vendor/bin/modprobe ]; then
+        # Load in strict dependency order (rfkill -> cfg80211 -> scsc_wlan) in case
+        # init.s5e5535.rc parallel insmod_sh_system / insmod_sh_common raced.
+        for d in /system_dlkm/lib/modules /system/lib/modules /system_dlkm/lib/modules/*; do
+            if [ -f "$d/modules.dep" ]; then
+                /vendor/bin/modprobe -s -a -d "$d" rfkill.ko 2>/dev/null || true
+                break
+            fi
+        done
+        if [ -f /vendor_dlkm/lib/modules/modules.dep ]; then
+            /vendor/bin/modprobe -s -a -d /vendor_dlkm/lib/modules cfg80211.ko scsc_wlan.ko 2>/dev/null || true
+        fi
+        if [ "$(getprop vendor.system_dlkm.modules.ready 2>/dev/null)" != "true" ]; then
+            setprop vendor.system_dlkm.modules.ready true 2>/dev/null || true
+        fi
+        if [ -d /sys/class/net/wlan0 ]; then
+            echo "--- [Wi-Fi] Loaded rfkill/cfg80211/scsc_wlan; wlan0 is up, restarting wificond ---" >> "$LOG"
+            restart wificond 2>/dev/null || true
+            touch "$WIFI_MODS_FLAG" 2>/dev/null || true
+        fi
+    fi
+}
 
 silence_nfc_erpc_crash() {
     [ -f "$NFC_DONE_FLAG" ] && return 0
@@ -149,6 +181,7 @@ enable_oobe_skip_mcu() {
 }
 
 ensure_adb_5555
+ensure_wifi_modules
 snapshot "T+0s (early core)"
 
 # Fast watcher: set oobe_skip_update_mcu=1 & silence NfcNci BES-eRPC storm as soon as
@@ -167,6 +200,7 @@ snapshot "T+0s (early core)"
 for delay in 5 10 15 30 60; do
     sleep "$delay"
     ensure_adb_5555
+    ensure_wifi_modules || true
     enable_oobe_skip_mcu || true
     snapshot "T+${delay}s step"
 done

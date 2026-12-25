@@ -56,7 +56,11 @@
 #define BT_IFACE_SLOT_UART_LOOPBACK_TEST    36u
 #define BT_IFACE_SLOT_I2S_LOOPBACK_TEST     37u
 
+#define BT_CB_SLOT_ADAPTER_STATE_CHANGED    1u
 #define BT_CB_SLOT_ADAPTER_PROPERTIES       2u
+
+#define BT_STATE_OFF                        0
+#define BT_STATE_ON                         1
 
 #define BT_PROPERTY_BDNAME                  1
 #define BT_PROPERTY_BDADDR                  2
@@ -71,6 +75,7 @@ typedef int (*bt_init_fn)(void* callbacks, uintptr_t a1, uintptr_t a2,
                           uintptr_t a3, uintptr_t a4, uintptr_t a5);
 typedef int (*bt_set_adapter_property_fn)(const gw_bt_property_t* property);
 typedef const void* (*bt_get_profile_iface_fn)(const char* profile_id);
+typedef void (*bt_adapter_state_changed_cb_fn)(int state);
 typedef void (*bt_adapter_properties_cb_fn)(int status, int num_properties,
                                             gw_bt_property_t* properties);
 
@@ -83,14 +88,20 @@ static bt_set_adapter_property_fn g_orig_set_adapter_property = NULL;
 static bt_get_profile_iface_fn g_orig_get_profile_iface = NULL;
 
 static uint32_t g_aosp_callbacks[AOSP_BT_CB_WORDS];
+static bt_adapter_state_changed_cb_fn g_orig_adapter_state_cb = NULL;
 static bt_adapter_properties_cb_fn g_orig_adapter_properties_cb = NULL;
 static uint8_t g_bdaddr[6];
 static int g_has_bdaddr = 0;
-static int g_bdname_pushed = 0;
-static int g_bdname_pushed_with_mac = 0;
+static int g_bt_state_on = 0;
+static int g_bdname_committed_on = 0;
+static int g_bdname_committed_with_mac = 0;
+static int g_user_custom_name = 0;
+static int g_commit_in_progress = 0;
 
 static uint32_t g_hf_client_iface[OPPO_HF_CLI_WORDS];
 static int g_hf_client_ready = 0;
+
+static void load_aosp_backend_once(void);
 
 /* Exported symbol matching libbluetooth.so ABI: 152-byte bt_interface_t. */
 __attribute__((visibility("default")))
@@ -126,22 +137,143 @@ static int is_placeholder_bt_name(const char* val, int len) {
            prop_str_equals(val, len, "SM-L705F");
 }
 
+static void format_watch_bt_name(char* out, size_t out_sz, int has_mac, const uint8_t mac[6]) {
+    memset(out, 0, out_sz);
+    if (has_mac) {
+        snprintf(out, out_sz, "OPPO Watch X2 %02X%02X",
+                 (unsigned)mac[4], (unsigned)mac[5]);
+    } else {
+        snprintf(out, out_sz, "OPPO Watch X2");
+    }
+}
+
+/*
+ * Commit "OPPO Watch X2 [XXXX]" to Fluoride (HCI_Write_Local_Name + BLE GAP
+ * Device Name + bt_config.conf). Only marks committed when set_adapter_property
+ * returns 0 (BT_STATUS_SUCCESS) AFTER BT_STATE_ON, so early BLE_ON calls that
+ * return BT_STATUS_NOT_READY (2) automatically retry on BT_STATE_ON and on the
+ * first post-enable set_adapter_property (e.g. SCAN_MODE).
+ */
+static void try_commit_watch_bdname(const char* reason) {
+    bt_set_adapter_property_fn set_prop_fn = NULL;
+    int has_mac = 0;
+    int state_on = 0;
+    uint8_t mac_copy[6];
+
+    pthread_mutex_lock(&g_shim_lock);
+    set_prop_fn = g_orig_set_adapter_property;
+    if (!set_prop_fn || g_user_custom_name || g_commit_in_progress) {
+        pthread_mutex_unlock(&g_shim_lock);
+        return;
+    }
+    has_mac = g_has_bdaddr;
+    state_on = g_bt_state_on;
+    if (g_bdname_committed_on && (!has_mac || g_bdname_committed_with_mac)) {
+        pthread_mutex_unlock(&g_shim_lock);
+        return;
+    }
+    if (has_mac) {
+        memcpy(mac_copy, g_bdaddr, 6);
+    }
+    g_commit_in_progress = 1;
+    pthread_mutex_unlock(&g_shim_lock);
+
+    /* Zero-initialized 256B buffer satisfies Fluoride bt_bdname_t (249B) safely. */
+    char name_buf[256];
+    format_watch_bt_name(name_buf, sizeof(name_buf), has_mac, mac_copy);
+    gw_bt_property_t persist_prop;
+    persist_prop.type = BT_PROPERTY_BDNAME;
+    persist_prop.len = (int)strlen(name_buf);
+    persist_prop.val = name_buf;
+
+    int rc = set_prop_fn(&persist_prop);
+    if (rc == 0) {
+        ALOGI("Committed watch BT name '%s' (%s, mac=%d, state_on=%d)",
+              name_buf, reason, has_mac, state_on);
+    } else {
+        ALOGI("Deferring watch BT name '%s' (%s, rc=%d, mac=%d, state_on=%d)",
+              name_buf, reason, rc, has_mac, state_on);
+    }
+
+    pthread_mutex_lock(&g_shim_lock);
+    g_commit_in_progress = 0;
+    if (rc == 0 && state_on) {
+        g_bdname_committed_on = 1;
+        if (has_mac) {
+            g_bdname_committed_with_mac = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+}
+
+static void shim_adapter_state_changed_cb(int state) {
+    bt_adapter_state_changed_cb_fn orig_cb = NULL;
+
+    pthread_mutex_lock(&g_shim_lock);
+    orig_cb = g_orig_adapter_state_cb;
+    if (state == BT_STATE_ON) {
+        g_bt_state_on = 1;
+        g_bdname_committed_on = 0;
+        g_bdname_committed_with_mac = 0;
+    } else if (state == BT_STATE_OFF) {
+        g_bt_state_on = 0;
+        g_bdname_committed_on = 0;
+        g_bdname_committed_with_mac = 0;
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    /* Push BT name BEFORE forwarding BT_STATE_ON so HCI_Write_Local_Name and
+     * BLE ScanResponse update ahead of OOBE/HeyAccessory advertising start. */
+    if (state == BT_STATE_ON) {
+        try_commit_watch_bdname("BT_STATE_ON");
+    }
+
+    if (orig_cb) {
+        orig_cb(state);
+    }
+}
+
+static int is_default_watch_mac_name(const char* val, int len) {
+    if (!val || len <= 0) {
+        return 0;
+    }
+    while (len > 0 && val[len - 1] == '\0') {
+        --len;
+    }
+    /* Exact pattern: "OPPO Watch X2 XXXX" (18 chars, 4 uppercase hex digits). */
+    const char prefix[] = "OPPO Watch X2 ";
+    const size_t plen = sizeof(prefix) - 1;
+    if ((size_t)len != plen + 4 || memcmp(val, prefix, plen) != 0) {
+        return 0;
+    }
+    for (size_t i = plen; i < plen + 4; ++i) {
+        char c = val[i];
+        int is_hex = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F');
+        if (!is_hex) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static void shim_adapter_properties_cb(int status, int num_properties,
                                        gw_bt_property_t* properties) {
     bt_adapter_properties_cb_fn orig_cb = NULL;
-    bt_set_adapter_property_fn set_prop_fn = NULL;
     int has_mac = 0;
+    int newly_got_mac = 0;
     uint8_t mac_copy[6];
 
     pthread_mutex_lock(&g_shim_lock);
     orig_cb = g_orig_adapter_properties_cb;
-    set_prop_fn = g_orig_set_adapter_property;
     if (properties && num_properties > 0) {
         for (int i = 0; i < num_properties; ++i) {
             if (properties[i].type == BT_PROPERTY_BDADDR &&
                 properties[i].len == 6 && properties[i].val != NULL) {
-                memcpy(g_bdaddr, properties[i].val, 6);
-                g_has_bdaddr = 1;
+                if (!g_has_bdaddr || memcmp(g_bdaddr, properties[i].val, 6) != 0) {
+                    memcpy(g_bdaddr, properties[i].val, 6);
+                    g_has_bdaddr = 1;
+                    newly_got_mac = 1;
+                }
             }
         }
     }
@@ -170,9 +302,27 @@ static void shim_adapter_properties_cb(int status, int num_properties,
                 need_override = 1;
             } else if (has_mac && prop_str_equals(cur, cur_len, "OPPO Watch X2")) {
                 pthread_mutex_lock(&g_shim_lock);
-                if (!g_bdname_pushed_with_mac) {
+                if (!g_bdname_committed_with_mac && !g_user_custom_name) {
                     need_override = 1;
                 }
+                pthread_mutex_unlock(&g_shim_lock);
+            } else if (is_default_watch_mac_name(cur, cur_len)) {
+                /* Persisted default watch name ("OPPO Watch X2 XXXX"). */
+                pthread_mutex_lock(&g_shim_lock);
+                if (g_bt_state_on) {
+                    g_bdname_committed_on = 1;
+                    if (has_mac) {
+                        g_bdname_committed_with_mac = 1;
+                    }
+                }
+                pthread_mutex_unlock(&g_shim_lock);
+            } else {
+                /* Persisted user custom name (e.g. "My Watch"): preserve across
+                 * BT_STATE_ON and reboots so try_commit_watch_bdname() never clobbers it. */
+                pthread_mutex_lock(&g_shim_lock);
+                g_user_custom_name = 1;
+                g_bdname_committed_on = 1;
+                g_bdname_committed_with_mac = 1;
                 pthread_mutex_unlock(&g_shim_lock);
             }
             break;
@@ -181,18 +331,14 @@ static void shim_adapter_properties_cb(int status, int num_properties,
 
     if (!need_override || bdname_idx < 0) {
         orig_cb(status, num_properties, properties);
+        if (newly_got_mac) {
+            try_commit_watch_bdname("BDADDR_arrived");
+        }
         return;
     }
 
-    /* Zero-initialized 256B buffer satisfies Fluoride bt_bdname_t (249B) safely. */
     char name_buf[256];
-    memset(name_buf, 0, sizeof(name_buf));
-    if (has_mac) {
-        snprintf(name_buf, sizeof(name_buf), "OPPO Watch X2 %02X%02X",
-                 (unsigned)mac_copy[4], (unsigned)mac_copy[5]);
-    } else {
-        snprintf(name_buf, sizeof(name_buf), "OPPO Watch X2");
-    }
+    format_watch_bt_name(name_buf, sizeof(name_buf), has_mac, mac_copy);
     int new_len = (int)strlen(name_buf);
 
     gw_bt_property_t stack_props[32];
@@ -208,34 +354,75 @@ static void shim_adapter_properties_cb(int status, int num_properties,
     out_props[bdname_idx].val = name_buf;
     out_props[bdname_idx].len = new_len;
 
-    int should_push = 0;
-    pthread_mutex_lock(&g_shim_lock);
-    if (!g_bdname_pushed || (has_mac && !g_bdname_pushed_with_mac)) {
-        g_bdname_pushed = 1;
-        if (has_mac) {
-            g_bdname_pushed_with_mac = 1;
-        }
-        should_push = 1;
-    }
-    pthread_mutex_unlock(&g_shim_lock);
-
     orig_cb(status, num_properties, out_props);
-
-    if (should_push && set_prop_fn) {
-        gw_bt_property_t persist_prop;
-        persist_prop.type = BT_PROPERTY_BDNAME;
-        persist_prop.len = new_len;
-        persist_prop.val = name_buf;
-        ALOGI("Replacing AOSP placeholder BT name with '%s' (mac=%d)", name_buf, has_mac);
-        int rc = set_prop_fn(&persist_prop);
-        if (rc != 0) {
-            ALOGE("set_adapter_property(BT_PROPERTY_BDNAME='%s') returned %d", name_buf, rc);
-        }
-    }
+    try_commit_watch_bdname("adapter_properties_cb");
 
     if (out_props != stack_props) {
         free(out_props);
     }
+}
+
+static int shim_set_adapter_property(const gw_bt_property_t* property) {
+    pthread_once(&g_load_once, load_aosp_backend_once);
+    if (!g_orig_set_adapter_property) {
+        return 1; /* BT_STATUS_FAIL */
+    }
+    if (!property) {
+        return g_orig_set_adapter_property(property);
+    }
+
+    if (property->type == BT_PROPERTY_BDNAME) {
+        const char* val = (const char*)property->val;
+        int len = property->len;
+        if (is_placeholder_bt_name(val, len)) {
+            int has_mac = 0;
+            uint8_t mac_copy[6];
+            pthread_mutex_lock(&g_shim_lock);
+            has_mac = g_has_bdaddr;
+            if (has_mac) {
+                memcpy(mac_copy, g_bdaddr, 6);
+            }
+            pthread_mutex_unlock(&g_shim_lock);
+
+            char name_buf[256];
+            format_watch_bt_name(name_buf, sizeof(name_buf), has_mac, mac_copy);
+            gw_bt_property_t rewritten;
+            rewritten.type = BT_PROPERTY_BDNAME;
+            rewritten.len = (int)strlen(name_buf);
+            rewritten.val = name_buf;
+            int rc = g_orig_set_adapter_property(&rewritten);
+            if (rc == 0) {
+                pthread_mutex_lock(&g_shim_lock);
+                if (g_bt_state_on) {
+                    g_bdname_committed_on = 1;
+                    if (has_mac) {
+                        g_bdname_committed_with_mac = 1;
+                    }
+                }
+                pthread_mutex_unlock(&g_shim_lock);
+            }
+            return rc;
+        }
+        int rc = g_orig_set_adapter_property(property);
+        if (rc == 0) {
+            pthread_mutex_lock(&g_shim_lock);
+            /* External caller (framework/Settings) explicitly set a real BT name
+             * (including literal "OPPO Watch X2"): respect it and stop overriding. */
+            g_user_custom_name = 1;
+            g_bdname_committed_on = 1;
+            g_bdname_committed_with_mac = 1;
+            pthread_mutex_unlock(&g_shim_lock);
+        }
+        return rc;
+    }
+
+    int rc = g_orig_set_adapter_property(property);
+    /* Whenever framework sets SCAN_MODE etc. after enable, ensure watch BT name
+     * is persisted to SCSC HCI + bt_config.conf if earlier attempts deferred. */
+    if (rc == 0) {
+        try_commit_watch_bdname("post_set_prop");
+    }
+    return rc;
 }
 
 static int shim_bt_uart_loopback_test(int a0, int a1, int a2, int a3) {
@@ -288,6 +475,8 @@ static void load_aosp_backend_once(void) {
         (bt_get_profile_iface_fn)(uintptr_t)iface[BT_IFACE_SLOT_GET_PROFILE_IFACE];
 
     bluetoothInterface[BT_IFACE_SLOT_INIT] = (uint32_t)(uintptr_t)&shim_init;
+    bluetoothInterface[BT_IFACE_SLOT_SET_ADAPTER_PROPERTY] =
+        (uint32_t)(uintptr_t)&shim_set_adapter_property;
     bluetoothInterface[BT_IFACE_SLOT_GET_PROFILE_IFACE] =
         (uint32_t)(uintptr_t)&shim_get_profile_interface;
     bluetoothInterface[BT_IFACE_SLOT_UART_LOOPBACK_TEST] =
@@ -322,10 +511,18 @@ static int shim_init(void* callbacks, uintptr_t a1, uintptr_t a2,
     }
 
     int has_bdname_hook = 0;
+    int has_state_hook = 0;
     pthread_mutex_lock(&g_shim_lock);
     memset(g_aosp_callbacks, 0, sizeof(g_aosp_callbacks));
     memcpy(g_aosp_callbacks, callbacks, copy_bytes);
     g_aosp_callbacks[0] = AOSP_BT_CB_WORDS * sizeof(uint32_t);
+    g_orig_adapter_state_cb =
+        (bt_adapter_state_changed_cb_fn)(uintptr_t)g_aosp_callbacks[BT_CB_SLOT_ADAPTER_STATE_CHANGED];
+    if (g_orig_adapter_state_cb != NULL) {
+        g_aosp_callbacks[BT_CB_SLOT_ADAPTER_STATE_CHANGED] =
+            (uint32_t)(uintptr_t)&shim_adapter_state_changed_cb;
+        has_state_hook = 1;
+    }
     g_orig_adapter_properties_cb =
         (bt_adapter_properties_cb_fn)(uintptr_t)g_aosp_callbacks[BT_CB_SLOT_ADAPTER_PROPERTIES];
     if (g_orig_adapter_properties_cb != NULL) {
@@ -333,13 +530,16 @@ static int shim_init(void* callbacks, uintptr_t a1, uintptr_t a2,
             (uint32_t)(uintptr_t)&shim_adapter_properties_cb;
         has_bdname_hook = 1;
     }
-    g_bdname_pushed = 0;
-    g_bdname_pushed_with_mac = 0;
+    g_bt_state_on = 0;
+    g_bdname_committed_on = 0;
+    g_bdname_committed_with_mac = 0;
+    g_user_custom_name = 0;
+    g_commit_in_progress = 0;
     pthread_mutex_unlock(&g_shim_lock);
 
-    ALOGI("shim_init forwarding bt_callbacks_t (caller=%uB -> aosp=%uB, bdname_hook=%d)",
+    ALOGI("shim_init forwarding bt_callbacks_t (caller=%uB -> aosp=%uB, state_hook=%d, bdname_hook=%d)",
           caller_size, (unsigned)(AOSP_BT_CB_WORDS * sizeof(uint32_t)),
-          has_bdname_hook);
+          has_state_hook, has_bdname_hook);
     return g_orig_init(g_aosp_callbacks, a1, a2, a3, a4, a5);
 }
 
