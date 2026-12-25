@@ -21,6 +21,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 typedef struct AIBinder AIBinder;
@@ -504,4 +506,29 @@ void AIBinder_Class_setTransactionCodeToFunctionNameMap(const AIBinder_Class* cl
                                                         const char* (*map)(transaction_code_t)) {
     (void)clazz;
     (void)map;
+}
+
+/*
+ * --- Bionic API 34+ sched_setattr / sched_getattr syscall forwarders ---
+ * SM-L705F /vendor/lib/hw/sensors.default.so (compiled against Android 16)
+ * calls sched_setattr(gettid(), &attr, 0) via an unguarded WEAK UND reference
+ * inside android::HubConnection::onFirstRef(). Android 11 Bionic libc.so lacks
+ * sched_setattr, causing SIGSEGV at pc=0x0. Exporting these direct Linux EABI
+ * syscalls here satisfies sensors.default.so (which has DT_NEEDED libbinder_ndk.so).
+ */
+#ifndef __NR_sched_setattr
+#define __NR_sched_setattr 380
+#endif
+#ifndef __NR_sched_getattr
+#define __NR_sched_getattr 381
+#endif
+
+__attribute__((visibility("default")))
+int sched_setattr(pid_t pid, const void* attr, unsigned int flags) {
+    return (int)syscall(__NR_sched_setattr, pid, attr, flags);
+}
+
+__attribute__((visibility("default")))
+int sched_getattr(pid_t pid, void* attr, unsigned int size, unsigned int flags) {
+    return (int)syscall(__NR_sched_getattr, pid, attr, size, flags);
 }

@@ -154,6 +154,8 @@ on post-fs-data
     setprop sys.use_memfd true
     setprop persist.bluetooth.a2dp_offload.disabled true
     setprop persist.bluetooth.bluetooth_audio_hal.disabled true
+    # Disable Qualcomm WFD (SM-L705F lacks android.hardware.wifi.direct; WifiDisplayAdapter throws RuntimeException)
+    setprop persist.debug.wfd.enable 0
 
     # Ensure vendor Wi-Fi supplicant & gatekeeper runtime dirs exist cleanly
     mkdir /data/vendor/wifi 0770 wifi wifi
@@ -185,10 +187,11 @@ on boot
     chown system system /sys/class/backlight/panel/brightness
     write /sys/class/backlight/panel/brightness 180
 
-    # Reinforce Stage-2 audio policy & memfd overrides
+    # Reinforce Stage-2 audio policy, WFD disable, & memfd overrides
     setprop sys.use_memfd true
     setprop persist.bluetooth.a2dp_offload.disabled true
     setprop persist.bluetooth.bluetooth_audio_hal.disabled true
+    setprop persist.debug.wfd.enable 0
 
     # Ensure TCP 5555 ADB is active during boot
     setprop persist.adb.tcp.port 5555

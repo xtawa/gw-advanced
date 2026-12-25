@@ -340,6 +340,13 @@ def generate_bridge(
     )
 
     all_known_types = existing_types | {"gw_oww251_bridge"}
+    if "deamonserver_service" in all_known_types:
+        lines.append("(allow gw_oww251_bridge deamonserver_service (service_manager (add find)))")
+        if "system_server" in all_known_types:
+            lines.append("(allow system_server deamonserver_service (service_manager (find)))")
+    if "mediacodec" in all_known_types and "default_prop" in all_known_types:
+        # SM-L705F Android 16 samsung.hardware.media.c2-service reads media.c2.hal.selection (default_prop)
+        lines.append("(allow mediacodec default_prop (file (read open getattr map)))")
 
     # Bidirectional Binder + FD rules between gw_oww251_bridge and Stage-2 platform/vendor peers
     stage2_bridge_peers = [

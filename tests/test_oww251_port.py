@@ -41,6 +41,7 @@ EXPECTED_MANIFEST_HALS = {
     ("android.hardware.health", "2.1", "IHealth"),
     ("android.hardware.sensors", "2.1", "ISensors"),
     ("android.hardware.audio", "6.0", "IDevicesFactory"),
+    ("android.hardware.audio.effect", "6.0", "IEffectsFactory"),
     ("android.hardware.wifi", "1.4", "IWifi"),
     ("android.hardware.wifi.supplicant", "1.3", "ISupplicant"),
     ("android.hardware.light", "2.0", "ILight"),
@@ -91,8 +92,30 @@ def test_preadapt_config_stage1_and_stage2_invariants() -> None:
         "system/etc/vintf/manifest/oww251_bridges.xml",
         "system/etc/init/gw_oww251_port.rc",
         "system/etc/init/bpfloader.rc",
+        "ueventd.s5e5535.rc",
+        "system/etc/libnfc-nci.conf",
     ]:
         assert overlay in added_paths, f"Missing overlay file in preadapt_config.json: {overlay}"
+
+    ueventd_rc = (OVERLAY_DIR / "ueventd.s5e5535.rc").read_text(encoding="utf-8")
+    for req_node in (
+        "subsystem dma_heap",
+        "dirname /dev/dma_heap",
+        "/dev/mali0",
+        "/dev/dma_heap/system",
+        "/dev/dma_heap/system-uncached",
+        "/dev/dma_heap/system-secure",
+        "/dev/dri/card*",
+        "/dev/input/event*",
+        "/dev/scsc_h4_0",
+        "/dev/block/by-name/persistent",
+    ):
+        assert req_node in ueventd_rc, f"ueventd.s5e5535.rc must define {req_node} for Android 11 ueventd"
+    ueventd_code = "\n".join(ln for ln in ueventd_rc.splitlines() if not ln.lstrip().startswith("#"))
+    assert "system_ext_bridge_rw" not in ueventd_code, "Android 14+ OEM group system_ext_bridge_rw is not in API 30 android_ids"
+
+    nfc_conf = (OVERLAY_DIR / "libnfc-nci.conf").read_text(encoding="utf-8")
+    assert "NFA_STORAGE=" in nfc_conf
 
     llndk_txt = (OVERLAY_DIR / "llndk.libraries.30.txt").read_text(encoding="utf-8").splitlines()
     assert "libapexsupport.so" in llndk_txt, "llndk.libraries.30.txt must expose libapexsupport.so to SM-L705F /vendor/lib/libbinder.so"
@@ -101,9 +124,19 @@ def test_preadapt_config_stage1_and_stage2_invariants() -> None:
 
     bndk_map = (PORT_DIR / "shims" / "libbinder_ndk_shim.map").read_text(encoding="utf-8")
     bndk_c = (PORT_DIR / "shims" / "libbinder_ndk_shim.c").read_text(encoding="utf-8")
-    for sym in ("ABinderProcess_setupPolling", "ABinderProcess_handlePolledCommands"):
-        assert sym in bndk_map, f"{sym} must be exported in libbinder_ndk_shim.map for wpa_supplicant/health-service"
+    for sym in (
+        "ABinderProcess_setupPolling",
+        "ABinderProcess_handlePolledCommands",
+        "sched_setattr",
+        "sched_getattr",
+    ):
+        assert sym in bndk_map, f"{sym} must be exported in libbinder_ndk_shim.map"
         assert sym in bndk_c, f"{sym} must be implemented in libbinder_ndk_shim.c"
+
+    dcc_cpp = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    assert '"deamonserver"' in dcc_cpp, "dccservice_stub.cpp MUST register 'deamonserver' for McuManagerService/SensorHubManager"
+    assert "com.oppo.sensorhub.service.IDeamonService" in dcc_cpp
+    assert "com.oppo.sensorhub.service.IDataEventConnection" in dcc_cpp
 
     # Verify mandatory Android 16 SwitchRoot() & SM-L705F root mountpoints exist
     added_dirs = {entry["path"] for entry in sys_part["add_dirs"]}
@@ -129,21 +162,25 @@ def test_preadapt_config_stage1_and_stage2_invariants() -> None:
     assert prop_def["service.adb.tcp.port"] == "5555"
     assert prop_def["persist.adb.tcp.port"] == "5555"
     assert prop_def["sys.use_memfd"] == "true"
+    assert build_prop["media.settings.xml"] == "/vendor/etc/media_profiles_V1_0.xml", (
+        "media.settings.xml MUST override Qualcomm /vendor/etc/media_profiles_vendor.xml to prevent zygote MediaProfiles SIGABRT"
+    )
 
-    # Verify Stage-2 audio policy overrides win over vendor/build.prop via product/build.prop too
+    # Verify Stage-2 audio policy & WFD disable overrides win over vendor/build.prop via product/build.prop too
     for pset in (prop_def, build_prop, prod_prop):
         assert pset["persist.bluetooth.a2dp_offload.disabled"] == "true"
         assert pset["persist.bluetooth.bluetooth_audio_hal.disabled"] == "true"
         assert pset["sys.use_memfd"] == "true"
+        assert pset["persist.debug.wfd.enable"] == "0"
 
-    # Verify QTI audio props are stripped from system/build.prop
+    # Verify QTI audio & WFD props are stripped from system/build.prop
     rm_keys = set(sys_part["prop_patches"]["system/build.prop"]["remove_keys"])
     rm_pref = set(sys_part["prop_patches"]["system/build.prop"]["remove_prefixes"])
-    assert {"tunnel.audio.encode", "audio.offload.buffer.size.kb", "audio.offload.gapless.enabled"} <= rm_keys
+    assert {"tunnel.audio.encode", "audio.offload.buffer.size.kb", "audio.offload.gapless.enabled", "persist.debug.wfd.enable"} <= rm_keys
     assert {"ro.qc.sdk.audio.", "persist.audio.fluence."} <= rm_pref
 
 
-def test_vintf_bridges_manifest_declares_all_12_hidl_hals() -> None:
+def test_vintf_bridges_manifest_declares_all_13_hidl_hals() -> None:
     root = ET.parse(OVERLAY_DIR / "oww251_bridges.xml").getroot()
     assert root.tag == "manifest"
     assert root.attrib.get("type") == "framework"
@@ -218,10 +255,11 @@ def test_init_rc_services_and_invariants() -> None:
     assert "start adbd" in rc_txt
     assert "ro.debuggable 1" not in rc_txt
 
-    # Stage-2 audio & memfd overrides
+    # Stage-2 audio, WFD disable, & memfd overrides
     assert "setprop sys.use_memfd true" in rc_txt
     assert "setprop persist.bluetooth.a2dp_offload.disabled true" in rc_txt
     assert "setprop persist.bluetooth.bluetooth_audio_hal.disabled true" in rc_txt
+    assert "setprop persist.debug.wfd.enable 0" in rc_txt
 
 
 def test_input_overlays_match_sm_l705f_hardware() -> None:

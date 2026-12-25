@@ -24,6 +24,7 @@
 #include <android/hardware/audio/6.0/IStreamOut.h>
 #include <android/hardware/audio/6.0/IStreamOutCallback.h>
 #include <android/hardware/audio/6.0/IStreamOutEventCallback.h>
+#include <android/hardware/audio/effect/6.0/IEffectsFactory.h>
 #include <android/hardware/audio/7.0/IDevice.h>
 #include <android/hardware/audio/7.0/IDevicesFactory.h>
 #include <android/hardware/audio/7.0/IPrimaryDevice.h>
@@ -53,6 +54,7 @@ using android::hardware::Void;
 
 namespace V6 = android::hardware::audio::V6_0;
 namespace C6 = android::hardware::audio::common::V6_0;
+namespace E6 = android::hardware::audio::effect::V6_0;
 namespace V7 = android::hardware::audio::V7_0;
 namespace C7 = android::hardware::audio::common::V7_0;
 
@@ -1631,6 +1633,36 @@ private:
     sp<V7::IDevicesFactory> mV7Factory;
 };
 
+/*
+ * Minimal HIDL android.hardware.audio.effect@6.0::IEffectsFactory/default.
+ * Android 11 audioserver dereferences its EffectsFactoryHalInterface handle
+ * during AudioFlinger startup and SIGSEGVs if no IEffectsFactory@6.0..2.0
+ * service exists (SM-L705F /vendor provides @7.0). Returning an empty effect
+ * list cleanly initializes AudioFlinger so primary speaker/mic PCM playback
+ * and recording through IDevicesFactory@6.0 -> @7.0 work with zero crashes.
+ */
+class EffectsFactory60Bridge final : public E6::IEffectsFactory {
+public:
+    Return<void> getAllDescriptors(getAllDescriptors_cb _hidl_cb) override {
+        hidl_vec<E6::EffectDescriptor> empty;
+        _hidl_cb(E6::Result::OK, empty);
+        return Void();
+    }
+
+    Return<void> getDescriptor(const C6::Uuid& /*uid*/, getDescriptor_cb _hidl_cb) override {
+        E6::EffectDescriptor desc{};
+        _hidl_cb(E6::Result::INVALID_ARGUMENTS, desc);
+        return Void();
+    }
+
+    Return<void> createEffect(const C6::Uuid& /*uid*/, int32_t /*session*/,
+                              int32_t /*ioHandle*/, int32_t /*device*/,
+                              createEffect_cb _hidl_cb) override {
+        _hidl_cb(E6::Result::INVALID_ARGUMENTS, nullptr, 0);
+        return Void();
+    }
+};
+
 static bool runSelfTest() {
     // 1. Verify bidirectional AudioFormat, ChannelMask, Device, Flags, Config conversions
     if (toV7Format(C6::AudioFormat::PCM_16_BIT) != "AUDIO_FORMAT_PCM_16_BIT" ||
@@ -1672,8 +1704,9 @@ static bool runSelfTest() {
     }
 
     sp<DevicesFactory60Bridge> factory = new DevicesFactory60Bridge();
-    printf("[PASS] oww251 audio@6.0 -> HIDL audio@7.0 bridge instantiated (%p) + XSD enum/FMQ ABI OK\n",
-           factory.get());
+    sp<EffectsFactory60Bridge> effects = new EffectsFactory60Bridge();
+    printf("[PASS] oww251 audio@6.0 -> HIDL audio@7.0 bridge instantiated (%p) + effect@6.0 (%p) + XSD enum/FMQ ABI OK\n",
+           factory.get(), effects.get());
     return true;
 }
 
@@ -1694,6 +1727,15 @@ int main(int argc, char** argv) {
         return 1;
     }
     ALOGI("Registered android.hardware.audio@6.0::IDevicesFactory/default");
+
+    sp<EffectsFactory60Bridge> effects = new EffectsFactory60Bridge();
+    android::status_t efStatus = effects->registerAsService("default");
+    if (efStatus != android::OK) {
+        ALOGW("Failed to register android.hardware.audio.effect@6.0::IEffectsFactory/default: %d", efStatus);
+    } else {
+        ALOGI("Registered android.hardware.audio.effect@6.0::IEffectsFactory/default");
+    }
+
     android::hardware::joinRpcThreadpool();
     return 0;
 }

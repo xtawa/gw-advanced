@@ -375,6 +375,7 @@ done
     -L"$LIB_OUT" -L"$SYSROOT/lib" \
     -l:android.hardware.audio@6.0.so \
     -l:android.hardware.audio.common@6.0.so \
+    -l:android.hardware.audio.effect@6.0.so \
     -lhidlbase -lcutils -lutils -llog \
     -lc++ -lc -ldl -lm "$RT_BUILTINS" "$CRT_EXE_END" \
     -o "$BIN_OUT/android.hardware.audio@6.0-service.bridge"

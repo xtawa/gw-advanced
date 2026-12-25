@@ -116,6 +116,14 @@
           "selinux": "u:object_r:system_file:s0"
         },
         {
+          "path": "system/etc/vintf/manifest/gw_l705f_omapi.xml",
+          "source": "overlay_files/gw_l705f_omapi.xml",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
           "path": "system/etc/selinux/mapping/202504.cil",
           "source": "@BUILD_SELINUX_DIR@/202504.cil",
           "mode": "0644",
@@ -171,7 +179,7 @@
             "service.adb.tcp.port": "5555",
             "ro.gw_port.donor": "pixel-watch-3-solios-cp1a.260305.014.w2",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
-            "ro.gw_port.version": "pw3-dsu-v0.3.2"
+            "ro.gw_port.version": "pw3-dsu-v0.3.3"
           }
         }
       }
@@ -276,6 +284,14 @@
         {
           "path": "etc/libnfc-nci.conf",
           "source": "overlay_files/libnfc-nci.conf",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "overlay/config/PixelWatchExperience2023AndNewerImmutable-config.xml",
+          "source": "overlay_files/PixelWatchExperience2023AndNewerImmutable-config.xml",
           "mode": "0644",
           "uid": 0,
           "gid": 0,

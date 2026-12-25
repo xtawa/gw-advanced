@@ -95,6 +95,8 @@ LIBBINDER_NDK {
     AStatus_getStatus;
     AStatus_isOk;
     AStatus_newOk;
+    sched_getattr;
+    sched_setattr;
   local:
     *;
 };

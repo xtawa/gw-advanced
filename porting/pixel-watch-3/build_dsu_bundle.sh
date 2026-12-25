@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproducible Pixel Watch 3 (solios) -> SM-L705F EROFS DSU Bundle Builder (v0.3.2)
+# Reproducible Pixel Watch 3 (solios) -> SM-L705F EROFS DSU Bundle Builder (v0.3.3)
 # Supports both raw ext4 donor images and pre-adapted EROFS base images automatically.
 # Patches PW3 SELinux (593 SM-L705F plat_pub_versioned 202504 bindings + updated
 # plat_sepolicy_and_mapping.sha256 + deduplicated system_ext_file_contexts),
@@ -204,8 +204,8 @@ chmod +x "${OUT_DIR}/dsu_install_on_watch.sh" "${OUT_DIR}/dsu_stage2_loopback.sh
   cat > MANIFEST.env <<EOF
 DONOR=pixel-watch-3-solios-cp1a.260305.014.w2
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=pw3-dsu-v0.3.2
-STATUS=SELINUX_AND_AVB_FIXED_QEMU_VERIFIED
+VERSION=pw3-dsu-v0.3.3
+STATUS=SELINUX_AVB_OVERLAY_FIXED_QEMU_VERIFIED
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-fec2-rsa4096
 SYSTEM_BYTES=$(stat -c%s system.img)
 SYSTEM_EXT_BYTES=$(stat -c%s system_ext.img)

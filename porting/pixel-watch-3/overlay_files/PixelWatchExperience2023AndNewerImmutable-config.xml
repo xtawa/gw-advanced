@@ -1,0 +1,25 @@
+<config>
+  <!-- Only Immutable Overlays (pruned deleted Qualcomm grilservice & SCONE coex overlays for SM-L705F) -->
+  <merge path="PixelWatchExperience2022AndNewerImmutable-config.xml" />
+  <overlay package="com.google.android.pixel.watch.android.resources.haptics" mutable="false" enabled="true" />
+  <overlay package="com.google.android.pixel.watch.android.resources.overlay2023" mutable="false" enabled="true" />
+  <overlay package="com.google.android.pixel.watch.wearable.resources.overlay2023" mutable="false" enabled="true" />
+  <overlay package="com.google.android.apps.wearable.settings.overlay.pixel.watch2023" mutable="false" enabled="true" />
+  <overlay package="com.google.wear.services.overlay2023" mutable="false" enabled="true" />
+  <overlay package="com.google.android.wearable.app.overlay.wearmaterial.pixelwatch" mutable="false" enabled="true" />
+  <overlay package="com.google.android.wearable.app.overlay.tiles.pixelwatch" mutable="false" enabled="true" />
+  <overlay package="com.google.android.apps.wearable.settings.overlay.wearmaterial.pixelwatch" mutable="false" enabled="true" />
+  <overlay package="com.google.android.apps.messaging.overlay.wearmaterial.pixelwatch" mutable="false" enabled="true" />
+  <overlay package="com.google.android.apps.wearable.settings.overlay.preferences.pixelwatch" mutable="false" enabled="true" />
+  <overlay package="com.google.android.wearable.setupwizard.overlay.wearmaterial.pixelwatch" mutable="false" enabled="true" />
+  <overlay package="com.google.android.wearable.sysui.overlay.notification.pixelwatch" mutable="false" enabled="true" />
+  <overlay package="com.google.android.wearable.sysui.overlay.quickactions.pixelwatch" mutable="false" enabled="true" />
+  <overlay package="com.google.android.wearable.sysui.overlay.wearmaterial.pixelwatch" mutable="false" enabled="true" />
+  <overlay package="com.google.android.wearable.watchface.rwf.overlay.wearmaterial.pixelwatch" mutable="false" enabled="true" />
+  <overlay package="com.google.android.inputmethod.latin.overlay.wearmaterial.pixelwatch" mutable="false" enabled="true" />
+  <overlay package="com.google.android.apps.wearable.systemui.wearmaterial.pixelwatch" mutable="false" enabled="true" />
+  <overlay package="com.google.android.deskclock.overlay.pixelwatch" mutable="false" enabled="true" />
+  <overlay package="com.google.android.deskclock.overlay.raw.pixelwatch" mutable="false" enabled="true" />
+  <overlay package="com.google.android.wearable.sysui.overlay.experiences.charging.pixelwatch" mutable="false" enabled="true" />
+  <overlay package="com.android.phone.overlay.lte.pixelwatch" mutable="false" enabled="true" />
+</config>

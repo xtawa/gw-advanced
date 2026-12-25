@@ -80,9 +80,8 @@ snapshot() {
         echo "--- Key processes ---"
         ps -A 2>&1 | grep -E "PID|init|vold|apexd|servicemanager|adbd|surfaceflinger|bootanim|zygote|system_server|gralloc|allocator|composer|keymaster|health|dcc|sensor|audio|wifi|wpa|wlbtd|light|gatekeeper|nfc|thermal|bluetooth|gnss|vibrator|Hey" || true
 
-        echo "--- Binder / HIDL HALs ---"
-        service list 2>&1 | grep -iE "SurfaceFlinger|allocator|dcc|power|vibrator|light|battery|sensor|audio|wifi|supplicant|gatekeeper|nfc|window|activity" | head -n 60 || true
-        LD_PRELOAD=/system/lib/libvintf_compat.so lshal -i 2>&1 | grep -iE "allocator|mapper|composer|keymaster|health|graphics|sensors|audio|wifi|supplicant|light|gatekeeper|nfc|thermal|bluetooth|gnss" | head -n 60 || true
+        echo "--- Binder services ---"
+        service list 2>&1 | grep -iE "SurfaceFlinger|allocator|dcc|deamonserver|power|vibrator|light|battery|sensor|audio|wifi|supplicant|gatekeeper|nfc|window|activity" | head -n 60 || true
 
         echo "--- SurfaceFlinger summary ---"
         dumpsys SurfaceFlinger --list 2>&1 | head -n 40 || true

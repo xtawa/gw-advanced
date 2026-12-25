@@ -52,13 +52,18 @@ class TestDsuPreAdaptConfigs(unittest.TestCase):
         self.assertEqual(sys_bp["set_keys"]["ro.wear.comms.offload.enabled"], "false")
         self.assertEqual(sys_bp["set_keys"]["config.enable_wristorientation"], "0")
         self.assertEqual(sys_bp["set_keys"]["persist.bluetooth.a2dp_offload.disabled"], "true")
-        self.assertEqual(sys_bp["set_keys"]["ro.gw_port.version"], "pw3-dsu-v0.3.2")
+        self.assertEqual(sys_bp["set_keys"]["ro.gw_port.version"], "pw3-dsu-v0.3.3")
         self.assertIn("persist.sys.force_sw_gles", sys_bp["remove_keys"])
 
-        # 3b. Must inject patched 202504.cil, plat_sepolicy_and_mapping.sha256, and deduped system_ext_file_contexts
+        # 3b. Must inject patched 202504.cil, plat_sepolicy_and_mapping.sha256, OMAPI VINTF fragment, and deduped system_ext_file_contexts
         sys_added = {f["path"] for f in sys_cfg["add_files"]}
         self.assertIn("system/etc/selinux/mapping/202504.cil", sys_added)
         self.assertIn("system/etc/selinux/plat_sepolicy_and_mapping.sha256", sys_added)
+        self.assertIn("system/etc/vintf/manifest/gw_l705f_omapi.xml", sys_added)
+        with open(os.path.join(PW3_DIR, "overlay_files", "gw_l705f_omapi.xml"), encoding="utf-8") as fp:
+            omapi_xml = fp.read()
+        self.assertIn("<name>android.se.omapi</name>", omapi_xml)
+        self.assertIn("<fqname>ISecureElementService/default</fqname>", omapi_xml)
         sext_added = {f["path"] for f in cfg["partitions"]["system_ext"]["add_files"]}
         self.assertIn("etc/selinux/system_ext_file_contexts", sext_added)
 
@@ -128,6 +133,17 @@ class TestDsuPreAdaptConfigs(unittest.TestCase):
             "etc/sysconfig/ramdump_service_feature.xml",
         ):
             self.assertIn(dead, prod_cfg["delete_paths"])
+        # Regression guard: deleted /product/overlay/* RROs MUST be pruned from immutable overlay config XML
+        # (otherwise Android 16 Zygote OverlayConfigParser.parseOverlay throws fatal IllegalStateException!)
+        self.assertIn("overlay/config/PixelWatchExperience2023AndNewerImmutable-config.xml", prod_added)
+        with open(
+            os.path.join(PW3_DIR, "overlay_files", "PixelWatchExperience2023AndNewerImmutable-config.xml"),
+            encoding="utf-8",
+        ) as fp:
+            ovl_xml = fp.read()
+        self.assertNotIn("com.google.android.grilservice.overlay.pixelwatch", ovl_xml)
+        self.assertNotIn("com.google.android.apps.scone.coex.overlay.pixelwatch", ovl_xml)
+        self.assertIn("PixelWatchExperience2022AndNewerImmutable-config.xml", ovl_xml)
         self.assertIn("ro.product.ab_ota_partitions", prod_cfg["prop_patches"]["etc/build.prop"]["remove_keys"])
 
 

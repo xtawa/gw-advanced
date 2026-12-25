@@ -334,6 +334,22 @@
           "selinux": "u:object_r:system_file:s0"
         },
         {
+          "path": "ueventd.s5e5535.rc",
+          "source": "overlay_files/ueventd.s5e5535.rc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:rootfs:s0"
+        },
+        {
+          "path": "system/etc/libnfc-nci.conf",
+          "source": "overlay_files/libnfc-nci.conf",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
           "path": "system/bin/gw_oww251_diag.sh",
           "source": "overlay_files/gw_oww251_diag.sh",
           "mode": "0755",
@@ -415,9 +431,10 @@
             "persist.sys.usb.config": "adb",
             "persist.bluetooth.a2dp_offload.disabled": "true",
             "persist.bluetooth.bluetooth_audio_hal.disabled": "true",
+            "persist.debug.wfd.enable": "0",
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.125",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
-            "ro.gw_port.version": "oww251-stage2-v0.2.2"
+            "ro.gw_port.version": "oww251-stage2-v0.2.3"
           }
         },
         "system/build.prop": {
@@ -437,7 +454,9 @@
             "ro.vendor.qti.va_aosp.support",
             "tunnel.audio.encode",
             "audio.offload.buffer.size.kb",
-            "audio.offload.gapless.enabled"
+            "audio.offload.gapless.enabled",
+            "persist.debug.wfd.enable",
+            "persist.sys.wfd.virtual"
           ],
           "remove_prefixes": [
             "persist.rild.nitz_",
@@ -455,6 +474,8 @@
             "ro.surface_flinger.has_wide_color_display": "false",
             "ro.surface_flinger.has_HDR_display": "false",
             "sys.use_memfd": "true",
+            "media.settings.xml": "/vendor/etc/media_profiles_V1_0.xml",
+            "persist.debug.wfd.enable": "0",
             "persist.bluetooth.a2dp_offload.disabled": "true",
             "persist.bluetooth.bluetooth_audio_hal.disabled": "true",
             "ro.adb.secure": "0",
@@ -463,7 +484,7 @@
             "persist.sys.usb.config": "adb",
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.125",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
-            "ro.gw_port.version": "oww251-stage2-v0.2.2"
+            "ro.gw_port.version": "oww251-stage2-v0.2.3"
           }
         }
       }
@@ -493,7 +514,7 @@
           "remove_prefixes": [],
           "set_keys": {
             "ro.adb.secure": "0",
-            "ro.gw_port.version": "oww251-stage2-v0.2.2"
+            "ro.gw_port.version": "oww251-stage2-v0.2.3"
           }
         }
       }
@@ -513,10 +534,11 @@
           "set_keys": {
             "persist.sys.usb.config": "adb",
             "persist.adb.tcp.port": "5555",
+            "persist.debug.wfd.enable": "0",
             "persist.bluetooth.a2dp_offload.disabled": "true",
             "persist.bluetooth.bluetooth_audio_hal.disabled": "true",
             "sys.use_memfd": "true",
-            "ro.gw_port.version": "oww251-stage2-v0.2.2"
+            "ro.gw_port.version": "oww251-stage2-v0.2.3"
           }
         }
       }

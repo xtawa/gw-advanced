@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# China OPPO Watch X2 (OWW251) Stage-1 Multi-Partition One-Shot EROFS DSU Installer
+# China OPPO Watch X2 (OWW251) Stage-2 Multi-Partition One-Shot EROFS DSU Installer
 # for Samsung Galaxy Watch Ultra (SM-L705F / Exynos W1000).
 #
 # Safety guarantees:
@@ -109,7 +109,7 @@ API_LVL="$(getprop ro.board.api_level 2>/dev/null || true)"
 LOCKED="$(getprop ro.boot.flash.locked 2>/dev/null || true)"
 
 echo "============================================================"
-echo "OWW251 Stage-1 Multi-Partition One-Shot EROFS DSU Installer"
+echo "OWW251 Stage-2 Multi-Partition One-Shot EROFS DSU Installer"
 echo "  Device:   model=${MODEL} platform=${PLATFORM} board_api=${API_LVL} locked=${LOCKED}"
 echo "  Userdata: ${USERDATA_GIB} GiB (${USERDATA_BYTES} bytes)"
 echo "============================================================"
