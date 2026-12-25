@@ -39,8 +39,9 @@ fi
 
 if [ -z "$AOSP_BT_LIB" ]; then
     for cand in \
-        "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/d1f9bc63-8898-4db1-8148-ca8b5d4acd03/scratch/aosp11_bt/libbluetooth_aosp11.so" \
-        "$(dirname "$OUT_DIR")/aosp11_bt/libbluetooth_aosp11.so"; do
+        "$(dirname "$OUT_DIR")/aosp11_bt/libbluetooth_aosp11.so" \
+        "$(dirname "$(dirname "$OUT_DIR")")/aosp11_bt/libbluetooth_aosp11.so" \
+        "$SCRIPT_DIR/aosp11_bt/libbluetooth_aosp11.so"; do
         if [ -f "$cand" ]; then
             AOSP_BT_LIB="$cand"
             break
@@ -679,6 +680,116 @@ EOF
     link_exe "$OBJ/qemu_bt_shim_test.o" "$WORK/qemu_bt_shim_test"
     unshare -Urpf env LD_LIBRARY_PATH=/system/lib \
         qemu-arm-static -L "$QROOT" "$WORK/qemu_bt_shim_test"
+
+    echo "=== [4d/5] Verifying libbluetooth.so BDNAME 'hello' -> 'OPPO Watch X2 XXXX' override in QEMU ==="
+    cat > "$WORK/mock_libbluetoot0.c" <<'EOF'
+#include <stdint.h>
+#include <string.h>
+
+typedef struct { int type; int len; void* val; } prop_t;
+typedef void (*adapter_props_cb_t)(int, int, prop_t*);
+
+static adapter_props_cb_t g_cb = 0;
+static char g_persisted_name[64];
+
+static int mock_init(void* cbs, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5) {
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    uint32_t* w = (uint32_t*)cbs;
+    if (!w || w[0] != 56u) return 1;
+    g_cb = (adapter_props_cb_t)(uintptr_t)w[2];
+    return 0;
+}
+static int mock_get_props(void) {
+    if (!g_cb) return 1;
+    uint8_t mac[6] = { 0x24, 0x24, 0xB7, 0x33, 0xAB, 0xCD };
+    char bad_name[] = "hello";
+    prop_t props[2] = {
+        { 2, 6, mac },
+        { 1, 5, bad_name },
+    };
+    g_cb(0, 2, props);
+    return 0;
+}
+static int mock_set_prop(const prop_t* p) {
+    if (!p || p->type != 1 || !p->val || p->len <= 0 || p->len >= (int)sizeof(g_persisted_name)) return 1;
+    memcpy(g_persisted_name, p->val, (size_t)p->len);
+    g_persisted_name[p->len] = '\0';
+    return 0;
+}
+static int mock_noop(void) { return 0; }
+
+__attribute__((visibility("default")))
+const char* mock_get_persisted_name(void) { return g_persisted_name; }
+
+__attribute__((visibility("default")))
+uint32_t bluetoothInterface[36];
+
+__attribute__((constructor))
+static void mock_ctor(void) {
+    bluetoothInterface[0] = 144u;
+    for (unsigned i = 1; i < 36u; ++i) bluetoothInterface[i] = (uint32_t)(uintptr_t)&mock_noop;
+    bluetoothInterface[1] = (uint32_t)(uintptr_t)&mock_init;
+    bluetoothInterface[5] = (uint32_t)(uintptr_t)&mock_get_props;
+    bluetoothInterface[7] = (uint32_t)(uintptr_t)&mock_set_prop;
+}
+EOF
+    "$CLANG" "${C_BASE_FLAGS[@]}" -fPIC -c "$WORK/mock_libbluetoot0.c" -o "$OBJ/mock_libbluetoot0.o"
+    "$CLANG" --target=armv7a-linux-androideabi30 -march=armv7-a -mfloat-abi=softfp -mfpu=neon \
+        -fuse-ld=lld -shared -nostdlib -Bsymbolic -Wl,-soname,libbluetoot0.so \
+        "$CRT_SO_BEG" "$OBJ/mock_libbluetoot0.o" \
+        -L"$SYSROOT/lib" -lc "$RT_BUILTINS" "$CRT_SO_END" \
+        -o "$WORK/mock_libbluetoot0.so"
+    cat > "$WORK/qemu_bt_bdname_test.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct { int type; int len; void* val; } prop_t;
+typedef int (*bt_init_fn)(void*, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+typedef int (*bt_get_props_fn)(void);
+typedef const char* (*get_persisted_fn)(void);
+
+static char g_seen_name[64];
+static void dummy_cb(void) {}
+static void on_adapter_props(int status, int n, prop_t* props) {
+    (void)status;
+    for (int i = 0; i < n; ++i) {
+        if (props[i].type == 1 && props[i].val && props[i].len > 0 && props[i].len < 63) {
+            memcpy(g_seen_name, props[i].val, (size_t)props[i].len);
+            g_seen_name[props[i].len] = '\0';
+        }
+    }
+}
+int main(void) {
+    void* h = dlopen("libbluetooth.so", RTLD_NOW);
+    if (!h) { fprintf(stderr, "FAIL dlopen: %s\n", dlerror()); return 1; }
+    const uint32_t* iface = (const uint32_t*)dlsym(h, "bluetoothInterface");
+    uint32_t oppo_cb[17];
+    oppo_cb[0] = sizeof(oppo_cb);
+    for (unsigned i = 1; i < 17u; ++i) oppo_cb[i] = (uint32_t)(uintptr_t)&dummy_cb;
+    oppo_cb[2] = (uint32_t)(uintptr_t)&on_adapter_props;
+    if (((bt_init_fn)(uintptr_t)iface[1])(oppo_cb, 0, 0, 0, 0, 0) != 0) return 2;
+    if (((bt_get_props_fn)(uintptr_t)iface[5])() != 0) return 3;
+    void* mh = dlopen("libbluetoot0.so", RTLD_NOLOAD | RTLD_NOW);
+    get_persisted_fn gp = mh ? (get_persisted_fn)dlsym(mh, "mock_get_persisted_name") : NULL;
+    const char* persisted = gp ? gp() : "";
+    if (strcmp(g_seen_name, "OPPO Watch X2 ABCD") != 0 || strcmp(persisted, "OPPO Watch X2 ABCD") != 0) {
+        fprintf(stderr, "FAIL: seen='%s' persisted='%s'\n", g_seen_name, persisted);
+        return 4;
+    }
+    printf("PASS: libbluetooth.so BDNAME hook rewrote 'hello' -> '%s' and persisted '%s'\n",
+           g_seen_name, persisted);
+    return 0;
+}
+EOF
+    "$CLANG" "${C_BASE_FLAGS[@]}" -c "$WORK/qemu_bt_bdname_test.c" -o "$OBJ/qemu_bt_bdname_test.o"
+    link_exe "$OBJ/qemu_bt_bdname_test.o" "$WORK/qemu_bt_bdname_test"
+    mkdir -p "$QROOT/tmp/bt_mock"
+    cp "$WORK/mock_libbluetoot0.so" "$QROOT/tmp/bt_mock/libbluetoot0.so"
+    unshare -Urpf env LD_LIBRARY_PATH=/tmp/bt_mock:/system/lib \
+        qemu-arm-static -L "$QROOT" "$WORK/qemu_bt_bdname_test"
+    rm -rf "$QROOT/tmp/bt_mock"
 
     if [ -n "$VENDOR_ROOT" ] && [ -d "$VENDOR_ROOT/lib" ]; then
         echo "=== [5/5] Running 7/7 SM-L705F Real Vendor .so Cross-Binary Wire Tests in QEMU ==="

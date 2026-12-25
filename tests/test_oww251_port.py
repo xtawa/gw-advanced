@@ -521,8 +521,8 @@ def test_v025_erofs_symlink_and_bootconfig_fixes() -> None:
     assert "system/bin/init" in added_sys
     assert "system/lib/libbacktrac0.so" in added_sys
     assert "system/lib/libbacktrace.so" not in added_sys, "Stock libbacktrace.so must stay untouched for com.android.art APEX!"
-    assert cfg["partitions"]["system"]["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.gw_port.patch"] == "v0.2.8"
-    assert cfg["partitions"]["system"]["prop_patches"]["system/build.prop"]["set_keys"]["ro.gw_port.patch"] == "v0.2.8"
+    assert cfg["partitions"]["system"]["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.gw_port.patch"] == "v0.2.9"
+    assert cfg["partitions"]["system"]["prop_patches"]["system/build.prop"]["set_keys"]["ro.gw_port.patch"] == "v0.2.9"
 
     se_src = SELINUX_SCRIPT.read_text(encoding="utf-8")
     assert '(genfscon proc "/bootconfig"' in se_src
@@ -589,7 +589,7 @@ def test_v028_oaf_bt_and_nfc_fixes() -> None:
         sk = sys_part["prop_patches"][prop_file]["set_keys"]
         assert sk["persist.sys.oaf.support"] == "true"
         assert sk["persist.sys.oaflog.enable"] == "false"
-        assert sk["ro.gw_port.patch"] == "v0.2.8"
+        assert sk["ro.gw_port.patch"] in ("v0.2.8", "v0.2.9")
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
 
     rc_txt = (OVERLAY_DIR / "gw_oww251_port.rc").read_text(encoding="utf-8")
@@ -611,6 +611,43 @@ def test_v028_oaf_bt_and_nfc_fixes() -> None:
     assert "system_v027_to_v028.bdp" in apply_v28
     assert "gsi_tool wipe" in apply_v28
     assert "oww251-stage2-v0.2.8" in apply_v28
+
+
+def test_v029_pairing_identity_and_reboot_script() -> None:
+    """Guard v0.2.9 HeyTap Health pairing fixes (OWW251 model/color/marketname props + BT BDNAME 'hello'->'OPPO Watch X2 XXXX' shim) and non-destructive reboot_to_dsu.sh."""
+    cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+    sys_part = cfg["partitions"]["system"]
+    for prop_file in ("system/etc/prop.default", "system/build.prop"):
+        sk = sys_part["prop_patches"][prop_file]["set_keys"]
+        assert sk["ro.product.model"] == "OWW251"
+        assert sk["ro.product.system.model"] == "OWW251"
+        assert sk["ro.hw.phone.color"] == "00000011"
+        assert sk["ro.oppo.market.name"] == "OPPO Watch X2"
+        assert sk["ro.separate.soft"] == "24908"
+        assert sk["ro.boot.prjname"] == "24908"
+        assert sk["net.bt.name"] == "OPPO Watch X2"
+        assert sk["ro.gw_port.patch"] == "v0.2.9"
+    assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
+
+    bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
+    assert "pthread_mutex_t g_shim_lock" in bt_shim
+    assert "shim_adapter_properties_cb" in bt_shim
+    assert 'OPPO Watch X2 %02X%02X' in bt_shim
+    assert 'prop_str_equals(val, len, "hello")' in bt_shim
+    assert "BT_IFACE_SLOT_SET_ADAPTER_PROPERTY  7u" in bt_shim
+
+    reboot_sh = (PORT_DIR / "reboot_to_dsu.sh").read_text(encoding="utf-8")
+    assert "gsi_tool enable --single-boot" in reboot_sh
+    assert "gsi_tool wipe" not in reboot_sh, "reboot_to_dsu.sh must NEVER wipe DSU data!"
+    assert "wipe-data" not in reboot_sh, "reboot_to_dsu.sh must NEVER wipe DSU userdata!"
+    assert "\nreboot\n" in reboot_sh
+
+    apply_v29 = (PORT_DIR / "apply_patch_v029.sh").read_text(encoding="utf-8")
+    assert "system_v024_to_v029.bdp" in apply_v29
+    assert "system_v028_to_v029.bdp" in apply_v29
+    assert "reboot_to_dsu.sh" in apply_v29
+    assert "oww251-stage2-v0.2.9" in apply_v29
+
 
 
 
