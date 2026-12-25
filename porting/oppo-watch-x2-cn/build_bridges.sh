@@ -65,7 +65,7 @@ LINK_LIBS=(
     libfmq.so libvintf.so libtinyxml2.so libz.so libhardware.so libcrypto.so
     libandroid_runtime_lazy.so libvndksupport.so libui.so libgralloctypes.so
     libhidl-gen-utils.so libselinux.so libpcre2.so libpackagelistparser.so
-    libprocessgroup.so libcgrouprc.so libjsoncpp.so libbacktracenative.so
+    libprocessgroup.so libcgrouprc.so libjsoncpp.so libbacktrace.so libbacktracenative.so
     libunwindstack.so liblzma.so libdexfile_support.so libhidlmemory.so
     android.hidl.memory@1.0.so
     android.hidl.safe_union@1.0.so
@@ -264,6 +264,24 @@ python3 "$SCRIPT_DIR/shims/patch_soname.py" "$SYSROOT/lib/libnativewindow.so" "$
     -L"$SYSROOT/lib" -lc++ -lc -ldl -lm "$RT_BUILTINS" "$CRT_SO_END" \
     -o "$LIB_OUT/libvintf_compat.so"
 
+# 5. libbacktrac0.so bootconfig compatibility shim for Android 11 init/ueventd
+#    Leaves stock /system/lib/libbacktrace.so 100% untouched (required by com.android.art APEX!)
+#    and redirects ONLY /system/bin/init DT_NEEDED[0] (equal-length 1-byte .dynstr edit).
+if [ ! -s "$SYSROOT/bin/init" ]; then
+    debugfs -R "dump /system/bin/init $SYSROOT/bin/init" "$OWW_SYSTEM" >/dev/null 2>&1
+    chmod 0755 "$SYSROOT/bin/init"
+fi
+python3 "$SCRIPT_DIR/shims/patch_soname.py" "$SYSROOT/bin/init" "$BIN_OUT/init" libbacktrace.so libbacktrac0.so
+chmod 0755 "$BIN_OUT/init"
+"$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/shims/libbacktrace_bootconfig_shim.cpp" -o "$OBJ/libbacktrace_bootconfig_shim.o"
+"$CLANGPP" --target=armv7a-linux-androideabi30 -fuse-ld=lld -nostdlib -shared \
+    -Wl,-soname,libbacktrac0.so -Wl,--hash-style=gnu -Wl,--no-undefined \
+    "$CRT_SO_BEG" "$OBJ/libbacktrace_bootconfig_shim.o" \
+    -Wl,--no-as-needed -L"$SYSROOT/lib" -lbacktrace -Wl,--as-needed \
+    -L"$SYSROOT/lib" -lbase -lc++ -lc -ldl -lm "$RT_BUILTINS" "$CRT_SO_END" \
+    -o "$LIB_OUT/libbacktrac0.so"
+rm -f "$LIB_OUT/libbacktrace.so"
+
 # Helper to link ARM32 Android 11 PIE executables
 link_exe() {
     local obj="$1"
@@ -458,6 +476,78 @@ EOF
             qemu-arm-static -L "$QROOT" "$BIN_OUT/$exe" --self-test
     done
     echo "=== ALL 13/13 BRIDGE BINARIES PASSED ARM32 QEMU SELF-TEST ==="
+
+    echo "=== [4b/5] Verifying libbacktrace.so bootconfig shim + libbacktrac0.so forwarding in QEMU ==="
+    mkdir -p "$QROOT/proc"
+    cat > "$QROOT/proc/cmdline" <<'EOF'
+console=ram bootconfig androidboot.existing=from_cmdline
+EOF
+    cat > "$QROOT/proc/bootconfig" <<'EOF'
+androidboot.hardware = "s5e5535"
+androidboot.existing = "from_bootconfig"
+androidboot.vbmeta.device = "PARTUUID=52444E41-494F-2044-5642-4D4554410000"
+androidboot.boot_devices = "10a60000.dwmmc0", "10a70000.dwmmc1"
+androidboot.spaced = "hello world"
+kernel.non_androidboot = "ignored"
+EOF
+    cat > "$WORK/qemu_bootconfig_test.cpp" <<'EOF'
+#include <cstdio>
+#include <cstdlib>
+#include <dlfcn.h>
+#include <string>
+
+namespace android {
+namespace base {
+bool ReadFileToString(const std::string& path, std::string* content, bool follow_symlinks = false);
+}
+}
+class BacktraceMap;
+class Backtrace {
+public:
+    static Backtrace* Create(int pid, int tid, BacktraceMap* map = nullptr);
+};
+
+int main() {
+    std::string cmdline;
+    if (!android::base::ReadFileToString("/proc/cmdline", &cmdline, true)) {
+        fprintf(stderr, "FAIL: ReadFileToString(/proc/cmdline) returned false\n");
+        return 1;
+    }
+    auto has = [&](const char* needle) { return cmdline.find(needle) != std::string::npos; };
+    if (!has("androidboot.hardware=s5e5535") ||
+        !has("androidboot.existing=from_cmdline") ||
+        has("androidboot.existing=from_bootconfig") ||
+        !has("androidboot.vbmeta.device=PARTUUID=52444E41-494F-2044-5642-4D4554410000") ||
+        !has("androidboot.boot_devices=10a60000.dwmmc0,10a70000.dwmmc1") ||
+        !has("androidboot.spaced=\"hello world\"") ||
+        has("kernel.non_androidboot")) {
+        fprintf(stderr, "FAIL: unexpected merged cmdline: [%s]\n", cmdline.c_str());
+        return 2;
+    }
+    std::string raw_bc;
+    if (!android::base::ReadFileToString("/proc/bootconfig", &raw_bc, true) || raw_bc.empty()) {
+        fprintf(stderr, "FAIL: non-cmdline ReadFileToString broken\n");
+        return 3;
+    }
+    // Verify original libbacktrace.so symbols resolve transparently via libbacktrac0.so -> libbacktrace.so
+    void* bt_sym = dlsym(RTLD_DEFAULT, "_ZN9Backtrace6CreateEiiP12BacktraceMap");
+    void* btm_sym = dlsym(RTLD_DEFAULT, "_ZN12BacktraceMap6CreateEib");
+    if (!bt_sym || !btm_sym) {
+        fprintf(stderr, "FAIL: Backtrace/BacktraceMap symbols missing (bt=%p btm=%p)\n", bt_sym, btm_sym);
+        return 4;
+    }
+    printf("PASS: libbacktrac0 bootconfig shim merged cmdline (%zu B) + Backtrace::Create=%p BacktraceMap::Create=%p\n",
+           cmdline.size(), bt_sym, btm_sym);
+    return 0;
+}
+EOF
+    "$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$WORK/qemu_bootconfig_test.cpp" -o "$OBJ/qemu_bootconfig_test.o"
+    # Link libbacktrac0.so BEFORE libbase.so (matching patched /system/bin/init DT_NEEDED order!)
+    link_exe "$OBJ/qemu_bootconfig_test.o" "$WORK/qemu_bootconfig_test" \
+        -Wl,--no-as-needed -l:libbacktrac0.so -lbase -Wl,--as-needed
+    unshare -Urpf env LD_LIBRARY_PATH=/system/lib \
+        qemu-arm-static -L "$QROOT" "$WORK/qemu_bootconfig_test"
+    rm -rf "$QROOT/proc"
 
     if [ -n "$VENDOR_ROOT" ] && [ -d "$VENDOR_ROOT/lib" ]; then
         echo "=== [5/5] Running 7/7 SM-L705F Real Vendor .so Cross-Binary Wire Tests in QEMU ==="

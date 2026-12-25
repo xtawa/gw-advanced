@@ -43,7 +43,8 @@ snapshot() {
         uname -a 2>&1 || true
         echo "getenforce=$(getenforce 2>&1 || true)"
         for p in \
-            ro.gw_port.donor ro.gw_port.version ro.vndk.version ro.apex.updatable \
+            ro.gw_port.donor ro.gw_port.version ro.gw_port.patch ro.hardware ro.boot.hardware \
+            ro.vndk.version ro.apex.updatable \
             ro.adb.secure ro.debuggable service.adb.tcp.port persist.adb.tcp.port \
             sys.usb.config sys.usb.state sys.use_memfd \
             persist.bluetooth.a2dp_offload.disabled persist.bluetooth.bluetooth_audio_hal.disabled \

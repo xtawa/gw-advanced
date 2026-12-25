@@ -368,6 +368,83 @@ def is_deleted(rel_path: str, delete_set: Set[str], delete_prefixes: Tuple[str, 
     return rel_path in delete_set or rel_path.startswith(delete_prefixes)
 
 
+def verify_erofs_linux61_symlinks(erofs_path: str) -> List[Tuple[int, str, int, int, int, int, int]]:
+    """Return any FLAT_INLINE symlinks whose (inode_blk_off + hdr + xattr + size) > blksz.
+
+    Linux <= 6.1 (including SM-L705F 6.1.134) erofs_fill_symlink() requires an inline
+    symlink's inode header, xattrs, and inline target string to fit inside a single
+    block; otherwise readlink fails with -EFSCORRUPTED ("inline data cross block boundary").
+    """
+    bad: List[Tuple[int, str, int, int, int, int, int]] = []
+    with open(erofs_path, "rb") as f:
+        f.seek(1024)
+        sb = f.read(128)
+        magic, _csum, _feat, blkszbits, _ext, root_nid = struct.unpack_from("<IIIBBH", sb, 0)
+        if magic != 0xE0F5E1E2:
+            raise RuntimeError(f"Not an EROFS image: {erofs_path} (magic=0x{magic:x})")
+        _inos, _bt, _btn, _blocks, meta_blkaddr, _xattr_blkaddr = struct.unpack_from("<QQIIII", sb, 16)
+        blksz = 1 << blkszbits
+        meta_off = meta_blkaddr * blksz
+
+        def read_inode(nid: int):
+            off = meta_off + nid * 32
+            f.seek(off)
+            raw = f.read(64)
+            fmt = struct.unpack_from("<H", raw, 0)[0]
+            ver = fmt & 1
+            dl = (fmt >> 1) & 7
+            if ver == 0:
+                _f, xic, mode, _nl, sz, _res, iu = struct.unpack_from("<HHHHIII", raw, 0)
+                hdr = 32
+            else:
+                _f, xic, mode, _res, sz, iu = struct.unpack_from("<HHHHQI", raw, 0)
+                hdr = 64
+            xsz = 0 if xic == 0 else (xic - 1) * 4 + 12
+            return off, hdr, xsz, dl, mode, sz, iu
+
+        visited: Set[int] = set()
+        stack: List[Tuple[int, str]] = [(root_nid, "/")]
+        while stack:
+            nid, path = stack.pop()
+            if nid in visited:
+                continue
+            visited.add(nid)
+            off, hdr, xsz, dl, mode, sz, iu = read_inode(nid)
+            ftype = mode & 0o170000
+            if ftype == 0o120000 and dl == 2:  # S_IFLNK + EROFS_INODE_FLAT_INLINE
+                inode_blk_off = off % blksz
+                if inode_blk_off + hdr + xsz + sz > blksz:
+                    bad.append((nid, path, inode_blk_off, hdr, xsz, sz, blksz))
+            elif ftype == 0o040000 and dl in (0, 2):  # S_IFDIR
+                nblocks = sz // blksz
+                tail = sz % blksz
+                chunks = []
+                for bi in range(nblocks):
+                    f.seek((iu + bi) * blksz)
+                    chunks.append(f.read(blksz))
+                if tail:
+                    f.seek(off + hdr + xsz if dl == 2 else (iu + nblocks) * blksz)
+                    chunks.append(f.read(tail))
+                for blk in chunks:
+                    if len(blk) < 12:
+                        continue
+                    fno = struct.unpack_from("<H", blk, 8)[0]
+                    if fno < 12 or fno > len(blk):
+                        continue
+                    ndirents = fno // 12
+                    for di in range(ndirents):
+                        d_nid, d_nameoff, _d_ft = struct.unpack_from("<QHB", blk, di * 12)
+                        next_off = (
+                            struct.unpack_from("<H", blk, (di + 1) * 12 + 8)[0]
+                            if di + 1 < ndirents
+                            else len(blk)
+                        )
+                        name = blk[d_nameoff:next_off].split(b"\x00", 1)[0].decode("utf-8", "replace")
+                        if name not in ("", ".", ".."):
+                            stack.append((d_nid, path.rstrip("/") + "/" + name))
+    return bad
+
+
 def build_partition(
     src_ext4: str,
     out_erofs: str,
@@ -558,6 +635,17 @@ def build_partition(
             root_out = subprocess.check_output(["dump.erofs", "--path=/", out_erofs], text=True)
             if "Xattr size: 0" in root_out:
                 raise RuntimeError(f"Verification failed: root / has 0 xattrs in {out_erofs}")
+            # Linux <= 6.1 erofs_fill_symlink() rejects FLAT_INLINE symlinks whose
+            # (inode_blk_off + inode_isize + xattr_isize + i_size) > blksz with -EFSCORRUPTED.
+            bad_symlinks = verify_erofs_linux61_symlinks(out_erofs)
+            if bad_symlinks:
+                sample = ", ".join(f"{p}@nid={n}(off={o}+hdr={h}+xattr={x}+sz={s}>{b})"
+                                   for n, p, o, h, x, s, b in bad_symlinks[:5])
+                raise RuntimeError(
+                    f"Linux 6.1 EROFS symlink block-boundary violation in {out_erofs}: "
+                    f"{len(bad_symlinks)} bad symlink(s): {sample}"
+                )
+            stats["linux61_symlink_check"] = "PASS (0 cross-block inline symlinks)"
 
         return stats
     finally:

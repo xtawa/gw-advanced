@@ -191,6 +191,22 @@
           "selinux": "u:object_r:system_lib_file:s0"
         },
         {
+          "path": "system/bin/init",
+          "source": "@BUILD_BRIDGES_DIR@/bin/init",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:init_exec:s0"
+        },
+        {
+          "path": "system/lib/libbacktrac0.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libbacktrac0.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
           "path": "system/bin/hw/android.hardware.graphics.allocator@4.0-service.bridge",
           "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.graphics.allocator@4.0-service.bridge",
           "mode": "0755",
@@ -443,7 +459,8 @@
             "persist.debug.wfd.enable": "0",
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.125",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
-            "ro.gw_port.version": "oww251-stage2-v0.2.4"
+            "ro.gw_port.version": "oww251-stage2-v0.2.4",
+            "ro.gw_port.patch": "v0.2.5"
           }
         },
         "system/build.prop": {
@@ -494,7 +511,8 @@
             "persist.sys.usb.config": "adb",
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.125",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
-            "ro.gw_port.version": "oww251-stage2-v0.2.4"
+            "ro.gw_port.version": "oww251-stage2-v0.2.4",
+            "ro.gw_port.patch": "v0.2.5"
           }
         }
       }

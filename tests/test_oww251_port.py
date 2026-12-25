@@ -504,3 +504,40 @@ def test_v024_real_watch_boot_and_hardware_fixes() -> None:
     assert "std::mutex mRingLock;" in dcc_src
 
 
+def test_v025_erofs_symlink_and_bootconfig_fixes() -> None:
+    """Guard real-watch v0.2.5 P0 fixes: Linux 6.1 EROFS symlink gate + /proc/bootconfig init shim."""
+    preadapt_py = (REPO_ROOT / "porting" / "common" / "ext4_to_erofs_preadapt.py").read_text(encoding="utf-8")
+    assert "def verify_erofs_linux61_symlinks(" in preadapt_py
+    assert "bad_symlinks = verify_erofs_linux61_symlinks(out_erofs)" in preadapt_py
+
+    shim_cpp = (PORT_DIR / "shims" / "libbacktrace_bootconfig_shim.cpp").read_text(encoding="utf-8")
+    assert 'path == "/proc/cmdline"' in shim_cpp
+    assert '"/proc/bootconfig"' in shim_cpp
+    assert '"androidboot."' in shim_cpp
+    assert "_ZN7android4base16ReadFileToStringERKNSt3__112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEPS7_b" in shim_cpp
+
+    cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+    added_sys = {e["path"] for e in cfg["partitions"]["system"]["add_files"]}
+    assert "system/bin/init" in added_sys
+    assert "system/lib/libbacktrac0.so" in added_sys
+    assert "system/lib/libbacktrace.so" not in added_sys, "Stock libbacktrace.so must stay untouched for com.android.art APEX!"
+    assert cfg["partitions"]["system"]["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.gw_port.patch"] == "v0.2.5"
+    assert cfg["partitions"]["system"]["prop_patches"]["system/build.prop"]["set_keys"]["ro.gw_port.patch"] == "v0.2.5"
+
+    se_src = SELINUX_SCRIPT.read_text(encoding="utf-8")
+    assert '(genfscon proc "/bootconfig"' in se_src
+    assert "/system/bin/modprobe" in se_src
+
+    # Incremental BDP1 patch tooling (avoids multi-GB re-downloads)
+    patch_py = (REPO_ROOT / "porting" / "common" / "blkdelta_patch.py").read_text(encoding="utf-8")
+    apply_c = (REPO_ROOT / "porting" / "common" / "blkdelta_apply.c").read_text(encoding="utf-8")
+    apply_sh = (PORT_DIR / "apply_patch_v025.sh").read_text(encoding="utf-8")
+    assert 'MAGIC = b"BDP1"' in patch_py
+    assert 'uint8_t hdr[96];' in apply_c
+    assert 'pread64(' in apply_c
+    assert '/data/local/tmp/oww_blkdelta_apply' in apply_sh
+    assert 'gsi_tool wipe' in apply_sh
+
+
+
+

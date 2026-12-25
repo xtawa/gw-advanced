@@ -359,6 +359,16 @@ def generate_bridge(
             lines.append("(allow init-insmod-sh vendor_modprobe (process (transition)))")
             lines.append("(typetransition init-insmod-sh vendor_toolbox_exec process vendor_modprobe)")
 
+    # Android 11 -> Android 16 /proc/bootconfig read permissions for libbacktrace bootconfig shim
+    if "proc_bootconfig" in all_known_types:
+        lines.append('(genfscon proc "/bootconfig" (u object_r proc_bootconfig ((s0) (s0))))')
+    for bc_dom in ("init", "ueventd", "vold", "servicemanager", "vendor_init", "gw_oww251_bridge"):
+        if bc_dom in all_known_types:
+            if "proc" in all_known_types:
+                lines.append(f"(allow {bc_dom} proc (file (ioctl read getattr lock map open)))")
+            if "proc_bootconfig" in all_known_types:
+                lines.append(f"(allow {bc_dom} proc_bootconfig (file (ioctl read getattr lock map open)))")
+
     # Bidirectional Binder + FD rules between gw_oww251_bridge and Stage-2 platform/vendor peers
     stage2_bridge_peers = [
         "audioserver",
@@ -492,6 +502,8 @@ def main() -> None:
                 "/dev/dma_heap/system-secure                                                      u:object_r:dmabuf_system_secure_heap_device:s0",
             ]
         )
+        if "/system/bin/modprobe" not in seen_regexes:
+            plat_fc_lines.append("/system/bin/modprobe                                                             u:object_r:toolbox_exec:s0")
         out_plat_fc = args.out_dir / "plat_file_contexts"
         out_plat_fc.write_text("\n".join(plat_fc_lines) + "\n", encoding="utf-8")
 
