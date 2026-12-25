@@ -521,8 +521,8 @@ def test_v025_erofs_symlink_and_bootconfig_fixes() -> None:
     assert "system/bin/init" in added_sys
     assert "system/lib/libbacktrac0.so" in added_sys
     assert "system/lib/libbacktrace.so" not in added_sys, "Stock libbacktrace.so must stay untouched for com.android.art APEX!"
-    assert cfg["partitions"]["system"]["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.gw_port.patch"] == "v0.2.7"
-    assert cfg["partitions"]["system"]["prop_patches"]["system/build.prop"]["set_keys"]["ro.gw_port.patch"] == "v0.2.7"
+    assert cfg["partitions"]["system"]["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.gw_port.patch"] == "v0.2.8"
+    assert cfg["partitions"]["system"]["prop_patches"]["system/build.prop"]["set_keys"]["ro.gw_port.patch"] == "v0.2.8"
 
     se_src = SELINUX_SCRIPT.read_text(encoding="utf-8")
     assert '(genfscon proc "/bootconfig"' in se_src
@@ -575,5 +575,43 @@ def test_v027_oobe_mcu_bypass() -> None:
     assert "system_v026_to_v027.bdp" in apply_v27
     assert "gsi_tool wipe" in apply_v27
     assert "oww251-stage2-v0.2.7" in apply_v27
+
+
+def test_v028_oaf_bt_and_nfc_fixes() -> None:
+    """Guard v0.2.8 fixes: persist.sys.oaf.support=true (stops 10s OOBE crash loop), AOSP 11 libbluetooth ABI shim, and NFC crash silencing."""
+    cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+    sys_part = cfg["partitions"]["system"]
+    added_sys = {e["path"] for e in sys_part["add_files"]}
+    assert "system/lib/libbluetooth.so" in added_sys
+    assert "system/lib/libbluetoot0.so" in added_sys
+
+    for prop_file in ("system/etc/prop.default", "system/build.prop"):
+        sk = sys_part["prop_patches"][prop_file]["set_keys"]
+        assert sk["persist.sys.oaf.support"] == "true"
+        assert sk["persist.sys.oaflog.enable"] == "false"
+        assert sk["ro.gw_port.patch"] == "v0.2.8"
+    assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
+
+    rc_txt = (OVERLAY_DIR / "gw_oww251_port.rc").read_text(encoding="utf-8")
+    assert rc_txt.count("setprop persist.sys.oaf.support true") >= 3
+
+    bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
+    assert 'dlopen("libbluetoot0.so"' in bt_shim
+    assert "OPPO_BT_IFACE_WORDS 38u" in bt_shim
+    assert "AOSP_BT_CB_WORDS    14u" in bt_shim
+    assert "handsfree_client" in bt_shim
+
+    diag_sh = (OVERLAY_DIR / "gw_oww251_diag.sh").read_text(encoding="utf-8")
+    assert "OOBE_LOCK_DIR=" in diag_sh
+    assert "silence_nfc_erpc_crash()" in diag_sh
+    assert "disable-user --user 0 com.android.nfc" in diag_sh
+
+    apply_v28 = (PORT_DIR / "apply_patch_v028.sh").read_text(encoding="utf-8")
+    assert "system_v024_to_v028.bdp" in apply_v28
+    assert "system_v027_to_v028.bdp" in apply_v28
+    assert "gsi_tool wipe" in apply_v28
+    assert "oww251-stage2-v0.2.8" in apply_v28
+
+
 
 

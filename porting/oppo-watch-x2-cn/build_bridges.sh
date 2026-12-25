@@ -17,6 +17,7 @@ OWW_SYSTEM=""
 AOSP_SRC="/home/antigravity/twrp_build/src"
 OUT_DIR=""
 VENDOR_ROOT=""
+AOSP_BT_LIB="${AOSP_LIBBLUETOOTH:-}"
 RUN_QEMU_TESTS=1
 
 while [ $# -gt 0 ]; do
@@ -25,14 +26,31 @@ while [ $# -gt 0 ]; do
         --aosp-src)    AOSP_SRC="$2"; shift 2 ;;
         --out-dir)     OUT_DIR="$2"; shift 2 ;;
         --vendor-root) VENDOR_ROOT="$2"; shift 2 ;;
+        --aosp-bt-lib) AOSP_BT_LIB="$2"; shift 2 ;;
         --no-tests)    RUN_QEMU_TESTS=0; shift ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
 
 if [ -z "$OWW_SYSTEM" ] || [ -z "$OUT_DIR" ]; then
-    echo "Usage: $0 --oww-system <system.img> --out-dir <dir> [--aosp-src <src>] [--vendor-root <dir>] [--no-tests]" >&2
+    echo "Usage: $0 --oww-system <system.img> --out-dir <dir> [--aosp-src <src>] [--vendor-root <dir>] [--aosp-bt-lib <libbluetooth.so>] [--no-tests]" >&2
     exit 2
+fi
+
+if [ -z "$AOSP_BT_LIB" ]; then
+    for cand in \
+        "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/d1f9bc63-8898-4db1-8148-ca8b5d4acd03/scratch/aosp11_bt/libbluetooth_aosp11.so" \
+        "$(dirname "$OUT_DIR")/aosp11_bt/libbluetooth_aosp11.so"; do
+        if [ -f "$cand" ]; then
+            AOSP_BT_LIB="$cand"
+            break
+        fi
+    done
+fi
+if [ -z "$AOSP_BT_LIB" ] || [ ! -f "$AOSP_BT_LIB" ]; then
+    echo "[ERROR] Missing stock AOSP Android 11 ARM32 libbluetooth.so (--aosp-bt-lib or AOSP_LIBBLUETOOTH)." >&2
+    echo "        Extract /system/lib/libbluetooth.so from AOSP 11 ARM32 GSI (e.g. system-roar-arm-ab-vanilla.img.xz)." >&2
+    exit 1
 fi
 
 CLANG_BIN="$AOSP_SRC/prebuilts/clang/host/linux-x86/clang-r416183b1/bin"
@@ -67,8 +85,22 @@ LINK_LIBS=(
     libhidl-gen-utils.so libselinux.so libpcre2.so libpackagelistparser.so
     libprocessgroup.so libcgrouprc.so libjsoncpp.so libbacktrace.so libbacktracenative.so
     libunwindstack.so liblzma.so libdexfile_support.so libhidlmemory.so
+    libchrome.so libstatslog.so libaaudio.so libaaudio_internal.so
+    libaudioclient.so libaudiofoundation.so libaudiomanager.so libaudiopolicy.so
+    libaudioutils.so libevent.so libmedia_helper.so libmediametrics.so
+    libmediautils.so libnblog.so libprotobuf-cpp-lite.so libspeexresampler.so
+    libvibrator.so capture_state_listener-aidl-V1-cpp.so
     android.hidl.memory@1.0.so
     android.hidl.safe_union@1.0.so
+    android.hidl.token@1.0.so
+    android.hidl.token@1.0-utils.so
+    android.hardware.audio.common@5.0.so
+    android.hardware.bluetooth@1.0.so
+    android.hardware.bluetooth@1.1.so
+    android.hardware.bluetooth.a2dp@1.0.so
+    android.hardware.bluetooth.audio@2.0.so
+    android.hardware.graphics.bufferqueue@1.0.so
+    android.hardware.media@1.0.so
     android.hardware.graphics.allocator@2.0.so
     android.hardware.graphics.allocator@3.0.so
     android.hardware.graphics.allocator@4.0.so
@@ -118,6 +150,9 @@ for lib in "${LINK_LIBS[@]}"; do
         fi
     fi
 done
+if [ ! -s "$SYSROOT/lib/libstatssocket.so" ]; then
+    debugfs -R "dump /system/apex/com.android.os.statsd/lib/libstatssocket.so $SYSROOT/lib/libstatssocket.so" "$OWW_SYSTEM" >/dev/null 2>&1 || true
+fi
 for lib in libc.so libm.so libdl.so libdl_android.so ld-android.so; do
     if [ ! -s "$SYSROOT/lib/$lib" ]; then
         debugfs -R "dump /system/apex/com.android.runtime/lib/bionic/$lib $SYSROOT/lib/$lib" "$OWW_SYSTEM" >/dev/null 2>&1 || true
@@ -281,6 +316,20 @@ chmod 0755 "$BIN_OUT/init"
     -L"$SYSROOT/lib" -lbase -lc++ -lc -ldl -lm "$RT_BUILTINS" "$CRT_SO_END" \
     -o "$LIB_OUT/libbacktrac0.so"
 rm -f "$LIB_OUT/libbacktrace.so"
+
+# 6. libbluetooth.so ABI adapter shim -> AOSP 11 Fluoride (libbluetoot0.so)
+#    Replaces OPPO's BES2700-eRPC-over-HCI stack so standard HCI brings up
+#    Samsung SM-L705F SCSC WLBT Bluetooth 5.3 + BLE while keeping Bluetooth-oppo.apk.
+"$CLANG" "${C_BASE_FLAGS[@]}" \
+    -I"$AOSP_SRC/system/logging/liblog/include" \
+    -c "$SCRIPT_DIR/shims/libbluetooth_shim.c" -o "$OBJ/libbluetooth_shim.o"
+"$CLANG" --target=armv7a-linux-androideabi30 -fuse-ld=lld -nostdlib -shared \
+    -Wl,-soname,libbluetooth.so \
+    -Wl,--hash-style=gnu -Wl,--no-undefined \
+    "$CRT_SO_BEG" "$OBJ/libbluetooth_shim.o" \
+    -L"$SYSROOT/lib" -llog -lc -ldl "$RT_BUILTINS" "$CRT_SO_END" \
+    -o "$LIB_OUT/libbluetooth.so"
+python3 "$SCRIPT_DIR/shims/patch_soname.py" "$AOSP_BT_LIB" "$LIB_OUT/libbluetoot0.so" libbluetooth.so libbluetoot0.so
 
 # Helper to link ARM32 Android 11 PIE executables
 link_exe() {
@@ -548,6 +597,88 @@ EOF
     unshare -Urpf env LD_LIBRARY_PATH=/system/lib \
         qemu-arm-static -L "$QROOT" "$WORK/qemu_bootconfig_test"
     rm -rf "$QROOT/proc"
+
+    echo "=== [4c/5] Verifying libbluetooth.so ABI shim + AOSP 11 libbluetoot0.so in QEMU ==="
+    cat > "$WORK/qemu_bt_shim_test.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef int (*bt_init_fn)(void*, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+typedef const void* (*get_profile_fn)(const char*);
+typedef int (*uart_test_fn)(int, int, int, int);
+typedef int (*i2s_test_fn)(int);
+typedef int (*hf_filter_fn)(const void*);
+
+static void dummy_cb(void) {}
+
+int main(void) {
+    void* h = dlopen("libbluetooth.so", RTLD_NOW);
+    if (!h) {
+        fprintf(stderr, "FAIL: dlopen(libbluetooth.so) failed: %s\n", dlerror());
+        return 1;
+    }
+    const uint32_t* iface = (const uint32_t*)dlsym(h, "bluetoothInterface");
+    if (!iface) {
+        fprintf(stderr, "FAIL: dlsym(bluetoothInterface) failed: %s\n", dlerror());
+        return 2;
+    }
+    if (iface[0] != 152u) {
+        fprintf(stderr, "FAIL: bluetoothInterface.size=%u (expected 152)\n", iface[0]);
+        return 3;
+    }
+    for (unsigned i = 1; i < 38u; ++i) {
+        if (iface[i] == 0u) {
+            fprintf(stderr, "FAIL: bluetoothInterface[%u] is NULL\n", i);
+            return 4;
+        }
+    }
+    uart_test_fn ufn = (uart_test_fn)(uintptr_t)iface[36];
+    i2s_test_fn ifn = (i2s_test_fn)(uintptr_t)iface[37];
+    if (ufn(1, 2, 3, 4) != 0 || ifn(1) != 0) {
+        fprintf(stderr, "FAIL: OPPO loopback test stubs returned non-zero\n");
+        return 5;
+    }
+    /* Pass a 68-byte OPPO bt_callbacks_t (17 words) to verify shim_init 68B->56B adaptation */
+    uint32_t oppo_cb[17];
+    oppo_cb[0] = sizeof(oppo_cb);
+    for (unsigned i = 1; i < 17u; ++i) {
+        oppo_cb[i] = (uint32_t)(uintptr_t)&dummy_cb;
+    }
+    bt_init_fn init_fn = (bt_init_fn)(uintptr_t)iface[1];
+    int irc = init_fn(oppo_cb, 0, 0, 0, 0, 0);
+    if (irc != 0) {
+        fprintf(stderr, "FAIL: bluetoothInterface.init() returned %d\n", irc);
+        return 9;
+    }
+    get_profile_fn gpi = (get_profile_fn)(uintptr_t)iface[22];
+    const uint32_t* gatt = (const uint32_t*)gpi("gatt");
+    if (!gatt || gatt[0] != 28u) {
+        fprintf(stderr, "FAIL: gatt interface invalid (%p size=%u)\n",
+                (const void*)gatt, gatt ? gatt[0] : 0u);
+        return 6;
+    }
+    const uint32_t* hf_cli = (const uint32_t*)gpi("handsfree_client");
+    if (!hf_cli || hf_cli[0] != 80u || hf_cli[19] == 0u) {
+        fprintf(stderr, "FAIL: handsfree_client interface invalid (%p size=%u)\n",
+                (const void*)hf_cli, hf_cli ? hf_cli[0] : 0u);
+        return 7;
+    }
+    hf_filter_fn ffn = (hf_filter_fn)(uintptr_t)hf_cli[19];
+    if (ffn(NULL) != 0) {
+        fprintf(stderr, "FAIL: handsfree_client.set_filter stub returned non-zero\n");
+        return 8;
+    }
+    printf("PASS: libbluetooth.so ABI shim loaded libbluetoot0.so (size=%u, 38/38 slots, init(68B->56B)=0, gatt=28B, hf_client=80B)\n",
+           iface[0]);
+    return 0;
+}
+EOF
+    "$CLANG" "${C_BASE_FLAGS[@]}" -c "$WORK/qemu_bt_shim_test.c" -o "$OBJ/qemu_bt_shim_test.o"
+    link_exe "$OBJ/qemu_bt_shim_test.o" "$WORK/qemu_bt_shim_test"
+    unshare -Urpf env LD_LIBRARY_PATH=/system/lib \
+        qemu-arm-static -L "$QROOT" "$WORK/qemu_bt_shim_test"
 
     if [ -n "$VENDOR_ROOT" ] && [ -d "$VENDOR_ROOT/lib" ]; then
         echo "=== [5/5] Running 7/7 SM-L705F Real Vendor .so Cross-Binary Wire Tests in QEMU ==="

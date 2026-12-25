@@ -35,6 +35,7 @@ OUT_DIR=""
 AOSP_SRC="/home/antigravity/twrp_build/src"
 WORK_DIR=""
 EROFS_BIN_DIR=""
+AOSP_BT_LIB="${AOSP_LIBBLUETOOTH:-}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -46,12 +47,13 @@ while [ $# -gt 0 ]; do
         --aosp-src)       AOSP_SRC="$2"; shift 2 ;;
         --work-dir)       WORK_DIR="$2"; shift 2 ;;
         --erofs-bin-dir)  EROFS_BIN_DIR="$2"; shift 2 ;;
+        --aosp-bt-lib)    AOSP_BT_LIB="$2"; shift 2 ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
 
 if [ -z "$OWW_PARTS" ] || [ -z "$VENDOR_SELINUX" ] || [ -z "$ODM_SELINUX" ] || [ -z "$OUT_DIR" ]; then
-    echo "Usage: $0 --oww-parts <dir> --vendor-selinux <dir> --odm-selinux <dir> --out-dir <dir> [--vendor-root <dir>] [--aosp-src <src>] [--work-dir <dir>] [--erofs-bin-dir <dir>]" >&2
+    echo "Usage: $0 --oww-parts <dir> --vendor-selinux <dir> --odm-selinux <dir> --out-dir <dir> [--vendor-root <dir>] [--aosp-src <src>] [--work-dir <dir>] [--erofs-bin-dir <dir>] [--aosp-bt-lib <path>]" >&2
     exit 2
 fi
 
@@ -90,10 +92,11 @@ for f in "$SYS_SRC" "$SEXT_SRC" "$PROD_SRC"; do
 done
 
 echo "========================================================================"
-echo "STEP 1/6: Building & QEMU-verifying 3 shims + 13 bridges + vendor wire tests"
+echo "STEP 1/6: Building & QEMU-verifying 6 shims + 13 bridges + vendor wire tests"
 echo "========================================================================"
 BRIDGE_EXTRA=()
 [ -n "$VENDOR_ROOT" ] && BRIDGE_EXTRA+=(--vendor-root "$VENDOR_ROOT")
+[ -n "$AOSP_BT_LIB" ] && BRIDGE_EXTRA+=(--aosp-bt-lib "$AOSP_BT_LIB")
 bash "${SCRIPT_DIR}/build_bridges.sh" \
     --oww-system "$SYS_SRC" \
     --aosp-src   "$AOSP_SRC" \
@@ -275,7 +278,7 @@ fi
     cat > MANIFEST.env <<EOF
 DONOR=oppo-watch-x2-cn-oww251-11-a.125
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=oww251-stage2-v0.2.7
+VERSION=oww251-stage2-v0.2.8
 MILESTONE=STAGE2_FULL_HARDWARE_SENSORS_WIFI_AUDIO_ADB5555_AVB_SWITCHROOT_SELINUX_BPF
 STATUS=STAGE2_P0_FIXED_QEMU_VERIFIED
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-fec2-rsa4096

@@ -207,6 +207,22 @@
           "selinux": "u:object_r:system_lib_file:s0"
         },
         {
+          "path": "system/lib/libbluetooth.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libbluetooth.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/lib/libbluetoot0.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libbluetoot0.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
           "path": "system/bin/hw/android.hardware.graphics.allocator@4.0-service.bridge",
           "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.graphics.allocator@4.0-service.bridge",
           "mode": "0755",
@@ -457,10 +473,20 @@
             "persist.bluetooth.a2dp_offload.disabled": "true",
             "persist.bluetooth.bluetooth_audio_hal.disabled": "true",
             "persist.debug.wfd.enable": "0",
+            "persist.sys.oaf.support": "true",
+            "persist.sys.oaflog.enable": "false",
+            "persist.sys.timezone": "Asia/Shanghai",
+            "keyguard.no_require_sim": "true",
+            "ro.com.google.clientidbase": "android-oppo",
+            "ro.config.ringtone": "Calm.ogg",
+            "ro.config.alarm_alert": "Holiday.ogg",
+            "ro.config.notification_sound": "OnTheHunt.ogg",
+            "ro.config.vc_call_vol_default": "4",
+            "ro.config.media_vol_default": "11",
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.125",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
             "ro.gw_port.version": "oww251-stage2-v0.2.4",
-            "ro.gw_port.patch": "v0.2.7"
+            "ro.gw_port.patch": "v0.2.8"
           }
         },
         "system/build.prop": {
@@ -505,6 +531,16 @@
             "persist.debug.wfd.enable": "0",
             "persist.bluetooth.a2dp_offload.disabled": "true",
             "persist.bluetooth.bluetooth_audio_hal.disabled": "true",
+            "persist.sys.oaf.support": "true",
+            "persist.sys.oaflog.enable": "false",
+            "persist.sys.timezone": "Asia/Shanghai",
+            "keyguard.no_require_sim": "true",
+            "ro.com.google.clientidbase": "android-oppo",
+            "ro.config.ringtone": "Calm.ogg",
+            "ro.config.alarm_alert": "Holiday.ogg",
+            "ro.config.notification_sound": "OnTheHunt.ogg",
+            "ro.config.vc_call_vol_default": "4",
+            "ro.config.media_vol_default": "11",
             "ro.adb.secure": "0",
             "service.adb.tcp.port": "5555",
             "persist.adb.tcp.port": "5555",
@@ -512,7 +548,7 @@
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.125",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
             "ro.gw_port.version": "oww251-stage2-v0.2.4",
-            "ro.gw_port.patch": "v0.2.7"
+            "ro.gw_port.patch": "v0.2.8"
           }
         }
       }

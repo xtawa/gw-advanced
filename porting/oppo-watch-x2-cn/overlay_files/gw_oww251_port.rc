@@ -142,6 +142,9 @@ service oww_thermal_bridge /system/bin/hw/android.hardware.thermal@2.0-service.b
 on early-init
     # Ensure Linux 6.1 ashmem-less memfd path is active before HALs/audioserver start
     setprop sys.use_memfd true
+    # Restore donor OWW251 vendor/build.prop OAF flag (HeySetupWizard / HeyAccessory pairing)
+    setprop persist.sys.oaf.support true
+    setprop persist.sys.oaflog.enable false
 
 on fs
     chmod 0666 /dev/dri/card0
@@ -156,6 +159,9 @@ on post-fs-data
     setprop persist.bluetooth.bluetooth_audio_hal.disabled true
     # Disable Qualcomm WFD (SM-L705F lacks android.hardware.wifi.direct; WifiDisplayAdapter throws RuntimeException)
     setprop persist.debug.wfd.enable 0
+    # Restore donor OWW251 vendor/build.prop OAF flag (prevents 10s OLinkConnectService FGS crash loop)
+    setprop persist.sys.oaf.support true
+    setprop persist.sys.oaflog.enable false
 
     # Ensure vendor Wi-Fi supplicant & gatekeeper runtime dirs exist cleanly
     mkdir /data/vendor/wifi 0770 wifi wifi
@@ -187,11 +193,13 @@ on boot
     chown system system /sys/class/backlight/panel/brightness
     write /sys/class/backlight/panel/brightness 180
 
-    # Reinforce Stage-2 audio policy, WFD disable, & memfd overrides
+    # Reinforce Stage-2 audio policy, WFD disable, OAF pairing, & memfd overrides
     setprop sys.use_memfd true
     setprop persist.bluetooth.a2dp_offload.disabled true
     setprop persist.bluetooth.bluetooth_audio_hal.disabled true
     setprop persist.debug.wfd.enable 0
+    setprop persist.sys.oaf.support true
+    setprop persist.sys.oaflog.enable false
 
     # Ensure TCP 5555 ADB is active during boot
     setprop persist.adb.tcp.port 5555

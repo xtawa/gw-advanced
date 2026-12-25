@@ -47,6 +47,7 @@ snapshot() {
             ro.vndk.version ro.apex.updatable \
             ro.adb.secure ro.debuggable service.adb.tcp.port persist.adb.tcp.port \
             sys.usb.config sys.usb.state sys.use_memfd \
+            persist.sys.oaf.support persist.sys.oaflog.enable \
             persist.bluetooth.a2dp_offload.disabled persist.bluetooth.bluetooth_audio_hal.disabled \
             ro.crypto.state ro.crypto.type \
             ro.crypto.dm_default_key.options_format.version ro.crypto.set_dun \
@@ -101,39 +102,61 @@ snapshot() {
     sync 2>/dev/null || true
 }
 
-enable_oobe_skip_mcu() {
-    cur="$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || true)"
-    if [ "$cur" = "1" ]; then
+OOBE_LOCK_DIR="/dev/.oww251_oobe_lock"
+NFC_DONE_FLAG="/dev/.oww251_nfc_disabled"
+
+silence_nfc_erpc_crash() {
+    [ -f "$NFC_DONE_FLAG" ] && return 0
+    # OWW251 NfcNci's libnfc_nci_jni.so calls BES2700 init_nfcc_erpc() and SIGSEGVs every 0.8s.
+    if /system/bin/cmd package disable-user --user 0 com.android.nfc >/dev/null 2>&1; then
+        touch "$NFC_DONE_FLAG" 2>/dev/null || true
+        echo "--- [NFC] Disabled com.android.nfc (stops BES-eRPC SIGSEGV storm) ---" >> "$LOG"
         return 0
     fi
-    /system/bin/cmd settings put global oobe_skip_update_mcu 1 >/dev/null 2>&1 || return 1
-    verify="$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || true)"
-    [ "$verify" = "1" ] || return 1
-    {
-        echo ""
-        echo "--- [OOBE MCU Skip] Set global oobe_skip_update_mcu=1 (preserves full HeyTap phone pairing!) ---"
-        /system/bin/cmd settings put system screen_off_timeout 120000 2>&1 || true
-        if [ "$(/system/bin/cmd settings get global device_provisioned 2>/dev/null | tr -d '\r\n' || echo 0)" != "1" ]; then
-            /system/bin/cmd activity force-stop com.heytap.wearable.oobe 2>&1 || true
-            /system/bin/cmd activity start-activity --activity-new-task --activity-clear-top \
-                -n com.heytap.wearable.oobe/com.heytap.wearable.oobe.activity.SplashActivity 2>&1 || true
-            /system/bin/input keyevent 224 2>&1 || true
+    return 1
+}
+
+enable_oobe_skip_mcu() {
+    mkdir "$OOBE_LOCK_DIR" 2>/dev/null || return 0
+    rc=1
+    silence_nfc_erpc_crash || true
+    cur="$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || true)"
+    if [ "$cur" = "1" ]; then
+        rmdir "$OOBE_LOCK_DIR" 2>/dev/null || true
+        return 0
+    fi
+    if /system/bin/cmd settings put global oobe_skip_update_mcu 1 >/dev/null 2>&1; then
+        verify="$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || true)"
+        if [ "$verify" = "1" ]; then
+            {
+                echo ""
+                echo "--- [OOBE MCU Skip] Set global oobe_skip_update_mcu=1 (preserves full HeyTap phone pairing!) ---"
+                /system/bin/cmd settings put system screen_off_timeout 120000 2>&1 || true
+                if [ "$(/system/bin/cmd settings get global device_provisioned 2>/dev/null | tr -d '\r\n' || echo 0)" != "1" ]; then
+                    /system/bin/cmd activity force-stop com.heytap.wearable.oobe 2>&1 || true
+                    /system/bin/cmd activity start-activity --activity-new-task --activity-clear-top \
+                        -n com.heytap.wearable.oobe/com.heytap.wearable.oobe.activity.SplashActivity 2>&1 || true
+                    /system/bin/input keyevent 224 2>&1 || true
+                fi
+                echo "--- [OOBE MCU Skip] Done (oobe_skip_update_mcu=$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || echo ?)) ---"
+            } >> "$LOG"
+            sync 2>/dev/null || true
+            rc=0
         fi
-        echo "--- [OOBE MCU Skip] Done (oobe_skip_update_mcu=$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || echo ?)) ---"
-    } >> "$LOG"
-    sync 2>/dev/null || true
-    return 0
+    fi
+    rmdir "$OOBE_LOCK_DIR" 2>/dev/null || true
+    return "$rc"
 }
 
 ensure_adb_5555
 snapshot "T+0s (early core)"
 
-# Fast watcher: set oobe_skip_update_mcu=1 as soon as SettingsProvider is up
-# so SplashActivity skips ONLY the BES MCU 7-minute repair and enters official phone pairing.
+# Fast watcher: set oobe_skip_update_mcu=1 & silence NfcNci BES-eRPC storm as soon as
+# SettingsProvider / PackageManager are up.
 (
     i=0
     while [ "$i" -lt 90 ]; do
-        if enable_oobe_skip_mcu; then
+        if enable_oobe_skip_mcu && [ -f "$NFC_DONE_FLAG" ]; then
             break
         fi
         sleep 1
