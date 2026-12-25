@@ -521,8 +521,8 @@ def test_v025_erofs_symlink_and_bootconfig_fixes() -> None:
     assert "system/bin/init" in added_sys
     assert "system/lib/libbacktrac0.so" in added_sys
     assert "system/lib/libbacktrace.so" not in added_sys, "Stock libbacktrace.so must stay untouched for com.android.art APEX!"
-    assert cfg["partitions"]["system"]["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.gw_port.patch"] == "v0.2.6"
-    assert cfg["partitions"]["system"]["prop_patches"]["system/build.prop"]["set_keys"]["ro.gw_port.patch"] == "v0.2.6"
+    assert cfg["partitions"]["system"]["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.gw_port.patch"] == "v0.2.7"
+    assert cfg["partitions"]["system"]["prop_patches"]["system/build.prop"]["set_keys"]["ro.gw_port.patch"] == "v0.2.7"
 
     se_src = SELINUX_SCRIPT.read_text(encoding="utf-8")
     assert '(genfscon proc "/bootconfig"' in se_src
@@ -560,4 +560,20 @@ def test_v026_composer_fmq_display_fixes() -> None:
     assert "system_v025_to_v026.bdp" in apply_v26
     assert "gsi_tool wipe" in apply_v26
     assert "oww251-stage2-v0.2.6" in apply_v26
+
+
+def test_v027_oobe_mcu_bypass() -> None:
+    """Guard v0.2.7 BES-MCU update bypass via official oobe_skip_update_mcu=1 while keeping phone pairing and ro.debuggable=0."""
+    diag_sh = (PORT_DIR / "overlay_files" / "gw_oww251_diag.sh").read_text(encoding="utf-8")
+    assert "enable_oobe_skip_mcu()" in diag_sh
+    assert "oobe_skip_update_mcu 1" in diag_sh
+    assert "com.heytap.wearable.oobe/com.heytap.wearable.oobe.activity.SplashActivity" in diag_sh
+    assert "disable com.heytap.wearable.oobe" not in diag_sh, "Must keep HeySetupWizard enabled for phone pairing!"
+
+    apply_v27 = (PORT_DIR / "apply_patch_v027.sh").read_text(encoding="utf-8")
+    assert "system_v024_to_v027.bdp" in apply_v27
+    assert "system_v026_to_v027.bdp" in apply_v27
+    assert "gsi_tool wipe" in apply_v27
+    assert "oww251-stage2-v0.2.7" in apply_v27
+
 

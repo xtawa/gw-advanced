@@ -460,7 +460,7 @@
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.125",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
             "ro.gw_port.version": "oww251-stage2-v0.2.4",
-            "ro.gw_port.patch": "v0.2.6"
+            "ro.gw_port.patch": "v0.2.7"
           }
         },
         "system/build.prop": {
@@ -512,7 +512,7 @@
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.125",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
             "ro.gw_port.version": "oww251-stage2-v0.2.4",
-            "ro.gw_port.patch": "v0.2.6"
+            "ro.gw_port.patch": "v0.2.7"
           }
         }
       }

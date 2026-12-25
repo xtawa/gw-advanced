@@ -101,13 +101,53 @@ snapshot() {
     sync 2>/dev/null || true
 }
 
+enable_oobe_skip_mcu() {
+    cur="$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || true)"
+    if [ "$cur" = "1" ]; then
+        return 0
+    fi
+    /system/bin/cmd settings put global oobe_skip_update_mcu 1 >/dev/null 2>&1 || return 1
+    verify="$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || true)"
+    [ "$verify" = "1" ] || return 1
+    {
+        echo ""
+        echo "--- [OOBE MCU Skip] Set global oobe_skip_update_mcu=1 (preserves full HeyTap phone pairing!) ---"
+        /system/bin/cmd settings put system screen_off_timeout 120000 2>&1 || true
+        if [ "$(/system/bin/cmd settings get global device_provisioned 2>/dev/null | tr -d '\r\n' || echo 0)" != "1" ]; then
+            /system/bin/cmd activity force-stop com.heytap.wearable.oobe 2>&1 || true
+            /system/bin/cmd activity start-activity --activity-new-task --activity-clear-top \
+                -n com.heytap.wearable.oobe/com.heytap.wearable.oobe.activity.SplashActivity 2>&1 || true
+            /system/bin/input keyevent 224 2>&1 || true
+        fi
+        echo "--- [OOBE MCU Skip] Done (oobe_skip_update_mcu=$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || echo ?)) ---"
+    } >> "$LOG"
+    sync 2>/dev/null || true
+    return 0
+}
+
 ensure_adb_5555
 snapshot "T+0s (early core)"
+
+# Fast watcher: set oobe_skip_update_mcu=1 as soon as SettingsProvider is up
+# so SplashActivity skips ONLY the BES MCU 7-minute repair and enters official phone pairing.
+(
+    i=0
+    while [ "$i" -lt 90 ]; do
+        if enable_oobe_skip_mcu; then
+            break
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+) >/dev/null 2>&1 &
 
 for delay in 5 10 15 30 60; do
     sleep "$delay"
     ensure_adb_5555
+    enable_oobe_skip_mcu || true
     snapshot "T+${delay}s step"
 done
 
 exit 0
+
+
