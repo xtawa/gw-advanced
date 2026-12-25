@@ -300,6 +300,51 @@ static bool finishParcelableWrite(AParcel* p, int32_t startPos) {
     return AParcel_setDataPosition(p, endPos) == STATUS_OK;
 }
 
+static std::string normalizeSensorPermission(const std::string& perm,
+                                             int32_t sensorType,
+                                             const std::string& name,
+                                             const std::string& typeAsString) {
+    /* Android 16 (API 36) Health Connect renamed BODY_SENSORS to
+     * android.permission.health.READ_HEART_RATE / READ_SKIN_TEMPERATURE / etc.
+     * Android 11 (API 30) PackageManager only defines android.permission.BODY_SENSORS. */
+    if (perm.rfind("android.permission.health.", 0) == 0) {
+        return "android.permission.BODY_SENSORS";
+    }
+    if (perm != "com.samsung.permission.SSENSOR") {
+        return perm;
+    }
+    /* SM-L705F sensors.default.so tags 16 vendor/bio sensors with Samsung-only
+     * com.samsung.permission.SSENSOR, which OWW251 PackageManager does not define
+     * (causing 16x NameNotFoundException in SensorService). Map biometric sensors
+     * to standard BODY_SENSORS and motion/context sensors to unrestricted "". */
+    if (sensorType == 21 /* HEART_RATE */ || sensorType == 31 /* HEART_BEAT */) {
+        return "android.permission.BODY_SENSORS";
+    }
+    auto containsIcase = [](const std::string& hay, const char* needle) -> bool {
+        size_t nlen = std::strlen(needle);
+        if (nlen == 0 || hay.size() < nlen) return false;
+        for (size_t i = 0; i + nlen <= hay.size(); ++i) {
+            bool match = true;
+            for (size_t j = 0; j < nlen; ++j) {
+                char a = hay[i + j];
+                char b = needle[j];
+                if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+                if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+                if (a != b) { match = false; break; }
+            }
+            if (match) return true;
+        }
+        return false;
+    };
+    const char* bioKeys[] = {"hrm", "ecg", "bia", "ppg", "spo2", "eda", "heart", "skin_temp", "temperature", "bio"};
+    for (const char* k : bioKeys) {
+        if (containsIcase(name, k) || containsIcase(typeAsString, k)) {
+            return "android.permission.BODY_SENSORS";
+        }
+    }
+    return "";
+}
+
 // Read AIDL SensorInfo (verified against SensorInfo::writeToParcel @ 0xdb2c)
 static bool readAidlSensorInfo(const AParcel* p, V2_1::SensorInfo* out) {
     int32_t startPos = AParcel_getDataPosition(p);
@@ -342,7 +387,7 @@ static bool readAidlSensorInfo(const AParcel* p, V2_1::SensorInfo* out) {
     out->minDelay = minDelayUs;
     out->fifoReservedEventCount = static_cast<uint32_t>(fifoReserved >= 0 ? fifoReserved : 0);
     out->fifoMaxEventCount = static_cast<uint32_t>(fifoMax >= 0 ? fifoMax : 0);
-    out->requiredPermission = requiredPermission;
+    out->requiredPermission = normalizeSensorPermission(requiredPermission, type, name, typeAsString);
     out->maxDelay = maxDelayUs;
     out->flags = static_cast<uint32_t>(flags);
     return true;
@@ -1440,10 +1485,25 @@ static bool runSelfTest() {
         return false;
     }
 
+    // 7. Verify com.samsung.permission.SSENSOR and Android 16 android.permission.health.* remapping
+    if (normalizeSensorPermission("com.samsung.permission.SSENSOR", 21, "Heart Rate", "android.sensor.heart_rate") !=
+            "android.permission.BODY_SENSORS" ||
+        normalizeSensorPermission("android.permission.health.READ_HEART_RATE", 21, "Heart Rate", "android.sensor.heart_rate") !=
+            "android.permission.BODY_SENSORS" ||
+        normalizeSensorPermission("com.samsung.permission.SSENSOR", 65600, "Samsung ECG Sensor", "com.samsung.sensor.ecg") !=
+            "android.permission.BODY_SENSORS" ||
+        normalizeSensorPermission("com.samsung.permission.SSENSOR", 65580, "Wrist Tilt Gesture", "com.samsung.sensor.wrist_tilt") !=
+            "" ||
+        normalizeSensorPermission("android.permission.ACTIVITY_RECOGNITION", 19, "Step Counter", "android.sensor.step_counter") !=
+            "android.permission.ACTIVITY_RECOGNITION") {
+        fprintf(stderr, "[FAIL] normalizeSensorPermission(SSENSOR/health) verification failed\n");
+        return false;
+    }
+
     sp<Sensors21Bridge> svc = new Sensors21Bridge();
     sp<Sensors21Bridge> svc2 = new Sensors21Bridge();
     svc2.clear();
-    printf("[PASS] oww251 sensors@2.1 -> AIDL ISensors V3 bridge instantiated (%p) + sizeof(Event)=96B + memfd FMQ + class/status(-12) OK\n",
+    printf("[PASS] oww251 sensors@2.1 -> AIDL ISensors V3 bridge instantiated (%p) + sizeof(Event)=96B + memfd FMQ + class/status(-12) + SSENSOR remap OK\n",
            svc.get());
     return true;
 }

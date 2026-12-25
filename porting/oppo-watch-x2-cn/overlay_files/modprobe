@@ -1,0 +1,9 @@
+#!/system/bin/sh
+# OWW251 (Android 11) /system/bin/modprobe wrapper for SM-L705F (Android 16 vendor).
+# SM-L705F /vendor/bin/init.insmod.sh invokes bare `modprobe --all=.../modules.load`,
+# which resolves to /system/bin/modprobe first in init's PATH. OWW251's Android 11
+# /system/bin/toolbox lacks `--all=`, whereas SM-L705F /vendor/bin/modprobe supports it.
+if [ -x /vendor/bin/modprobe ]; then
+    exec /vendor/bin/modprobe "$@"
+fi
+exec /system/bin/toolbox modprobe "$@"

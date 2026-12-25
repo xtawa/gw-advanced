@@ -41,6 +41,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 namespace {
 
@@ -112,14 +113,10 @@ public:
                         close(fds[0]);
                         // Keep peer end open in a bounded ring so callers polling the BitTube
                         // do not receive an immediate POLLHUP/EOF.
-                        static int peer_ring[16] = {
-                            -1, -1, -1, -1, -1, -1, -1, -1,
-                            -1, -1, -1, -1, -1, -1, -1, -1,
-                        };
-                        static unsigned peer_idx = 0;
-                        unsigned slot = peer_idx++ & 15u;
-                        if (peer_ring[slot] >= 0) close(peer_ring[slot]);
-                        peer_ring[slot] = fds[1];
+                        std::lock_guard<std::mutex> lock(mRingLock);
+                        unsigned slot = mPeerIdx++ & 15u;
+                        if (mPeerRing[slot] >= 0) close(mPeerRing[slot]);
+                        mPeerRing[slot] = fds[1];
                     } else {
                         reply->writeInt32(0);
                     }
@@ -142,6 +139,24 @@ public:
                 return android::NO_ERROR;
         }
     }
+
+    ~DccStubService() override {
+        std::lock_guard<std::mutex> lock(mRingLock);
+        for (int& fd : mPeerRing) {
+            if (fd >= 0) {
+                close(fd);
+                fd = -1;
+            }
+        }
+    }
+
+private:
+    std::mutex mRingLock;
+    int mPeerRing[16] = {
+        -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1,
+    };
+    unsigned mPeerIdx = 0;
 };
 
 }  // namespace

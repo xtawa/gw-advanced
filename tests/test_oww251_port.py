@@ -405,3 +405,102 @@ def test_build_script_avb_hashtree_and_onetap_installer() -> None:
     assert "--algorithm SHA256_RSA4096" in avb_helper
     assert "verify_image" in avb_helper
 
+
+def test_v024_real_watch_boot_and_hardware_fixes() -> None:
+    """Guard every P0/P1 real-watch boot, display, sensor, and hardware fix introduced in v0.2.4."""
+    cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+    sys_part = cfg["partitions"]["system"]
+    sext_part = cfg["partitions"]["system_ext"]
+    prod_part = cfg["partitions"]["product"]
+
+    # P0-1: keymaster4_soft streaming AES-GCM (vold update() ciphertext + finish() 16B MAC) + RSA/EC
+    km_src = (BRIDGES_DIR / "keymaster_soft" / "keymaster4_soft_service.cpp").read_text(encoding="utf-8")
+    assert "EVP_CIPHER_CTX* cipher_ctx" in km_src
+    assert "Algorithm::RSA" in km_src and "Algorithm::EC" in km_src
+    assert "i2d_PUBKEY" in km_src and "KeyFormat::X509" in km_src
+
+    # P0-2: /system/bin/modprobe wrapper delegating --all= to SM-L705F /vendor/bin/modprobe
+    assert "system/bin/modprobe" in sys_part["delete_paths"]
+    added_paths = {e["path"] for e in sys_part["add_files"]}
+    assert "system/bin/modprobe" in added_paths
+    modprobe_sh = (OVERLAY_DIR / "modprobe").read_text(encoding="utf-8")
+    assert "exec /vendor/bin/modprobe" in modprobe_sh
+
+    # P0-3: Exynos DRM mmap64 + skip WRITEBACK + prefer DSI + plane format probe + Mali NO_AFBC
+    comp_src = (BRIDGES_DIR / "composer_drm_bridge" / "composer_drm_bridge.cpp").read_text(encoding="utf-8")
+    assert "mmap64(" in comp_src
+    assert "DRM_MODE_CONNECTOR_WRITEBACK" in comp_src
+    assert "DRM_MODE_CONNECTOR_DSI" in comp_src
+    assert "selectPlaneFormat(" in comp_src
+
+    alloc_src = (BRIDGES_DIR / "allocator_bridge" / "allocator_bridge.cpp").read_text(encoding="utf-8")
+    assert "kMaliGrallocUsageNoAfbc = 1ULL << 29" in alloc_src
+    assert "patchDescriptorDisableAfbcIfNeeded(" in alloc_src
+
+    # P0-4: tztsd SELinux domain (not misspelled tzts_daemon) + /dev/dma_heap/* file_contexts
+    se_src = SELINUX_SCRIPT.read_text(encoding="utf-8")
+    assert '"tztsd"' in se_src
+    assert '"tzts_daemon"' not in se_src
+    assert "dmabuf_system_heap_device" in se_src
+    assert "/dev/dma_heap/system-uncached" in se_src
+
+    # P0-5: Wi-Fi ADB :5555 survives sys.usb.config=none on USB-less watch
+    rc_txt = (OVERLAY_DIR / "gw_oww251_port.rc").read_text(encoding="utf-8")
+    assert "on property:sys.usb.config=none" in rc_txt
+
+    # P1-1: ro.product.*.device=projectx2ul so sensors.default.so reports get_product_device_number() == 9
+    assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.product.system.device"] == "projectx2ul"
+    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.product.system_ext.device"] == "projectx2ul"
+    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.product.product.device"] == "projectx2ul"
+
+    # P1-2: com.samsung.permission.SSENSOR + Android 16 android.permission.health.* remapped
+    sens_src = (BRIDGES_DIR / "sensors_bridge" / "sensors21_bridge_service.cpp").read_text(encoding="utf-8")
+    assert "normalizeSensorPermission(" in sens_src
+    assert "com.samsung.permission.SSENSOR" in sens_src
+    assert "android.permission.health." in sens_src
+
+    # P1-3: Exynos CHUB/SSP & IIO sensorhub device nodes in ueventd.s5e5535.rc
+    uev_txt = (OVERLAY_DIR / "ueventd.s5e5535.rc").read_text(encoding="utf-8")
+    for dev in ("/dev/ssp_sensorhub", "/dev/batch_io", "/dev/iio:device*", "/dev/ssp_mmap_dev", "/dev/chub_dev"):
+        assert dev in uev_txt
+
+    # P1-4: libnfc-nci.conf must NOT duplicate ANY key injected by libnfc-nci.so
+    # NfcAdaptation::GetVendorConfigs() or SM-L705F /vendor/etc/libnfc-nxp.conf
+    nfc_active = "\n".join(
+        ln for ln in (OVERLAY_DIR / "libnfc-nci.conf").read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.lstrip().startswith("#")
+    )
+    for dup_key in (
+        "NFC_DEBUG_ENABLED",
+        "DEFAULT_ISODEP_ROUTE",
+        "DEFAULT_NFCF_ROUTE",
+        "DEFAULT_OFFHOST_ROUTE",
+        "DEFAULT_ROUTE",
+        "DEFAULT_SYS_CODE_PWR_STATE",
+        "DEFAULT_SYS_CODE_ROUTE",
+        "DEVICE_HOST_ALLOW_LIST",
+        "DEVICE_HOST_WHITE_LIST",
+        "ISO_DEP_MAX_TRANSCEIVE",
+        "NFA_POLL_BAIL_OUT_MODE",
+        "NFA_PROPRIETARY_CFG",
+        "OFFHOST_ROUTE_ESE",
+        "OFFHOST_ROUTE_UICC",
+        "OFF_HOST_ESE_PIPE_ID",
+        "OFF_HOST_SIM_PIPE_ID",
+        "PRESENCE_CHECK_ALGORITHM",
+    ):
+        assert f"{dup_key}=" not in nfc_active, f"Duplicate NFC key {dup_key} causes com.android.nfc config.cc:136 abort"
+
+    # Keystore consistency: keymaster4_soft reports TRUSTED_ENVIRONMENT so Android 11 keystore
+    # routes both generateKey and begin to the same keymaster instance (zero Invalid key blob)
+    assert "SecurityLevel::TRUSTED_ENVIRONMENT" in km_src
+
+    # P1-6: WPC wireless charger detection uses online directly without status gating
+    health_src = (BRIDGES_DIR / "health_bridge" / "health21_bridge_service.cpp").read_text(encoding="utf-8")
+    assert "legacy.chargerWirelessOnline = (wireless_online != 0) || (wpc_online != 0);" in health_src
+
+    # P1-7: dccservice_stub mutex guards BitTube peer ring
+    dcc_src = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    assert "std::mutex mRingLock;" in dcc_src
+
+

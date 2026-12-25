@@ -19,6 +19,19 @@ subsystem dma_heap
 /dev/dri/card*                      0666   system     graphics
 /dev/dri/renderD*                   0666   system     graphics
 
+# Exynos W1000 CHUB / Samsung SensorHub (SSP) & IIO sensor device nodes
+# Verified from SM-L705F /vendor/lib/hw/sensors.default.so & init.s5e5535.rc
+/dev/ssp_sensorhub                  0660   system     system
+/dev/ssp_mmap_dev                   0660   system     system
+/dev/ssp_big_mmap_dev               0660   system     system
+/dev/ssp_big_lib_mmap_dev           0660   system     system
+/dev/ssp_dram_mmap_dev              0660   system     system
+/dev/batch_io                       0660   system     system
+/dev/iio:device*                    0660   system     system
+/dev/nanohub                        0664   system     system
+/dev/nanohub_comms                  0664   system     system
+/dev/chub_dev                       0664   system     system
+
 # --- Stock SM-L705F /vendor/etc/ueventd.rc (system_ext_bridge_rw -> radio for API 30 AIDs) ---
 /dev/input/event*         0660   system     input
 /dev/mali0                0666   system     system

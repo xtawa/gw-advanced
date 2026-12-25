@@ -91,10 +91,10 @@ static HealthInfo readHealthInfoFromSysfs() {
 
     legacy.chargerAcOnline = (ac_online != 0);
     legacy.chargerUsbOnline = (usb_online != 0);
-    /* SM-L705F WPC wireless charger reports via wpc/online & wireless/online */
-    legacy.chargerWirelessOnline =
-        (wireless_online != 0) ||
-        (wpc_online != 0 && (status == BatteryStatus::CHARGING || status == BatteryStatus::FULL));
+    /* SM-L705F WPC wireless charger reports via wpc/online & wireless/online.
+     * Real-watch probe.txt shows wpc/online=1 even during 100% trickle/Discharging
+     * handshake, while wpc/present stays 1 when off-puck — so rely on online only. */
+    legacy.chargerWirelessOnline = (wireless_online != 0) || (wpc_online != 0);
     legacy.maxChargingCurrent = 500000;
     legacy.maxChargingVoltage = 5000000;
     legacy.batteryStatus = status;

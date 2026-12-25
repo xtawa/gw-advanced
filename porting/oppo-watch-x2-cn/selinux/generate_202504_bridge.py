@@ -65,7 +65,7 @@ STAGE1_PERMISSIVE_DOMAINS = [
     "hal_keymint_default",
     "hal_memtrack_default",
     "tzdaemon",
-    "tzts_daemon",
+    "tztsd",
     "init-insmod-sh",
     "vendor_misc_writer",
     "lmkd",
@@ -106,6 +106,8 @@ STAGE2_PERMISSIVE_DOMAINS = [
     "mtk_agpsd",
     "abox",
     "vendor_sensordebug",
+    "emservice",
+    "vendor_secril_config_svc",
 ]
 
 
@@ -347,6 +349,15 @@ def generate_bridge(
     if "mediacodec" in all_known_types and "default_prop" in all_known_types:
         # SM-L705F Android 16 samsung.hardware.media.c2-service reads media.c2.hal.selection (default_prop)
         lines.append("(allow mediacodec default_prop (file (read open getattr map)))")
+    if "init-insmod-sh" in all_known_types:
+        # Allow SM-L705F /vendor/bin/init.insmod.sh to execute our /system/bin/modprobe wrapper
+        # (toolbox_exec -> shell_exec -> /vendor/bin/modprobe -> vendor_modprobe transition).
+        for t in ("toolbox_exec", "shell_exec", "vendor_toolbox_exec"):
+            if t in all_known_types:
+                lines.append(f"(allow init-insmod-sh {t} (file (ioctl read getattr lock map execute open execute_no_trans)))")
+        if "vendor_modprobe" in all_known_types and "vendor_toolbox_exec" in all_known_types:
+            lines.append("(allow init-insmod-sh vendor_modprobe (process (transition)))")
+            lines.append("(typetransition init-insmod-sh vendor_toolbox_exec process vendor_modprobe)")
 
     # Bidirectional Binder + FD rules between gw_oww251_bridge and Stage-2 platform/vendor peers
     stage2_bridge_peers = [
@@ -475,6 +486,10 @@ def main() -> None:
                 "/system/bin/hw/android\\.hardware\\.thermal@2\\.0-service\\.bridge               u:object_r:gw_oww251_bridge_exec:s0",
                 "/system/bin/dccservice_stub                                                      u:object_r:gw_oww251_bridge_exec:s0",
                 "/system/bin/gw_oww251_diag\\.sh                                                  u:object_r:gw_oww251_bridge_exec:s0",
+                "# --- Linux 6.1 DMA-BUF heaps (SM-L705F mediacodec / gralloc4 / surfaceflinger) ---",
+                "/dev/dma_heap/system                                                             u:object_r:dmabuf_system_heap_device:s0",
+                "/dev/dma_heap/system-uncached                                                    u:object_r:dmabuf_system_heap_device:s0",
+                "/dev/dma_heap/system-secure                                                      u:object_r:dmabuf_system_secure_heap_device:s0",
             ]
         )
         out_plat_fc = args.out_dir / "plat_file_contexts"

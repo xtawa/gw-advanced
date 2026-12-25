@@ -247,14 +247,26 @@ public:
         for (int i = 0; i < res->count_connectors; i++) {
             drmModeConnector* c = drmModeGetConnector(fd, res->connectors[i]);
             if (!c) continue;
+            /* Skip writeback connectors (SM-L705F enables CONFIG_DRM_SAMSUNG_WB=y, type 18). */
+            if (c->connector_type == DRM_MODE_CONNECTOR_WRITEBACK) {
+                drmModeFreeConnector(c);
+                continue;
+            }
             if (c->connection == DRM_MODE_CONNECTED && c->count_modes > 0) {
-                conn = c;
-                break;
+                if (c->connector_type == DRM_MODE_CONNECTOR_DSI) {
+                    if (conn) drmModeFreeConnector(conn);
+                    conn = c;
+                    break;
+                }
+                if (!conn) {
+                    conn = c;
+                    continue;
+                }
             }
             drmModeFreeConnector(c);
         }
         if (!conn) {
-            ALOGE("No connected DRM connector found on /dev/dri/card0");
+            ALOGE("No connected non-writeback DRM connector found on /dev/dri/card0");
             drmModeFreeResources(res);
             close(fd);
             return false;
@@ -262,6 +274,7 @@ public:
         mFd = fd;
 
         mConnectorId = conn->connector_id;
+        uint32_t conn_type = conn->connector_type;
         /* Pick preferred mode or first mode (480x480 on SM-L705F) */
         mMode = conn->modes[0];
         for (int i = 0; i < conn->count_modes; i++) {
@@ -297,7 +310,7 @@ public:
         drmModeFreeConnector(conn);
         drmModeFreeResources(res);
 
-        /* Find primary plane + atomic property IDs */
+        /* Find primary plane + supported DRM fourcc + atomic property IDs */
         if (mAtomicSupported) {
             discoverAtomicProperties();
         }
@@ -310,9 +323,9 @@ public:
         }
 
         setBacklight(180);
-        ALOGI("Exynos DRM initialized: %ux%u @ %d ns (conn=%u crtc=%u plane=%u atomic=%d)",
-              mWidth, mHeight, mVsyncPeriodNs, mConnectorId, mCrtcId, mPrimaryPlaneId,
-              mAtomicSupported ? 1 : 0);
+        ALOGI("Exynos DRM initialized: %ux%u @ %d ns (conn=%u type=%u crtc=%u plane=%u fmt=0x%08x swapRB=%d atomic=%d)",
+              mWidth, mHeight, mVsyncPeriodNs, mConnectorId, conn_type, mCrtcId, mPrimaryPlaneId,
+              mPlaneFormat, mSwapRB ? 1 : 0, mAtomicSupported ? 1 : 0);
         return true;
     }
 
@@ -366,6 +379,9 @@ public:
     bool presentDmaBuf(int dmabuf_fd, uint32_t width, uint32_t height, uint32_t stride_bytes) {
         std::lock_guard<std::mutex> lock(mLock);
         if (mFd < 0 || dmabuf_fd < 0) return false;
+        /* If primary plane does not support RGBA/XBGR natively (e.g. XRGB-only vkms),
+         * skip zero-copy so CPU path can convert R/B channels cleanly. */
+        if (mSwapRB) return false;
 
         uint32_t gem_handle = 0;
         if (drmPrimeFDToHandle(mFd, dmabuf_fd, &gem_handle) != 0 || gem_handle == 0) {
@@ -377,8 +393,11 @@ public:
         uint32_t offsets[4] = {0, 0, 0, 0};
         uint32_t fb_id = 0;
 
-        int ret = drmModeAddFB2(mFd, width, height, DRM_FORMAT_XBGR8888, handles, pitches, offsets, &fb_id, 0);
-        if (ret != 0) {
+        int ret = drmModeAddFB2(mFd, width, height, mPlaneFormat, handles, pitches, offsets, &fb_id, 0);
+        if (ret != 0 && mPlaneFormat != DRM_FORMAT_XBGR8888) {
+            ret = drmModeAddFB2(mFd, width, height, DRM_FORMAT_XBGR8888, handles, pitches, offsets, &fb_id, 0);
+        }
+        if (ret != 0 && mPlaneFormat != DRM_FORMAT_ABGR8888) {
             ret = drmModeAddFB2(mFd, width, height, DRM_FORMAT_ABGR8888, handles, pitches, offsets, &fb_id, 0);
         }
         if (ret != 0 || fb_id == 0) {
@@ -417,9 +436,23 @@ public:
 
         uint32_t copy_w = std::min(width, mWidth);
         uint32_t copy_h = std::min(height, mHeight);
-        uint32_t row_bytes = copy_w * 4;
-        for (uint32_t y = 0; y < copy_h; y++) {
-            std::memcpy(db.map + y * db.pitch, src + y * src_stride_bytes, row_bytes);
+        if (!mSwapRB) {
+            uint32_t row_bytes = copy_w * 4;
+            for (uint32_t y = 0; y < copy_h; y++) {
+                std::memcpy(db.map + y * db.pitch, src + y * src_stride_bytes, row_bytes);
+            }
+        } else {
+            /* Convert RGBA_8888 (R,G,B,A in memory) -> XRGB8888/ARGB8888 (B,G,R,A in memory) */
+            for (uint32_t y = 0; y < copy_h; y++) {
+                const uint8_t* srow = src + y * src_stride_bytes;
+                uint8_t* drow = db.map + y * db.pitch;
+                for (uint32_t x = 0; x < copy_w; x++) {
+                    drow[x * 4 + 0] = srow[x * 4 + 2];
+                    drow[x * 4 + 1] = srow[x * 4 + 1];
+                    drow[x * 4 + 2] = srow[x * 4 + 0];
+                    drow[x * 4 + 3] = srow[x * 4 + 3];
+                }
+            }
         }
 
         bool ok = commitFbLocked(db.fb_id, mWidth, mHeight);
@@ -479,6 +512,27 @@ private:
         return result;
     }
 
+    void selectPlaneFormat(const drmModePlane* pl) {
+        if (!pl || pl->count_formats == 0) return;
+        /* Prefer zero-swap RGBA_8888-compatible formats first (Exynos DPU supports XB24/AB24),
+         * then XRGB8888/ARGB8888 (QEMU vkms & generic DRM). */
+        static const uint32_t kPrefs[4] = {
+            DRM_FORMAT_XBGR8888,
+            DRM_FORMAT_ABGR8888,
+            DRM_FORMAT_XRGB8888,
+            DRM_FORMAT_ARGB8888,
+        };
+        for (uint32_t pref : kPrefs) {
+            for (uint32_t f = 0; f < pl->count_formats; f++) {
+                if (pl->formats[f] == pref) {
+                    mPlaneFormat = pref;
+                    mSwapRB = (pref == DRM_FORMAT_XRGB8888 || pref == DRM_FORMAT_ARGB8888);
+                    return;
+                }
+            }
+        }
+    }
+
     void discoverAtomicProperties() {
         mPropConnCrtcId = findPropId(mConnectorId, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID");
         mPropCrtcActive = findPropId(mCrtcId, DRM_MODE_OBJECT_CRTC, "ACTIVE");
@@ -508,6 +562,7 @@ private:
             }
             if (ok_crtc && (type_val == DRM_PLANE_TYPE_PRIMARY || mPrimaryPlaneId == 0)) {
                 mPrimaryPlaneId = pl->plane_id;
+                selectPlaneFormat(pl);
                 if (type_val == DRM_PLANE_TYPE_PRIMARY) {
                     drmModeFreePlane(pl);
                     break;
@@ -544,11 +599,24 @@ private:
         uint32_t handles[4] = {db->handle, 0, 0, 0};
         uint32_t pitches[4] = {db->pitch, 0, 0, 0};
         uint32_t offsets[4] = {0, 0, 0, 0};
-        if (drmModeAddFB2(mFd, w, h, DRM_FORMAT_XBGR8888, handles, pitches, offsets, &db->fb_id, 0) != 0) {
-            if (drmModeAddFB2(mFd, w, h, DRM_FORMAT_ABGR8888, handles, pitches, offsets, &db->fb_id, 0) != 0) {
-                destroyDumbBuffer(db);
-                return false;
+        static const uint32_t kFallbacks[4] = {
+            DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888, DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888
+        };
+        int add_ret = drmModeAddFB2(mFd, w, h, mPlaneFormat, handles, pitches, offsets, &db->fb_id, 0);
+        if (add_ret != 0) {
+            for (uint32_t fmt : kFallbacks) {
+                if (fmt == mPlaneFormat) continue;
+                add_ret = drmModeAddFB2(mFd, w, h, fmt, handles, pitches, offsets, &db->fb_id, 0);
+                if (add_ret == 0) {
+                    mPlaneFormat = fmt;
+                    mSwapRB = (fmt == DRM_FORMAT_XRGB8888 || fmt == DRM_FORMAT_ARGB8888);
+                    break;
+                }
             }
+        }
+        if (add_ret != 0 || db->fb_id == 0) {
+            destroyDumbBuffer(db);
+            return false;
         }
 
         struct drm_mode_map_dumb mreq{};
@@ -557,19 +625,26 @@ private:
             destroyDumbBuffer(db);
             return false;
         }
-        void* p = mmap(nullptr, db->size, PROT_READ | PROT_WRITE, MAP_SHARED, mFd, mreq.offset);
+        /* MUST use mmap64 on ARM32 userspace + ARM64 Exynos DRM kernel: mreq.offset
+         * can exceed 4 GiB, which 32-bit mmap() truncates and causes EINVAL! */
+        void* p = mmap64(nullptr, static_cast<size_t>(db->size), PROT_READ | PROT_WRITE, MAP_SHARED,
+                         mFd, static_cast<off64_t>(mreq.offset));
         if (p == MAP_FAILED) {
+            ALOGE("mmap64(dumb offset=0x%llx, size=%llu) failed: %s",
+                  static_cast<unsigned long long>(mreq.offset),
+                  static_cast<unsigned long long>(db->size),
+                  strerror(errno));
             destroyDumbBuffer(db);
             return false;
         }
         db->map = static_cast<uint8_t*>(p);
-        std::memset(db->map, 0, db->size);
+        std::memset(db->map, 0, static_cast<size_t>(db->size));
         return true;
     }
 
     void destroyDumbBuffer(DumbBuffer* db) {
         if (db->map) {
-            munmap(db->map, db->size);
+            munmap(db->map, static_cast<size_t>(db->size));
             db->map = nullptr;
         }
         if (db->fb_id) {
@@ -584,36 +659,47 @@ private:
         }
     }
 
+    bool atomicCommitOnceLocked(uint32_t fb_id, uint32_t w, uint32_t h, bool allow_modeset) {
+        drmModeAtomicReq* req = drmModeAtomicAlloc();
+        if (!req) return false;
+        if (allow_modeset) {
+            if (mPropConnCrtcId) drmModeAtomicAddProperty(req, mConnectorId, mPropConnCrtcId, mCrtcId);
+            if (mPropCrtcActive) drmModeAtomicAddProperty(req, mCrtcId, mPropCrtcActive, 1);
+            if (mPropCrtcModeId && mModeBlobId) drmModeAtomicAddProperty(req, mCrtcId, mPropCrtcModeId, mModeBlobId);
+        }
+        drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneFbId, fb_id);
+        drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneCrtcId, mCrtcId);
+        drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneSrcX, 0);
+        drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneSrcY, 0);
+        drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneSrcW, static_cast<uint64_t>(w) << 16);
+        drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneSrcH, static_cast<uint64_t>(h) << 16);
+        drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneCrtcX, 0);
+        drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneCrtcY, 0);
+        drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneCrtcW, mWidth);
+        drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneCrtcH, mHeight);
+
+        uint32_t flags = allow_modeset ? DRM_MODE_ATOMIC_ALLOW_MODESET : 0;
+        int ret = drmModeAtomicCommit(mFd, req, flags, nullptr);
+        drmModeAtomicFree(req);
+        if (ret == 0) {
+            mModesetDone = true;
+            return true;
+        }
+        return false;
+    }
+
     bool commitFbLocked(uint32_t fb_id, uint32_t w, uint32_t h) {
         if (mAtomicSupported && mPrimaryPlaneId && mPropPlaneFbId) {
-            drmModeAtomicReq* req = drmModeAtomicAlloc();
-            if (req) {
-                if (!mModesetDone) {
-                    if (mPropConnCrtcId) drmModeAtomicAddProperty(req, mConnectorId, mPropConnCrtcId, mCrtcId);
-                    if (mPropCrtcActive) drmModeAtomicAddProperty(req, mCrtcId, mPropCrtcActive, 1);
-                    if (mPropCrtcModeId && mModeBlobId) drmModeAtomicAddProperty(req, mCrtcId, mPropCrtcModeId, mModeBlobId);
-                }
-                drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneFbId, fb_id);
-                drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneCrtcId, mCrtcId);
-                drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneSrcX, 0);
-                drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneSrcY, 0);
-                drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneSrcW, static_cast<uint64_t>(w) << 16);
-                drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneSrcH, static_cast<uint64_t>(h) << 16);
-                drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneCrtcX, 0);
-                drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneCrtcY, 0);
-                drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneCrtcW, mWidth);
-                drmModeAtomicAddProperty(req, mPrimaryPlaneId, mPropPlaneCrtcH, mHeight);
-
-                uint32_t flags = mModesetDone ? 0 : DRM_MODE_ATOMIC_ALLOW_MODESET;
-                int ret = drmModeAtomicCommit(mFd, req, flags, nullptr);
-                drmModeAtomicFree(req);
-                if (ret == 0) {
-                    mModesetDone = true;
+            if (atomicCommitOnceLocked(fb_id, w, h, !mModesetDone)) {
+                return true;
+            }
+            if (mModesetDone) {
+                /* Retry once with full modeset properties if CRTC state drifted (e.g. DPMS) */
+                if (atomicCommitOnceLocked(fb_id, w, h, true)) {
                     return true;
                 }
-                ALOGW("drmModeAtomicCommit failed (%d: %s), retrying with ALLOW_MODESET/SetCrtc",
-                      ret, strerror(errno));
             }
+            ALOGW("drmModeAtomicCommit failed (%s), falling back to drmModeSetCrtc", strerror(errno));
         }
         /* Legacy CRTC commit fallback */
         int ret = drmModeSetCrtc(mFd, mCrtcId, fb_id, 0, 0, &mConnectorId, 1, &mMode);
@@ -629,6 +715,8 @@ private:
     int mFd = -1;
     bool mAtomicSupported = false;
     bool mModesetDone = false;
+    uint32_t mPlaneFormat = DRM_FORMAT_XBGR8888;
+    bool mSwapRB = false;
     uint32_t mConnectorId = 0;
     uint32_t mCrtcId = 0;
     uint32_t mCrtcIndex = 0;

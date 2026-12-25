@@ -206,3 +206,10 @@ on property:sys.boot_completed=1
     setprop persist.sys.usb.config adb
     setprop sys.usb.config adb
     restart adbd
+
+# Galaxy Watch Ultra has no physical USB port; init.s5e5535.usb.rc stops adbd if
+# UsbDeviceManager resets sys.usb.config=none. Re-arm TCP :5555 ADB automatically.
+on property:sys.usb.config=none && property:persist.adb.tcp.port=5555
+    setprop service.adb.tcp.port 5555
+    setprop sys.usb.config adb
+    start adbd

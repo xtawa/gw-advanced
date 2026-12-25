@@ -160,6 +160,66 @@ static binder_status_t readAllocationResult(const AParcel* parcel,
     return STATUS_OK;
 }
 
+/*
+ * SM-L705F android.hardware.graphics.allocator-V1-aidl-impl.so (verified @ 0x6bb6..0x6c0a
+ * and mali_gralloc_select_format @ 0xb166) BufferDescriptor binary layout:
+ *   offset  0 (u32): version/magic == 40
+ *   offset  4 (u32): width
+ *   offset  8 (u32): height
+ *   offset 12 (u32): layerCount
+ *   offset 16 (u32): hal_format (PixelFormat)
+ *   offset 20 (u64): usage (little-endian uint64_t)
+ *   offset 28 (u64): reservedSize
+ *   offset 36 (str): null-terminated name
+ *
+ * Mali-G68 enables AFBC compression by default on GPU_RENDER_TARGET | COMPOSER_CLIENT_TARGET
+ * buffers, which BOTH causes drmModeAddFB2(..., flags=0) to scan out garbled/black frames
+ * AND makes SM-L705F mapper@4.0-impl.so reject IMapper::lock() ("Lock is not supported for
+ * AFBC enabled buffers"). Setting MALI_GRALLOC_USAGE_NO_AFBC (1ULL << 29, verified at
+ * mali_gralloc_select_format @ 0xb166 `lsls.w r0, r11, #2`) forces linear uncompressed RGBA
+ * scanout buffers for display targets while leaving YUV/video/protected buffers untouched.
+ */
+static constexpr uint32_t kArmGralloc4DescVersion = 40;
+static constexpr uint64_t kUsageComposerOverlay = 1ULL << 11;       /* 0x0800 */
+static constexpr uint64_t kUsageComposerClientTarget = 1ULL << 12;  /* 0x1000 */
+static constexpr uint64_t kUsageProtected = 1ULL << 14;             /* 0x4000 */
+static constexpr uint64_t kMaliGrallocUsageNoAfbc = 1ULL << 29;     /* 0x20000000 */
+
+static bool isLinearRgbDisplayFormat(uint32_t hal_format) {
+    switch (hal_format) {
+        case 1:  /* RGBA_8888 */
+        case 2:  /* RGBX_8888 */
+        case 3:  /* RGB_888 */
+        case 4:  /* RGB_565 */
+        case 5:  /* BGRA_8888 */
+        case 22: /* RGBA_FP16 */
+        case 43: /* RGBA_1010102 */
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool patchDescriptorDisableAfbcIfNeeded(const uint8_t* src, size_t len, std::vector<uint8_t>* out) {
+    if (!src || !out || len < 36) return false;
+    uint32_t magic = 0, hal_format = 0;
+    uint64_t usage = 0;
+    std::memcpy(&magic, src + 0, sizeof(magic));
+    if (magic != kArmGralloc4DescVersion) return false;
+    std::memcpy(&hal_format, src + 16, sizeof(hal_format));
+    std::memcpy(&usage, src + 20, sizeof(usage));
+
+    if (!isLinearRgbDisplayFormat(hal_format)) return false;
+    if ((usage & kUsageProtected) != 0) return false;
+    if ((usage & (kUsageComposerClientTarget | kUsageComposerOverlay)) == 0) return false;
+    if ((usage & kMaliGrallocUsageNoAfbc) != 0) return false;
+
+    out->assign(src, src + len);
+    uint64_t patched_usage = usage | kMaliGrallocUsageNoAfbc;
+    std::memcpy(out->data() + 20, &patched_usage, sizeof(patched_usage));
+    return true;
+}
+
 class AllocatorBridge : public IAllocator {
 public:
     AllocatorBridge() = default;
@@ -191,9 +251,17 @@ public:
             return Void();
         }
 
+        std::vector<uint8_t> patched_desc;
+        const uint8_t* desc_ptr = descriptor.data();
+        size_t desc_len = descriptor.size();
+        if (patchDescriptorDisableAfbcIfNeeded(desc_ptr, desc_len, &patched_desc)) {
+            desc_ptr = patched_desc.data();
+            desc_len = patched_desc.size();
+        }
+
         st = AParcel_writeByteArray(in,
-                                    reinterpret_cast<const int8_t*>(descriptor.data()),
-                                    static_cast<int32_t>(descriptor.size()));
+                                    reinterpret_cast<const int8_t*>(desc_ptr),
+                                    static_cast<int32_t>(desc_len));
         if (st == STATUS_OK) {
             st = AParcel_writeInt32(in, static_cast<int32_t>(count));
         }
@@ -442,15 +510,71 @@ static int runAllocationResultRoundTripSelfTest() {
     return rc;
 }
 
+static int runNoAfbcDescriptorSelfTest() {
+    auto makeDesc = [](uint32_t magic, uint32_t fmt, uint64_t usage) {
+        std::vector<uint8_t> d(44, 0);
+        uint32_t w = 480, h = 480, lc = 1;
+        uint64_t rsv = 0;
+        std::memcpy(d.data() + 0, &magic, 4);
+        std::memcpy(d.data() + 4, &w, 4);
+        std::memcpy(d.data() + 8, &h, 4);
+        std::memcpy(d.data() + 12, &lc, 4);
+        std::memcpy(d.data() + 16, &fmt, 4);
+        std::memcpy(d.data() + 20, &usage, 8);
+        std::memcpy(d.data() + 28, &rsv, 8);
+        std::memcpy(d.data() + 36, "FBTarget", 8);
+        return d;
+    };
+
+    /* 1. RGBA_8888 + COMPOSER_CLIENT_TARGET -> MUST set MALI_GRALLOC_USAGE_NO_AFBC (1ULL<<29) */
+    auto d1 = makeDesc(40, 1, 0x1000ULL | 0x200ULL);
+    std::vector<uint8_t> p1;
+    if (!patchDescriptorDisableAfbcIfNeeded(d1.data(), d1.size(), &p1)) {
+        std::fprintf(stderr, "[FAIL] NO_AFBC patch skipped RGBA_8888 clientTarget\n");
+        return 1;
+    }
+    uint64_t u1 = 0;
+    std::memcpy(&u1, p1.data() + 20, 8);
+    if (u1 != (0x1000ULL | 0x200ULL | kMaliGrallocUsageNoAfbc)) {
+        std::fprintf(stderr, "[FAIL] NO_AFBC patched usage=0x%llx\n", static_cast<unsigned long long>(u1));
+        return 1;
+    }
+
+    /* 2. YCbCr_420_888 (0x23) -> MUST NOT patch */
+    auto d2 = makeDesc(40, 0x23, 0x1000ULL);
+    std::vector<uint8_t> p2;
+    if (patchDescriptorDisableAfbcIfNeeded(d2.data(), d2.size(), &p2)) {
+        std::fprintf(stderr, "[FAIL] NO_AFBC erroneously patched YUV format\n");
+        return 1;
+    }
+
+    /* 3. PROTECTED RGB -> MUST NOT patch */
+    auto d3 = makeDesc(40, 1, 0x1000ULL | kUsageProtected);
+    std::vector<uint8_t> p3;
+    if (patchDescriptorDisableAfbcIfNeeded(d3.data(), d3.size(), &p3)) {
+        std::fprintf(stderr, "[FAIL] NO_AFBC erroneously patched PROTECTED buffer\n");
+        return 1;
+    }
+
+    /* 4. Non-magic descriptor -> MUST NOT patch */
+    auto d4 = makeDesc(99, 1, 0x1000ULL);
+    std::vector<uint8_t> p4;
+    if (patchDescriptorDisableAfbcIfNeeded(d4.data(), d4.size(), &p4)) {
+        std::fprintf(stderr, "[FAIL] NO_AFBC erroneously patched non-magic descriptor\n");
+        return 1;
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "--self-test") == 0) {
         android::sp<IAllocator> svc = new AllocatorBridge();
-        if (runAllocationResultRoundTripSelfTest() != 0) {
+        if (runAllocationResultRoundTripSelfTest() != 0 || runNoAfbcDescriptorSelfTest() != 0) {
             return 1;
         }
-        std::printf("[PASS] oww251 allocator@4.0 -> AIDL V1 bridge instantiated (%p) + AllocationResult AParcel wire roundtrip verified (stride=512, 2 FDs fstat+pread OK, ints OK)\n",
+        std::printf("[PASS] oww251 allocator@4.0 -> AIDL V1 bridge instantiated (%p) + AllocationResult wire + NO_AFBC descriptor patch verified\n",
                     svc.get());
         return 0;
     }
