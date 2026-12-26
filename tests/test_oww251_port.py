@@ -1064,10 +1064,10 @@ def test_v0220_stagefright_codec2_and_libion_dmabuf(tmp_path):
 
     for prop_file in ("system/etc/prop.default", "system/build.prop"):
         sk = sys_part["prop_patches"][prop_file]["set_keys"]
-        assert sk["ro.gw_port.patch"] == "v0.2.20"
+        assert sk["ro.gw_port.patch"].startswith("v0.2.")
 
     bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
-    assert "VERSION=oww251-stage2-v0.2.20" in bundle_sh
+    assert "VERSION=oww251-stage2-v0.2." in bundle_sh
 
     bridges_sh = (PORT_DIR / "build_bridges.sh").read_text(encoding="utf-8")
     assert "patch_stagefright_codec2.py" in bridges_sh
@@ -1076,22 +1076,26 @@ def test_v0220_stagefright_codec2_and_libion_dmabuf(tmp_path):
     se_py = (PORT_DIR / "selinux" / "generate_202504_bridge.py").read_text(encoding="utf-8")
     assert '"mediaswcodec"' in se_py
 
-    # Exercise patch_stagefright_codec2.py on a synthetic ELF buffer (patch + idempotency)
+    # Exercise patch_stagefright_codec2.py on a synthetic ELF buffer (both C1 & C2 + idempotency)
     import sys
 
     sys.path.insert(0, str(PORT_DIR / "shims"))
     try:
         import patch_stagefright_codec2 as psc
 
-        buf = bytearray(psc.FILE_OFF_START + 32)
+        max_end = max(off for _, off in psc.PATCH_SITES) + len(psc.ORIG_SEQ)
+        buf = bytearray(max_end + 32)
         buf[:4] = b"\x7fELF"
-        buf[psc.FILE_OFF_START : psc.FILE_OFF_START + len(psc.ORIG_SEQ)] = psc.ORIG_SEQ
+        for _, off in psc.PATCH_SITES:
+            buf[off : off + len(psc.ORIG_SEQ)] = psc.ORIG_SEQ
         src = tmp_path / "libstagefright_orig.so"
         dst = tmp_path / "libstagefright_patched.so"
         src.write_bytes(buf)
         psc.patch_libstagefright(src, dst)
         out = dst.read_bytes()
-        assert out[psc.FILE_OFF_START : psc.FILE_OFF_START + len(psc.PATCH_SEQ)] == psc.PATCH_SEQ
+        for _, off in psc.PATCH_SITES:
+            assert out[off : off + len(psc.PATCH_SEQ)] == psc.PATCH_SEQ
+        assert psc.ORIG_SEQ not in out
         # Idempotent re-run
         psc.patch_libstagefright(dst, dst)
     finally:
@@ -1119,5 +1123,36 @@ def test_v0220_stagefright_codec2_and_libion_dmabuf(tmp_path):
     assert apply_v220.index("\nCUR_SHA=") < apply_v220.index("\ngsi_tool wipe"), (
         "apply_patch_v0220.sh must validate CUR_SHA before calling gsi_tool wipe!"
     )
+
+
+def test_v0221_mediacodeclist_c1_and_c2():
+    """v0.2.21 must patch BOTH MediaCodecList C1 (0xa73cc) and C2 (0xa7b10) constructors and ship dual-base patcher."""
+    cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+    sys_part = cfg["partitions"]["system"]
+    for prop_file in ("system/etc/prop.default", "system/build.prop"):
+        sk = sys_part["prop_patches"][prop_file]["set_keys"]
+        assert sk["ro.gw_port.patch"] == "v0.2.21"
+
+    bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
+    assert "VERSION=oww251-stage2-v0.2.21" in bundle_sh
+
+    patch_py = (PORT_DIR / "shims" / "patch_stagefright_codec2.py").read_text(encoding="utf-8")
+    assert "0xA73C4" in patch_py
+    assert "0xA7B08" in patch_py
+    assert "leftover = data.find(ORIG_SEQ)" in patch_py
+
+    apply_v221 = (PORT_DIR / "apply_patch_v0221.sh").read_text(encoding="utf-8")
+    assert "system_v024_to_v0221.bdp" in apply_v221
+    assert "system_v0220_to_v0221.bdp" in apply_v221
+    assert "reboot_to_dsu.sh" in apply_v221
+    assert "skip_oobe.sh" in apply_v221
+    assert "oww251-stage2-v0.2.21" in apply_v221
+    assert "854eb70aa42561e34eb14bd6deb09a49e02d80eff02388e7dac9ea12ffd67832" in apply_v221
+    assert "SYSTEM_BYTES=1723392000" in apply_v221
+    assert "adb shell" not in apply_v221
+    assert apply_v221.index("\nCUR_SHA=") < apply_v221.index("\ngsi_tool wipe"), (
+        "apply_patch_v0221.sh must validate CUR_SHA before calling gsi_tool wipe!"
+    )
+
 
 
