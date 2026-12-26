@@ -1169,10 +1169,10 @@ def test_v0222_audio_stream_default_and_mediaswcodec_policy():
 
     for prop_file in ("system/etc/prop.default", "system/build.prop"):
         sk = sys_part["prop_patches"][prop_file]["set_keys"]
-        assert sk["ro.gw_port.patch"] == "v0.2.22"
+        assert sk["ro.gw_port.patch"].startswith("v0.2.")
 
     bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
-    assert "VERSION=oww251-stage2-v0.2.22" in bundle_sh
+    assert "VERSION=oww251-stage2-v0.2." in bundle_sh
 
     audio_cpp = (BRIDGES_DIR / "audio_bridge" / "audio60_bridge_service.cpp").read_text(encoding="utf-8")
     audio_code = "\n".join(line.split("//", 1)[0] for line in audio_cpp.splitlines())
@@ -1204,6 +1204,50 @@ def test_v0222_audio_stream_default_and_mediaswcodec_policy():
     assert apply_v222.index("\nCUR_SHA=") < apply_v222.index("\ngsi_tool wipe"), (
         "apply_patch_v0222.sh must validate CUR_SHA before calling gsi_tool wipe!"
     )
+
+
+def test_v0223_bb15_handoff_termination_and_display_id():
+    """v0.2.23 must tear down 0000bb15 OAF sessions + Capex on handoff, filter bb15 Capex query, reject post-handoff bb15 SC reqs, and set sys.build.display.id."""
+    cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+    sys_part = cfg["partitions"]["system"]
+    for prop_file in ("system/etc/prop.default", "system/build.prop"):
+        sk = sys_part["prop_patches"][prop_file]["set_keys"]
+        assert sk["ro.gw_port.patch"] == "v0.2.23"
+    assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["sys.build.display.id"] == "OWW251_11_A.125"
+
+    rc = (OVERLAY_DIR / "gw_oww251_port.rc").read_text(encoding="utf-8")
+    assert "setprop sys.build.display.id OWW251_11_A.125" in rc
+
+    bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
+    assert "VERSION=oww251-stage2-v0.2.23" in bundle_sh
+
+    bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
+    for sym in (
+        "build_oaf_service_termination_req",
+        "build_oaf_sc_reject_rsp",
+        "build_oaf_capex_uninstall_from_rsp",
+        "maybe_filter_bb15_capex_query",
+        "maybe_prepare_bb15_sc_reject_locked",
+        "send_bb15_synthetic_frame_now",
+        "snoop_bb15_outgoing_oaf_locked",
+        "clear_bb15_oaf_state_locked",
+        "CapexUninstall(dm)",
+    ):
+        assert sym in bt_shim, f"Missing {sym} in libbluetooth_shim.c"
+
+    apply_v223 = (PORT_DIR / "apply_patch_v0223.sh").read_text(encoding="utf-8")
+    assert "system_v024_to_v0223.bdp" in apply_v223
+    assert "system_v0222_to_v0223.bdp" in apply_v223
+    assert "reboot_to_dsu.sh" in apply_v223
+    assert "skip_oobe.sh" in apply_v223
+    assert "oww251-stage2-v0.2.23" in apply_v223
+    assert "a9d53eee0163dd60a2917772cc8637657cfe0e58f888aca1d061daa6379fce48" in apply_v223
+    assert "SYSTEM_BYTES=1723396096" in apply_v223
+    assert "adb shell" not in apply_v223
+    assert apply_v223.index("\nCUR_SHA=") < apply_v223.index("\ngsi_tool wipe"), (
+        "apply_patch_v0223.sh must validate CUR_SHA before calling gsi_tool wipe!"
+    )
+
 
 
 

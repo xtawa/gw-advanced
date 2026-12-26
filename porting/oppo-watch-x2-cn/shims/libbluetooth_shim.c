@@ -113,9 +113,13 @@
 #define GW_MAX_BB15_CONNS                   16u
 #define GW_MAX_BB15_TRANS                   32u
 #define GW_MAX_GATTS_IND_QUEUE              32u
-#define GW_MAX_DM_WM_WORKERS                4
+#define GW_MAX_DM_WM_WORKERS                8
 #define GW_OAF_DM_CMD_WORK_MODE             0x23u
 #define GW_OAF_DM_WORK_MODE_SMART           1u
+#define GW_MAX_BB15_SESSIONS                8u
+#define GW_MAX_BB15_PROFILE_LEN             64u
+#define GW_MAX_BB15_CAPEX_BODY              384u
+#define GW_OAF_SC_REJECT_STATUS             0x04u
 
 typedef struct {
     int type;
@@ -309,6 +313,30 @@ static int g_dm_session_conn_id = -1;
 static uint32_t g_dm_wm_resp_seq = 0;
 static uint32_t g_bb15_conn_gen = 0;
 static int g_dm_wm_active_workers = 0;
+
+/*
+ * Active 0000bb15 OAF sessions & single-record Capex response cache (v0.2.23):
+ *   When iOS transitions from 0000bb15 (MCU OAF) to 0000aa15 (AP OAF), leaving
+ *   0000bb15's wear:devicemanager session open causes iOS to send commandId=7
+ *   (SystemInfoMessageHandler) over 0000bb15 instead of opening wear:devicemanager
+ *   on 0000aa15, stalling OOBE ResultPairActivity until its 30 s timeout.
+ *   We filter 0000bb15 Capex queries to wear:devicemanager only, terminate all
+ *   open 0000bb15 sessions + send Capex UNINSTALL on 0000bb15 at handoff, and
+ *   explicitly reject any residual post-handoff 0000bb15 SC requests.
+ */
+typedef struct {
+    int in_use;
+    int conn_id;
+    uint16_t remote_agent_id; /* peer (phone) agentId */
+    uint16_t local_agent_id;  /* local (watch) agentId */
+    char profile[GW_MAX_BB15_PROFILE_LEN];
+} gw_bb15_oaf_session_t;
+
+static gw_bb15_oaf_session_t g_bb15_sessions[GW_MAX_BB15_SESSIONS];
+static int g_bb15_capex_rsp_conn_id = -1;
+static size_t g_bb15_capex_rsp_len = 0;
+static uint8_t g_bb15_capex_rsp_body[GW_MAX_BB15_CAPEX_BODY];
+
 static struct {
     int conn_id;
     int is_synth;
@@ -922,6 +950,14 @@ static size_t encode_pb_varint32(uint8_t* out, uint32_t v) {
     return n;
 }
 
+static size_t oaf_wrap_frame(uint8_t* out, const uint8_t* body, size_t body_len) {
+    write_be16(out + 0, (uint16_t)body_len);
+    write_be16(out + 2, oaf_crc16_arc(out, 2u));
+    memcpy(out + 4, body, body_len);
+    write_be16(out + 4 + body_len, oaf_crc16_arc(body, body_len));
+    return body_len + 6u;
+}
+
 static size_t build_dm_work_mode_reply(uint8_t out[32], uint16_t session_id,
                                        uint32_t req_f2, uint32_t resp_seq) {
     uint8_t body[24];
@@ -937,12 +973,215 @@ static size_t build_dm_work_mode_reply(uint8_t out[32], uint16_t session_id,
     pos += encode_pb_varint32(body + pos, req_f2);
     body[pos++] = 0x18u; /* field 3 (resp_seq): incrementing reply counter */
     pos += encode_pb_varint32(body + pos, resp_seq);
+    return oaf_wrap_frame(out, body, pos);
+}
 
-    write_be16(out + 0, (uint16_t)pos);
-    write_be16(out + 2, oaf_crc16_arc(out, 2u));
-    memcpy(out + 4, body, pos);
-    write_be16(out + 4 + pos, oaf_crc16_arc(body, pos));
-    return pos + 6u;
+static void clear_bb15_oaf_state_locked(int conn_id) {
+    for (unsigned i = 0; i < GW_MAX_BB15_SESSIONS; ++i) {
+        if (g_bb15_sessions[i].in_use && (conn_id < 0 || g_bb15_sessions[i].conn_id == conn_id)) {
+            memset(&g_bb15_sessions[i], 0, sizeof(g_bb15_sessions[i]));
+        }
+    }
+    if (conn_id < 0 || g_bb15_capex_rsp_conn_id == conn_id) {
+        g_bb15_capex_rsp_conn_id = -1;
+        g_bb15_capex_rsp_len = 0;
+    }
+}
+
+static void record_bb15_oaf_session_locked(int conn_id, uint16_t remote_id, uint16_t local_id,
+                                           const char* prof, size_t plen) {
+    if (!prof || plen == 0u || plen >= GW_MAX_BB15_PROFILE_LEN) {
+        return;
+    }
+    int free_slot = -1;
+    for (unsigned i = 0; i < GW_MAX_BB15_SESSIONS; ++i) {
+        if (g_bb15_sessions[i].in_use &&
+            g_bb15_sessions[i].conn_id == conn_id &&
+            strlen(g_bb15_sessions[i].profile) == plen &&
+            memcmp(g_bb15_sessions[i].profile, prof, plen) == 0) {
+            g_bb15_sessions[i].remote_agent_id = remote_id;
+            g_bb15_sessions[i].local_agent_id = local_id;
+            return;
+        }
+        if (!g_bb15_sessions[i].in_use && free_slot < 0) {
+            free_slot = (int)i;
+        }
+    }
+    if (free_slot < 0) {
+        free_slot = (int)(GW_MAX_BB15_SESSIONS - 1u);
+    }
+    gw_bb15_oaf_session_t* s = &g_bb15_sessions[free_slot];
+    memset(s, 0, sizeof(*s));
+    s->in_use = 1;
+    s->conn_id = conn_id;
+    s->remote_agent_id = remote_id;
+    s->local_agent_id = local_id;
+    memcpy(s->profile, prof, plen);
+    s->profile[plen] = '\0';
+}
+
+/*
+ * Build OAF session-1 ServiceTerminationRequest (HeyAccessory Lg2/f.e):
+ *   [0x00, 0x04] (sessionId=1) | 0x03 (ST req) | be16(remoteAgentId) |
+ *   be16(localAgentId) | "<profileId>;"
+ */
+static size_t build_oaf_service_termination_req(uint8_t out[128], uint16_t remote_id,
+                                                uint16_t local_id, const char* prof) {
+    if (!prof) {
+        return 0u;
+    }
+    size_t plen = strlen(prof);
+    if (plen == 0u || plen >= GW_MAX_BB15_PROFILE_LEN) {
+        return 0u;
+    }
+    uint8_t body[96];
+    size_t pos = 0u;
+    body[pos++] = 0x00u;
+    body[pos++] = 0x04u;
+    body[pos++] = 0x03u; /* messageType = 3 (ServiceTerminationRequest) */
+    write_be16(body + pos, remote_id);
+    pos += 2u;
+    write_be16(body + pos, local_id);
+    pos += 2u;
+    memcpy(body + pos, prof, plen);
+    pos += plen;
+    body[pos++] = (uint8_t)';';
+    return oaf_wrap_frame(out, body, pos);
+}
+
+/*
+ * Build OAF session-1 ServiceConnectionResponse rejection (HeyAccessory Lg2/f.d):
+ *   [0x00, 0x04] (sessionId=1) | 0x02 (SC rsp) | be16(remoteAgentId) |
+ *   be16(localAgentId) | "<profileId>;" | statusCode (non-zero) | nSessions(0)
+ */
+static size_t build_oaf_sc_reject_rsp(uint8_t out[128], uint16_t remote_id,
+                                      uint16_t local_id, const char* prof) {
+    if (!prof) {
+        return 0u;
+    }
+    size_t plen = strlen(prof);
+    if (plen == 0u || plen >= GW_MAX_BB15_PROFILE_LEN) {
+        return 0u;
+    }
+    uint8_t body[96];
+    size_t pos = 0u;
+    body[pos++] = 0x00u;
+    body[pos++] = 0x04u;
+    body[pos++] = 0x02u; /* messageType = 2 (ServiceConnectionResponse) */
+    write_be16(body + pos, remote_id);
+    pos += 2u;
+    write_be16(body + pos, local_id);
+    pos += 2u;
+    memcpy(body + pos, prof, plen);
+    pos += plen;
+    body[pos++] = (uint8_t)';';
+    body[pos++] = (uint8_t)GW_OAF_SC_REJECT_STATUS;
+    body[pos++] = 0x00u;
+    body[pos++] = 0x00u; /* nSessions = 0 */
+    return oaf_wrap_frame(out, body, pos);
+}
+
+/*
+ * Build OAF session-2 Capex Incremental Update UNINSTALL (HeyAccessory Lb2/e.d + La2/h.M):
+ * Transforms a captured 1-record Capex Response (0x0008, msgType=2) into an
+ * Incremental Update (0x0008, msgType=3, checksum=0, nRecords=1, updateType=0x00 UNINSTALL)
+ * preserving the exact AleInfo bytes so iOS removes wear:devicemanager from 0000bb15.
+ */
+static size_t build_oaf_capex_uninstall_from_rsp(uint8_t out[GW_MAX_BB15_CAPEX_BODY + 16u],
+                                                 const uint8_t* rsp_body, size_t rsp_len) {
+    if (!rsp_body || rsp_len < 12u || rsp_len > GW_MAX_BB15_CAPEX_BODY) {
+        return 0u;
+    }
+    if (rsp_body[0] != 0x00u || rsp_body[1] != 0x08u || rsp_body[2] != 0x02u) {
+        return 0u;
+    }
+    uint8_t qtype = rsp_body[3];
+    size_t nrec_off = (qtype == 2u || qtype == 3u) ? 8u : 4u;
+    if (rsp_len <= nrec_off + 2u || read_be16(rsp_body + nrec_off) != 1u) {
+        return 0u;
+    }
+    uint8_t body[GW_MAX_BB15_CAPEX_BODY + 8u];
+    body[0] = 0x00u;
+    body[1] = 0x08u; /* sessionId = 2 (Capex), unfragmented */
+    body[2] = 0x03u; /* mMessageType = 3 (incremental_update) */
+    body[3] = qtype;
+    if (nrec_off == 8u) {
+        memset(body + 4, 0, 4u); /* mChecksum = 0 (no services remain on 0000bb15) */
+    }
+    write_be16(body + nrec_off, 1u);
+    body[nrec_off + 2u] = 0x00u; /* updateType = 0 (UNINSTALL in La2/h.M) */
+    size_t ale_len = rsp_len - (nrec_off + 2u);
+    memcpy(body + nrec_off + 3u, rsp_body + nrec_off + 2u, ale_len);
+    return oaf_wrap_frame(out, body, nrec_off + 3u + ale_len);
+}
+
+static int find_subbytes(const uint8_t* hay, size_t hlen, const uint8_t* needle, size_t nlen) {
+    if (!hay || !needle || nlen == 0u || hlen < nlen) {
+        return 0;
+    }
+    for (size_t i = 0; i + nlen <= hlen; ++i) {
+        if (hay[i] == needle[0] && memcmp(hay + i, needle, nlen) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Filter incoming pre-handoff 0000bb15 Capex Query (sessionId=2, msgType=1) to
+ * query ONLY "wear:devicemanager;" so HeyAccessory returns a compact single-packet
+ * 1-service Capex Response on 0000bb15 and never advertises the other 17 AP services
+ * (wear:oobe, wear:health.ftsport_record2, wear:watchappservice, wear:breeno, etc.)
+ * on 0000bb15.
+ */
+static int maybe_filter_bb15_capex_query(const gw_byte_vec_t* vec, uint8_t out_buf[64],
+                                         size_t* out_len, uint8_t* out_orig_nrec) {
+    if (!vec || !vec->begin || vec->end <= vec->begin) {
+        return 0;
+    }
+    size_t total = (size_t)(vec->end - vec->begin);
+    if (total < 12u || total > 600u) {
+        return 0;
+    }
+    const uint8_t* buf = vec->begin;
+    uint16_t frame_len = read_be16(buf);
+    if (frame_len < 6u || total != (size_t)frame_len + 6u) {
+        return 0;
+    }
+    if (oaf_crc16_arc(buf, 2u) != read_be16(buf + 2)) {
+        return 0;
+    }
+    const uint8_t* body = buf + 4;
+    if (body[0] != 0x00u || body[1] != 0x08u || body[2] != 0x01u) {
+        return 0;
+    }
+    if (oaf_crc16_arc(body, frame_len) != read_be16(buf + 4 + frame_len)) {
+        return 0;
+    }
+    uint8_t qtype = body[3];
+    size_t nrec_off = (qtype == 2u || qtype == 3u) ? 8u : 4u;
+    if (frame_len <= nrec_off + 1u || body[nrec_off] <= 1u) {
+        return 0;
+    }
+    static const char kDmProfile[] = "wear:devicemanager;";
+    const size_t kDmLen = sizeof(kDmProfile) - 1u;
+    if (!find_subbytes(body + nrec_off + 1u, (size_t)frame_len - (nrec_off + 1u),
+                       (const uint8_t*)kDmProfile, kDmLen)) {
+        return 0;
+    }
+    uint8_t new_body[48];
+    new_body[0] = 0x00u;
+    new_body[1] = 0x08u;
+    new_body[2] = 0x01u;
+    new_body[3] = qtype;
+    if (nrec_off == 8u) {
+        memcpy(new_body + 4, body + 4, 4u);
+    }
+    new_body[nrec_off] = 0x01u; /* mNoOfRecords = 1 (byte, verified in Lb2/e.m) */
+    memcpy(new_body + nrec_off + 1u, kDmProfile, kDmLen);
+    *out_orig_nrec = body[nrec_off];
+    *out_len = oaf_wrap_frame(out_buf, new_body, nrec_off + 1u + kDmLen);
+    return 1;
 }
 
 static void snoop_bb15_outgoing_oaf_locked(int conn_id, const gw_byte_vec_t* vec) {
@@ -950,43 +1189,77 @@ static void snoop_bb15_outgoing_oaf_locked(int conn_id, const gw_byte_vec_t* vec
         return;
     }
     size_t total = (size_t)(vec->end - vec->begin);
-    /* SC rsp for "wear:devicemanager;" is at least 4 + 31 + 2 = 37 bytes. */
-    if (total < 37u || total > 600u) {
+    if (total < 10u || total > 600u) {
         return;
     }
     const uint8_t* buf = vec->begin;
     uint16_t frame_len = read_be16(buf);
-    if (frame_len < 31u || total != (size_t)frame_len + 6u) {
+    if (frame_len < 4u || total != (size_t)frame_len + 6u) {
         return;
     }
     if (oaf_crc16_arc(buf, 2u) != read_be16(buf + 2)) {
         return;
     }
     const uint8_t* body = buf + 4;
-    if (body[0] != 0x00u || body[1] != 0x04u || body[2] != 0x02u) {
-        return;
-    }
-    static const char kDmProfile[] = "wear:devicemanager;";
-    if (memcmp(body + 7, kDmProfile, sizeof(kDmProfile) - 1u) != 0) {
-        return;
-    }
     if (oaf_crc16_arc(body, frame_len) != read_be16(buf + 4 + frame_len)) {
         return;
     }
-    if (body[26] != 0x00u) {
-        return; /* SC rsp status != accepted */
-    }
-    uint16_t n_sessions = read_be16(body + 27);
-    if (n_sessions < 1u || (size_t)frame_len < (size_t)(29u + 2u * n_sessions)) {
+
+    /* 1. Session-1 ServiceConnectionRequest (0x01) or ServiceConnectionResponse (0x02) */
+    if (body[0] == 0x00u && body[1] == 0x04u && (body[2] == 0x01u || body[2] == 0x02u) &&
+        frame_len >= 10u) {
+        uint16_t remote_id = read_be16(body + 3);
+        uint16_t local_id = read_be16(body + 5);
+        size_t semi = 0u;
+        for (size_t i = 7u; i < (size_t)frame_len; ++i) {
+            if (body[i] == (uint8_t)';') {
+                semi = i;
+                break;
+            }
+        }
+        if (semi > 7u) {
+            size_t plen = semi - 7u;
+            const char* prof = (const char*)(body + 7u);
+            if (body[2] == 0x01u) {
+                /* Watch-initiated SC req (e.g. wear:sports / wear:health on 0000bb15) */
+                record_bb15_oaf_session_locked(conn_id, remote_id, local_id, prof, plen);
+            } else if ((size_t)frame_len >= semi + 4u && body[semi + 1u] == 0x00u) {
+                /* Accepted SC rsp */
+                record_bb15_oaf_session_locked(conn_id, remote_id, local_id, prof, plen);
+                static const char kDmProfile[] = "wear:devicemanager;";
+                if (plen == sizeof(kDmProfile) - 2u &&
+                    memcmp(prof, kDmProfile, plen) == 0) {
+                    uint16_t n_sessions = read_be16(body + semi + 2u);
+                    if (n_sessions >= 1u &&
+                        (size_t)frame_len >= semi + 4u + 2u * (size_t)n_sessions) {
+                        uint16_t sess = read_be16(body + semi + 4u);
+                        if (sess != 0u && sess <= 0x3fffu) {
+                            g_dm_session_id = sess;
+                            g_dm_session_conn_id = conn_id;
+                            g_dm_wm_resp_seq = 0u;
+                            ALOGI("Captured wear:devicemanager OAF sessionId=%u (conn_id=%d, hdr=0x%04x, rem=%u, loc=%u)",
+                                  (unsigned)sess, conn_id, (unsigned)(sess << 2),
+                                  (unsigned)remote_id, (unsigned)local_id);
+                        }
+                    }
+                }
+            }
+        }
         return;
     }
-    uint16_t sess = read_be16(body + 29);
-    if (sess != 0u && sess <= 0x3fffu) {
-        g_dm_session_id = sess;
-        g_dm_session_conn_id = conn_id;
-        g_dm_wm_resp_seq = 0u;
-        ALOGI("Captured wear:devicemanager OAF sessionId=%u (conn_id=%d, hdr=0x%04x)",
-              (unsigned)sess, conn_id, (unsigned)(sess << 2));
+
+    /* 2. Session-2 unfragmented 1-record Capex Response (0x0008, msgType=2) for handoff UNINSTALL */
+    if (body[0] == 0x00u && body[1] == 0x08u && body[2] == 0x02u &&
+        frame_len <= GW_MAX_BB15_CAPEX_BODY) {
+        uint8_t qtype = body[3];
+        size_t nrec_off = (qtype == 2u || qtype == 3u) ? 8u : 4u;
+        if (frame_len > nrec_off + 2u && read_be16(body + nrec_off) == 1u) {
+            g_bb15_capex_rsp_conn_id = conn_id;
+            g_bb15_capex_rsp_len = (size_t)frame_len;
+            memcpy(g_bb15_capex_rsp_body, body, (size_t)frame_len);
+            ALOGI("Captured 0000bb15 single-record Capex rsp (conn_id=%d, body_len=%u) for handoff uninstall",
+                  conn_id, (unsigned)frame_len);
+        }
     }
 }
 
@@ -1013,6 +1286,7 @@ static void reset_bb15_shadow_locked(void) {
     g_dm_session_id = 0;
     g_dm_session_conn_id = -1;
     g_dm_wm_resp_seq = 0;
+    clear_bb15_oaf_state_locked(-1);
     g_bb15_conn_gen++;
     gatts_ind_q_clear_locked();
 }
@@ -1319,6 +1593,7 @@ static void shim_gatts_connection_cb(int conn_id, int server_if, int connected, 
                 g_dm_session_conn_id = -1;
                 g_dm_wm_resp_seq = 0;
             }
+            clear_bb15_oaf_state_locked(conn_id);
             g_bb15_conn_gen++;
         }
     }
@@ -1607,12 +1882,108 @@ static void shim_gatts_req_read_desc_cb(int conn_id, int trans_id, const void* b
 typedef struct {
     int conn_id;
     uint32_t gen;
+    int delay_ms;
     uint32_t req_f2;
     uint32_t resp_seq;
     uint16_t session_id;
+    char tag[48];
     size_t frame_len;
-    uint8_t frame[32];
+    uint8_t frame[128];
 } gw_dm_reply_task_t;
+
+static int send_bb15_synthetic_frame_now(int conn_id, uint32_t expected_gen,
+                                         const uint8_t* frame, size_t frame_len,
+                                         const char* tag) {
+    if (!frame || frame_len == 0u) {
+        return 1;
+    }
+    pthread_mutex_lock(&g_gatts_ind_call_lock);
+    bt_gatts_send_indication_fn orig_ind = NULL;
+    void* aosp_handle = NULL;
+    int server_if = -1;
+    uint16_t bb_tx_hdl = 0u;
+    int can_send = 0;
+
+    pthread_mutex_lock(&g_shim_lock);
+    if (g_bb15_conn_gen == expected_gen &&
+        g_bb15_shadow_ready &&
+        (conn_uses_bb15_locked(conn_id) || conn_handed_off_locked(conn_id)) &&
+        g_aa15_server_if >= 0 &&
+        g_bb15_handles[1] != 0u &&
+        g_orig_gatts_send_indication != NULL) {
+        orig_ind = g_orig_gatts_send_indication;
+        aosp_handle = g_aosp_handle;
+        server_if = g_aa15_server_if;
+        bb_tx_hdl = g_bb15_handles[1];
+        gatts_ind_q_push_locked(conn_id, 1);
+        can_send = 1;
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    int rc = 1;
+    if (can_send) {
+        /* AOSP 11 btif_gatts_send_indication moves std::vector<uint8_t> and frees via _ZdlPv. */
+        cpp_operator_new_fn op_new = (cpp_operator_new_fn)dlsym(RTLD_DEFAULT, "_Znwj");
+        if (!op_new && aosp_handle) {
+            op_new = (cpp_operator_new_fn)dlsym(aosp_handle, "_Znwj");
+        }
+        cpp_operator_delete_fn op_del = (cpp_operator_delete_fn)dlsym(RTLD_DEFAULT, "_ZdlPv");
+        if (!op_del && aosp_handle) {
+            op_del = (cpp_operator_delete_fn)dlsym(aosp_handle, "_ZdlPv");
+        }
+
+        int used_cpp_new = 0;
+        uint8_t* payload = NULL;
+        if (op_new) {
+            payload = (uint8_t*)op_new(frame_len);
+            used_cpp_new = 1;
+        } else {
+            payload = (uint8_t*)malloc(frame_len);
+        }
+
+        if (!payload) {
+            ALOGE("%s OOM (%zu B)", tag ? tag : "bb15_synth", frame_len);
+            pthread_mutex_lock(&g_shim_lock);
+            gatts_ind_q_remove_last_locked(conn_id, 1);
+            pthread_mutex_unlock(&g_shim_lock);
+        } else {
+            memcpy(payload, frame, frame_len);
+            gw_byte_vec_t vec;
+            vec.begin = payload;
+            vec.end = payload + frame_len;
+            vec.end_cap = payload + frame_len;
+
+            rc = orig_ind(server_if, (int)bb_tx_hdl, conn_id, 0, &vec);
+            if (vec.begin != NULL) {
+                if (used_cpp_new && op_del) {
+                    op_del(vec.begin);
+                } else if (!used_cpp_new) {
+                    free(vec.begin);
+                }
+            }
+            if (rc != 0) {
+                ALOGE("%s synthetic send_indication failed rc=%d (conn_id=%d, hdl=%u)",
+                      tag ? tag : "bb15_synth", rc, conn_id, (unsigned)bb_tx_hdl);
+                pthread_mutex_lock(&g_shim_lock);
+                gatts_ind_q_remove_last_locked(conn_id, 1);
+                pthread_mutex_unlock(&g_shim_lock);
+            } else {
+                char hex[96];
+                size_t hpos = 0u;
+                size_t show = frame_len < 44u ? frame_len : 44u;
+                for (size_t i = 0; i < show && hpos + 3u < sizeof(hex); ++i) {
+                    hpos += (size_t)snprintf(hex + hpos, sizeof(hex) - hpos, "%02X",
+                                             (unsigned)frame[i]);
+                }
+                hex[hpos] = '\0';
+                ALOGI("Sent synthetic %s on 0000bb15 (conn_id=%d, hdl=%u, len=%zu, hex=%s)",
+                      tag ? tag : "bb15_synth", conn_id, (unsigned)bb_tx_hdl, frame_len, hex);
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_gatts_ind_call_lock);
+    return rc;
+}
 
 static void* dm_work_mode_reply_thread(void* arg) {
     gw_dm_reply_task_t* task = (gw_dm_reply_task_t*)arg;
@@ -1620,9 +1991,12 @@ static void* dm_work_mode_reply_thread(void* arg) {
         return NULL;
     }
 
-    /* Wait 300 ms in 10 ms slices so HeyAccessory's post-SC burst finishes first,
-     * aborting immediately if the connection drops or 0000bb15 resets. */
-    for (int i = 0; i < 30; ++i) {
+    int slices = task->delay_ms / 10;
+    if (slices < 1) {
+        slices = 1;
+    }
+    /* Wait in 10 ms slices so active bursts finish first, aborting if connection resets. */
+    for (int i = 0; i < slices; ++i) {
         usleep(10000);
         pthread_mutex_lock(&g_shim_lock);
         int alive = (g_bb15_conn_gen == task->gen &&
@@ -1653,91 +2027,8 @@ static void* dm_work_mode_reply_thread(void* arg) {
         usleep(10000);
     }
 
-    pthread_mutex_lock(&g_gatts_ind_call_lock);
-    bt_gatts_send_indication_fn orig_ind = NULL;
-    void* aosp_handle = NULL;
-    int server_if = -1;
-    uint16_t bb_tx_hdl = 0u;
-    int can_send = 0;
-
-    pthread_mutex_lock(&g_shim_lock);
-    if (g_bb15_conn_gen == task->gen &&
-        g_bb15_shadow_ready &&
-        (conn_uses_bb15_locked(task->conn_id) || conn_handed_off_locked(task->conn_id)) &&
-        g_aa15_server_if >= 0 &&
-        g_bb15_handles[1] != 0u &&
-        g_orig_gatts_send_indication != NULL) {
-        orig_ind = g_orig_gatts_send_indication;
-        aosp_handle = g_aosp_handle;
-        server_if = g_aa15_server_if;
-        bb_tx_hdl = g_bb15_handles[1];
-        gatts_ind_q_push_locked(task->conn_id, 1);
-        can_send = 1;
-    }
-    pthread_mutex_unlock(&g_shim_lock);
-
-    if (can_send) {
-        /* AOSP 11 btif_gatts_send_indication moves std::vector<uint8_t> and frees via _ZdlPv. */
-        cpp_operator_new_fn op_new = (cpp_operator_new_fn)dlsym(RTLD_DEFAULT, "_Znwj");
-        if (!op_new && aosp_handle) {
-            op_new = (cpp_operator_new_fn)dlsym(aosp_handle, "_Znwj");
-        }
-        cpp_operator_delete_fn op_del = (cpp_operator_delete_fn)dlsym(RTLD_DEFAULT, "_ZdlPv");
-        if (!op_del && aosp_handle) {
-            op_del = (cpp_operator_delete_fn)dlsym(aosp_handle, "_ZdlPv");
-        }
-
-        int used_cpp_new = 0;
-        uint8_t* payload = NULL;
-        if (op_new) {
-            payload = (uint8_t*)op_new(task->frame_len);
-            used_cpp_new = 1;
-        } else {
-            payload = (uint8_t*)malloc(task->frame_len);
-        }
-
-        if (!payload) {
-            ALOGE("DM_WORK_MODE(35) reply OOM (%zu B)", task->frame_len);
-            pthread_mutex_lock(&g_shim_lock);
-            gatts_ind_q_remove_last_locked(task->conn_id, 1);
-            pthread_mutex_unlock(&g_shim_lock);
-        } else {
-            memcpy(payload, task->frame, task->frame_len);
-            gw_byte_vec_t vec;
-            vec.begin = payload;
-            vec.end = payload + task->frame_len;
-            vec.end_cap = payload + task->frame_len;
-
-            int rc = orig_ind(server_if, (int)bb_tx_hdl, task->conn_id, 0, &vec);
-            if (vec.begin != NULL) {
-                if (used_cpp_new && op_del) {
-                    op_del(vec.begin);
-                } else if (!used_cpp_new) {
-                    free(vec.begin);
-                }
-            }
-            if (rc != 0) {
-                ALOGE("DM_WORK_MODE(35) synthetic send_indication failed rc=%d (conn_id=%d, hdl=%u)",
-                      rc, task->conn_id, (unsigned)bb_tx_hdl);
-                pthread_mutex_lock(&g_shim_lock);
-                gatts_ind_q_remove_last_locked(task->conn_id, 1);
-                pthread_mutex_unlock(&g_shim_lock);
-            } else {
-                char hex[96];
-                size_t hpos = 0u;
-                for (size_t i = 0; i < task->frame_len && hpos + 3u < sizeof(hex); ++i) {
-                    hpos += (size_t)snprintf(hex + hpos, sizeof(hex) - hpos, "%02X",
-                                             (unsigned)task->frame[i]);
-                }
-                hex[hpos] = '\0';
-                ALOGI("Sent synthetic DM_WORK_MODE(35) reply (conn_id=%d, hdl=%u, sess=%u, "
-                      "req_f2=%u, resp_seq=%u, len=%zu, hex=%s)",
-                      task->conn_id, (unsigned)bb_tx_hdl, (unsigned)task->session_id,
-                      (unsigned)task->req_f2, (unsigned)task->resp_seq, task->frame_len, hex);
-            }
-        }
-    }
-    pthread_mutex_unlock(&g_gatts_ind_call_lock);
+    (void)send_bb15_synthetic_frame_now(task->conn_id, task->gen,
+                                        task->frame, task->frame_len, task->tag);
 
 done:
     pthread_mutex_lock(&g_shim_lock);
@@ -1794,14 +2085,81 @@ static gw_dm_reply_task_t* maybe_prepare_dm_work_mode_reply_locked(int conn_id,
     g_dm_wm_resp_seq++;
     task->conn_id = conn_id;
     task->gen = g_bb15_conn_gen;
+    task->delay_ms = 300;
     task->req_f2 = req_f2;
     task->resp_seq = g_dm_wm_resp_seq;
     task->session_id = g_dm_session_id;
+    snprintf(task->tag, sizeof(task->tag), "DM_WORK_MODE(35) sess=%u seq=%u",
+             (unsigned)task->session_id, (unsigned)task->resp_seq);
     task->frame_len = build_dm_work_mode_reply(task->frame, task->session_id,
                                                task->req_f2, task->resp_seq);
     g_dm_wm_active_workers++;
     ALOGI("Intercepted wear:devicemanager DM_WORK_MODE(35) (conn_id=%d, sess=%u, req_f2=%u -> resp_seq=%u)",
           conn_id, (unsigned)task->session_id, (unsigned)req_f2, (unsigned)task->resp_seq);
+    return task;
+}
+
+static gw_dm_reply_task_t* maybe_prepare_bb15_sc_reject_locked(int conn_id,
+                                                               const gw_byte_vec_t* vec) {
+    if (!vec || !vec->begin || vec->end <= vec->begin) {
+        return NULL;
+    }
+    size_t total = (size_t)(vec->end - vec->begin);
+    if (total < 16u || total > 256u) {
+        return NULL;
+    }
+    const uint8_t* buf = vec->begin;
+    uint16_t frame_len = read_be16(buf);
+    if (frame_len < 10u || total != (size_t)frame_len + 6u) {
+        return NULL;
+    }
+    if (oaf_crc16_arc(buf, 2u) != read_be16(buf + 2)) {
+        return NULL;
+    }
+    const uint8_t* body = buf + 4;
+    if (body[0] != 0x00u || body[1] != 0x04u || body[2] != 0x01u) {
+        return NULL; /* Not session-1 ServiceConnectionRequest */
+    }
+    if (oaf_crc16_arc(body, frame_len) != read_be16(buf + 4 + frame_len)) {
+        return NULL;
+    }
+    /* Incoming SC req from phone: body[3..4]=watch localAgentId, body[5..6]=phone remoteAgentId */
+    uint16_t watch_agent_id = read_be16(body + 3);
+    uint16_t phone_agent_id = read_be16(body + 5);
+    size_t semi = 0u;
+    for (size_t i = 7u; i < (size_t)frame_len; ++i) {
+        if (body[i] == (uint8_t)';') {
+            semi = i;
+            break;
+        }
+    }
+    if (semi <= 7u || (semi - 7u) >= GW_MAX_BB15_PROFILE_LEN) {
+        return NULL;
+    }
+    if (g_dm_wm_active_workers >= GW_MAX_DM_WM_WORKERS) {
+        return NULL;
+    }
+    char prof[GW_MAX_BB15_PROFILE_LEN];
+    size_t plen = semi - 7u;
+    memcpy(prof, body + 7u, plen);
+    prof[plen] = '\0';
+
+    gw_dm_reply_task_t* task = (gw_dm_reply_task_t*)calloc(1u, sizeof(*task));
+    if (!task) {
+        return NULL;
+    }
+    task->conn_id = conn_id;
+    task->gen = g_bb15_conn_gen;
+    task->delay_ms = 30;
+    snprintf(task->tag, sizeof(task->tag), "SC_REJECT(%s)", prof);
+    task->frame_len = build_oaf_sc_reject_rsp(task->frame, phone_agent_id, watch_agent_id, prof);
+    if (task->frame_len == 0u) {
+        free(task);
+        return NULL;
+    }
+    g_dm_wm_active_workers++;
+    ALOGI("Rejecting post-handoff 0000bb15 SC req for '%s' (conn_id=%d, phone=%u, watch=%u) -> fallback to 0000aa15",
+          prof, conn_id, (unsigned)phone_agent_id, (unsigned)watch_agent_id);
     return task;
 }
 
@@ -1811,6 +2169,9 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
     bt_gatts_req_write_cb_fn orig_cb = NULL;
     bt_gatts_send_response_fn orig_send_rsp = NULL;
     gw_dm_reply_task_t* dm_task = NULL;
+    void* fwd_value_vec = value_vec;
+    uint8_t capex_q_buf[64];
+    gw_byte_vec_t capex_q_vec;
     int fwd_handle = attr_handle;
     int swallow_bb15 = 0;
     int handoff_to_aa15 = 0;
@@ -1832,9 +2193,18 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
             }
             if (conn_handed_off_locked(conn_id)) {
                 /* Once iOS switches to real 0000aa15, isolate 0000bb15 so unsubscribes/writes
-                 * on 0000bb15 never tear down HeyAccessory's live 0000aa15 AP OAF session. */
+                 * on 0000bb15 never tear down HeyAccessory's live 0000aa15 AP OAF session.
+                 * If iOS sends a residual SC req on 0000bb15, explicitly reject it so iOS
+                 * routes the service to 0000aa15 immediately instead of stalling. */
                 swallow_bb15 = 1;
                 orig_send_rsp = g_orig_gatts_send_response;
+                if (!dm_task &&
+                    slot == BT_GATTS_CB_SLOT_REQ_WRITE_CHAR &&
+                    mapped == g_aa15_handles[4] &&
+                    !is_prep && offset == 0 && value_vec != NULL) {
+                    dm_task = maybe_prepare_bb15_sc_reject_locked(conn_id,
+                                                                  (const gw_byte_vec_t*)value_vec);
+                }
             } else {
                 conn_set_bb15_locked(conn_id, 1, 0);
                 bda_set_bb15_locked(bda, 1);
@@ -1842,6 +2212,21 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
                     trans_record_bb15_locked(conn_id, trans_id, (uint16_t)attr_handle);
                 }
                 fwd_handle = (int)mapped;
+                if (slot == BT_GATTS_CB_SLOT_REQ_WRITE_CHAR &&
+                    mapped == g_aa15_handles[4] &&
+                    !is_prep && offset == 0 && value_vec != NULL) {
+                    size_t capex_q_len = 0u;
+                    uint8_t orig_nrec = 0u;
+                    if (maybe_filter_bb15_capex_query((const gw_byte_vec_t*)value_vec,
+                                                      capex_q_buf, &capex_q_len, &orig_nrec)) {
+                        capex_q_vec.begin = capex_q_buf;
+                        capex_q_vec.end = capex_q_buf + capex_q_len;
+                        capex_q_vec.end_cap = capex_q_buf + capex_q_len;
+                        fwd_value_vec = &capex_q_vec;
+                        ALOGI("Filtered 0000bb15 Capex Query (%u profiles -> wear:devicemanager only, conn_id=%d)",
+                              (unsigned)orig_nrec, conn_id);
+                    }
+                }
             }
         } else if (map_aa_to_bb_locked((uint16_t)attr_handle) != 0u) {
             int is_sub = 0;
@@ -1908,7 +2293,7 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
               conn_id, attr_handle, need_rsp, dm_task != NULL, vlen, hex);
     } else {
         if (handoff_to_aa15 && orig_cb) {
-            /* Synthesize iOS unsubscribe {0x00, 0x00} on bt_jni_thread so HeyAccessory
+            /* 1. Synthesize iOS unsubscribe {0x00, 0x00} on bt_jni_thread so HeyAccessory
              * tears down the bridged 0000bb15 session and returns to Discovery state
              * while our shim swallows its sendResponse() and serverDisconnect(). */
             uint8_t unsub_bytes[2] = { 0x00u, 0x00u };
@@ -1928,8 +2313,64 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
                 usleep(5000);
                 waited_ms += 5;
             }
-            if (disc_seen) {
-                usleep(30000);
+
+            /* 2. Outward 0000bb15 teardown to iOS BEFORE 0000aa15 starts:
+             * Send ServiceTerminationRequest for every open 0000bb15 session (especially
+             * wear:devicemanager) + Capex UNINSTALL so iOS opens wear:devicemanager on
+             * 0000aa15 instead of sending commandId=7 (SystemInfo) to dead 0000bb15. */
+            gw_bb15_oaf_session_t term_sessions[GW_MAX_BB15_SESSIONS];
+            unsigned term_count = 0u;
+            uint8_t capex_rsp_copy[GW_MAX_BB15_CAPEX_BODY];
+            size_t capex_rsp_copy_len = 0u;
+
+            pthread_mutex_lock(&g_shim_lock);
+            for (unsigned i = 0; i < GW_MAX_BB15_SESSIONS; ++i) {
+                if (g_bb15_sessions[i].in_use && g_bb15_sessions[i].conn_id == conn_id) {
+                    term_sessions[term_count++] = g_bb15_sessions[i];
+                }
+            }
+            if (g_bb15_capex_rsp_conn_id == conn_id && g_bb15_capex_rsp_len > 0u &&
+                g_bb15_capex_rsp_len <= sizeof(capex_rsp_copy)) {
+                capex_rsp_copy_len = g_bb15_capex_rsp_len;
+                memcpy(capex_rsp_copy, g_bb15_capex_rsp_body, capex_rsp_copy_len);
+            }
+            clear_bb15_oaf_state_locked(conn_id);
+            if (g_dm_session_conn_id == conn_id) {
+                g_dm_session_id = 0;
+                g_dm_session_conn_id = -1;
+                g_dm_wm_resp_seq = 0;
+            }
+            pthread_mutex_unlock(&g_shim_lock);
+
+            int sent_cleanup = 0;
+            for (unsigned i = 0; i < term_count; ++i) {
+                uint8_t st_frame[128];
+                size_t st_len = build_oaf_service_termination_req(
+                    st_frame, term_sessions[i].remote_agent_id,
+                    term_sessions[i].local_agent_id, term_sessions[i].profile);
+                if (st_len > 0u) {
+                    char tag[64];
+                    snprintf(tag, sizeof(tag), "ServiceTermination(%s)", term_sessions[i].profile);
+                    if (send_bb15_synthetic_frame_now(conn_id, handoff_gen,
+                                                      st_frame, st_len, tag) == 0) {
+                        sent_cleanup++;
+                    }
+                }
+            }
+            if (capex_rsp_copy_len > 0u) {
+                uint8_t capex_frame[GW_MAX_BB15_CAPEX_BODY + 16u];
+                size_t capex_len = build_oaf_capex_uninstall_from_rsp(
+                    capex_frame, capex_rsp_copy, capex_rsp_copy_len);
+                if (capex_len > 0u) {
+                    if (send_bb15_synthetic_frame_now(conn_id, handoff_gen, capex_frame,
+                                                      capex_len, "CapexUninstall(dm)") == 0) {
+                        sent_cleanup++;
+                    }
+                }
+            }
+
+            if (disc_seen || sent_cleanup > 0) {
+                usleep(sent_cleanup > 0 ? 50000 : 30000);
             }
             pthread_mutex_lock(&g_shim_lock);
             g_aa15_handoff_in_progress = 0;
@@ -1937,12 +2378,12 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
             g_aa15_handoff_conn_id = -1;
             g_aa15_handoff_synth_tid = 0;
             pthread_mutex_unlock(&g_shim_lock);
-            ALOGI("Seamless 0000bb15->0000aa15 handoff ready (conn_id=%d, disc_seen=%d, waited=%dms) -> forwarding real 0000aa15 subscribe",
-                  conn_id, disc_seen, waited_ms);
+            ALOGI("Seamless 0000bb15->0000aa15 handoff ready (conn_id=%d, disc_seen=%d, waited=%dms, bb15_cleanup=%d) -> forwarding real 0000aa15 subscribe",
+                  conn_id, disc_seen, waited_ms, sent_cleanup);
         }
 
         if (orig_cb) {
-            orig_cb(conn_id, trans_id, bda, fwd_handle, offset, need_rsp, is_prep, value_vec);
+            orig_cb(conn_id, trans_id, bda, fwd_handle, offset, need_rsp, is_prep, fwd_value_vec);
         }
     }
 
@@ -1954,7 +2395,7 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
         int prc = pthread_create(&tid, &attr, dm_work_mode_reply_thread, dm_task);
         pthread_attr_destroy(&attr);
         if (prc != 0) {
-            ALOGE("DM_WORK_MODE(35) pthread_create failed rc=%d", prc);
+            ALOGE("%s pthread_create failed rc=%d", dm_task->tag, prc);
             pthread_mutex_lock(&g_shim_lock);
             if (g_dm_wm_active_workers > 0) {
                 g_dm_wm_active_workers--;
@@ -2019,7 +2460,7 @@ static void shim_gatts_indication_sent_cb(int conn_id, int status) {
     pthread_mutex_unlock(&g_shim_lock);
 
     if (swallow) {
-        ALOGI("Synthetic DM_WORK_MODE(35) indication_sent_cb swallowed (conn_id=%d, status=%d)",
+        ALOGI("Synthetic 0000bb15 indication_sent_cb swallowed (conn_id=%d, status=%d)",
               conn_id, status);
         return;
     }
@@ -2194,6 +2635,7 @@ static int shim_gatts_delete_service(int server_if, int service_handle) {
         g_dm_session_id = 0;
         g_dm_session_conn_id = -1;
         g_dm_wm_resp_seq = 0;
+        clear_bb15_oaf_state_locked(-1);
         g_bb15_conn_gen++;
         gatts_ind_q_clear_locked();
     }

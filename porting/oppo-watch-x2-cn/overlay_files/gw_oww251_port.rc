@@ -166,6 +166,7 @@ on post-fs-data
     setprop persist.sys.oaflog.enable true
     setprop persist.sys.assert.panic true
     setprop persist.sys.assert.enable true
+    setprop sys.build.display.id OWW251_11_A.125
 
     # Ensure vendor Wi-Fi supplicant & gatekeeper runtime dirs exist cleanly
     mkdir /data/vendor/wifi 0770 wifi wifi
@@ -206,6 +207,7 @@ on boot
     setprop persist.sys.oaflog.enable true
     setprop persist.sys.assert.panic true
     setprop persist.sys.assert.enable true
+    setprop sys.build.display.id OWW251_11_A.125
 
     # Ensure TCP 5555 ADB is active during boot
     setprop persist.adb.tcp.port 5555
