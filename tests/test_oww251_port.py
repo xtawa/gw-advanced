@@ -706,13 +706,13 @@ def test_v0211_mcu_ping_gatt_perm_and_nfc_removal() -> None:
 
     for prop_file in ("system/etc/prop.default", "system/build.prop"):
         sk = sys_part["prop_patches"][prop_file]["set_keys"]
-        assert sk["ro.gw_port.patch"] == "v0.2.11"
+        assert sk["ro.gw_port.patch"].startswith("v0.2.")
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.product.system.device"] == "projectx2ul"
 
     bt_conf = (OVERLAY_DIR / "bt_stack.conf").read_text(encoding="utf-8")
     assert "TraceConf=true" in bt_conf
-    assert "TRC_GATT=5" in bt_conf
+    assert "LoggingVModule=" in bt_conf
     assert "TRC_SMP=5" in bt_conf
 
     bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
@@ -732,4 +732,51 @@ def test_v0211_mcu_ping_gatt_perm_and_nfc_removal() -> None:
     assert "oww251-stage2-v0.2.11" in apply_v211
     assert apply_v211.index("\nCUR_SHA=") < apply_v211.index("\ngsi_tool wipe"), (
         "apply_patch_v0211.sh must validate CUR_SHA before calling gsi_tool wipe!"
+    )
+
+
+def test_v0212_ble_public_adv_and_bb15_shadow_bridge() -> None:
+    """Guard v0.2.12 fixes: BLE Public BD_ADDR advertising patch for QR scan, BES2700 0000bb15 shadow GATT service bridge, LoggingVModule diagnostics, and dual-base apply_patch_v0212.sh."""
+    cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+    sys_part = cfg["partitions"]["system"]
+    assert "system/app/NfcNci" in sys_part["delete_paths"]
+    for prop_file in ("system/etc/prop.default", "system/build.prop"):
+        sk = sys_part["prop_patches"][prop_file]["set_keys"]
+        assert sk["ro.gw_port.patch"] == "v0.2.12"
+    assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
+    assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.product.system.device"] == "projectx2ul"
+
+    bt_conf = (OVERLAY_DIR / "bt_stack.conf").read_text(encoding="utf-8")
+    assert "LoggingVModule=--vmodule=*/gatt/*=2,*/btm/btm_ble_multi_adv*=2" in bt_conf
+    assert "TRC_GATT=" not in bt_conf
+
+    adv_patcher = (PORT_DIR / "shims" / "patch_ble_public_adv.py").read_text(encoding="utf-8")
+    assert "0x1DB754" in adv_patcher
+    assert "0x1DC950" in adv_patcher
+    assert "fcf7faff" in adv_patcher
+    assert "fbf7fcfe" in adv_patcher
+    assert "002000bf" in adv_patcher
+
+    build_sh = (PORT_DIR / "build_bridges.sh").read_text(encoding="utf-8")
+    assert "patch_ble_public_adv.py" in build_sh
+    assert "mock_get_bb15_added_ok" in build_sh
+
+    bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
+    assert "sizeof(gw_btgatt_response_t) == 608" in bt_shim
+    assert "shim_gatt_init" in bt_shim
+    assert "shim_gatts_service_added_cb" in bt_shim
+    assert "spawn_bb15_shadow_service" in bt_shim
+    assert "shim_gatts_send_indication" in bt_shim
+    assert "shim_gatts_send_response" in bt_shim
+    assert "0xbb15u" in bt_shim
+    assert "0x03f7u" in bt_shim
+    assert "g_mcu_ping_seq" in bt_shim
+
+    apply_v212 = (PORT_DIR / "apply_patch_v0212.sh").read_text(encoding="utf-8")
+    assert "system_v024_to_v0212.bdp" in apply_v212
+    assert "system_v0211_to_v0212.bdp" in apply_v212
+    assert "reboot_to_dsu.sh" in apply_v212
+    assert "oww251-stage2-v0.2.12" in apply_v212
+    assert apply_v212.index("\nCUR_SHA=") < apply_v212.index("\ngsi_tool wipe"), (
+        "apply_patch_v0212.sh must validate CUR_SHA before calling gsi_tool wipe!"
     )

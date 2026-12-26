@@ -51,6 +51,8 @@
 #define OPPO_HF_CLI_WORDS   20u
 #define AOSP_GATT_IFACE_WORDS       7u
 #define AOSP_GATT_SERVER_WORDS      11u
+#define AOSP_GATT_CB_WORDS          3u
+#define AOSP_GATT_SERVER_CB_WORDS   16u
 
 #define BT_IFACE_SLOT_INIT                  1u
 #define BT_IFACE_SLOT_GET_ADAPTER_PROPERTY  6u
@@ -59,8 +61,26 @@
 #define BT_IFACE_SLOT_UART_LOOPBACK_TEST    36u
 #define BT_IFACE_SLOT_I2S_LOOPBACK_TEST     37u
 
+#define BT_GATT_IFACE_SLOT_INIT             1u
+#define BT_GATT_IFACE_SLOT_CLEANUP          2u
 #define BT_GATT_IFACE_SLOT_SERVER           4u
+
+#define BT_GATTS_SLOT_UNREGISTER_SERVER     1u
 #define BT_GATTS_SLOT_ADD_SERVICE           4u
+#define BT_GATTS_SLOT_STOP_SERVICE          5u
+#define BT_GATTS_SLOT_DELETE_SERVICE        6u
+#define BT_GATTS_SLOT_SEND_INDICATION       7u
+#define BT_GATTS_SLOT_SEND_RESPONSE         8u
+
+#define BT_GATTS_CB_SLOT_CONNECTION         1u
+#define BT_GATTS_CB_SLOT_SERVICE_ADDED      2u
+#define BT_GATTS_CB_SLOT_SERVICE_STOPPED    3u
+#define BT_GATTS_CB_SLOT_SERVICE_DELETED    4u
+#define BT_GATTS_CB_SLOT_REQ_READ_CHAR      5u
+#define BT_GATTS_CB_SLOT_REQ_READ_DESC      6u
+#define BT_GATTS_CB_SLOT_REQ_WRITE_CHAR     7u
+#define BT_GATTS_CB_SLOT_REQ_WRITE_DESC     8u
+#define BT_GATTS_CB_SLOT_RSP_CONFIRM        10u
 
 #define BT_CB_SLOT_ADAPTER_STATE_CHANGED    1u
 #define BT_CB_SLOT_ADAPTER_PROPERTIES       2u
@@ -77,11 +97,17 @@
 #define OPPO_BT_PROP_MCU_STACK_STATE        20
 #define OPPO_BT_PROP_TRIGGER_ASSERT         21
 
+#define BTGATT_DB_PRIMARY_SERVICE           0u
+#define BTGATT_DB_CHARACTERISTIC            3u
 #define BTGATT_DB_DESCRIPTOR                4u
 #define GATT_PERM_WRITE                     0x0010u
 #define GATT_PERM_WRITE_ENCRYPTED           0x0020u
 #define GATT_PERM_WRITE_ENC_MITM            0x0040u
 #define GATT_PERM_WRITE_SIGNED_MITM         0x0100u
+
+#define GW_BB15_ELEM_COUNT                  5u
+#define GW_MAX_BB15_CONNS                   16u
+#define GW_MAX_BB15_TRANS                   32u
 
 typedef struct {
     int type;
@@ -106,8 +132,22 @@ typedef struct {
 
 _Static_assert(sizeof(gw_btgatt_db_element_t) == 36, "btgatt_db_element_t size must be 36");
 _Static_assert(__builtin_offsetof(gw_btgatt_db_element_t, type) == 0x14, "type offset");
+_Static_assert(__builtin_offsetof(gw_btgatt_db_element_t, attribute_handle) == 0x18, "attr_handle offset");
 _Static_assert(__builtin_offsetof(gw_btgatt_db_element_t, properties) == 0x1e, "properties offset");
 _Static_assert(__builtin_offsetof(gw_btgatt_db_element_t, permissions) == 0x20, "permissions offset");
+
+/* Exact AOSP 11 ARM32 btgatt_response_t (608 B, verified against btif_to_bta_response). */
+typedef struct {
+    uint8_t  value[600];
+    uint16_t handle;
+    uint16_t offset;
+    uint16_t len;
+    uint8_t  auth_req;
+    uint8_t  _pad;
+} gw_btgatt_response_t;
+
+_Static_assert(sizeof(gw_btgatt_response_t) == 608, "btgatt_response_t size must be 608");
+_Static_assert(__builtin_offsetof(gw_btgatt_response_t, handle) == 600, "response handle offset");
 
 /* libc++ std::vector<btgatt_db_element_t> layout passed by hidden pointer in r1 (ARM32 AAPCS). */
 typedef struct {
@@ -121,10 +161,33 @@ typedef int (*bt_init_fn)(void* callbacks, uintptr_t a1, uintptr_t a2,
 typedef int (*bt_get_adapter_property_fn)(int type);
 typedef int (*bt_set_adapter_property_fn)(const gw_bt_property_t* property);
 typedef const void* (*bt_get_profile_iface_fn)(const char* profile_id);
+typedef int (*bt_gatt_init_fn)(const void* callbacks);
+typedef void (*bt_gatt_cleanup_fn)(void);
+typedef int (*bt_gatts_unregister_server_fn)(int server_if);
 typedef int (*bt_gatts_add_service_fn)(int server_if, gw_btgatt_db_vec_t* service);
+typedef int (*bt_gatts_stop_service_fn)(int server_if, int service_handle);
+typedef int (*bt_gatts_delete_service_fn)(int server_if, int service_handle);
+typedef int (*bt_gatts_send_indication_fn)(int server_if, int attribute_handle,
+                                           int conn_id, int confirm, void* value_vec);
+typedef int (*bt_gatts_send_response_fn)(int conn_id, int trans_id, int status,
+                                         const gw_btgatt_response_t* response);
+
+typedef void (*bt_gatts_connection_cb_fn)(int conn_id, int server_if, int connected,
+                                          const void* bda);
+typedef void (*bt_gatts_service_added_cb_fn)(int status, int server_if,
+                                             gw_btgatt_db_vec_t* service);
+typedef void (*bt_gatts_service_hdl_cb_fn)(int status, int server_if, int srvc_handle);
+typedef void (*bt_gatts_req_read_cb_fn)(int conn_id, int trans_id, const void* bda,
+                                        int attr_handle, int offset, int is_long);
+typedef void (*bt_gatts_req_write_cb_fn)(int conn_id, int trans_id, const void* bda,
+                                         int attr_handle, int offset, int need_rsp,
+                                         int is_prep, void* value_vec);
+typedef void (*bt_gatts_rsp_confirm_cb_fn)(int status, int handle);
+
 typedef void (*bt_adapter_state_changed_cb_fn)(int state);
 typedef void (*bt_adapter_properties_cb_fn)(int status, int num_properties,
                                             gw_bt_property_t* properties);
+typedef void* (*cpp_operator_new_fn)(size_t sz);
 
 static pthread_once_t g_load_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t g_shim_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -146,16 +209,60 @@ static int g_bdname_committed_with_mac = 0;
 static int g_user_custom_name = 0;
 static int g_commit_in_progress = 0;
 static int g_pending_mcu_ping_reply = 0;
+static uint64_t g_mcu_ping_seq = 0;
 
 static uint32_t g_hf_client_iface[OPPO_HF_CLI_WORDS];
 static int g_hf_client_ready = 0;
 
 static uint32_t g_gatt_iface[AOSP_GATT_IFACE_WORDS];
 static uint32_t g_gatt_server_iface[AOSP_GATT_SERVER_WORDS];
+static bt_gatt_init_fn g_orig_gatt_init = NULL;
+static bt_gatt_cleanup_fn g_orig_gatt_cleanup = NULL;
+static bt_gatts_unregister_server_fn g_orig_gatts_unregister_server = NULL;
 static bt_gatts_add_service_fn g_orig_gatts_add_service = NULL;
+static bt_gatts_stop_service_fn g_orig_gatts_stop_service = NULL;
+static bt_gatts_delete_service_fn g_orig_gatts_delete_service = NULL;
+static bt_gatts_send_indication_fn g_orig_gatts_send_indication = NULL;
+static bt_gatts_send_response_fn g_orig_gatts_send_response = NULL;
 static int g_gatt_ready = 0;
 
+static uint32_t g_shim_gatt_cb[AOSP_GATT_CB_WORDS];
+static uint32_t g_shim_gatts_cb[AOSP_GATT_SERVER_CB_WORDS];
+static uint32_t g_orig_gatts_cb[AOSP_GATT_SERVER_CB_WORDS];
+static int g_orig_gatts_cb_valid = 0;
+
+/*
+ * Shadow 0000bb15 GATT service bridge (replaces BES2700 MCU oppo_ble_app_dtp.cpp):
+ *   Canonical slot indices: [0]=svc, [1]=notify_char(16), [2]=cccd(2902),
+ *                           [3]=extra_desc(18), [4]=write_char(17).
+ */
+static int g_aa15_server_if = -1;
+static uint16_t g_aa15_handles[GW_BB15_ELEM_COUNT];
+static uint16_t g_bb15_handles[GW_BB15_ELEM_COUNT];
+static uint16_t g_bb15_shadow_deleting_hdl = 0;
+static int g_bb15_shadow_pending = 0;
+static int g_bb15_shadow_cancel_on_add = 0;
+static int g_bb15_shadow_ready = 0;
+static struct {
+    int in_use;
+    int conn_id;
+} g_bb15_conns[GW_MAX_BB15_CONNS];
+static unsigned g_bb15_conn_cursor = 0;
+static struct {
+    int in_use;
+    uint8_t bda[6];
+} g_bb15_bdas[GW_MAX_BB15_CONNS];
+static unsigned g_bb15_bda_cursor = 0;
+static struct {
+    int in_use;
+    int conn_id;
+    int trans_id;
+    uint16_t orig_bb_handle;
+} g_bb15_trans[GW_MAX_BB15_TRANS];
+static unsigned g_bb15_trans_cursor = 0;
+
 static void load_aosp_backend_once(void);
+static void reset_bb15_shadow_locked(void);
 
 /* Exported symbol matching libbluetooth.so ABI: 152-byte bt_interface_t. */
 __attribute__((visibility("default")))
@@ -274,6 +381,7 @@ static void shim_adapter_state_changed_cb(int state) {
         g_bdname_committed_on = 0;
         g_bdname_committed_with_mac = 0;
         g_pending_mcu_ping_reply = 0;
+        reset_bb15_shadow_locked();
     }
     pthread_mutex_unlock(&g_shim_lock);
 
@@ -317,29 +425,32 @@ static void shim_adapter_properties_cb(int status, int num_properties,
     bt_adapter_state_changed_cb_fn ping_state_cb = NULL;
     int ping_reply_state = BT_STATE_OPPO_STACK_OFF;
     int send_ping_reply = 0;
+    int has_bdaddr_prop = 0;
     int has_mac = 0;
     int newly_got_mac = 0;
     uint8_t mac_copy[6];
 
     pthread_mutex_lock(&g_shim_lock);
     orig_cb = g_orig_adapter_properties_cb;
-    if (g_pending_mcu_ping_reply > 0 && g_orig_adapter_state_cb != NULL) {
-        g_pending_mcu_ping_reply--;
-        ping_state_cb = g_orig_adapter_state_cb;
-        ping_reply_state = g_bt_state_on ? BT_STATE_OPPO_STACK_ON : BT_STATE_OPPO_STACK_OFF;
-        send_ping_reply = 1;
-    }
     if (properties && num_properties > 0) {
         for (int i = 0; i < num_properties; ++i) {
-            if (properties[i].type == BT_PROPERTY_BDADDR &&
-                properties[i].len == 6 && properties[i].val != NULL) {
-                if (!g_has_bdaddr || memcmp(g_bdaddr, properties[i].val, 6) != 0) {
-                    memcpy(g_bdaddr, properties[i].val, 6);
-                    g_has_bdaddr = 1;
-                    newly_got_mac = 1;
+            if (properties[i].type == BT_PROPERTY_BDADDR) {
+                has_bdaddr_prop = 1;
+                if (properties[i].len == 6 && properties[i].val != NULL) {
+                    if (!g_has_bdaddr || memcmp(g_bdaddr, properties[i].val, 6) != 0) {
+                        memcpy(g_bdaddr, properties[i].val, 6);
+                        g_has_bdaddr = 1;
+                        newly_got_mac = 1;
+                    }
                 }
             }
         }
+    }
+    if (has_bdaddr_prop && g_pending_mcu_ping_reply > 0 && g_orig_adapter_state_cb != NULL) {
+        g_pending_mcu_ping_reply = 0;
+        ping_state_cb = g_orig_adapter_state_cb;
+        ping_reply_state = g_bt_state_on ? BT_STATE_OPPO_STACK_ON : BT_STATE_OPPO_STACK_OFF;
+        send_ping_reply = 1;
     }
     has_mac = g_has_bdaddr;
     if (has_mac) {
@@ -520,14 +631,24 @@ static int shim_get_adapter_property(int type) {
     }
     if (type == OPPO_BT_PROP_MCU_STACK_STATE) {
         pthread_mutex_lock(&g_shim_lock);
-        g_pending_mcu_ping_reply++;
+        if (!g_bt_state_on) {
+            pthread_mutex_unlock(&g_shim_lock);
+            ALOGI("MCU stack-state ping skipped while BT_STATE_OFF");
+            return 2; /* BT_STATUS_NOT_READY */
+        }
+        if (g_pending_mcu_ping_reply > 0) {
+            pthread_mutex_unlock(&g_shim_lock);
+            return 0; /* Coalesce with in-flight BDADDR bounce */
+        }
+        uint64_t my_seq = ++g_mcu_ping_seq;
+        g_pending_mcu_ping_reply = 1;
         pthread_mutex_unlock(&g_shim_lock);
 
         int rc = g_orig_get_adapter_property(BT_PROPERTY_BDADDR);
         if (rc != 0) {
             pthread_mutex_lock(&g_shim_lock);
-            if (g_pending_mcu_ping_reply > 0) {
-                g_pending_mcu_ping_reply--;
+            if (g_mcu_ping_seq == my_seq) {
+                g_pending_mcu_ping_reply = 0;
             }
             pthread_mutex_unlock(&g_shim_lock);
             ALOGI("MCU stack-state ping bounce deferred (rc=%d)", rc);
@@ -535,6 +656,835 @@ static int shim_get_adapter_property(int type) {
         return rc;
     }
     return g_orig_get_adapter_property(type);
+}
+
+/* ============================================================================
+ * Shadow 0000bb15 GATT Service Bridge (replaces BES2700 MCU oppo_ble_app_dtp)
+ *
+ * On stock OPPO Watch X2, HeyAccessory advertises Service UUID 0000bb15 in BLE
+ * advertising while Android only registers 0000afaf (serverIf=4) and 0000aa15
+ * (serverIf=5); the 0000bb15 GATT service is served by the BES2700 MCU
+ * (m55c1.bin oppo_ble_dtp_server_add_services). Without 0000bb15 in the GATT
+ * database, HeyTap Health connects, runs discoverServices(), does not find
+ * 0000bb15, and disconnects 240 ms later (reason=0x13) before any write or SMP
+ * pairing.
+ *
+ * When HeyAccessory registers 0000aa15, this bridge captures its 5 ATT handles
+ * by UUID and transparently spawns a shadow 0000bb15 service on the same
+ * server_if with exact BES2700 MCU UUIDs/properties/permissions, swallowing
+ * shadow lifecycle callbacks and bidirectionally remapping ATT handles across
+ * read/write/response/indication/confirmation paths.
+ * ============================================================================ */
+
+typedef void (*cpp_operator_delete_fn)(void* p);
+
+static const uint8_t kBtBaseUuidTail[12] = {
+    0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x80, 0x5f, 0x9b, 0x34, 0xfb
+};
+
+static uint16_t uuid16_from_bt_base(const uint8_t uuid[16]) {
+    if (uuid[0] != 0x00u || uuid[1] != 0x00u) {
+        return 0u;
+    }
+    if (memcmp(uuid + 4, kBtBaseUuidTail, sizeof(kBtBaseUuidTail)) != 0) {
+        return 0u;
+    }
+    return (uint16_t)(((uint16_t)uuid[2] << 8) | uuid[3]);
+}
+
+static void fill_bt_base_uuid16(uint8_t out[16], uint16_t uuid16) {
+    out[0] = 0x00u;
+    out[1] = 0x00u;
+    out[2] = (uint8_t)(uuid16 >> 8);
+    out[3] = (uint8_t)(uuid16 & 0xffu);
+    memcpy(out + 4, kBtBaseUuidTail, sizeof(kBtBaseUuidTail));
+}
+
+static void reset_bb15_shadow_locked(void) {
+    g_aa15_server_if = -1;
+    memset(g_aa15_handles, 0, sizeof(g_aa15_handles));
+    memset(g_bb15_handles, 0, sizeof(g_bb15_handles));
+    g_bb15_shadow_deleting_hdl = 0;
+    g_bb15_shadow_pending = 0;
+    g_bb15_shadow_cancel_on_add = 0;
+    g_bb15_shadow_ready = 0;
+    memset(g_bb15_conns, 0, sizeof(g_bb15_conns));
+    g_bb15_conn_cursor = 0;
+    memset(g_bb15_bdas, 0, sizeof(g_bb15_bdas));
+    g_bb15_bda_cursor = 0;
+    memset(g_bb15_trans, 0, sizeof(g_bb15_trans));
+    g_bb15_trans_cursor = 0;
+}
+
+static void bda_set_bb15_locked(const void* bda, int uses) {
+    if (!bda) {
+        return;
+    }
+    const uint8_t* addr = (const uint8_t*)bda;
+    if (uses) {
+        int free_slot = -1;
+        for (unsigned i = 0; i < GW_MAX_BB15_CONNS; ++i) {
+            if (g_bb15_bdas[i].in_use && memcmp(g_bb15_bdas[i].bda, addr, 6) == 0) {
+                return;
+            }
+            if (!g_bb15_bdas[i].in_use && free_slot < 0) {
+                free_slot = (int)i;
+            }
+        }
+        unsigned slot = (free_slot >= 0) ? (unsigned)free_slot
+                                         : (g_bb15_bda_cursor++ % GW_MAX_BB15_CONNS);
+        g_bb15_bdas[slot].in_use = 1;
+        memcpy(g_bb15_bdas[slot].bda, addr, 6);
+    } else {
+        for (unsigned i = 0; i < GW_MAX_BB15_CONNS; ++i) {
+            if (g_bb15_bdas[i].in_use && memcmp(g_bb15_bdas[i].bda, addr, 6) == 0) {
+                g_bb15_bdas[i].in_use = 0;
+                memset(g_bb15_bdas[i].bda, 0, 6);
+            }
+        }
+    }
+}
+
+static int bda_uses_bb15_locked(const void* bda) {
+    if (!bda) {
+        return 0;
+    }
+    const uint8_t* addr = (const uint8_t*)bda;
+    for (unsigned i = 0; i < GW_MAX_BB15_CONNS; ++i) {
+        if (g_bb15_bdas[i].in_use && memcmp(g_bb15_bdas[i].bda, addr, 6) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint16_t map_bb_to_aa_locked(uint16_t h) {
+    if (!g_bb15_shadow_ready || h == 0u) {
+        return 0u;
+    }
+    for (unsigned i = 0; i < GW_BB15_ELEM_COUNT; ++i) {
+        if (g_bb15_handles[i] == h) {
+            return g_aa15_handles[i];
+        }
+    }
+    return 0u;
+}
+
+static uint16_t map_aa_to_bb_locked(uint16_t h) {
+    if (!g_bb15_shadow_ready || h == 0u) {
+        return 0u;
+    }
+    for (unsigned i = 0; i < GW_BB15_ELEM_COUNT; ++i) {
+        if (g_aa15_handles[i] == h) {
+            return g_bb15_handles[i];
+        }
+    }
+    return 0u;
+}
+
+static void conn_set_bb15_locked(int conn_id, int uses, int purge_trans) {
+    if (uses) {
+        int free_slot = -1;
+        for (unsigned i = 0; i < GW_MAX_BB15_CONNS; ++i) {
+            if (g_bb15_conns[i].in_use && g_bb15_conns[i].conn_id == conn_id) {
+                return;
+            }
+            if (!g_bb15_conns[i].in_use && free_slot < 0) {
+                free_slot = (int)i;
+            }
+        }
+        unsigned slot = (free_slot >= 0) ? (unsigned)free_slot
+                                         : (g_bb15_conn_cursor++ % GW_MAX_BB15_CONNS);
+        g_bb15_conns[slot].in_use = 1;
+        g_bb15_conns[slot].conn_id = conn_id;
+    } else {
+        for (unsigned i = 0; i < GW_MAX_BB15_CONNS; ++i) {
+            if (g_bb15_conns[i].in_use && g_bb15_conns[i].conn_id == conn_id) {
+                g_bb15_conns[i].in_use = 0;
+                g_bb15_conns[i].conn_id = 0;
+            }
+        }
+        if (purge_trans) {
+            for (unsigned i = 0; i < GW_MAX_BB15_TRANS; ++i) {
+                if (g_bb15_trans[i].in_use && g_bb15_trans[i].conn_id == conn_id) {
+                    g_bb15_trans[i].in_use = 0;
+                }
+            }
+        }
+    }
+}
+
+static int conn_uses_bb15_locked(int conn_id) {
+    for (unsigned i = 0; i < GW_MAX_BB15_CONNS; ++i) {
+        if (g_bb15_conns[i].in_use && g_bb15_conns[i].conn_id == conn_id) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void trans_record_bb15_locked(int conn_id, int trans_id, uint16_t orig_bb_h) {
+    int free_slot = -1;
+    for (unsigned i = 0; i < GW_MAX_BB15_TRANS; ++i) {
+        if (g_bb15_trans[i].in_use &&
+            g_bb15_trans[i].conn_id == conn_id &&
+            g_bb15_trans[i].trans_id == trans_id) {
+            g_bb15_trans[i].orig_bb_handle = orig_bb_h;
+            return;
+        }
+        if (!g_bb15_trans[i].in_use && free_slot < 0) {
+            free_slot = (int)i;
+        }
+    }
+    unsigned slot = (free_slot >= 0) ? (unsigned)free_slot
+                                     : (g_bb15_trans_cursor++ % GW_MAX_BB15_TRANS);
+    g_bb15_trans[slot].in_use = 1;
+    g_bb15_trans[slot].conn_id = conn_id;
+    g_bb15_trans[slot].trans_id = trans_id;
+    g_bb15_trans[slot].orig_bb_handle = orig_bb_h;
+}
+
+static int trans_take_bb15_locked(int conn_id, int trans_id, uint16_t* out_bb_h) {
+    for (unsigned i = 0; i < GW_MAX_BB15_TRANS; ++i) {
+        if (g_bb15_trans[i].in_use &&
+            g_bb15_trans[i].conn_id == conn_id &&
+            g_bb15_trans[i].trans_id == trans_id) {
+            *out_bb_h = g_bb15_trans[i].orig_bb_handle;
+            g_bb15_trans[i].in_use = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void spawn_bb15_shadow_service(int server_if) {
+    bt_gatts_add_service_fn orig_add = NULL;
+    void* aosp_handle = NULL;
+    pthread_mutex_lock(&g_shim_lock);
+    if (!g_bb15_shadow_pending || g_bb15_shadow_cancel_on_add || g_aa15_server_if != server_if) {
+        if (g_aa15_server_if == server_if) {
+            g_bb15_shadow_pending = 0;
+            g_bb15_shadow_cancel_on_add = 0;
+            if (g_aa15_handles[0] == 0u && g_bb15_shadow_deleting_hdl == 0u &&
+                g_bb15_handles[0] == 0u) {
+                g_aa15_server_if = -1;
+            }
+        }
+        pthread_mutex_unlock(&g_shim_lock);
+        return;
+    }
+    orig_add = g_orig_gatts_add_service;
+    aosp_handle = g_aosp_handle;
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (!orig_add) {
+        pthread_mutex_lock(&g_shim_lock);
+        g_bb15_shadow_pending = 0;
+        g_bb15_shadow_cancel_on_add = 0;
+        pthread_mutex_unlock(&g_shim_lock);
+        return;
+    }
+
+    const size_t nbytes = GW_BB15_ELEM_COUNT * sizeof(gw_btgatt_db_element_t);
+    /* AOSP 11 btif_gatts_add_service moves std::vector and frees via libc++ _ZdlPv. */
+    cpp_operator_new_fn op_new = (cpp_operator_new_fn)dlsym(RTLD_DEFAULT, "_Znwj");
+    if (!op_new && aosp_handle) {
+        op_new = (cpp_operator_new_fn)dlsym(aosp_handle, "_Znwj");
+    }
+    cpp_operator_delete_fn op_del = (cpp_operator_delete_fn)dlsym(RTLD_DEFAULT, "_ZdlPv");
+    if (!op_del && aosp_handle) {
+        op_del = (cpp_operator_delete_fn)dlsym(aosp_handle, "_ZdlPv");
+    }
+
+    int used_cpp_new = 0;
+    gw_btgatt_db_element_t* elems = NULL;
+    if (op_new) {
+        elems = (gw_btgatt_db_element_t*)op_new(nbytes);
+        used_cpp_new = 1;
+    } else {
+        elems = (gw_btgatt_db_element_t*)malloc(nbytes);
+    }
+    if (!elems) {
+        ALOGE("spawn_bb15_shadow_service: OOM (%zu B)", nbytes);
+        pthread_mutex_lock(&g_shim_lock);
+        g_bb15_shadow_pending = 0;
+        pthread_mutex_unlock(&g_shim_lock);
+        return;
+    }
+    memset(elems, 0, nbytes);
+
+    /* Exact BES2700 MCU oppo_ble_dtp_server_add_services (m55c1.bin) table: */
+    elems[0].type = BTGATT_DB_PRIMARY_SERVICE;
+    fill_bt_base_uuid16(elems[0].uuid, 0xbb15u);
+
+    elems[1].type = BTGATT_DB_CHARACTERISTIC;
+    fill_bt_base_uuid16(elems[1].uuid, 0xbb16u);
+    elems[1].properties = 0x50u;
+    elems[1].permissions = 0x03f7u;
+
+    elems[2].type = BTGATT_DB_DESCRIPTOR;
+    fill_bt_base_uuid16(elems[2].uuid, 0x2902u);
+    elems[2].properties = 0x48u;
+    elems[2].permissions = 0x03f7u;
+
+    elems[3].type = BTGATT_DB_DESCRIPTOR;
+    fill_bt_base_uuid16(elems[3].uuid, 0xbb18u);
+    elems[3].properties = 0x08u;
+    elems[3].permissions = 0x0010u;
+
+    elems[4].type = BTGATT_DB_CHARACTERISTIC;
+    fill_bt_base_uuid16(elems[4].uuid, 0xbb17u);
+    elems[4].properties = 0x04u;
+    elems[4].permissions = 0x0010u;
+
+    gw_btgatt_db_vec_t vec;
+    vec.begin = elems;
+    vec.end = elems + GW_BB15_ELEM_COUNT;
+    vec.end_cap = elems + GW_BB15_ELEM_COUNT;
+
+    int rc = orig_add(server_if, &vec);
+    /* If backend did not take ownership of vec.begin (error or mock), free it safely. */
+    if (vec.begin != NULL) {
+        if (used_cpp_new && op_del) {
+            op_del(vec.begin);
+        } else if (!used_cpp_new) {
+            free(vec.begin);
+        }
+    }
+    if (rc != 0) {
+        ALOGE("spawn_bb15_shadow_service(server_if=%d) failed rc=%d", server_if, rc);
+        pthread_mutex_lock(&g_shim_lock);
+        g_bb15_shadow_pending = 0;
+        pthread_mutex_unlock(&g_shim_lock);
+    } else {
+        ALOGI("spawn_bb15_shadow_service(server_if=%d) queued shadow 0000bb15 (5 elems)",
+              server_if);
+    }
+}
+
+static void shim_gatts_connection_cb(int conn_id, int server_if, int connected, const void* bda) {
+    bt_gatts_connection_cb_fn orig_cb = NULL;
+    pthread_mutex_lock(&g_shim_lock);
+    if (g_orig_gatts_cb_valid) {
+        orig_cb = (bt_gatts_connection_cb_fn)(uintptr_t)g_orig_gatts_cb[BT_GATTS_CB_SLOT_CONNECTION];
+    }
+    if (connected) {
+        if (g_bb15_shadow_ready && server_if == g_aa15_server_if && bda_uses_bb15_locked(bda)) {
+            conn_set_bb15_locked(conn_id, 1, 0);
+        }
+    } else {
+        conn_set_bb15_locked(conn_id, 0, 1);
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (orig_cb) {
+        orig_cb(conn_id, server_if, connected, bda);
+    }
+}
+
+static void shim_gatts_service_added_cb(int status, int server_if, gw_btgatt_db_vec_t* service) {
+    bt_gatts_service_added_cb_fn orig_cb = NULL;
+    uint16_t svc_uuid16 = 0u;
+    size_t count = 0u;
+    uint16_t captured[GW_BB15_ELEM_COUNT];
+    memset(captured, 0, sizeof(captured));
+
+    if (service && service->begin && service->end > service->begin) {
+        uintptr_t diff_bytes = (uintptr_t)service->end - (uintptr_t)service->begin;
+        if ((diff_bytes % sizeof(gw_btgatt_db_element_t)) == 0u) {
+            count = diff_bytes / sizeof(gw_btgatt_db_element_t);
+            if (count > 256u) {
+                count = 0u;
+            }
+        }
+    }
+
+    if (count > 0u && service->begin[0].type == BTGATT_DB_PRIMARY_SERVICE) {
+        svc_uuid16 = uuid16_from_bt_base(service->begin[0].uuid);
+    }
+
+    if (svc_uuid16 == 0xbb15u) {
+        int swallow = 0;
+        uint16_t cancel_del_hdl = 0u;
+        bt_gatts_delete_service_fn del_fn = NULL;
+        pthread_mutex_lock(&g_shim_lock);
+        if (g_orig_gatts_cb_valid) {
+            orig_cb = (bt_gatts_service_added_cb_fn)(uintptr_t)
+                g_orig_gatts_cb[BT_GATTS_CB_SLOT_SERVICE_ADDED];
+        }
+        if (server_if == g_aa15_server_if && g_bb15_shadow_pending) {
+            swallow = 1;
+            g_bb15_shadow_pending = 0;
+            int canceled = g_bb15_shadow_cancel_on_add;
+            g_bb15_shadow_cancel_on_add = 0;
+            if (status == 0) {
+                for (size_t i = 0; i < count; ++i) {
+                    const gw_btgatt_db_element_t* el = &service->begin[i];
+                    uint16_t u16 = uuid16_from_bt_base(el->uuid);
+                    uint16_t h = (el->type == BTGATT_DB_PRIMARY_SERVICE && el->attribute_handle == 0u)
+                                     ? el->start_handle
+                                     : el->attribute_handle;
+                    if (el->type == BTGATT_DB_PRIMARY_SERVICE && u16 == 0xbb15u) {
+                        captured[0] = h;
+                    } else if (el->type == BTGATT_DB_CHARACTERISTIC && u16 == 0xbb16u) {
+                        captured[1] = h;
+                    } else if (el->type == BTGATT_DB_DESCRIPTOR && u16 == 0x2902u) {
+                        captured[2] = h;
+                    } else if (el->type == BTGATT_DB_DESCRIPTOR && u16 == 0xbb18u) {
+                        captured[3] = h;
+                    } else if (el->type == BTGATT_DB_CHARACTERISTIC && u16 == 0xbb17u) {
+                        captured[4] = h;
+                    }
+                }
+                if (canceled) {
+                    if (captured[0] != 0u && g_orig_gatts_delete_service != NULL) {
+                        cancel_del_hdl = captured[0];
+                        g_bb15_shadow_deleting_hdl = cancel_del_hdl;
+                        del_fn = g_orig_gatts_delete_service;
+                    }
+                } else if (captured[0] && captured[1] && captured[2] && captured[3] && captured[4]) {
+                    memcpy(g_bb15_handles, captured, sizeof(g_bb15_handles));
+                    g_bb15_shadow_ready = 1;
+                    ALOGI("Shadow 0000bb15 ready (server_if=%d): "
+                          "svc %u<->%u, 16:%u<->%u, 2902:%u<->%u, 18:%u<->%u, 17:%u<->%u",
+                          server_if,
+                          (unsigned)g_aa15_handles[0], (unsigned)g_bb15_handles[0],
+                          (unsigned)g_aa15_handles[1], (unsigned)g_bb15_handles[1],
+                          (unsigned)g_aa15_handles[2], (unsigned)g_bb15_handles[2],
+                          (unsigned)g_aa15_handles[3], (unsigned)g_bb15_handles[3],
+                          (unsigned)g_aa15_handles[4], (unsigned)g_bb15_handles[4]);
+                } else {
+                    ALOGE("Shadow 0000bb15 incomplete handles: [%u,%u,%u,%u,%u]",
+                          (unsigned)captured[0], (unsigned)captured[1], (unsigned)captured[2],
+                          (unsigned)captured[3], (unsigned)captured[4]);
+                }
+            } else {
+                ALOGE("Shadow 0000bb15 add_service callback failed status=%d", status);
+            }
+        }
+        pthread_mutex_unlock(&g_shim_lock);
+        if (cancel_del_hdl != 0u && del_fn != NULL) {
+            (void)del_fn(server_if, (int)cancel_del_hdl);
+        }
+        if (swallow) {
+            return;
+        }
+        if (orig_cb) {
+            orig_cb(status, server_if, service);
+        }
+        return;
+    }
+
+    int need_spawn_bb15 = 0;
+    pthread_mutex_lock(&g_shim_lock);
+    if (g_orig_gatts_cb_valid) {
+        orig_cb = (bt_gatts_service_added_cb_fn)(uintptr_t)
+            g_orig_gatts_cb[BT_GATTS_CB_SLOT_SERVICE_ADDED];
+    }
+    if (svc_uuid16 == 0xaa15u && status == 0) {
+        for (size_t i = 0; i < count; ++i) {
+            const gw_btgatt_db_element_t* el = &service->begin[i];
+            uint16_t u16 = uuid16_from_bt_base(el->uuid);
+            uint16_t h = (el->type == BTGATT_DB_PRIMARY_SERVICE && el->attribute_handle == 0u)
+                             ? el->start_handle
+                             : el->attribute_handle;
+            if (el->type == BTGATT_DB_PRIMARY_SERVICE && u16 == 0xaa15u) {
+                captured[0] = h;
+            } else if (el->type == BTGATT_DB_CHARACTERISTIC && u16 == 0xaa16u) {
+                captured[1] = h;
+            } else if (el->type == BTGATT_DB_DESCRIPTOR && u16 == 0x2902u) {
+                captured[2] = h;
+            } else if (el->type == BTGATT_DB_DESCRIPTOR && u16 == 0xaa18u) {
+                captured[3] = h;
+            } else if (el->type == BTGATT_DB_CHARACTERISTIC && u16 == 0xaa17u) {
+                captured[4] = h;
+            }
+        }
+        if (captured[0] && captured[1] && captured[2] && captured[3] && captured[4]) {
+            if (g_aa15_server_if == server_if && (g_bb15_shadow_ready || g_bb15_shadow_pending)) {
+                /* Reuse existing live/pending shadow on same server_if, just refresh aa15 handles. */
+                memcpy(g_aa15_handles, captured, sizeof(g_aa15_handles));
+                g_bb15_shadow_cancel_on_add = 0;
+            } else {
+                uint16_t prev_del_hdl =
+                    (g_aa15_server_if == server_if) ? g_bb15_shadow_deleting_hdl : 0u;
+                reset_bb15_shadow_locked();
+                g_aa15_server_if = server_if;
+                g_bb15_shadow_deleting_hdl = prev_del_hdl;
+                memcpy(g_aa15_handles, captured, sizeof(g_aa15_handles));
+                g_bb15_shadow_pending = 1;
+                need_spawn_bb15 = 1;
+            }
+        } else {
+            ALOGE("Captured incomplete 0000aa15 handles: [%u,%u,%u,%u,%u]",
+                  (unsigned)captured[0], (unsigned)captured[1], (unsigned)captured[2],
+                  (unsigned)captured[3], (unsigned)captured[4]);
+        }
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (orig_cb) {
+        orig_cb(status, server_if, service);
+    }
+    if (need_spawn_bb15) {
+        spawn_bb15_shadow_service(server_if);
+    }
+}
+
+static void shim_gatts_service_stopped_cb(int status, int server_if, int srvc_handle) {
+    bt_gatts_service_hdl_cb_fn orig_cb = NULL;
+    int swallow = 0;
+
+    pthread_mutex_lock(&g_shim_lock);
+    if (g_orig_gatts_cb_valid) {
+        orig_cb = (bt_gatts_service_hdl_cb_fn)(uintptr_t)
+            g_orig_gatts_cb[BT_GATTS_CB_SLOT_SERVICE_STOPPED];
+    }
+    if (srvc_handle > 0 && server_if == g_aa15_server_if &&
+        (srvc_handle == (int)g_bb15_handles[0] ||
+         srvc_handle == (int)g_bb15_shadow_deleting_hdl)) {
+        swallow = 1;
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (!swallow && orig_cb) {
+        orig_cb(status, server_if, srvc_handle);
+    }
+}
+
+static void shim_gatts_service_deleted_cb(int status, int server_if, int srvc_handle) {
+    bt_gatts_service_hdl_cb_fn orig_cb = NULL;
+    int swallow = 0;
+
+    pthread_mutex_lock(&g_shim_lock);
+    if (g_orig_gatts_cb_valid) {
+        orig_cb = (bt_gatts_service_hdl_cb_fn)(uintptr_t)
+            g_orig_gatts_cb[BT_GATTS_CB_SLOT_SERVICE_DELETED];
+    }
+    if (srvc_handle > 0 && server_if == g_aa15_server_if &&
+        srvc_handle == (int)g_bb15_shadow_deleting_hdl &&
+        srvc_handle != (int)g_bb15_handles[0]) {
+        /* Stale prior shadow delete completed after a rapid re-add; preserve active shadow state. */
+        swallow = 1;
+        g_bb15_shadow_deleting_hdl = 0;
+        if (g_aa15_handles[0] == 0u && g_bb15_handles[0] == 0u && !g_bb15_shadow_pending) {
+            g_aa15_server_if = -1;
+        }
+    } else if (srvc_handle > 0 && server_if == g_aa15_server_if &&
+               (srvc_handle == (int)g_bb15_handles[0] ||
+                srvc_handle == (int)g_bb15_shadow_deleting_hdl)) {
+        swallow = 1;
+        g_bb15_shadow_deleting_hdl = 0;
+        g_bb15_shadow_ready = 0;
+        g_bb15_shadow_pending = 0;
+        g_bb15_shadow_cancel_on_add = 0;
+        memset(g_bb15_handles, 0, sizeof(g_bb15_handles));
+        if (g_aa15_handles[0] == 0u) {
+            g_aa15_server_if = -1;
+        }
+    } else if (srvc_handle > 0 && server_if == g_aa15_server_if &&
+               srvc_handle == (int)g_aa15_handles[0]) {
+        memset(g_aa15_handles, 0, sizeof(g_aa15_handles));
+        if (g_bb15_shadow_deleting_hdl == 0u && g_bb15_handles[0] == 0u && !g_bb15_shadow_pending) {
+            g_aa15_server_if = -1;
+        }
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (!swallow && orig_cb) {
+        orig_cb(status, server_if, srvc_handle);
+    }
+}
+
+static void dispatch_gatts_req_read(unsigned slot, int conn_id, int trans_id, const void* bda,
+                                    int attr_handle, int offset, int is_long) {
+    bt_gatts_req_read_cb_fn orig_cb = NULL;
+    int fwd_handle = attr_handle;
+
+    pthread_mutex_lock(&g_shim_lock);
+    if (g_orig_gatts_cb_valid) {
+        orig_cb = (bt_gatts_req_read_cb_fn)(uintptr_t)g_orig_gatts_cb[slot];
+    }
+    if (attr_handle > 0 && attr_handle <= 0xffff) {
+        uint16_t mapped = map_bb_to_aa_locked((uint16_t)attr_handle);
+        if (mapped != 0u) {
+            conn_set_bb15_locked(conn_id, 1, 0);
+            bda_set_bb15_locked(bda, 1);
+            trans_record_bb15_locked(conn_id, trans_id, (uint16_t)attr_handle);
+            fwd_handle = (int)mapped;
+        } else if (map_aa_to_bb_locked((uint16_t)attr_handle) != 0u) {
+            conn_set_bb15_locked(conn_id, 0, 0);
+            bda_set_bb15_locked(bda, 0);
+        }
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (orig_cb) {
+        orig_cb(conn_id, trans_id, bda, fwd_handle, offset, is_long);
+    }
+}
+
+static void shim_gatts_req_read_char_cb(int conn_id, int trans_id, const void* bda,
+                                        int attr_handle, int offset, int is_long) {
+    dispatch_gatts_req_read(BT_GATTS_CB_SLOT_REQ_READ_CHAR,
+                            conn_id, trans_id, bda, attr_handle, offset, is_long);
+}
+
+static void shim_gatts_req_read_desc_cb(int conn_id, int trans_id, const void* bda,
+                                        int attr_handle, int offset, int is_long) {
+    dispatch_gatts_req_read(BT_GATTS_CB_SLOT_REQ_READ_DESC,
+                            conn_id, trans_id, bda, attr_handle, offset, is_long);
+}
+
+static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, const void* bda,
+                                     int attr_handle, int offset, int need_rsp,
+                                     int is_prep, void* value_vec) {
+    bt_gatts_req_write_cb_fn orig_cb = NULL;
+    int fwd_handle = attr_handle;
+
+    pthread_mutex_lock(&g_shim_lock);
+    if (g_orig_gatts_cb_valid) {
+        orig_cb = (bt_gatts_req_write_cb_fn)(uintptr_t)g_orig_gatts_cb[slot];
+    }
+    if (attr_handle > 0 && attr_handle <= 0xffff) {
+        uint16_t mapped = map_bb_to_aa_locked((uint16_t)attr_handle);
+        if (mapped != 0u) {
+            conn_set_bb15_locked(conn_id, 1, 0);
+            bda_set_bb15_locked(bda, 1);
+            if (need_rsp || is_prep) {
+                trans_record_bb15_locked(conn_id, trans_id, (uint16_t)attr_handle);
+            }
+            fwd_handle = (int)mapped;
+        } else if (map_aa_to_bb_locked((uint16_t)attr_handle) != 0u) {
+            conn_set_bb15_locked(conn_id, 0, 0);
+            bda_set_bb15_locked(bda, 0);
+        }
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (orig_cb) {
+        orig_cb(conn_id, trans_id, bda, fwd_handle, offset, need_rsp, is_prep, value_vec);
+    }
+}
+
+static void shim_gatts_req_write_char_cb(int conn_id, int trans_id, const void* bda,
+                                         int attr_handle, int offset, int need_rsp,
+                                         int is_prep, void* value_vec) {
+    dispatch_gatts_req_write(BT_GATTS_CB_SLOT_REQ_WRITE_CHAR,
+                             conn_id, trans_id, bda, attr_handle, offset,
+                             need_rsp, is_prep, value_vec);
+}
+
+static void shim_gatts_req_write_desc_cb(int conn_id, int trans_id, const void* bda,
+                                         int attr_handle, int offset, int need_rsp,
+                                         int is_prep, void* value_vec) {
+    dispatch_gatts_req_write(BT_GATTS_CB_SLOT_REQ_WRITE_DESC,
+                             conn_id, trans_id, bda, attr_handle, offset,
+                             need_rsp, is_prep, value_vec);
+}
+
+static void shim_gatts_rsp_confirm_cb(int status, int handle) {
+    bt_gatts_rsp_confirm_cb_fn orig_cb = NULL;
+    int fwd_handle = handle;
+
+    pthread_mutex_lock(&g_shim_lock);
+    if (g_orig_gatts_cb_valid) {
+        orig_cb = (bt_gatts_rsp_confirm_cb_fn)(uintptr_t)
+            g_orig_gatts_cb[BT_GATTS_CB_SLOT_RSP_CONFIRM];
+    }
+    if (handle > 0 && handle <= 0xffff) {
+        uint16_t mapped = map_bb_to_aa_locked((uint16_t)handle);
+        if (mapped != 0u) {
+            fwd_handle = (int)mapped;
+        }
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (orig_cb) {
+        orig_cb(status, fwd_handle);
+    }
+}
+
+static int shim_gatt_init(const void* callbacks) {
+    bt_gatt_init_fn orig_init = NULL;
+    const void* pass_cb = callbacks;
+
+    pthread_mutex_lock(&g_shim_lock);
+    orig_init = g_orig_gatt_init;
+    reset_bb15_shadow_locked();
+    if (callbacks) {
+        const uint32_t* cb_words = (const uint32_t*)callbacks;
+        if (cb_words[0] == AOSP_GATT_CB_WORDS * sizeof(uint32_t) && cb_words[2] != 0u) {
+            const uint32_t* orig_srv_cb = (const uint32_t*)(uintptr_t)cb_words[2];
+            memcpy(g_shim_gatt_cb, cb_words, AOSP_GATT_CB_WORDS * sizeof(uint32_t));
+            memcpy(g_orig_gatts_cb, orig_srv_cb, AOSP_GATT_SERVER_CB_WORDS * sizeof(uint32_t));
+            memcpy(g_shim_gatts_cb, orig_srv_cb, AOSP_GATT_SERVER_CB_WORDS * sizeof(uint32_t));
+
+            g_shim_gatts_cb[BT_GATTS_CB_SLOT_CONNECTION] =
+                (uint32_t)(uintptr_t)&shim_gatts_connection_cb;
+            g_shim_gatts_cb[BT_GATTS_CB_SLOT_SERVICE_ADDED] =
+                (uint32_t)(uintptr_t)&shim_gatts_service_added_cb;
+            g_shim_gatts_cb[BT_GATTS_CB_SLOT_SERVICE_STOPPED] =
+                (uint32_t)(uintptr_t)&shim_gatts_service_stopped_cb;
+            g_shim_gatts_cb[BT_GATTS_CB_SLOT_SERVICE_DELETED] =
+                (uint32_t)(uintptr_t)&shim_gatts_service_deleted_cb;
+            g_shim_gatts_cb[BT_GATTS_CB_SLOT_REQ_READ_CHAR] =
+                (uint32_t)(uintptr_t)&shim_gatts_req_read_char_cb;
+            g_shim_gatts_cb[BT_GATTS_CB_SLOT_REQ_READ_DESC] =
+                (uint32_t)(uintptr_t)&shim_gatts_req_read_desc_cb;
+            g_shim_gatts_cb[BT_GATTS_CB_SLOT_REQ_WRITE_CHAR] =
+                (uint32_t)(uintptr_t)&shim_gatts_req_write_char_cb;
+            g_shim_gatts_cb[BT_GATTS_CB_SLOT_REQ_WRITE_DESC] =
+                (uint32_t)(uintptr_t)&shim_gatts_req_write_desc_cb;
+            g_shim_gatts_cb[BT_GATTS_CB_SLOT_RSP_CONFIRM] =
+                (uint32_t)(uintptr_t)&shim_gatts_rsp_confirm_cb;
+
+            g_shim_gatt_cb[2] = (uint32_t)(uintptr_t)&g_shim_gatts_cb[0];
+            g_orig_gatts_cb_valid = 1;
+            pass_cb = &g_shim_gatt_cb[0];
+        }
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (!orig_init) {
+        return 1; /* BT_STATUS_FAIL */
+    }
+    ALOGI("shim_gatt_init wrapping btgatt_server_callbacks_t (hooked=%d)",
+          pass_cb == (const void*)&g_shim_gatt_cb[0]);
+    return orig_init(pass_cb);
+}
+
+static void shim_gatt_cleanup(void) {
+    bt_gatt_cleanup_fn orig_cleanup = NULL;
+    pthread_mutex_lock(&g_shim_lock);
+    orig_cleanup = g_orig_gatt_cleanup;
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (orig_cleanup) {
+        orig_cleanup();
+    }
+
+    pthread_mutex_lock(&g_shim_lock);
+    reset_bb15_shadow_locked();
+    g_orig_gatts_cb_valid = 0;
+    memset(g_orig_gatts_cb, 0, sizeof(g_orig_gatts_cb));
+    pthread_mutex_unlock(&g_shim_lock);
+}
+
+static int shim_gatts_unregister_server(int server_if) {
+    bt_gatts_unregister_server_fn orig_fn = NULL;
+    pthread_mutex_lock(&g_shim_lock);
+    orig_fn = g_orig_gatts_unregister_server;
+    if (server_if == g_aa15_server_if) {
+        reset_bb15_shadow_locked();
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (!orig_fn) {
+        return 1;
+    }
+    return orig_fn(server_if);
+}
+
+static int shim_gatts_stop_service(int server_if, int service_handle) {
+    bt_gatts_stop_service_fn orig_fn = NULL;
+    uint16_t bb_srvc_hdl = 0u;
+
+    pthread_mutex_lock(&g_shim_lock);
+    orig_fn = g_orig_gatts_stop_service;
+    if (g_bb15_shadow_ready && server_if == g_aa15_server_if &&
+        service_handle == (int)g_aa15_handles[0]) {
+        bb_srvc_hdl = g_bb15_handles[0];
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (!orig_fn) {
+        return 1;
+    }
+    int rc = orig_fn(server_if, service_handle);
+    if (bb_srvc_hdl != 0u) {
+        (void)orig_fn(server_if, (int)bb_srvc_hdl);
+    }
+    return rc;
+}
+
+static int shim_gatts_delete_service(int server_if, int service_handle) {
+    bt_gatts_delete_service_fn orig_fn = NULL;
+    uint16_t bb_srvc_hdl = 0u;
+
+    pthread_mutex_lock(&g_shim_lock);
+    orig_fn = g_orig_gatts_delete_service;
+    if (server_if == g_aa15_server_if && service_handle == (int)g_aa15_handles[0]) {
+        if (g_bb15_shadow_ready && g_bb15_handles[0] != 0u) {
+            bb_srvc_hdl = g_bb15_handles[0];
+            g_bb15_shadow_deleting_hdl = bb_srvc_hdl;
+        } else if (g_bb15_shadow_pending) {
+            g_bb15_shadow_cancel_on_add = 1;
+        }
+        g_bb15_shadow_ready = 0;
+        memset(g_bb15_conns, 0, sizeof(g_bb15_conns));
+        g_bb15_conn_cursor = 0;
+        memset(g_bb15_trans, 0, sizeof(g_bb15_trans));
+        g_bb15_trans_cursor = 0;
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (!orig_fn) {
+        return 1;
+    }
+    int rc = orig_fn(server_if, service_handle);
+    if (bb_srvc_hdl != 0u) {
+        (void)orig_fn(server_if, (int)bb_srvc_hdl);
+    }
+    return rc;
+}
+
+static int shim_gatts_send_indication(int server_if, int attribute_handle, int conn_id,
+                                      int confirm, void* value_vec) {
+    bt_gatts_send_indication_fn orig_fn = NULL;
+    int fwd_handle = attribute_handle;
+
+    pthread_mutex_lock(&g_shim_lock);
+    orig_fn = g_orig_gatts_send_indication;
+    if (g_bb15_shadow_ready && server_if == g_aa15_server_if &&
+        conn_uses_bb15_locked(conn_id) &&
+        attribute_handle > 0 && attribute_handle <= 0xffff) {
+        uint16_t mapped = map_aa_to_bb_locked((uint16_t)attribute_handle);
+        if (mapped != 0u) {
+            fwd_handle = (int)mapped;
+        }
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (!orig_fn) {
+        return 1;
+    }
+    return orig_fn(server_if, fwd_handle, conn_id, confirm, value_vec);
+}
+
+static int shim_gatts_send_response(int conn_id, int trans_id, int status,
+                                    const gw_btgatt_response_t* response) {
+    bt_gatts_send_response_fn orig_fn = NULL;
+    uint16_t orig_bb_handle = 0u;
+    int remap = 0;
+
+    pthread_mutex_lock(&g_shim_lock);
+    orig_fn = g_orig_gatts_send_response;
+    if (trans_take_bb15_locked(conn_id, trans_id, &orig_bb_handle) && orig_bb_handle != 0u) {
+        remap = 1;
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (!orig_fn) {
+        return 1;
+    }
+    if (remap && response != NULL) {
+        gw_btgatt_response_t copy;
+        memcpy(&copy, response, sizeof(copy));
+        copy.handle = orig_bb_handle;
+        return orig_fn(conn_id, trans_id, status, &copy);
+    }
+    return orig_fn(conn_id, trans_id, status, response);
 }
 
 /*
@@ -566,8 +1516,8 @@ static int shim_gatts_add_service(int server_if, gw_btgatt_db_vec_t* service) {
                 int patched = 0;
                 for (size_t i = 0; i < count; ++i) {
                     gw_btgatt_db_element_t* el = &service->begin[i];
-                    if (i == 0 && el->type == 0u) {
-                        svc_uuid16 = (uint16_t)(((uint16_t)el->uuid[2] << 8) | el->uuid[3]);
+                    if (i == 0 && el->type == BTGATT_DB_PRIMARY_SERVICE) {
+                        svc_uuid16 = uuid16_from_bt_base(el->uuid);
                     }
                     if (el->type == BTGATT_DB_DESCRIPTOR) {
                         uint16_t p = el->permissions;
@@ -708,6 +1658,8 @@ static int shim_init(void* callbacks, uintptr_t a1, uintptr_t a2,
     g_user_custom_name = 0;
     g_commit_in_progress = 0;
     g_pending_mcu_ping_reply = 0;
+    g_mcu_ping_seq = 0;
+    reset_bb15_shadow_locked();
     pthread_mutex_unlock(&g_shim_lock);
 
     ALOGI("shim_init forwarding bt_callbacks_t (caller=%uB -> aosp=%uB, state_hook=%d, bdname_hook=%d)",
@@ -750,10 +1702,54 @@ static const void* shim_get_profile_interface(const char* profile_id) {
                     memcpy(g_gatt_iface, orig_gatt, AOSP_GATT_IFACE_WORDS * sizeof(uint32_t));
                     memcpy(g_gatt_server_iface, orig_server,
                            AOSP_GATT_SERVER_WORDS * sizeof(uint32_t));
+
+                    if (orig_gatt[BT_GATT_IFACE_SLOT_INIT] != 0u) {
+                        g_orig_gatt_init =
+                            (bt_gatt_init_fn)(uintptr_t)orig_gatt[BT_GATT_IFACE_SLOT_INIT];
+                        g_gatt_iface[BT_GATT_IFACE_SLOT_INIT] =
+                            (uint32_t)(uintptr_t)&shim_gatt_init;
+                    }
+                    if (orig_gatt[BT_GATT_IFACE_SLOT_CLEANUP] != 0u) {
+                        g_orig_gatt_cleanup =
+                            (bt_gatt_cleanup_fn)(uintptr_t)orig_gatt[BT_GATT_IFACE_SLOT_CLEANUP];
+                        g_gatt_iface[BT_GATT_IFACE_SLOT_CLEANUP] =
+                            (uint32_t)(uintptr_t)&shim_gatt_cleanup;
+                    }
+                    if (orig_server[BT_GATTS_SLOT_UNREGISTER_SERVER] != 0u) {
+                        g_orig_gatts_unregister_server = (bt_gatts_unregister_server_fn)(uintptr_t)
+                            orig_server[BT_GATTS_SLOT_UNREGISTER_SERVER];
+                        g_gatt_server_iface[BT_GATTS_SLOT_UNREGISTER_SERVER] =
+                            (uint32_t)(uintptr_t)&shim_gatts_unregister_server;
+                    }
                     g_orig_gatts_add_service =
                         (bt_gatts_add_service_fn)(uintptr_t)orig_server[BT_GATTS_SLOT_ADD_SERVICE];
                     g_gatt_server_iface[BT_GATTS_SLOT_ADD_SERVICE] =
                         (uint32_t)(uintptr_t)&shim_gatts_add_service;
+                    if (orig_server[BT_GATTS_SLOT_STOP_SERVICE] != 0u) {
+                        g_orig_gatts_stop_service = (bt_gatts_stop_service_fn)(uintptr_t)
+                            orig_server[BT_GATTS_SLOT_STOP_SERVICE];
+                        g_gatt_server_iface[BT_GATTS_SLOT_STOP_SERVICE] =
+                            (uint32_t)(uintptr_t)&shim_gatts_stop_service;
+                    }
+                    if (orig_server[BT_GATTS_SLOT_DELETE_SERVICE] != 0u) {
+                        g_orig_gatts_delete_service = (bt_gatts_delete_service_fn)(uintptr_t)
+                            orig_server[BT_GATTS_SLOT_DELETE_SERVICE];
+                        g_gatt_server_iface[BT_GATTS_SLOT_DELETE_SERVICE] =
+                            (uint32_t)(uintptr_t)&shim_gatts_delete_service;
+                    }
+                    if (orig_server[BT_GATTS_SLOT_SEND_INDICATION] != 0u) {
+                        g_orig_gatts_send_indication = (bt_gatts_send_indication_fn)(uintptr_t)
+                            orig_server[BT_GATTS_SLOT_SEND_INDICATION];
+                        g_gatt_server_iface[BT_GATTS_SLOT_SEND_INDICATION] =
+                            (uint32_t)(uintptr_t)&shim_gatts_send_indication;
+                    }
+                    if (orig_server[BT_GATTS_SLOT_SEND_RESPONSE] != 0u) {
+                        g_orig_gatts_send_response = (bt_gatts_send_response_fn)(uintptr_t)
+                            orig_server[BT_GATTS_SLOT_SEND_RESPONSE];
+                        g_gatt_server_iface[BT_GATTS_SLOT_SEND_RESPONSE] =
+                            (uint32_t)(uintptr_t)&shim_gatts_send_response;
+                    }
+
                     g_gatt_iface[BT_GATT_IFACE_SLOT_SERVER] =
                         (uint32_t)(uintptr_t)&g_gatt_server_iface[0];
                     g_gatt_ready = 1;

@@ -331,6 +331,7 @@ rm -f "$LIB_OUT/libbacktrace.so"
     -L"$SYSROOT/lib" -llog -lc -ldl "$RT_BUILTINS" "$CRT_SO_END" \
     -o "$LIB_OUT/libbluetooth.so"
 python3 "$SCRIPT_DIR/shims/patch_soname.py" "$AOSP_BT_LIB" "$LIB_OUT/libbluetoot0.so" libbluetooth.so libbluetoot0.so
+python3 "$SCRIPT_DIR/shims/patch_ble_public_adv.py" "$LIB_OUT/libbluetoot0.so"
 
 # Helper to link ARM32 Android 11 PIE executables
 link_exe() {
@@ -681,9 +682,10 @@ EOF
     unshare -Urpf env LD_LIBRARY_PATH=/system/lib \
         qemu-arm-static -L "$QROOT" "$WORK/qemu_bt_shim_test"
 
-    echo "=== [4d/5] Verifying libbluetooth.so BDNAME retry + MCU ping (20/21) + GATT 0x100->0x140 in QEMU ==="
+    echo "=== [4d/5] Verifying libbluetooth.so BDNAME + MCU ping (20/21) + GATT 0x100->0x140 + 0000bb15 shadow bridge in QEMU ==="
     cat > "$WORK/mock_libbluetoot0.c" <<'EOF'
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct { int type; int len; void* val; } prop_t;
@@ -705,17 +707,39 @@ typedef struct {
     db_elem_t* end;
     db_elem_t* end_cap;
 } db_vec_t;
+typedef struct {
+    uint8_t  value[600];
+    uint16_t handle;
+    uint16_t offset;
+    uint16_t len;
+    uint8_t  auth_req;
+    uint8_t  _pad;
+} gatt_resp_t;
 
 typedef void (*adapter_state_cb_t)(int);
 typedef void (*adapter_props_cb_t)(int, int, prop_t*);
+typedef void (*gatts_conn_cb_t)(int, int, int, const void*);
+typedef void (*gatts_svc_added_cb_t)(int, int, db_vec_t*);
+typedef void (*gatts_svc_hdl_cb_t)(int, int, int);
+typedef void (*gatts_req_write_cb_t)(int, int, const void*, int, int, int, int, void*);
 
 static adapter_state_cb_t g_state_cb = 0;
 static adapter_props_cb_t g_cb = 0;
+static const uint32_t* g_gatts_cb = 0;
 static int g_ready = 0;
 static int g_mode = 0; /* 0 = placeholder "hello", 1 = persisted custom "My Watch" */
 static char g_persisted_name[64];
 static uint16_t g_last_desc_perm = 0;
 static uint16_t g_last_char_perm = 0;
+static int g_bb15_added_ok = 0;
+static int g_last_rsp_handle = 0;
+static int g_last_ind_handle = 0;
+static int g_deleted_handles[4];
+static int g_deleted_count = 0;
+
+static uint16_t get_u16(const uint8_t u[16]) {
+    return (uint16_t)(((uint16_t)u[2] << 8) | u[3]);
+}
 
 static int mock_init(void* cbs, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5) {
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
@@ -764,13 +788,74 @@ static int mock_set_prop(const prop_t* p) {
     g_persisted_name[p->len] = '\0';
     return 0;
 }
+static int mock_gatt_init(const void* cbs) {
+    const uint32_t* w = (const uint32_t*)cbs;
+    if (!w || w[0] != 12u || !w[2]) return 1;
+    g_gatts_cb = (const uint32_t*)(uintptr_t)w[2];
+    return 0;
+}
+static void mock_gatt_cleanup(void) { g_gatts_cb = 0; }
 static int mock_gatts_add_service(int server_if, db_vec_t* vec) {
-    (void)server_if;
     if (!vec || !vec->begin || vec->end < vec->begin) return 1;
-    for (db_elem_t* el = vec->begin; el < vec->end; ++el) {
-        if (el->type == 3u) g_last_char_perm = el->permissions;
-        if (el->type == 4u) g_last_desc_perm = el->permissions;
+    size_t n = (size_t)(vec->end - vec->begin);
+    uint16_t svc = n > 0 ? get_u16(vec->begin[0].uuid) : 0u;
+    for (size_t i = 0; i < n; ++i) {
+        db_elem_t* el = &vec->begin[i];
+        if (svc == 0xafafu) {
+            if (el->type == 3u) g_last_char_perm = el->permissions;
+            if (el->type == 4u) g_last_desc_perm = el->permissions;
+        }
     }
+    if (svc == 0xaa15u && n == 5u && g_gatts_cb && g_gatts_cb[2]) {
+        db_elem_t assigned[5];
+        memcpy(assigned, vec->begin, sizeof(assigned));
+        for (size_t i = 0; i < 5u; ++i) {
+            assigned[i].attribute_handle = (uint16_t)(50u + i);
+            assigned[i].start_handle = 50u;
+            assigned[i].end_handle = 54u;
+        }
+        db_vec_t cbv = { assigned, assigned + 5, assigned + 5 };
+        ((gatts_svc_added_cb_t)(uintptr_t)g_gatts_cb[2])(0, server_if, &cbv);
+    } else if (svc == 0xbb15u && n == 5u && g_gatts_cb && g_gatts_cb[2]) {
+        db_elem_t* src = vec->begin;
+        /* Verify exact BES2700 MCU table: bb15, bb16(0x50/0x03f7), 2902(0x48/0x03f7), bb18(0x08/0x0010), bb17(0x04/0x0010) */
+        if (src[0].type == 0u && get_u16(src[0].uuid) == 0xbb15u &&
+            src[1].type == 3u && get_u16(src[1].uuid) == 0xbb16u && src[1].properties == 0x50u && src[1].permissions == 0x03f7u &&
+            src[2].type == 4u && get_u16(src[2].uuid) == 0x2902u && src[2].properties == 0x48u && src[2].permissions == 0x03f7u &&
+            src[3].type == 4u && get_u16(src[3].uuid) == 0xbb18u && src[3].properties == 0x08u && src[3].permissions == 0x0010u &&
+            src[4].type == 3u && get_u16(src[4].uuid) == 0xbb17u && src[4].properties == 0x04u && src[4].permissions == 0x0010u) {
+            g_bb15_added_ok = 1;
+        }
+        db_elem_t assigned[5];
+        memcpy(assigned, src, sizeof(assigned));
+        /* Simulate std::vector move + free like AOSP 11 btif_gatts_add_service */
+        free(src);
+        vec->begin = vec->end = vec->end_cap = 0;
+        for (size_t i = 0; i < 5u; ++i) {
+            assigned[i].attribute_handle = (uint16_t)(60u + i);
+            assigned[i].start_handle = 60u;
+            assigned[i].end_handle = 64u;
+        }
+        db_vec_t cbv = { assigned, assigned + 5, assigned + 5 };
+        ((gatts_svc_added_cb_t)(uintptr_t)g_gatts_cb[2])(0, server_if, &cbv);
+    }
+    return 0;
+}
+static int mock_gatts_delete_service(int server_if, int srvc_hdl) {
+    if (g_deleted_count < 4) g_deleted_handles[g_deleted_count++] = srvc_hdl;
+    if (g_gatts_cb && g_gatts_cb[4]) {
+        ((gatts_svc_hdl_cb_t)(uintptr_t)g_gatts_cb[4])(0, server_if, srvc_hdl);
+    }
+    return 0;
+}
+static int mock_gatts_send_indication(int server_if, int attr_hdl, int conn_id, int confirm, void* val) {
+    (void)server_if; (void)conn_id; (void)confirm; (void)val;
+    g_last_ind_handle = attr_hdl;
+    return 0;
+}
+static int mock_gatts_send_response(int conn_id, int trans_id, int status, const gatt_resp_t* resp) {
+    (void)conn_id; (void)trans_id; (void)status;
+    g_last_rsp_handle = resp ? (int)resp->handle : -1;
     return 0;
 }
 static int mock_noop(void) { return 0; }
@@ -790,6 +875,34 @@ __attribute__((visibility("default")))
 uint16_t mock_get_last_desc_perm(void) { return g_last_desc_perm; }
 __attribute__((visibility("default")))
 uint16_t mock_get_last_char_perm(void) { return g_last_char_perm; }
+__attribute__((visibility("default")))
+int mock_get_bb15_added_ok(void) { return g_bb15_added_ok; }
+__attribute__((visibility("default")))
+int mock_get_last_rsp_handle(void) { return g_last_rsp_handle; }
+__attribute__((visibility("default")))
+int mock_get_last_ind_handle(void) { return g_last_ind_handle; }
+__attribute__((visibility("default")))
+int mock_get_deleted_count(void) { return g_deleted_count; }
+__attribute__((visibility("default")))
+int mock_get_deleted_handle(int i) { return (i >= 0 && i < g_deleted_count) ? g_deleted_handles[i] : 0; }
+__attribute__((visibility("default")))
+void mock_sim_conn(int conn_id, int server_if, int connected, const uint8_t bda[6]) {
+    if (g_gatts_cb && g_gatts_cb[1]) {
+        ((gatts_conn_cb_t)(uintptr_t)g_gatts_cb[1])(conn_id, server_if, connected, bda);
+    }
+}
+__attribute__((visibility("default")))
+void mock_sim_write_desc(int conn_id, int trans_id, const uint8_t bda[6], int hdl, int need_rsp) {
+    if (g_gatts_cb && g_gatts_cb[8]) {
+        ((gatts_req_write_cb_t)(uintptr_t)g_gatts_cb[8])(conn_id, trans_id, bda, hdl, 0, need_rsp, 0, 0);
+    }
+}
+__attribute__((visibility("default")))
+void mock_sim_write_char(int conn_id, int trans_id, const uint8_t bda[6], int hdl, int need_rsp) {
+    if (g_gatts_cb && g_gatts_cb[7]) {
+        ((gatts_req_write_cb_t)(uintptr_t)g_gatts_cb[7])(conn_id, trans_id, bda, hdl, 0, need_rsp, 0, 0);
+    }
+}
 
 __attribute__((visibility("default")))
 uint32_t bluetoothInterface[36];
@@ -806,8 +919,13 @@ static void mock_ctor(void) {
 
     for (unsigned i = 0; i < 11u; ++i) g_mock_gatt_server[i] = (uint32_t)(uintptr_t)&mock_noop;
     g_mock_gatt_server[4] = (uint32_t)(uintptr_t)&mock_gatts_add_service;
+    g_mock_gatt_server[6] = (uint32_t)(uintptr_t)&mock_gatts_delete_service;
+    g_mock_gatt_server[7] = (uint32_t)(uintptr_t)&mock_gatts_send_indication;
+    g_mock_gatt_server[8] = (uint32_t)(uintptr_t)&mock_gatts_send_response;
     g_mock_gatt_iface[0] = 28u;
     for (unsigned i = 1; i < 7u; ++i) g_mock_gatt_iface[i] = (uint32_t)(uintptr_t)&mock_noop;
+    g_mock_gatt_iface[1] = (uint32_t)(uintptr_t)&mock_gatt_init;
+    g_mock_gatt_iface[2] = (uint32_t)(uintptr_t)&mock_gatt_cleanup;
     g_mock_gatt_iface[4] = (uint32_t)(uintptr_t)&g_mock_gatt_server[0];
 }
 EOF
@@ -842,20 +960,48 @@ typedef struct {
     db_elem_t* end;
     db_elem_t* end_cap;
 } db_vec_t;
+typedef struct {
+    uint8_t  value[600];
+    uint16_t handle;
+    uint16_t offset;
+    uint16_t len;
+    uint8_t  auth_req;
+    uint8_t  _pad;
+} gatt_resp_t;
 
 typedef int (*bt_init_fn)(void*, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 typedef int (*bt_enable_fn)(void);
 typedef int (*bt_get_prop_fn)(int);
 typedef const void* (*bt_get_profile_fn)(const char*);
+typedef int (*gatt_init_fn)(const void*);
 typedef int (*gatts_add_service_fn)(int, db_vec_t*);
+typedef int (*gatts_delete_service_fn)(int, int);
+typedef int (*gatts_send_ind_fn)(int, int, int, int, void*);
+typedef int (*gatts_send_rsp_fn)(int, int, int, const gatt_resp_t*);
 typedef const char* (*get_persisted_fn)(void);
 typedef void (*set_mode_fn)(int);
 typedef uint16_t (*get_perm_fn)(void);
+typedef int (*get_int_fn)(void);
+typedef int (*get_int_idx_fn)(int);
+typedef void (*sim_conn_fn)(int, int, int, const uint8_t[6]);
+typedef void (*sim_write_fn)(int, int, const uint8_t[6], int, int);
 
 static char g_seen_name[64];
 static int g_seen_state_on = 0;
 static int g_seen_stack_ping_on = 0;
 static char g_persisted_at_state_on[64];
+static int g_java_svc_added_cnt = 0;
+static int g_java_svc_deleted_cnt = 0;
+static int g_java_last_del_hdl = 0;
+static int g_java_last_write_desc_hdl = 0;
+static int g_java_last_write_char_hdl = 0;
+
+static void fill_bt_uuid(uint8_t out[16], uint16_t u16) {
+    static const uint8_t tail[12] = {0x00,0x00,0x10,0x00,0x80,0x00,0x00,0x80,0x5f,0x9b,0x34,0xfb};
+    out[0] = 0; out[1] = 0; out[2] = (uint8_t)(u16 >> 8); out[3] = (uint8_t)(u16 & 0xff);
+    memcpy(out + 4, tail, 12);
+}
+
 static void dummy_cb(void) {}
 static void on_state_changed(int state) {
     if (state == 1) {
@@ -878,6 +1024,24 @@ static void on_adapter_props(int status, int n, prop_t* props) {
         }
     }
 }
+static void java_svc_added_cb(int status, int server_if, db_vec_t* svc) {
+    (void)status; (void)server_if; (void)svc;
+    g_java_svc_added_cnt++;
+}
+static void java_svc_deleted_cb(int status, int server_if, int hdl) {
+    (void)status; (void)server_if;
+    g_java_svc_deleted_cnt++;
+    g_java_last_del_hdl = hdl;
+}
+static void java_write_char_cb(int cid, int tid, const void* bda, int hdl, int off, int nrsp, int prep, void* v) {
+    (void)cid; (void)tid; (void)bda; (void)off; (void)nrsp; (void)prep; (void)v;
+    g_java_last_write_char_hdl = hdl;
+}
+static void java_write_desc_cb(int cid, int tid, const void* bda, int hdl, int off, int nrsp, int prep, void* v) {
+    (void)cid; (void)tid; (void)bda; (void)off; (void)nrsp; (void)prep; (void)v;
+    g_java_last_write_desc_hdl = hdl;
+}
+
 int main(void) {
     void* h = dlopen("libbluetooth.so", RTLD_NOW);
     if (!h) { fprintf(stderr, "FAIL dlopen: %s\n", dlerror()); return 1; }
@@ -890,6 +1054,12 @@ int main(void) {
 
     /* Case 1: placeholder "hello" -> retried after BT_STATUS_NOT_READY, persisted on BT_STATE_ON */
     if (((bt_init_fn)(uintptr_t)iface[1])(oppo_cb, 0, 0, 0, 0, 0) != 0) return 2;
+    /* MCU ping while BT OFF must return BT_STATUS_NOT_READY (2) and NOT fire state=5 */
+    bt_get_prop_fn get_prop = (bt_get_prop_fn)(uintptr_t)iface[6];
+    if (get_prop(20) != 2 || g_seen_stack_ping_on != 0) {
+        fprintf(stderr, "FAIL case1_off_ping: ping_on=%d\n", g_seen_stack_ping_on);
+        return 20;
+    }
     if (((bt_enable_fn)(uintptr_t)iface[2])() != 0) return 3;
     if (!g_seen_state_on || strcmp(g_seen_name, "OPPO Watch X2 ABCD") != 0 ||
         strcmp(g_persisted_at_state_on, "OPPO Watch X2 ABCD") != 0) {
@@ -899,7 +1069,6 @@ int main(void) {
     }
 
     /* Case 2: OPPO MCU ping get_adapter_property(20) -> state=5, prop 21 -> 0 (no crash) */
-    bt_get_prop_fn get_prop = (bt_get_prop_fn)(uintptr_t)iface[6];
     if (get_prop(20) != 0 || g_seen_stack_ping_on != 1) {
         fprintf(stderr, "FAIL case2 mcu_ping: ping_on=%d\n", g_seen_stack_ping_on);
         return 9;
@@ -911,12 +1080,20 @@ int main(void) {
 
     /* Case 3: GATT server add_service normalizes 0x0100 descriptor -> 0x0140, preserves 0x0144 char */
     const uint32_t* gatt = (const uint32_t*)((bt_get_profile_fn)(uintptr_t)iface[22])("gatt");
-    if (!gatt || gatt[0] != 28u || !gatt[4]) return 11;
+    if (!gatt || gatt[0] != 28u || !gatt[1] || !gatt[4]) return 11;
+    uint32_t java_gatts_cb[16];
+    for (unsigned i = 0; i < 16u; ++i) java_gatts_cb[i] = (uint32_t)(uintptr_t)&dummy_cb;
+    java_gatts_cb[2] = (uint32_t)(uintptr_t)&java_svc_added_cb;
+    java_gatts_cb[4] = (uint32_t)(uintptr_t)&java_svc_deleted_cb;
+    java_gatts_cb[7] = (uint32_t)(uintptr_t)&java_write_char_cb;
+    java_gatts_cb[8] = (uint32_t)(uintptr_t)&java_write_desc_cb;
+    uint32_t gatt_cb[3] = { 12u, 0u, (uint32_t)(uintptr_t)&java_gatts_cb[0] };
+    if (((gatt_init_fn)(uintptr_t)gatt[1])(gatt_cb) != 0) return 21;
+
     const uint32_t* gsrv = (const uint32_t*)(uintptr_t)gatt[4];
     db_elem_t elems[3];
     memset(elems, 0, sizeof(elems));
-    elems[0].type = 0u; /* PRIMARY_SERVICE 0xafaf */
-    elems[0].uuid[2] = 0xaf; elems[0].uuid[3] = 0xaf;
+    elems[0].type = 0u; fill_bt_uuid(elems[0].uuid, 0xafafu);
     elems[1].type = 3u; elems[1].properties = 0x54; elems[1].permissions = 0x0144;
     elems[2].type = 4u; elems[2].permissions = 0x0100; /* 0000afaf CCCD */
     db_vec_t vec = { &elems[0], &elems[3], &elems[3] };
@@ -928,6 +1105,74 @@ int main(void) {
         fprintf(stderr, "FAIL case3 gatt_perm: desc=0x%04x char=0x%04x\n",
                 gdp ? gdp() : 0u, gcp ? gcp() : 0u);
         return 13;
+    }
+
+    /* Case 3b: 0000aa15 registration (with HeyAccessory desc order [aa18, 2902]) spawns shadow 0000bb15
+     * and bidirectionally remaps writes, send_response, send_indication, reconnect, and delete_service. */
+    db_elem_t aa15[5];
+    memset(aa15, 0, sizeof(aa15));
+    aa15[0].type = 0u; fill_bt_uuid(aa15[0].uuid, 0xaa15u); /* hdl 50 */
+    aa15[1].type = 3u; fill_bt_uuid(aa15[1].uuid, 0xaa16u); /* hdl 51 */
+    aa15[2].type = 4u; fill_bt_uuid(aa15[2].uuid, 0xaa18u); /* hdl 52 (reversed order vs bb15!) */
+    aa15[3].type = 4u; fill_bt_uuid(aa15[3].uuid, 0x2902u); /* hdl 53 */
+    aa15[4].type = 3u; fill_bt_uuid(aa15[4].uuid, 0xaa17u); /* hdl 54 */
+    db_vec_t aa_vec = { &aa15[0], &aa15[5], &aa15[5] };
+    if (((gatts_add_service_fn)(uintptr_t)gsrv[4])(5, &aa_vec) != 0) return 22;
+
+    get_int_fn g_bb_ok = (get_int_fn)dlsym(mh, "mock_get_bb15_added_ok");
+    get_int_fn g_rsp_h = (get_int_fn)dlsym(mh, "mock_get_last_rsp_handle");
+    get_int_fn g_ind_h = (get_int_fn)dlsym(mh, "mock_get_last_ind_handle");
+    get_int_fn g_del_cnt = (get_int_fn)dlsym(mh, "mock_get_deleted_count");
+    get_int_idx_fn g_del_h = (get_int_idx_fn)dlsym(mh, "mock_get_deleted_handle");
+    sim_conn_fn s_conn = (sim_conn_fn)dlsym(mh, "mock_sim_conn");
+    sim_write_fn s_wdesc = (sim_write_fn)dlsym(mh, "mock_sim_write_desc");
+    sim_write_fn s_wchar = (sim_write_fn)dlsym(mh, "mock_sim_write_char");
+    if (!g_bb_ok || !g_bb_ok() || g_java_svc_added_cnt != 1) {
+        fprintf(stderr, "FAIL case3b bb15 spawn: ok=%d java_added=%d\n",
+                g_bb_ok ? g_bb_ok() : 0, g_java_svc_added_cnt);
+        return 23;
+    }
+
+    const uint8_t phone_bda[6] = { 0x65, 0x11, 0x22, 0x33, 0x28, 0xFC };
+    s_conn(5, 5, 1, phone_bda);
+    /* Write bb15 CCCD (hdl 62) -> Java must see aa15 CCCD (hdl 53, NOT 52!) */
+    s_wdesc(5, 7, phone_bda, 62, 1);
+    if (g_java_last_write_desc_hdl != 53) {
+        fprintf(stderr, "FAIL case3b cccd remap: got %d expected 53\n", g_java_last_write_desc_hdl);
+        return 24;
+    }
+    gatt_resp_t rsp;
+    memset(&rsp, 0, sizeof(rsp));
+    rsp.handle = 53;
+    if (((gatts_send_rsp_fn)(uintptr_t)gsrv[8])(5, 7, 0, &rsp) != 0 || g_rsp_h() != 62) {
+        fprintf(stderr, "FAIL case3b send_response remap: got %d expected 62\n", g_rsp_h());
+        return 25;
+    }
+    /* Write bb17 char (hdl 64, no rsp) -> Java must see aa17 (hdl 54) */
+    s_wchar(5, 8, phone_bda, 64, 0);
+    if (g_java_last_write_char_hdl != 54) {
+        fprintf(stderr, "FAIL case3b bb17 remap: got %d expected 54\n", g_java_last_write_char_hdl);
+        return 26;
+    }
+    /* Java sends indication on aa16 (hdl 51) -> mock must receive bb16 (hdl 61) */
+    if (((gatts_send_ind_fn)(uintptr_t)gsrv[7])(5, 51, 5, 0, NULL) != 0 || g_ind_h() != 61) {
+        fprintf(stderr, "FAIL case3b indication remap: got %d expected 61\n", g_ind_h());
+        return 27;
+    }
+    /* Disconnect conn 5, reconnect phone_bda on conn 9 -> BDA affinity remaps unsolicited ind 51->61 */
+    s_conn(5, 5, 0, phone_bda);
+    s_conn(9, 5, 1, phone_bda);
+    if (((gatts_send_ind_fn)(uintptr_t)gsrv[7])(5, 51, 9, 0, NULL) != 0 || g_ind_h() != 61) {
+        fprintf(stderr, "FAIL case3b reconnect affinity: got %d expected 61\n", g_ind_h());
+        return 28;
+    }
+    /* Delete aa15 (hdl 50) -> both 50 and shadow 60 deleted; Java only sees 50 */
+    if (((gatts_delete_service_fn)(uintptr_t)gsrv[6])(5, 50) != 0 ||
+        g_del_cnt() != 2 || g_del_h(0) != 50 || g_del_h(1) != 60 ||
+        g_java_svc_deleted_cnt != 1 || g_java_last_del_hdl != 50) {
+        fprintf(stderr, "FAIL case3b delete: cnt=%d h0=%d h1=%d jcnt=%d jh=%d\n",
+                g_del_cnt(), g_del_h(0), g_del_h(1), g_java_svc_deleted_cnt, g_java_last_del_hdl);
+        return 29;
     }
 
     /* Case 4: persisted user custom name "My Watch" survives BT restart / BT_STATE_ON */
@@ -946,7 +1191,7 @@ int main(void) {
         return 8;
     }
 
-    printf("PASS: libbluetooth.so BDNAME persist + custom-name + MCU ping(20->state=5,21->0) + GATT desc(0x100->0x140)\n");
+    printf("PASS: libbluetooth.so BDNAME + MCU ping(OFF->2,ON->5,21->0) + GATT(0x100->0x140) + 0000bb15 shadow bridge (50..54<->60..64)\n");
     return 0;
 }
 EOF
