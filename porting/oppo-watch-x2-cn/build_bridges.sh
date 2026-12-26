@@ -504,6 +504,50 @@ EOF
         -L"$SYSROOT/lib" -lc++ -lc -ldl -lm "$RT_BUILTINS" "$CRT_SO_END" \
         -o "$QROOT/system/lib/libqemu_mock_procstate.so"
 
+    # QEMU-only helper for dccservice_stub --self-test (NEVER installed in DSU image):
+    # Parcel::writeInterfaceToken/enforceInterface invoke IPCThreadState::self() ->
+    # ProcessState::self() -> /dev/binder. Provide a RefBase-backed zeroed dummy
+    # ProcessState so full real libbinder parcel encoding/decoding runs offline.
+    cat > "$WORK/qemu_mock_dcc_ps.cpp" <<'EOF'
+#include <stdint.h>
+#include <string.h>
+#include <utils/RefBase.h>
+namespace android {
+class FakeProcessState : public virtual RefBase {
+public:
+    uint8_t pad[1024];
+    FakeProcessState() { memset(pad, 0, sizeof(pad)); }
+};
+class ProcessState {
+public:
+    struct SpDummy {
+        void* m_ptr;
+        explicit SpDummy(void* p) : m_ptr(p) {}
+        ~SpDummy() {}
+    };
+    static SpDummy self();
+    static SpDummy selfOrNull();
+};
+static FakeProcessState* getFake() {
+    static FakeProcessState* s = nullptr;
+    if (!s) {
+        s = new FakeProcessState();
+    }
+    // Caller owns the returned sp<ProcessState> reference.
+    s->incStrong(nullptr);
+    return s;
+}
+ProcessState::SpDummy ProcessState::self() { return SpDummy(getFake()); }
+ProcessState::SpDummy ProcessState::selfOrNull() { return SpDummy(getFake()); }
+}  // namespace android
+EOF
+    "$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$WORK/qemu_mock_dcc_ps.cpp" -o "$OBJ/qemu_mock_dcc_ps.o"
+    "$CLANGPP" --target=armv7a-linux-androideabi30 -fuse-ld=lld -nostdlib -shared \
+        -Wl,-soname,libqemu_mock_dcc_ps.so -Wl,--hash-style=gnu -Wl,--no-undefined \
+        "$CRT_SO_BEG" "$OBJ/qemu_mock_dcc_ps.o" \
+        -L"$SYSROOT/lib" -lutils -lc++ -lc -ldl -lm "$RT_BUILTINS" "$CRT_SO_END" \
+        -o "$QROOT/system/lib/libqemu_mock_dcc_ps.so"
+
     for exe in \
         android.hardware.graphics.allocator@4.0-service.bridge \
         android.hardware.graphics.composer@2.1-service.bridge \
@@ -522,6 +566,8 @@ EOF
         if [ "$exe" = "android.hardware.graphics.allocator@4.0-service.bridge" ] || \
            [ "$exe" = "android.hardware.sensors@2.1-service.bridge" ]; then
             PRELOAD_ARGS=(LD_PRELOAD=/system/lib/libqemu_mock_procstate.so)
+        elif [ "$exe" = "dccservice_stub" ]; then
+            PRELOAD_ARGS=(LD_PRELOAD=/system/lib/libqemu_mock_dcc_ps.so)
         fi
         unshare -Urpf env LD_LIBRARY_PATH=/system/lib "${PRELOAD_ARGS[@]}" \
             qemu-arm-static -L "$QROOT" "$BIN_OUT/$exe" --self-test

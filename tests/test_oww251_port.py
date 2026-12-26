@@ -825,7 +825,7 @@ def test_v0214_smp_public_conn_addr_fix() -> None:
     sys_part = cfg["partitions"]["system"]
     for prop_file in ("system/etc/prop.default", "system/build.prop"):
         sk = sys_part["prop_patches"][prop_file]["set_keys"]
-        assert sk["ro.gw_port.patch"] == "v0.2.14"
+        assert sk["ro.gw_port.patch"].startswith("v0.2.")
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.product.system.device"] == "projectx2ul"
 
@@ -846,5 +846,41 @@ def test_v0214_smp_public_conn_addr_fix() -> None:
     assert apply_v214.index("\nCUR_SHA=") < apply_v214.index("\ngsi_tool wipe"), (
         "apply_patch_v0214.sh must validate CUR_SHA before calling gsi_tool wipe!"
     )
+
+
+def test_v0215_dcc_stub_ksc_response() -> None:
+    """Guard v0.2.15 fix: dccservice_stub emulates async FLAG_ONEWAY MCU responses (389->390, 391->392, {0x08,0x01}) on ISensorDataChangedListener so HeyAccessory KSC storage succeeds, and dual-base apply_patch_v0215.sh."""
+    cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+    sys_part = cfg["partitions"]["system"]
+    for prop_file in ("system/etc/prop.default", "system/build.prop"):
+        sk = sys_part["prop_patches"][prop_file]["set_keys"]
+        assert sk["ro.gw_port.patch"] == "v0.2.15"
+    assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
+    assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.product.system.device"] == "projectx2ul"
+
+    bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
+    assert "VERSION=oww251-stage2-v0.2.15" in bundle_sh
+
+    dcc_cpp = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    assert "com.oppo.sensorhub.service.ISensorDataChangedListener" in dcc_cpp
+    assert "{389, 390, kKscSuccessProto" in dcc_cpp
+    assert "{391, 392, kKscSuccessProto" in dcc_cpp
+    assert "{0x08, 0x01}" in dcc_cpp
+    assert "FLAG_ONEWAY" in dcc_cpp
+    assert "scheduleResponseAsync" in dcc_cpp
+    assert "std::thread(" in dcc_cpp
+
+    apply_v215 = (PORT_DIR / "apply_patch_v0215.sh").read_text(encoding="utf-8")
+    assert "system_v024_to_v0215.bdp" in apply_v215
+    assert "system_v0214_to_v0215.bdp" in apply_v215
+    assert "reboot_to_dsu.sh" in apply_v215
+    assert "skip_oobe.sh" in apply_v215
+    assert "oww251-stage2-v0.2.15" in apply_v215
+    assert "091cc2375e72248c50eee6db933c10099b1847939095b2bb57fed42f950d738e" in apply_v215
+    assert "adb shell" not in apply_v215
+    assert apply_v215.index("\nCUR_SHA=") < apply_v215.index("\ngsi_tool wipe"), (
+        "apply_patch_v0215.sh must validate CUR_SHA before calling gsi_tool wipe!"
+    )
+
 
 
