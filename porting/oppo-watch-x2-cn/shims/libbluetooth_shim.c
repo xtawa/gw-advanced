@@ -39,6 +39,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define LOG_TAG "gw_bt_shim"
 #define ALOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -82,6 +83,7 @@
 #define BT_GATTS_CB_SLOT_REQ_WRITE_CHAR     7u
 #define BT_GATTS_CB_SLOT_REQ_WRITE_DESC     8u
 #define BT_GATTS_CB_SLOT_RSP_CONFIRM        10u
+#define BT_GATTS_CB_SLOT_INDICATION_SENT    11u
 
 #define BT_CB_SLOT_ADAPTER_STATE_CHANGED    1u
 #define BT_CB_SLOT_ADAPTER_PROPERTIES       2u
@@ -109,6 +111,10 @@
 #define GW_BB15_ELEM_COUNT                  5u
 #define GW_MAX_BB15_CONNS                   16u
 #define GW_MAX_BB15_TRANS                   32u
+#define GW_MAX_GATTS_IND_QUEUE              32u
+#define GW_MAX_DM_WM_WORKERS                4
+#define GW_OAF_DM_CMD_WORK_MODE             0x23u
+#define GW_OAF_DM_WORK_MODE_SMART           1u
 
 typedef struct {
     int type;
@@ -157,6 +163,13 @@ typedef struct {
     gw_btgatt_db_element_t* end_cap;
 } gw_btgatt_db_vec_t;
 
+/* libc++ std::vector<uint8_t> layout (moved by btif_gatts_send_indication & req_write_cb). */
+typedef struct {
+    uint8_t* begin;
+    uint8_t* end;
+    uint8_t* end_cap;
+} gw_byte_vec_t;
+
 typedef int (*bt_init_fn)(void* callbacks, uintptr_t a1, uintptr_t a2,
                           uintptr_t a3, uintptr_t a4, uintptr_t a5);
 typedef int (*bt_get_adapter_property_fn)(int type);
@@ -184,6 +197,7 @@ typedef void (*bt_gatts_req_write_cb_fn)(int conn_id, int trans_id, const void* 
                                          int attr_handle, int offset, int need_rsp,
                                          int is_prep, void* value_vec);
 typedef void (*bt_gatts_rsp_confirm_cb_fn)(int status, int handle);
+typedef void (*bt_gatts_indication_sent_cb_fn)(int conn_id, int status);
 
 typedef void (*bt_adapter_state_changed_cb_fn)(int state);
 typedef void (*bt_adapter_properties_cb_fn)(int status, int num_properties,
@@ -192,6 +206,8 @@ typedef void* (*cpp_operator_new_fn)(size_t sz);
 
 static pthread_once_t g_load_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t g_shim_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Serializes orig send_indication submission with FIFO queue tracking (lock order: ind_call -> shim). */
+static pthread_mutex_t g_gatts_ind_call_lock = PTHREAD_MUTEX_INITIALIZER;
 static void* g_aosp_handle = NULL;
 static const uint32_t* g_aosp_iface = NULL;
 static bt_init_fn g_orig_init = NULL;
@@ -261,6 +277,23 @@ static struct {
     uint16_t orig_bb_handle;
 } g_bb15_trans[GW_MAX_BB15_TRANS];
 static unsigned g_bb15_trans_cursor = 0;
+
+/*
+ * BES2700 MCU wear:devicemanager commandId=35 (DM_WORK_MODE) OAF reply state.
+ * Stock AP HeyDeviceCompanion rejects cmd=35 (handled on BES2700 m55c0.bin
+ * 0x1040d19e); iOS HeyTap Health waits 15 s for work_mode=1 before dropping BLE.
+ */
+static uint16_t g_dm_session_id = 0;
+static int g_dm_session_conn_id = -1;
+static uint32_t g_dm_wm_resp_seq = 0;
+static uint32_t g_bb15_conn_gen = 0;
+static int g_dm_wm_active_workers = 0;
+static struct {
+    int conn_id;
+    int is_synth;
+} g_gatts_ind_q[GW_MAX_GATTS_IND_QUEUE];
+static unsigned g_gatts_ind_q_head = 0;
+static unsigned g_gatts_ind_q_count = 0;
 
 static void load_aosp_backend_once(void);
 static void reset_bb15_shadow_locked(void);
@@ -701,6 +734,241 @@ static void fill_bt_base_uuid16(uint8_t out[16], uint16_t uuid16) {
     memcpy(out + 4, kBtBaseUuidTail, sizeof(kBtBaseUuidTail));
 }
 
+static void gatts_ind_q_clear_locked(void) {
+    g_gatts_ind_q_head = 0u;
+    g_gatts_ind_q_count = 0u;
+}
+
+static void gatts_ind_q_push_locked(int conn_id, int is_synth) {
+    if (g_gatts_ind_q_count >= GW_MAX_GATTS_IND_QUEUE) {
+        g_gatts_ind_q_head = (g_gatts_ind_q_head + 1u) % GW_MAX_GATTS_IND_QUEUE;
+        g_gatts_ind_q_count--;
+    }
+    unsigned idx = (g_gatts_ind_q_head + g_gatts_ind_q_count) % GW_MAX_GATTS_IND_QUEUE;
+    g_gatts_ind_q[idx].conn_id = conn_id;
+    g_gatts_ind_q[idx].is_synth = is_synth;
+    g_gatts_ind_q_count++;
+}
+
+static int gatts_ind_q_pop_conn_locked(int conn_id, int* out_is_synth) {
+    for (unsigned i = 0; i < g_gatts_ind_q_count; ++i) {
+        unsigned idx = (g_gatts_ind_q_head + i) % GW_MAX_GATTS_IND_QUEUE;
+        if (g_gatts_ind_q[idx].conn_id == conn_id) {
+            if (out_is_synth) {
+                *out_is_synth = g_gatts_ind_q[idx].is_synth;
+            }
+            for (unsigned j = i; j + 1u < g_gatts_ind_q_count; ++j) {
+                unsigned dst = (g_gatts_ind_q_head + j) % GW_MAX_GATTS_IND_QUEUE;
+                unsigned src = (g_gatts_ind_q_head + j + 1u) % GW_MAX_GATTS_IND_QUEUE;
+                g_gatts_ind_q[dst] = g_gatts_ind_q[src];
+            }
+            g_gatts_ind_q_count--;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void gatts_ind_q_remove_last_locked(int conn_id, int is_synth) {
+    for (unsigned i = g_gatts_ind_q_count; i > 0u; --i) {
+        unsigned pos = i - 1u;
+        unsigned idx = (g_gatts_ind_q_head + pos) % GW_MAX_GATTS_IND_QUEUE;
+        if (g_gatts_ind_q[idx].conn_id == conn_id && g_gatts_ind_q[idx].is_synth == is_synth) {
+            for (unsigned j = pos; j + 1u < g_gatts_ind_q_count; ++j) {
+                unsigned dst = (g_gatts_ind_q_head + j) % GW_MAX_GATTS_IND_QUEUE;
+                unsigned src = (g_gatts_ind_q_head + j + 1u) % GW_MAX_GATTS_IND_QUEUE;
+                g_gatts_ind_q[dst] = g_gatts_ind_q[src];
+            }
+            g_gatts_ind_q_count--;
+            return;
+        }
+    }
+}
+
+static void gatts_ind_q_purge_conn_locked(int conn_id) {
+    unsigned dst_off = 0u;
+    for (unsigned i = 0; i < g_gatts_ind_q_count; ++i) {
+        unsigned src = (g_gatts_ind_q_head + i) % GW_MAX_GATTS_IND_QUEUE;
+        if (g_gatts_ind_q[src].conn_id != conn_id) {
+            unsigned dst = (g_gatts_ind_q_head + dst_off) % GW_MAX_GATTS_IND_QUEUE;
+            g_gatts_ind_q[dst] = g_gatts_ind_q[src];
+            dst_off++;
+        }
+    }
+    g_gatts_ind_q_count = dst_off;
+}
+
+static int gatts_ind_q_has_conn_locked(int conn_id) {
+    for (unsigned i = 0; i < g_gatts_ind_q_count; ++i) {
+        unsigned idx = (g_gatts_ind_q_head + i) % GW_MAX_GATTS_IND_QUEUE;
+        if (g_gatts_ind_q[idx].conn_id == conn_id) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint16_t oaf_crc16_arc(const uint8_t* data, size_t len) {
+    uint16_t crc = 0u;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= (uint16_t)data[i];
+        for (int b = 0; b < 8; ++b) {
+            if (crc & 1u) {
+                crc = (uint16_t)((crc >> 1) ^ 0xA001u);
+            } else {
+                crc = (uint16_t)(crc >> 1);
+            }
+        }
+    }
+    return crc;
+}
+
+static uint16_t read_be16(const uint8_t* p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static void write_be16(uint8_t* p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)(v & 0xffu);
+}
+
+static int parse_pb_varint64(const uint8_t* buf, size_t len, size_t* pos, uint64_t* out) {
+    uint64_t val = 0u;
+    unsigned shift = 0u;
+    while (*pos < len && shift < 64u) {
+        uint8_t b = buf[(*pos)++];
+        val |= (uint64_t)(b & 0x7fu) << shift;
+        if ((b & 0x80u) == 0u) {
+            *out = val;
+            return 1;
+        }
+        shift += 7u;
+    }
+    return 0;
+}
+
+static int parse_pb_uint32_field2(const uint8_t* buf, size_t len, uint32_t* out_f2) {
+    *out_f2 = 0u;
+    size_t pos = 0u;
+    while (pos < len) {
+        uint64_t tag = 0u;
+        if (!parse_pb_varint64(buf, len, &pos, &tag)) {
+            return 0;
+        }
+        uint32_t fnum = (uint32_t)(tag >> 3);
+        uint32_t wtype = (uint32_t)(tag & 7u);
+        if (fnum == 0u) {
+            return 0;
+        }
+        if (wtype == 0u) {
+            uint64_t val = 0u;
+            if (!parse_pb_varint64(buf, len, &pos, &val)) {
+                return 0;
+            }
+            if (fnum == 2u) {
+                *out_f2 = (uint32_t)val;
+            }
+        } else if (wtype == 1u) {
+            if (len - pos < 8u) {
+                return 0;
+            }
+            pos += 8u;
+        } else if (wtype == 2u) {
+            uint64_t slen = 0u;
+            if (!parse_pb_varint64(buf, len, &pos, &slen) || slen > (uint64_t)(len - pos)) {
+                return 0;
+            }
+            pos += (size_t)slen;
+        } else if (wtype == 5u) {
+            if (len - pos < 4u) {
+                return 0;
+            }
+            pos += 4u;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static size_t encode_pb_varint32(uint8_t* out, uint32_t v) {
+    size_t n = 0u;
+    while (v >= 0x80u) {
+        out[n++] = (uint8_t)((v & 0x7fu) | 0x80u);
+        v >>= 7;
+    }
+    out[n++] = (uint8_t)v;
+    return n;
+}
+
+static size_t build_dm_work_mode_reply(uint8_t out[32], uint16_t session_id,
+                                       uint32_t req_f2, uint32_t resp_seq) {
+    uint8_t body[24];
+    size_t pos = 0u;
+    write_be16(body + pos, (uint16_t)(session_id << 2));
+    pos += 2u;
+    body[pos++] = 0x00u; /* OAF app-layer data sub-header */
+    body[pos++] = (uint8_t)GW_OAF_DM_CMD_WORK_MODE;
+    /* nanopb 0.4 DM_WORK_MODE reply (OWW251_m55c0.bin 0x1040d19e / 0x1077d698): */
+    body[pos++] = 0x08u; /* field 1 (work_mode): 1 = Smart/AP mode */
+    body[pos++] = (uint8_t)GW_OAF_DM_WORK_MODE_SMART;
+    body[pos++] = 0x10u; /* field 2 (req_seq): echoed from incoming request */
+    pos += encode_pb_varint32(body + pos, req_f2);
+    body[pos++] = 0x18u; /* field 3 (resp_seq): incrementing reply counter */
+    pos += encode_pb_varint32(body + pos, resp_seq);
+
+    write_be16(out + 0, (uint16_t)pos);
+    write_be16(out + 2, oaf_crc16_arc(out, 2u));
+    memcpy(out + 4, body, pos);
+    write_be16(out + 4 + pos, oaf_crc16_arc(body, pos));
+    return pos + 6u;
+}
+
+static void snoop_bb15_outgoing_oaf_locked(int conn_id, const gw_byte_vec_t* vec) {
+    if (!vec || !vec->begin || vec->end <= vec->begin) {
+        return;
+    }
+    size_t total = (size_t)(vec->end - vec->begin);
+    /* SC rsp for "wear:devicemanager;" is at least 4 + 31 + 2 = 37 bytes. */
+    if (total < 37u || total > 600u) {
+        return;
+    }
+    const uint8_t* buf = vec->begin;
+    uint16_t frame_len = read_be16(buf);
+    if (frame_len < 31u || total != (size_t)frame_len + 6u) {
+        return;
+    }
+    if (oaf_crc16_arc(buf, 2u) != read_be16(buf + 2)) {
+        return;
+    }
+    const uint8_t* body = buf + 4;
+    if (body[0] != 0x00u || body[1] != 0x04u || body[2] != 0x02u) {
+        return;
+    }
+    static const char kDmProfile[] = "wear:devicemanager;";
+    if (memcmp(body + 7, kDmProfile, sizeof(kDmProfile) - 1u) != 0) {
+        return;
+    }
+    if (oaf_crc16_arc(body, frame_len) != read_be16(buf + 4 + frame_len)) {
+        return;
+    }
+    if (body[26] != 0x00u) {
+        return; /* SC rsp status != accepted */
+    }
+    uint16_t n_sessions = read_be16(body + 27);
+    if (n_sessions < 1u || (size_t)frame_len < (size_t)(29u + 2u * n_sessions)) {
+        return;
+    }
+    uint16_t sess = read_be16(body + 29);
+    if (sess != 0u && sess <= 0x3fffu) {
+        g_dm_session_id = sess;
+        g_dm_session_conn_id = conn_id;
+        g_dm_wm_resp_seq = 0u;
+        ALOGI("Captured wear:devicemanager OAF sessionId=%u (conn_id=%d, hdr=0x%04x)",
+              (unsigned)sess, conn_id, (unsigned)(sess << 2));
+    }
+}
+
 static void reset_bb15_shadow_locked(void) {
     g_aa15_server_if = -1;
     memset(g_aa15_handles, 0, sizeof(g_aa15_handles));
@@ -715,6 +983,11 @@ static void reset_bb15_shadow_locked(void) {
     g_bb15_bda_cursor = 0;
     memset(g_bb15_trans, 0, sizeof(g_bb15_trans));
     g_bb15_trans_cursor = 0;
+    g_dm_session_id = 0;
+    g_dm_session_conn_id = -1;
+    g_dm_wm_resp_seq = 0;
+    g_bb15_conn_gen++;
+    gatts_ind_q_clear_locked();
 }
 
 static void bda_set_bb15_locked(const void* bda, int uses) {
@@ -974,7 +1247,17 @@ static void shim_gatts_connection_cb(int conn_id, int server_if, int connected, 
             conn_set_bb15_locked(conn_id, 1, 0);
         }
     } else {
+        int was_bb15 = conn_uses_bb15_locked(conn_id);
         conn_set_bb15_locked(conn_id, 0, 1);
+        gatts_ind_q_purge_conn_locked(conn_id);
+        if (was_bb15 || g_dm_session_conn_id == conn_id) {
+            if (g_dm_session_conn_id == conn_id) {
+                g_dm_session_id = 0;
+                g_dm_session_conn_id = -1;
+                g_dm_wm_resp_seq = 0;
+            }
+            g_bb15_conn_gen++;
+        }
     }
     pthread_mutex_unlock(&g_shim_lock);
 
@@ -1237,10 +1520,210 @@ static void shim_gatts_req_read_desc_cb(int conn_id, int trans_id, const void* b
                             conn_id, trans_id, bda, attr_handle, offset, is_long);
 }
 
+typedef struct {
+    int conn_id;
+    uint32_t gen;
+    uint32_t req_f2;
+    uint32_t resp_seq;
+    uint16_t session_id;
+    size_t frame_len;
+    uint8_t frame[32];
+} gw_dm_reply_task_t;
+
+static void* dm_work_mode_reply_thread(void* arg) {
+    gw_dm_reply_task_t* task = (gw_dm_reply_task_t*)arg;
+    if (!task) {
+        return NULL;
+    }
+
+    /* Wait 300 ms in 10 ms slices so HeyAccessory's post-SC burst finishes first,
+     * aborting immediately if the connection drops or 0000bb15 resets. */
+    for (int i = 0; i < 30; ++i) {
+        usleep(10000);
+        pthread_mutex_lock(&g_shim_lock);
+        int alive = (g_bb15_conn_gen == task->gen &&
+                     g_bb15_shadow_ready &&
+                     conn_uses_bb15_locked(task->conn_id));
+        pthread_mutex_unlock(&g_shim_lock);
+        if (!alive) {
+            goto done;
+        }
+    }
+
+    /* Wait until no app notifications are in flight on this conn_id (up to 2 s). */
+    for (int i = 0; i < 200; ++i) {
+        pthread_mutex_lock(&g_shim_lock);
+        int alive = (g_bb15_conn_gen == task->gen &&
+                     g_bb15_shadow_ready &&
+                     conn_uses_bb15_locked(task->conn_id));
+        int busy = alive ? gatts_ind_q_has_conn_locked(task->conn_id) : 0;
+        pthread_mutex_unlock(&g_shim_lock);
+        if (!alive) {
+            goto done;
+        }
+        if (!busy) {
+            break;
+        }
+        usleep(10000);
+    }
+
+    pthread_mutex_lock(&g_gatts_ind_call_lock);
+    bt_gatts_send_indication_fn orig_ind = NULL;
+    void* aosp_handle = NULL;
+    int server_if = -1;
+    uint16_t bb_tx_hdl = 0u;
+    int can_send = 0;
+
+    pthread_mutex_lock(&g_shim_lock);
+    if (g_bb15_conn_gen == task->gen &&
+        g_bb15_shadow_ready &&
+        conn_uses_bb15_locked(task->conn_id) &&
+        g_aa15_server_if >= 0 &&
+        g_bb15_handles[1] != 0u &&
+        g_orig_gatts_send_indication != NULL) {
+        orig_ind = g_orig_gatts_send_indication;
+        aosp_handle = g_aosp_handle;
+        server_if = g_aa15_server_if;
+        bb_tx_hdl = g_bb15_handles[1];
+        gatts_ind_q_push_locked(task->conn_id, 1);
+        can_send = 1;
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (can_send) {
+        /* AOSP 11 btif_gatts_send_indication moves std::vector<uint8_t> and frees via _ZdlPv. */
+        cpp_operator_new_fn op_new = (cpp_operator_new_fn)dlsym(RTLD_DEFAULT, "_Znwj");
+        if (!op_new && aosp_handle) {
+            op_new = (cpp_operator_new_fn)dlsym(aosp_handle, "_Znwj");
+        }
+        cpp_operator_delete_fn op_del = (cpp_operator_delete_fn)dlsym(RTLD_DEFAULT, "_ZdlPv");
+        if (!op_del && aosp_handle) {
+            op_del = (cpp_operator_delete_fn)dlsym(aosp_handle, "_ZdlPv");
+        }
+
+        int used_cpp_new = 0;
+        uint8_t* payload = NULL;
+        if (op_new) {
+            payload = (uint8_t*)op_new(task->frame_len);
+            used_cpp_new = 1;
+        } else {
+            payload = (uint8_t*)malloc(task->frame_len);
+        }
+
+        if (!payload) {
+            ALOGE("DM_WORK_MODE(35) reply OOM (%zu B)", task->frame_len);
+            pthread_mutex_lock(&g_shim_lock);
+            gatts_ind_q_remove_last_locked(task->conn_id, 1);
+            pthread_mutex_unlock(&g_shim_lock);
+        } else {
+            memcpy(payload, task->frame, task->frame_len);
+            gw_byte_vec_t vec;
+            vec.begin = payload;
+            vec.end = payload + task->frame_len;
+            vec.end_cap = payload + task->frame_len;
+
+            int rc = orig_ind(server_if, (int)bb_tx_hdl, task->conn_id, 0, &vec);
+            if (vec.begin != NULL) {
+                if (used_cpp_new && op_del) {
+                    op_del(vec.begin);
+                } else if (!used_cpp_new) {
+                    free(vec.begin);
+                }
+            }
+            if (rc != 0) {
+                ALOGE("DM_WORK_MODE(35) synthetic send_indication failed rc=%d (conn_id=%d, hdl=%u)",
+                      rc, task->conn_id, (unsigned)bb_tx_hdl);
+                pthread_mutex_lock(&g_shim_lock);
+                gatts_ind_q_remove_last_locked(task->conn_id, 1);
+                pthread_mutex_unlock(&g_shim_lock);
+            } else {
+                char hex[96];
+                size_t hpos = 0u;
+                for (size_t i = 0; i < task->frame_len && hpos + 3u < sizeof(hex); ++i) {
+                    hpos += (size_t)snprintf(hex + hpos, sizeof(hex) - hpos, "%02X",
+                                             (unsigned)task->frame[i]);
+                }
+                hex[hpos] = '\0';
+                ALOGI("Sent synthetic DM_WORK_MODE(35) reply (conn_id=%d, hdl=%u, sess=%u, "
+                      "req_f2=%u, resp_seq=%u, len=%zu, hex=%s)",
+                      task->conn_id, (unsigned)bb_tx_hdl, (unsigned)task->session_id,
+                      (unsigned)task->req_f2, (unsigned)task->resp_seq, task->frame_len, hex);
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_gatts_ind_call_lock);
+
+done:
+    pthread_mutex_lock(&g_shim_lock);
+    if (g_dm_wm_active_workers > 0) {
+        g_dm_wm_active_workers--;
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+    free(task);
+    return NULL;
+}
+
+static gw_dm_reply_task_t* maybe_prepare_dm_work_mode_reply_locked(int conn_id,
+                                                                   const gw_byte_vec_t* vec) {
+    if (g_dm_session_id == 0u || g_dm_session_conn_id != conn_id ||
+        !vec || !vec->begin || vec->end <= vec->begin) {
+        return NULL;
+    }
+    size_t total = (size_t)(vec->end - vec->begin);
+    /* Minimum OAF data frame: 4 (len+lenCrc) + 4 (hdr2+0x00+0x23) + 2 (payloadCrc) = 10 B. */
+    if (total < 10u || total > 256u) {
+        return NULL;
+    }
+    const uint8_t* buf = vec->begin;
+    uint16_t frame_len = read_be16(buf);
+    if (frame_len < 4u || total != (size_t)frame_len + 6u) {
+        return NULL;
+    }
+    if (oaf_crc16_arc(buf, 2u) != read_be16(buf + 2)) {
+        return NULL;
+    }
+    const uint8_t* body = buf + 4;
+    uint16_t hdr16 = read_be16(body);
+    if ((hdr16 & 0x0003u) != 0u || (uint16_t)(hdr16 >> 2) != g_dm_session_id) {
+        return NULL;
+    }
+    if (body[2] != 0x00u || body[3] != (uint8_t)GW_OAF_DM_CMD_WORK_MODE) {
+        return NULL;
+    }
+    if (oaf_crc16_arc(body, frame_len) != read_be16(buf + 4 + frame_len)) {
+        return NULL;
+    }
+    uint32_t req_f2 = 0u;
+    if (!parse_pb_uint32_field2(body + 4, (size_t)frame_len - 4u, &req_f2)) {
+        return NULL;
+    }
+    if (g_dm_wm_active_workers >= GW_MAX_DM_WM_WORKERS) {
+        ALOGE("DM_WORK_MODE(35) worker limit reached (%d); skipping", g_dm_wm_active_workers);
+        return NULL;
+    }
+    gw_dm_reply_task_t* task = (gw_dm_reply_task_t*)calloc(1u, sizeof(*task));
+    if (!task) {
+        return NULL;
+    }
+    g_dm_wm_resp_seq++;
+    task->conn_id = conn_id;
+    task->gen = g_bb15_conn_gen;
+    task->req_f2 = req_f2;
+    task->resp_seq = g_dm_wm_resp_seq;
+    task->session_id = g_dm_session_id;
+    task->frame_len = build_dm_work_mode_reply(task->frame, task->session_id,
+                                               task->req_f2, task->resp_seq);
+    g_dm_wm_active_workers++;
+    ALOGI("Intercepted wear:devicemanager DM_WORK_MODE(35) (conn_id=%d, sess=%u, req_f2=%u -> resp_seq=%u)",
+          conn_id, (unsigned)task->session_id, (unsigned)req_f2, (unsigned)task->resp_seq);
+    return task;
+}
+
 static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, const void* bda,
                                      int attr_handle, int offset, int need_rsp,
                                      int is_prep, void* value_vec) {
     bt_gatts_req_write_cb_fn orig_cb = NULL;
+    gw_dm_reply_task_t* dm_task = NULL;
     int fwd_handle = attr_handle;
 
     pthread_mutex_lock(&g_shim_lock);
@@ -1255,6 +1738,12 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
             if (need_rsp || is_prep) {
                 trans_record_bb15_locked(conn_id, trans_id, (uint16_t)attr_handle);
             }
+            if (slot == BT_GATTS_CB_SLOT_REQ_WRITE_CHAR &&
+                mapped == g_aa15_handles[4] &&
+                !is_prep && offset == 0 && value_vec != NULL) {
+                dm_task = maybe_prepare_dm_work_mode_reply_locked(conn_id,
+                                                                  (const gw_byte_vec_t*)value_vec);
+            }
             fwd_handle = (int)mapped;
         } else if (map_aa_to_bb_locked((uint16_t)attr_handle) != 0u) {
             conn_set_bb15_locked(conn_id, 0, 0);
@@ -1265,6 +1754,24 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
 
     if (orig_cb) {
         orig_cb(conn_id, trans_id, bda, fwd_handle, offset, need_rsp, is_prep, value_vec);
+    }
+
+    if (dm_task) {
+        pthread_t tid;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        int prc = pthread_create(&tid, &attr, dm_work_mode_reply_thread, dm_task);
+        pthread_attr_destroy(&attr);
+        if (prc != 0) {
+            ALOGE("DM_WORK_MODE(35) pthread_create failed rc=%d", prc);
+            pthread_mutex_lock(&g_shim_lock);
+            if (g_dm_wm_active_workers > 0) {
+                g_dm_wm_active_workers--;
+            }
+            pthread_mutex_unlock(&g_shim_lock);
+            free(dm_task);
+        }
     }
 }
 
@@ -1303,6 +1810,31 @@ static void shim_gatts_rsp_confirm_cb(int status, int handle) {
 
     if (orig_cb) {
         orig_cb(status, fwd_handle);
+    }
+}
+
+static void shim_gatts_indication_sent_cb(int conn_id, int status) {
+    bt_gatts_indication_sent_cb_fn orig_cb = NULL;
+    int swallow = 0;
+
+    pthread_mutex_lock(&g_shim_lock);
+    if (g_orig_gatts_cb_valid) {
+        orig_cb = (bt_gatts_indication_sent_cb_fn)(uintptr_t)
+            g_orig_gatts_cb[BT_GATTS_CB_SLOT_INDICATION_SENT];
+    }
+    int is_synth = 0;
+    if (gatts_ind_q_pop_conn_locked(conn_id, &is_synth) && is_synth) {
+        swallow = 1;
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (swallow) {
+        ALOGI("Synthetic DM_WORK_MODE(35) indication_sent_cb swallowed (conn_id=%d, status=%d)",
+              conn_id, status);
+        return;
+    }
+    if (orig_cb) {
+        orig_cb(conn_id, status);
     }
 }
 
@@ -1348,6 +1880,8 @@ static int shim_gatt_init(const void* callbacks) {
                 (uint32_t)(uintptr_t)&shim_gatts_req_write_desc_cb;
             g_shim_gatts_cb[BT_GATTS_CB_SLOT_RSP_CONFIRM] =
                 (uint32_t)(uintptr_t)&shim_gatts_rsp_confirm_cb;
+            g_shim_gatts_cb[BT_GATTS_CB_SLOT_INDICATION_SENT] =
+                (uint32_t)(uintptr_t)&shim_gatts_indication_sent_cb;
 
             g_shim_gatt_cb[2] = (uint32_t)(uintptr_t)&g_shim_gatts_cb[0];
             g_orig_gatts_cb_valid = 1;
@@ -1436,6 +1970,11 @@ static int shim_gatts_delete_service(int server_if, int service_handle) {
         g_bb15_conn_cursor = 0;
         memset(g_bb15_trans, 0, sizeof(g_bb15_trans));
         g_bb15_trans_cursor = 0;
+        g_dm_session_id = 0;
+        g_dm_session_conn_id = -1;
+        g_dm_wm_resp_seq = 0;
+        g_bb15_conn_gen++;
+        gatts_ind_q_clear_locked();
     }
     pthread_mutex_unlock(&g_shim_lock);
 
@@ -1453,7 +1992,9 @@ static int shim_gatts_send_indication(int server_if, int attribute_handle, int c
                                       int confirm, void* value_vec) {
     bt_gatts_send_indication_fn orig_fn = NULL;
     int fwd_handle = attribute_handle;
+    int tracked = 0;
 
+    pthread_mutex_lock(&g_gatts_ind_call_lock);
     pthread_mutex_lock(&g_shim_lock);
     orig_fn = g_orig_gatts_send_indication;
     if (g_bb15_shadow_ready && server_if == g_aa15_server_if &&
@@ -1461,15 +2002,27 @@ static int shim_gatts_send_indication(int server_if, int attribute_handle, int c
         attribute_handle > 0 && attribute_handle <= 0xffff) {
         uint16_t mapped = map_aa_to_bb_locked((uint16_t)attribute_handle);
         if (mapped != 0u) {
+            if (attribute_handle == (int)g_aa15_handles[1] && value_vec != NULL) {
+                snoop_bb15_outgoing_oaf_locked(conn_id, (const gw_byte_vec_t*)value_vec);
+            }
             fwd_handle = (int)mapped;
+            gatts_ind_q_push_locked(conn_id, 0);
+            tracked = 1;
         }
     }
     pthread_mutex_unlock(&g_shim_lock);
 
-    if (!orig_fn) {
-        return 1;
+    int rc = 1;
+    if (orig_fn) {
+        rc = orig_fn(server_if, fwd_handle, conn_id, confirm, value_vec);
     }
-    return orig_fn(server_if, fwd_handle, conn_id, confirm, value_vec);
+    if (tracked && rc != 0) {
+        pthread_mutex_lock(&g_shim_lock);
+        gatts_ind_q_remove_last_locked(conn_id, 0);
+        pthread_mutex_unlock(&g_shim_lock);
+    }
+    pthread_mutex_unlock(&g_gatts_ind_call_lock);
+    return rc;
 }
 
 static int shim_gatts_send_response(int conn_id, int trans_id, int status,

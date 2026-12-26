@@ -889,7 +889,7 @@ def test_v0216_diag_logging_and_logcat_capacity() -> None:
     sys_part = cfg["partitions"]["system"]
     for prop_file in ("system/etc/prop.default", "system/build.prop"):
         sk = sys_part["prop_patches"][prop_file]["set_keys"]
-        assert sk["ro.gw_port.patch"] == "v0.2.16"
+        assert sk["ro.gw_port.patch"].startswith("v0.2.")
         assert sk["persist.sys.assert.panic"] == "true"
         assert sk["persist.sys.assert.enable"] == "true"
         assert sk["persist.sys.oaflog.enable"] == "true"
@@ -897,7 +897,7 @@ def test_v0216_diag_logging_and_logcat_capacity() -> None:
     assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.product.system.device"] == "projectx2ul"
 
     bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
-    assert "VERSION=oww251-stage2-v0.2.16" in bundle_sh
+    assert "VERSION=oww251-stage2-v0.2." in bundle_sh
 
     rc_txt = (OVERLAY_DIR / "gw_oww251_port.rc").read_text(encoding="utf-8")
     assert "setprop persist.sys.oaflog.enable false" not in rc_txt
@@ -928,6 +928,46 @@ def test_v0216_diag_logging_and_logcat_capacity() -> None:
     assert apply_v216.index("\nCUR_SHA=") < apply_v216.index("\ngsi_tool wipe"), (
         "apply_patch_v0216.sh must validate CUR_SHA before calling gsi_tool wipe!"
     )
+
+
+def test_v0217_ios_dm_work_mode_and_ancs_fix() -> None:
+    """Guard v0.2.17 iOS HeyTap Health pairing fix: DM_WORK_MODE(35) OAF reply + ANCS 7215->7216 + dual-base apply_patch_v0217.sh."""
+    cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+    sys_part = cfg["partitions"]["system"]
+    for prop_file in ("system/etc/prop.default", "system/build.prop"):
+        sk = sys_part["prop_patches"][prop_file]["set_keys"]
+        assert sk["ro.gw_port.patch"] == "v0.2.17"
+    assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
+    assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.product.system.device"] == "projectx2ul"
+
+    bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
+    assert "VERSION=oww251-stage2-v0.2.17" in bundle_sh
+
+    bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
+    assert "BT_GATTS_CB_SLOT_INDICATION_SENT" in bt_shim
+    assert "oaf_crc16_arc" in bt_shim
+    assert "snoop_bb15_outgoing_oaf_locked" in bt_shim
+    assert "wear:devicemanager;" in bt_shim
+    assert "build_dm_work_mode_reply" in bt_shim
+    assert "dm_work_mode_reply_thread" in bt_shim
+    assert "shim_gatts_indication_sent_cb" in bt_shim
+
+    dcc_cpp = (PORT_DIR / "hal_bridges" / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    assert "7215, 7216" in dcc_cpp
+    assert "kAncsDisconnectedProto" in dcc_cpp
+
+    apply_v217 = (PORT_DIR / "apply_patch_v0217.sh").read_text(encoding="utf-8")
+    assert "system_v024_to_v0217.bdp" in apply_v217
+    assert "system_v0216_to_v0217.bdp" in apply_v217
+    assert "reboot_to_dsu.sh" in apply_v217
+    assert "skip_oobe.sh" in apply_v217
+    assert "oww251-stage2-v0.2.17" in apply_v217
+    assert "7d1e4d8ac443d2ea2e6329435225e0a90316f06ddc240115d8413337ad3076e5" in apply_v217
+    assert "adb shell" not in apply_v217
+    assert apply_v217.index("\nCUR_SHA=") < apply_v217.index("\ngsi_tool wipe"), (
+        "apply_patch_v0217.sh must validate CUR_SHA before calling gsi_tool wipe!"
+    )
+
 
 
 

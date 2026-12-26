@@ -81,11 +81,14 @@ struct McuAutoResponse {
 
 // HeyAccessory KscProto.SaveResponse / RemoveResponse: field 1 (errorCode, uint32) = 1 (success).
 static constexpr uint8_t kKscSuccessProto[] = {0x08, 0x01};
+// HeyAccessory AncsManager (Ld/a$b;): field 1 (status, int32) = 0 (ANCS not connected).
+static constexpr uint8_t kAncsDisconnectedProto[] = {0x08, 0x00};
 
 // Add additional request->response entries here when future logs reveal required MCU ACKs.
 static constexpr McuAutoResponse kResponseTable[] = {
-    {389, 390, kKscSuccessProto, sizeof(kKscSuccessProto)},  // KscProto SaveRequest -> SaveResponse
-    {391, 392, kKscSuccessProto, sizeof(kKscSuccessProto)},  // KscProto RemoveRequest -> RemoveResponse
+    {389, 390, kKscSuccessProto, sizeof(kKscSuccessProto)},            // KscProto SaveRequest -> SaveResponse
+    {391, 392, kKscSuccessProto, sizeof(kKscSuccessProto)},            // KscProto RemoveRequest -> RemoveResponse
+    {7215, 7216, kAncsDisconnectedProto, sizeof(kAncsDisconnectedProto)},  // AncsManager status query -> disconnected
 };
 
 const McuAutoResponse* lookupResponse(int32_t reqMsgId) {
@@ -666,6 +669,23 @@ int runSelfTest() {
         return 1;
     }
 
+    // 4b. Send AncsManager status query (7215) and assert async 7216 ({0x08, 0x00}).
+    if (!callSendInfo(7215, fakeSaveReq, 0)) {
+        std::fprintf(stderr, "[FAIL] sendInfo(7215) reply check failed\n");
+        return 1;
+    }
+    if (!listener->waitForCount(3, 500) || !svc->waitForPendingDispatches(500)) {
+        std::fprintf(stderr, "[FAIL] timed out waiting for async 7216 callback\n");
+        return 1;
+    }
+    events = listener->snapshot();
+    if (events.size() != 3 || events[2].msgType != 7216 ||
+        events[2].bytes.size() != 2 ||
+        events[2].bytes[0] != 0x08 || events[2].bytes[1] != 0x00) {
+        std::fprintf(stderr, "[FAIL] unexpected 7216 callback (count=%zu)\n", events.size());
+        return 1;
+    }
+
     // 5. Malformed/oversized payload lengths must return cleanly without dispatching.
     if (!callSendInfo(389, nullptr, -1, true) ||
         !callSendInfo(389, nullptr, 1000000, true)) {
@@ -680,7 +700,7 @@ int runSelfTest() {
         std::fprintf(stderr, "[FAIL] post-unregister sendInfo failed\n");
         return 1;
     }
-    if (listener->snapshot().size() != 2) {
+    if (listener->snapshot().size() != 3) {
         std::fprintf(stderr, "[FAIL] unregistered listener still received callback\n");
         return 1;
     }
@@ -689,7 +709,7 @@ int runSelfTest() {
     {
         svc->addListener(listener, 100);
         if (!callSendInfo(389, fakeSaveReq, 2) ||
-            !listener->waitForCount(3, 500) ||
+            !listener->waitForCount(4, 500) ||
             !svc->waitForPendingDispatches(500)) {
             std::fprintf(stderr, "[FAIL] re-registered listener did not receive async 390\n");
             return 1;
@@ -697,7 +717,7 @@ int runSelfTest() {
         svc->removeListener(listener, "self-test cleanup");
     }
 
-    std::printf("[PASS] oww251 dccservice_stub self-test: 389->390 {08,01}, 391->392 {08,01}, dedupe, unregister, tx2/conn3, bounds, FLAG_ONEWAY (iface=%s, cb=%s)\n",
+    std::printf("[PASS] oww251 dccservice_stub self-test: 389->390 {08,01}, 391->392 {08,01}, 7215->7216 {08,00}, dedupe, unregister, tx2/conn3, bounds, FLAG_ONEWAY (iface=%s, cb=%s)\n",
                 kDeamonServiceDesc, kSensorDataListenerDesc);
     return 0;
 }

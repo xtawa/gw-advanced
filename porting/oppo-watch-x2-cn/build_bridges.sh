@@ -762,12 +762,18 @@ typedef struct {
     uint8_t  _pad;
 } gatt_resp_t;
 
+typedef struct {
+    uint8_t* begin;
+    uint8_t* end;
+    uint8_t* end_cap;
+} byte_vec_t;
 typedef void (*adapter_state_cb_t)(int);
 typedef void (*adapter_props_cb_t)(int, int, prop_t*);
 typedef void (*gatts_conn_cb_t)(int, int, int, const void*);
 typedef void (*gatts_svc_added_cb_t)(int, int, db_vec_t*);
 typedef void (*gatts_svc_hdl_cb_t)(int, int, int);
 typedef void (*gatts_req_write_cb_t)(int, int, const void*, int, int, int, int, void*);
+typedef void (*gatts_ind_sent_cb_t)(int, int);
 
 static adapter_state_cb_t g_state_cb = 0;
 static adapter_props_cb_t g_cb = 0;
@@ -780,6 +786,10 @@ static uint16_t g_last_char_perm = 0;
 static int g_bb15_added_ok = 0;
 static int g_last_rsp_handle = 0;
 static int g_last_ind_handle = 0;
+static int g_last_ind_confirm = -1;
+static volatile int g_ind_count = 0;
+static int g_last_ind_len = 0;
+static uint8_t g_last_ind_bytes[64];
 static int g_deleted_handles[4];
 static int g_deleted_count = 0;
 
@@ -899,8 +909,28 @@ static int mock_gatts_delete_service(int server_if, int srvc_hdl) {
     return 0;
 }
 static int mock_gatts_send_indication(int server_if, int attr_hdl, int conn_id, int confirm, void* val) {
-    (void)server_if; (void)conn_id; (void)confirm; (void)val;
+    (void)server_if;
     g_last_ind_handle = attr_hdl;
+    g_last_ind_confirm = confirm;
+    g_last_ind_len = 0;
+    if (val) {
+        byte_vec_t* bv = (byte_vec_t*)val;
+        if (bv->begin && bv->end > bv->begin) {
+            size_t n = (size_t)(bv->end - bv->begin);
+            if (n > sizeof(g_last_ind_bytes)) n = sizeof(g_last_ind_bytes);
+            memcpy(g_last_ind_bytes, bv->begin, n);
+            g_last_ind_len = (int)n;
+            /* Simulate AOSP 11 std::vector move+free on heap-allocated synthetic DM_WORK_MODE replies */
+            if (n == 16u && bv->begin[7] == 0x23u) {
+                free(bv->begin);
+                bv->begin = bv->end = bv->end_cap = 0;
+            }
+        }
+    }
+    g_ind_count++;
+    if (g_gatts_cb && g_gatts_cb[11]) {
+        ((gatts_ind_sent_cb_t)(uintptr_t)g_gatts_cb[11])(conn_id, 0);
+    }
     return 0;
 }
 static int mock_gatts_send_response(int conn_id, int trans_id, int status, const gatt_resp_t* resp) {
@@ -932,6 +962,14 @@ int mock_get_last_rsp_handle(void) { return g_last_rsp_handle; }
 __attribute__((visibility("default")))
 int mock_get_last_ind_handle(void) { return g_last_ind_handle; }
 __attribute__((visibility("default")))
+int mock_get_last_ind_confirm(void) { return g_last_ind_confirm; }
+__attribute__((visibility("default")))
+int mock_get_ind_count(void) { return g_ind_count; }
+__attribute__((visibility("default")))
+int mock_get_last_ind_len(void) { return g_last_ind_len; }
+__attribute__((visibility("default")))
+int mock_get_last_ind_byte(int i) { return (i >= 0 && i < g_last_ind_len) ? (int)g_last_ind_bytes[i] : -1; }
+__attribute__((visibility("default")))
 int mock_get_deleted_count(void) { return g_deleted_count; }
 __attribute__((visibility("default")))
 int mock_get_deleted_handle(int i) { return (i >= 0 && i < g_deleted_count) ? g_deleted_handles[i] : 0; }
@@ -955,6 +993,14 @@ __attribute__((visibility("default")))
 void mock_sim_write_char(int conn_id, int trans_id, const uint8_t bda[6], int hdl, int need_rsp) {
     if (g_gatts_cb && g_gatts_cb[7]) {
         ((gatts_req_write_cb_t)(uintptr_t)g_gatts_cb[7])(conn_id, trans_id, bda, hdl, 0, need_rsp, 0, 0);
+    }
+}
+__attribute__((visibility("default")))
+void mock_sim_write_char_val(int conn_id, int trans_id, const uint8_t bda[6], int hdl, int need_rsp,
+                             uint8_t* data, size_t len) {
+    if (g_gatts_cb && g_gatts_cb[7]) {
+        byte_vec_t bv = { data, data + len, data + len };
+        ((gatts_req_write_cb_t)(uintptr_t)g_gatts_cb[7])(conn_id, trans_id, bda, hdl, 0, need_rsp, 0, &bv);
     }
 }
 
@@ -994,6 +1040,7 @@ EOF
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef struct { int type; int len; void* val; } prop_t;
 typedef struct {
@@ -1014,6 +1061,11 @@ typedef struct {
     db_elem_t* end;
     db_elem_t* end_cap;
 } db_vec_t;
+typedef struct {
+    uint8_t* begin;
+    uint8_t* end;
+    uint8_t* end_cap;
+} byte_vec_t;
 typedef struct {
     uint8_t  value[600];
     uint16_t handle;
@@ -1039,6 +1091,7 @@ typedef int (*get_int_fn)(void);
 typedef int (*get_int_idx_fn)(int);
 typedef void (*sim_conn_fn)(int, int, int, const uint8_t[6]);
 typedef void (*sim_write_fn)(int, int, const uint8_t[6], int, int);
+typedef void (*sim_write_val_fn)(int, int, const uint8_t[6], int, int, uint8_t*, size_t);
 
 static char g_seen_name[64];
 static int g_seen_state_on = 0;
@@ -1049,6 +1102,7 @@ static int g_java_svc_deleted_cnt = 0;
 static int g_java_last_del_hdl = 0;
 static int g_java_last_write_desc_hdl = 0;
 static int g_java_last_write_char_hdl = 0;
+static volatile int g_java_ind_sent_cnt = 0;
 
 static void fill_bt_uuid(uint8_t out[16], uint16_t u16) {
     static const uint8_t tail[12] = {0x00,0x00,0x10,0x00,0x80,0x00,0x00,0x80,0x5f,0x9b,0x34,0xfb};
@@ -1094,6 +1148,10 @@ static void java_write_char_cb(int cid, int tid, const void* bda, int hdl, int o
 static void java_write_desc_cb(int cid, int tid, const void* bda, int hdl, int off, int nrsp, int prep, void* v) {
     (void)cid; (void)tid; (void)bda; (void)off; (void)nrsp; (void)prep; (void)v;
     g_java_last_write_desc_hdl = hdl;
+}
+static void java_ind_sent_cb(int conn_id, int status) {
+    (void)conn_id; (void)status;
+    g_java_ind_sent_cnt++;
 }
 
 int main(void) {
@@ -1141,6 +1199,7 @@ int main(void) {
     java_gatts_cb[4] = (uint32_t)(uintptr_t)&java_svc_deleted_cb;
     java_gatts_cb[7] = (uint32_t)(uintptr_t)&java_write_char_cb;
     java_gatts_cb[8] = (uint32_t)(uintptr_t)&java_write_desc_cb;
+    java_gatts_cb[11] = (uint32_t)(uintptr_t)&java_ind_sent_cb;
     uint32_t dummy_cli_cb = 0x11111111u;
     uint32_t dummy_scn_cb = 0x33333333u;
     uint32_t gatt_cb[4] = {
@@ -1191,11 +1250,16 @@ int main(void) {
     get_int_fn g_bb_ok = (get_int_fn)dlsym(mh, "mock_get_bb15_added_ok");
     get_int_fn g_rsp_h = (get_int_fn)dlsym(mh, "mock_get_last_rsp_handle");
     get_int_fn g_ind_h = (get_int_fn)dlsym(mh, "mock_get_last_ind_handle");
+    get_int_fn g_ind_cfm = (get_int_fn)dlsym(mh, "mock_get_last_ind_confirm");
+    get_int_fn g_ind_cnt = (get_int_fn)dlsym(mh, "mock_get_ind_count");
+    get_int_fn g_ind_len = (get_int_fn)dlsym(mh, "mock_get_last_ind_len");
+    get_int_idx_fn g_ind_byte = (get_int_idx_fn)dlsym(mh, "mock_get_last_ind_byte");
     get_int_fn g_del_cnt = (get_int_fn)dlsym(mh, "mock_get_deleted_count");
     get_int_idx_fn g_del_h = (get_int_idx_fn)dlsym(mh, "mock_get_deleted_handle");
     sim_conn_fn s_conn = (sim_conn_fn)dlsym(mh, "mock_sim_conn");
     sim_write_fn s_wdesc = (sim_write_fn)dlsym(mh, "mock_sim_write_desc");
     sim_write_fn s_wchar = (sim_write_fn)dlsym(mh, "mock_sim_write_char");
+    sim_write_val_fn s_wchar_val = (sim_write_val_fn)dlsym(mh, "mock_sim_write_char_val");
     if (!g_bb_ok || !g_bb_ok() || g_java_svc_added_cnt != 1) {
         fprintf(stderr, "FAIL case3b bb15 spawn: ok=%d java_added=%d\n",
                 g_bb_ok ? g_bb_ok() : 0, g_java_svc_added_cnt);
@@ -1223,17 +1287,107 @@ int main(void) {
         fprintf(stderr, "FAIL case3b bb17 remap: got %d expected 54\n", g_java_last_write_char_hdl);
         return 26;
     }
-    /* Java sends indication on aa16 (hdl 51) -> mock must receive bb16 (hdl 61) */
-    if (((gatts_send_ind_fn)(uintptr_t)gsrv[7])(5, 51, 5, 0, NULL) != 0 || g_ind_h() != 61) {
-        fprintf(stderr, "FAIL case3b indication remap: got %d expected 61\n", g_ind_h());
+    /* Java sends indication on aa16 (hdl 51) -> mock must receive bb16 (hdl 61) & forward ind_sent_cb */
+    if (((gatts_send_ind_fn)(uintptr_t)gsrv[7])(5, 51, 5, 0, NULL) != 0 ||
+        g_ind_h() != 61 || g_java_ind_sent_cnt != 1) {
+        fprintf(stderr, "FAIL case3b indication remap: h=%d jind=%d\n", g_ind_h(), g_java_ind_sent_cnt);
         return 27;
     }
-    /* Disconnect conn 5, reconnect phone_bda on conn 9 -> BDA affinity remaps unsolicited ind 51->61 */
+
+    /* Case 3c: Snoop real v116 wear:devicemanager SC rsp (sessionId=434=0x01B2) and inject
+     * exact BES2700 MCU DM_WORK_MODE(35) reply with CRC-16/ARC while swallowing ind_sent_cb. */
+    uint8_t sc_rsp_dm[37] = {
+        0x00, 0x1F, 0xC8, 0x41,
+        0x00, 0x04, 0x02, 0x6B, 0x28, 0xC7, 0x5C,
+        'w','e','a','r',':','d','e','v','i','c','e','m','a','n','a','g','e','r',';',
+        0x00, 0x00, 0x01, 0x01, 0xB2,
+        0x24, 0xBF
+    };
+    byte_vec_t sc_vec = { sc_rsp_dm, sc_rsp_dm + sizeof(sc_rsp_dm), sc_rsp_dm + sizeof(sc_rsp_dm) };
+    if (((gatts_send_ind_fn)(uintptr_t)gsrv[7])(5, 51, 5, 0, &sc_vec) != 0 || g_java_ind_sent_cnt != 2) {
+        fprintf(stderr, "FAIL case3c sc_rsp ind: jind=%d\n", g_java_ind_sent_cnt);
+        return 30;
+    }
+    int base_ind_cnt = g_ind_cnt();
+    /* Exact v116 Attempt 1 request: 000A0780 06C80023100120022801 888F */
+    uint8_t dm_req1[16] = {
+        0x00, 0x0A, 0x07, 0x80, 0x06, 0xC8, 0x00, 0x23,
+        0x10, 0x01, 0x20, 0x02, 0x28, 0x01, 0x88, 0x8F
+    };
+    const uint8_t dm_exp1[16] = {
+        0x00, 0x0A, 0x07, 0x80, 0x06, 0xC8, 0x00, 0x23,
+        0x08, 0x01, 0x10, 0x01, 0x18, 0x01, 0x50, 0x67
+    };
+    s_wchar_val(5, 9, phone_bda, 64, 0, dm_req1, sizeof(dm_req1));
+    for (int w = 0; w < 100 && g_ind_cnt() < base_ind_cnt + 1; ++w) usleep(10000);
+    if (g_ind_cnt() != base_ind_cnt + 1 || g_ind_h() != 61 || g_ind_cfm() != 0 ||
+        g_ind_len() != 16 || g_java_ind_sent_cnt != 2) {
+        fprintf(stderr, "FAIL case3c dm_reply1: cnt=%d h=%d cfm=%d len=%d jind=%d\n",
+                g_ind_cnt(), g_ind_h(), g_ind_cfm(), g_ind_len(), g_java_ind_sent_cnt);
+        return 31;
+    }
+    for (int i = 0; i < 16; ++i) {
+        if (g_ind_byte(i) != (int)dm_exp1[i]) {
+            fprintf(stderr, "FAIL case3c dm_reply1 byte[%d]=0x%02x expected 0x%02x\n",
+                    i, g_ind_byte(i), dm_exp1[i]);
+            return 32;
+        }
+    }
+    /* Second request with req_f2=2 -> expects req_f2=2, resp_seq=2 (51D7) */
+    uint8_t dm_req2[16] = {
+        0x00, 0x0A, 0x07, 0x80, 0x06, 0xC8, 0x00, 0x23,
+        0x10, 0x02, 0x20, 0x02, 0x28, 0x01, 0x88, 0xCB
+    };
+    const uint8_t dm_exp2[16] = {
+        0x00, 0x0A, 0x07, 0x80, 0x06, 0xC8, 0x00, 0x23,
+        0x08, 0x01, 0x10, 0x02, 0x18, 0x02, 0x51, 0xD7
+    };
+    s_wchar_val(5, 10, phone_bda, 64, 0, dm_req2, sizeof(dm_req2));
+    for (int w = 0; w < 100 && g_ind_cnt() < base_ind_cnt + 2; ++w) usleep(10000);
+    if (g_ind_cnt() != base_ind_cnt + 2 || g_ind_len() != 16 || g_java_ind_sent_cnt != 2) {
+        fprintf(stderr, "FAIL case3c dm_reply2: cnt=%d len=%d jind=%d\n",
+                g_ind_cnt(), g_ind_len(), g_java_ind_sent_cnt);
+        return 33;
+    }
+    for (int i = 0; i < 16; ++i) {
+        if (g_ind_byte(i) != (int)dm_exp2[i]) {
+            fprintf(stderr, "FAIL case3c dm_reply2 byte[%d]=0x%02x expected 0x%02x\n",
+                    i, g_ind_byte(i), dm_exp2[i]);
+            return 34;
+        }
+    }
+    /* Negative checks: cmd=36 on dm session and cmd=35 on wrong session 113 must NOT trigger */
+    uint8_t neg_cmd36[16] = {
+        0x00, 0x0A, 0x07, 0x80, 0x06, 0xC8, 0x00, 0x24,
+        0x10, 0x01, 0x20, 0x02, 0x28, 0x01, 0x48, 0xF9
+    };
+    uint8_t neg_sess[16] = {
+        0x00, 0x0A, 0x07, 0x80, 0x01, 0xC4, 0x00, 0x23,
+        0x10, 0x01, 0x20, 0x02, 0x28, 0x01, 0x52, 0x6B
+    };
+    s_wchar_val(5, 11, phone_bda, 64, 0, neg_cmd36, sizeof(neg_cmd36));
+    s_wchar_val(5, 12, phone_bda, 64, 0, neg_sess, sizeof(neg_sess));
+    usleep(380000);
+    if (g_ind_cnt() != base_ind_cnt + 2) {
+        fprintf(stderr, "FAIL case3c negative triggered unexpected ind: cnt=%d\n", g_ind_cnt());
+        return 35;
+    }
+
+    /* Disconnect conn 5, reconnect phone_bda on conn 9 -> BDA affinity remaps unsolicited ind 51->61,
+     * and stale sessionId=434 from conn 5 must NOT trigger on conn 9. */
     s_conn(5, 5, 0, phone_bda);
     s_conn(9, 5, 1, phone_bda);
-    if (((gatts_send_ind_fn)(uintptr_t)gsrv[7])(5, 51, 9, 0, NULL) != 0 || g_ind_h() != 61) {
-        fprintf(stderr, "FAIL case3b reconnect affinity: got %d expected 61\n", g_ind_h());
+    if (((gatts_send_ind_fn)(uintptr_t)gsrv[7])(5, 51, 9, 0, NULL) != 0 ||
+        g_ind_h() != 61 || g_java_ind_sent_cnt != 3) {
+        fprintf(stderr, "FAIL case3b reconnect affinity: h=%d jind=%d\n", g_ind_h(), g_java_ind_sent_cnt);
         return 28;
+    }
+    int pre_stale_cnt = g_ind_cnt();
+    s_wchar_val(9, 13, phone_bda, 64, 0, dm_req1, sizeof(dm_req1));
+    usleep(350000);
+    if (g_ind_cnt() != pre_stale_cnt) {
+        fprintf(stderr, "FAIL case3c stale session fired after disconnect: cnt=%d\n", g_ind_cnt());
+        return 36;
     }
     /* Delete aa15 (hdl 50) -> both 50 and shadow 60 deleted; Java only sees 50 */
     if (((gatts_delete_service_fn)(uintptr_t)gsrv[6])(5, 50) != 0 ||
@@ -1260,7 +1414,7 @@ int main(void) {
         return 8;
     }
 
-    printf("PASS: libbluetooth.so BDNAME + MCU ping(OFF->2,ON->5,21->0) + GATT(0x100->0x140) + 0000bb15 shadow bridge (50..54<->60..64)\n");
+    printf("PASS: libbluetooth.so BDNAME + MCU ping(OFF->2,ON->5,21->0) + GATT(0x100->0x140) + 0000bb15 shadow + DM_WORK_MODE(35) reply\n");
     return 0;
 }
 EOF
