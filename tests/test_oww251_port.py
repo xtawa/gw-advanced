@@ -1020,12 +1020,12 @@ def test_v0219_mediaextractor_memfd_seccomp() -> None:
 
     for prop_file in ("system/etc/prop.default", "system/build.prop"):
         sk = sys_part["prop_patches"][prop_file]["set_keys"]
-        assert sk["ro.gw_port.patch"] == "v0.2.19"
+        assert sk["ro.gw_port.patch"].startswith("v0.2.")
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.product.system.device"] == "projectx2ul"
 
     bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
-    assert "VERSION=oww251-stage2-v0.2.19" in bundle_sh
+    assert "VERSION=oww251-stage2-v0.2." in bundle_sh
 
     policy = (OVERLAY_DIR / "mediaextractor.policy").read_text(encoding="utf-8")
     assert "memfd_create: 1" in policy
@@ -1044,4 +1044,80 @@ def test_v0219_mediaextractor_memfd_seccomp() -> None:
     assert apply_v219.index("\nCUR_SHA=") < apply_v219.index("\ngsi_tool wipe"), (
         "apply_patch_v0219.sh must validate CUR_SHA before calling gsi_tool wipe!"
     )
+
+
+def test_v0220_stagefright_codec2_and_libion_dmabuf(tmp_path):
+    """v0.2.20 must unlock Codec2 past absent Android 16 OMX, mark mediaswcodec permissive, and bridge libion to /dev/dma_heap/system."""
+    cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+    sys_part = cfg["partitions"]["system"]
+    add_files = {f["path"]: f for f in sys_part["add_files"]}
+
+    assert add_files["system/lib/libstagefright.so"]["source"] == "@BUILD_BRIDGES_DIR@/lib/libstagefright.so"
+    assert add_files["system/lib/libstagefright.so"]["selinux"] == "u:object_r:system_lib_file:s0"
+    for ion_path in (
+        "system/lib/libion.so",
+        "system/apex/com.android.media.swcodec/lib/libion.so",
+        "system/apex/com.android.vndk.current/lib/libion.so",
+    ):
+        assert add_files[ion_path]["source"] == "@BUILD_BRIDGES_DIR@/lib/libion.so"
+        assert add_files[ion_path]["selinux"] == "u:object_r:system_lib_file:s0"
+
+    for prop_file in ("system/etc/prop.default", "system/build.prop"):
+        sk = sys_part["prop_patches"][prop_file]["set_keys"]
+        assert sk["ro.gw_port.patch"] == "v0.2.20"
+
+    bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
+    assert "VERSION=oww251-stage2-v0.2.20" in bundle_sh
+
+    bridges_sh = (PORT_DIR / "build_bridges.sh").read_text(encoding="utf-8")
+    assert "patch_stagefright_codec2.py" in bridges_sh
+    assert "libion_dmabuf.c" in bridges_sh
+
+    se_py = (PORT_DIR / "selinux" / "generate_202504_bridge.py").read_text(encoding="utf-8")
+    assert '"mediaswcodec"' in se_py
+
+    # Exercise patch_stagefright_codec2.py on a synthetic ELF buffer (patch + idempotency)
+    import sys
+
+    sys.path.insert(0, str(PORT_DIR / "shims"))
+    try:
+        import patch_stagefright_codec2 as psc
+
+        buf = bytearray(psc.FILE_OFF_START + 32)
+        buf[:4] = b"\x7fELF"
+        buf[psc.FILE_OFF_START : psc.FILE_OFF_START + len(psc.ORIG_SEQ)] = psc.ORIG_SEQ
+        src = tmp_path / "libstagefright_orig.so"
+        dst = tmp_path / "libstagefright_patched.so"
+        src.write_bytes(buf)
+        psc.patch_libstagefright(src, dst)
+        out = dst.read_bytes()
+        assert out[psc.FILE_OFF_START : psc.FILE_OFF_START + len(psc.PATCH_SEQ)] == psc.PATCH_SEQ
+        # Idempotent re-run
+        psc.patch_libstagefright(dst, dst)
+    finally:
+        sys.path.pop(0)
+
+    ion_c = (PORT_DIR / "shims" / "libion_dmabuf.c").read_text(encoding="utf-8")
+    assert "/dev/dma_heap/system" in ion_c
+    assert "DMA_HEAP_IOCTL_ALLOC" in ion_c
+    for sym in (
+        "ion_open", "ion_close", "ion_is_legacy", "ion_is_using_modular_heaps",
+        "ion_alloc", "ion_alloc_fd", "ion_free", "ion_map", "ion_share",
+        "ion_import", "ion_sync_fd", "ion_query_heap_cnt", "ion_query_get_heaps",
+    ):
+        assert sym in ion_c
+
+    apply_v220 = (PORT_DIR / "apply_patch_v0220.sh").read_text(encoding="utf-8")
+    assert "system_v024_to_v0220.bdp" in apply_v220
+    assert "system_v0219_to_v0220.bdp" in apply_v220
+    assert "reboot_to_dsu.sh" in apply_v220
+    assert "skip_oobe.sh" in apply_v220
+    assert "oww251-stage2-v0.2.20" in apply_v220
+    assert "4540106dd80c3f43f2031030fb6c14b7f5eae836a0bd41d546f9ccd9eec571a8" in apply_v220
+    assert "SYSTEM_BYTES=1723392000" in apply_v220
+    assert "adb shell" not in apply_v220
+    assert apply_v220.index("\nCUR_SHA=") < apply_v220.index("\ngsi_tool wipe"), (
+        "apply_patch_v0220.sh must validate CUR_SHA before calling gsi_tool wipe!"
+    )
+
 

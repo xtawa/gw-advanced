@@ -90,6 +90,7 @@ STAGE2_PERMISSIVE_DOMAINS = [
     "mediadrmserver",
     "mediaserver",
     "mediaextractor",
+    "mediaswcodec",
     "cameraserver",
     "hal_sensors_default",
     "hal_audio_default",

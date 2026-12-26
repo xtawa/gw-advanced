@@ -333,6 +333,21 @@ rm -f "$LIB_OUT/libbacktrace.so"
 python3 "$SCRIPT_DIR/shims/patch_soname.py" "$AOSP_BT_LIB" "$LIB_OUT/libbluetoot0.so" libbluetooth.so libbluetoot0.so
 python3 "$SCRIPT_DIR/shims/patch_ble_public_adv.py" "$LIB_OUT/libbluetoot0.so"
 
+# 7. Patch OWW251 libstagefright.so so MediaCodecList continues past absent Android 16 OMX to Codec2
+debugfs -R "dump /system/lib/libstagefright.so $WORK/libstagefright_orig.so" "$OWW_SYSTEM" >/dev/null
+python3 "$SCRIPT_DIR/shims/patch_stagefright_codec2.py" "$WORK/libstagefright_orig.so" "$LIB_OUT/libstagefright.so"
+
+# 8. libion.so -> /dev/dma_heap/system compatibility shim for Linux 6.1 GKI (C2AllocatorIon)
+"$CLANG" "${C_BASE_FLAGS[@]}" \
+    -I"$AOSP_SRC/system/logging/liblog/include" \
+    -c "$SCRIPT_DIR/shims/libion_dmabuf.c" -o "$OBJ/libion_dmabuf.o"
+"$CLANG" --target=armv7a-linux-androideabi30 -fuse-ld=lld -nostdlib -shared \
+    -Wl,-soname,libion.so \
+    -Wl,--hash-style=gnu -Wl,--no-undefined \
+    "$CRT_SO_BEG" "$OBJ/libion_dmabuf.o" \
+    -L"$SYSROOT/lib" -llog -lc -lm -ldl "$RT_BUILTINS" "$CRT_SO_END" \
+    -o "$LIB_OUT/libion.so"
+
 # Helper to link ARM32 Android 11 PIE executables
 link_exe() {
     local obj="$1"
