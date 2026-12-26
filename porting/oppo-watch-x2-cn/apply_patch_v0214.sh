@@ -1,0 +1,231 @@
+#!/system/bin/sh
+# =============================================================================
+# One-Tap Zero-Argument Incremental Patcher: OWW251 Stage-2 v0.2.4 / v0.2.13 -> v0.2.14
+#
+# Supports BOTH existing v0.2.4 (unpatched base .7z) AND v0.2.13 (currently on
+# watch) in a single fast 1-step delta! Includes ALL cumulative fixes:
+#   - v0.2.5: Linux 6.1 EROFS symlink gate + /proc/bootconfig init shim
+#   - v0.2.6: composer@2.1 FMQ outQueueChanged + PRESENT_OR_VALIDATE_DISPLAY + memfd
+#   - v0.2.7: Official oobe_skip_update_mcu=1 (bypasses 7-min BES MCU update while
+#             keeping full ColorOS Watch language & HeyTap Health phone pairing)
+#   - v0.2.8: Restores persist.sys.oaf.support=true, replaces BES2700-eRPC
+#             libbluetooth.so with AOSP 11 Fluoride + ABI shim.
+#   - v0.2.9: Replaces hardcoded "hello" BDNAME with "OPPO Watch X2 XXXX", adds
+#             OWW251 model/color/marketname/prjname pairing props, and installs
+#             non-destructive /sdcard/reboot_to_dsu.sh.
+#   - v0.2.10: Commits "OPPO Watch X2 XXXX" on BT_STATE_ON, adds OPPO/ColorOS
+#              Watch identity props, adds /system/lib/modules symlink + Wi-Fi
+#              module loader (wlan0 UP), validates SHA-256 before gsi_tool wipe.
+#   - v0.2.11: Fixes com.android.bluetooth SIGKILL (MCU ping prop 20/21),
+#              normalizes 0000afaf 0x2902 CCCD permissions 0x0100 -> 0x0140,
+#              and removes persistent system/app/NfcNci crash storm.
+#   - v0.2.12: Patches BLE advertising to Public BD_ADDR (QR scan works!),
+#              implements shadow 0000bb15 <-> 0000aa15 GATT service bridge,
+#              and enables LoggingVModule GATT/BLE multi-adv diagnostics.
+#   - v0.2.13: Fixes 16-byte (4-word) btgatt_callbacks_t hook in shim_gatt_init
+#              so shadow 0000bb15 mounts (hooked=1) and triggers SMP pairing.
+#   - v0.2.14:
+#       1. Fixes SMP LE Secure Connections DHKey Check failure (status=11) right
+#          after clicking Pair! In AOSP 11 Fluoride (libbluetoot0.so),
+#          btm_ble_refresh_local_resolvable_private_addr (vaddr 0x1d4c6c,
+#          file 0x1d3c6c) fell back to a stale local RPA with conn_addr_type=1
+#          (BLE_ADDR_RANDOM) when HCI_LE_ENHANCED_CONNECTION_COMPLETE reported
+#          local_rpa=00:00:00:00:00:00 for our Public BD_ADDR BLE connection.
+#          Redirecting `cbz r0, 0x1d4c94` (90 b1) -> `cbz r0, 0x1d4c78` (20 b1)
+#          writes conn_addr_type=0 (BLE_ADDR_PUBLIC) and conn_addr=public_bda so
+#          f5/f6 DHKey Check matches the phone bit-for-bit!
+#       2. Bumps TRC_BTM=5 in bt_stack.conf so BTM_ReadConnectionAddr logs exact
+#          connection address type & value.
+#
+# Usage on watch (no arguments needed):
+#   sh /sdcard/oww251_patch_v0214/apply_patch.sh
+# =============================================================================
+set -eu
+
+export PATH=/system/bin:/vendor/bin:/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:/sbin:/usr/bin:/bin
+unset LD_LIBRARY_PATH
+
+SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+SELF_ABS="${SELF_DIR}/$(basename "$0")"
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "[INFO] Requesting root via su..."
+    exec su -c "/system/bin/sh '${SELF_ABS}'"
+fi
+
+PATCH_24_214="${SELF_DIR}/system_v024_to_v0214.bdp"
+PATCH_213_214="${SELF_DIR}/system_v0213_to_v0214.bdp"
+APPLIER_SRC="${SELF_DIR}/blkdelta_apply"
+APPLIER_TMP="/data/local/tmp/oww_blkdelta_apply"
+
+V024_SYS_SHA="f6581d7e3f213c683ae3cb31f528090be7210a0f612c4dd696956d9fa4523a30"
+V0213_SYS_SHA="e88c960b278de70636756ad1f81fdeee5cd70218d0755808c29ca261dd166e02"
+V0214_SYS_SHA="403c5ddb593f3f157e930a7949e7a9cc4287cca0a7370f324b3a7a7240cb575c"
+V024_SEXT_SHA="6c23c7ca662cfb11329b27ed71ccbf4e580928e8fb1650f3fb5754a0f6b2f0ca"
+V0211_SEXT_SHA="a14d82b2ab4f88d663701e90e8afd2cf625d9ff3a01515a891f43c5b89ea2849"
+V024_PROD_SHA="e9027d92aea9f11d92889b873c064e2f3989c8c86fd74c00af1fdc300cd719d4"
+V0211_PROD_SHA="08ed9fa2abfc9c80174af051b17e7968adde8f1c810dc5442aee25e59092f48d"
+
+if [ ! -f "$PATCH_24_214" ] || [ ! -f "$PATCH_213_214" ] || [ ! -f "$APPLIER_SRC" ]; then
+    echo "[ERROR] Missing patch .bdp files or blkdelta_apply in ${SELF_DIR}" >&2
+    exit 1
+fi
+
+# 1. Auto-discover existing v0.2.4 / v0.2.13 / v0.2.14 directory on watch
+TARGET_DIR=""
+for cand in \
+    /sdcard/oww251_stage2_v0.2.4 \
+    /sdcard/Download/oww251_stage2_v0.2.4 \
+    /storage/emulated/0/oww251_stage2_v0.2.4 \
+    /storage/emulated/0/Download/oww251_stage2_v0.2.4 \
+    /sdcard/oww251_stage2_v0.2.13 \
+    /sdcard/Download/oww251_stage2_v0.2.13 \
+    /sdcard/oww251_stage2_v0.2.14 \
+    /sdcard/Download/oww251_stage2_v0.2.14; do
+    if [ -f "${cand}/system.img" ] && [ -f "${cand}/system_ext.img" ] && \
+       [ -f "${cand}/product.img" ] && [ -f "${cand}/dsu_install_on_watch.sh" ]; then
+        TARGET_DIR="$cand"
+        break
+    fi
+done
+
+if [ -z "$TARGET_DIR" ]; then
+    for cand in /sdcard/* /sdcard/Download/* /sdcard/*/*; do
+        if [ -f "${cand}/system.img" ] && [ -f "${cand}/dsu_install_on_watch.sh" ] && \
+           [ -f "${cand}/MANIFEST.env" ] && \
+           grep -qE 'oww251-stage2-v0\.2\.(4|5|6|7|8|9|10|11|12|13|14)' "${cand}/MANIFEST.env" 2>/dev/null; then
+            TARGET_DIR="$cand"
+            break
+        fi
+    done
+fi
+
+if [ -z "$TARGET_DIR" ]; then
+    echo "[ERROR] Cannot find existing oww251_stage2_v0.2.4 folder on /sdcard!" >&2
+    echo "        Please keep your extracted v0.2.4 folder at /sdcard/oww251_stage2_v0.2.4" >&2
+    exit 1
+fi
+
+echo "=============================================================="
+echo " OWW251 Stage-2 Incremental Patcher: v0.2.4 / v0.2.13 -> v0.2.14"
+echo " Target folder: ${TARGET_DIR}"
+echo "=============================================================="
+
+# 2. Detect & validate current system/system_ext/product images BEFORE wiping active DSU
+echo "[INFO] Detecting current system.img version (SHA-256)..."
+CUR_SHA="$(sha256sum "${TARGET_DIR}/system.img" | awk '{print $1}')"
+echo "[INFO] Current system.img SHA-256: ${CUR_SHA}"
+
+PATCH_TO_APPLY=""
+PATCH_DESC=""
+if [ "$CUR_SHA" = "$V0214_SYS_SHA" ]; then
+    echo "[PASS] system.img is already at v0.2.14; skipping delta apply."
+elif [ "$CUR_SHA" = "$V0213_SYS_SHA" ]; then
+    PATCH_TO_APPLY="$PATCH_213_214"
+    PATCH_DESC="v0.2.13 -> v0.2.14"
+elif [ "$CUR_SHA" = "$V024_SYS_SHA" ]; then
+    PATCH_TO_APPLY="$PATCH_24_214"
+    PATCH_DESC="v0.2.4 -> v0.2.14"
+else
+    echo "[ERROR] Unsupported system.img SHA-256: ${CUR_SHA}" >&2
+    echo "        Expected v0.2.13: ${V0213_SYS_SHA}" >&2
+    echo "        Or       v0.2.4 : ${V024_SYS_SHA}" >&2
+    echo "        Or       v0.2.14: ${V0214_SYS_SHA}" >&2
+    echo "[INFO] Existing DSU installation was NOT modified." >&2
+    exit 1
+fi
+
+SEXT_SHA="$(sha256sum "${TARGET_DIR}/system_ext.img" | awk '{print $1}')"
+if [ "$SEXT_SHA" = "$V024_SEXT_SHA" ]; then
+    SEXT_BYTES=52228096
+elif [ "$SEXT_SHA" = "$V0211_SEXT_SHA" ]; then
+    SEXT_BYTES=52244480
+else
+    echo "[ERROR] Unsupported system_ext.img SHA-256: ${SEXT_SHA}" >&2
+    echo "[INFO] Existing DSU installation was NOT modified." >&2
+    exit 1
+fi
+
+PROD_SHA="$(sha256sum "${TARGET_DIR}/product.img" | awk '{print $1}')"
+if [ "$PROD_SHA" = "$V024_PROD_SHA" ] || [ "$PROD_SHA" = "$V0211_PROD_SHA" ]; then
+    PROD_BYTES=112721920
+else
+    echo "[ERROR] Unsupported product.img SHA-256: ${PROD_SHA}" >&2
+    echo "[INFO] Existing DSU installation was NOT modified." >&2
+    exit 1
+fi
+
+# Stage one-tap no-wipe reboot_to_dsu.sh and optional skip_oobe.sh helpers to /sdcard and TARGET_DIR
+if [ -f "${SELF_DIR}/reboot_to_dsu.sh" ]; then
+    cp "${SELF_DIR}/reboot_to_dsu.sh" "${TARGET_DIR}/reboot_to_dsu.sh" 2>/dev/null || true
+    cp "${SELF_DIR}/reboot_to_dsu.sh" "/sdcard/reboot_to_dsu.sh" 2>/dev/null || true
+    echo "[INFO] Installed no-wipe DSU reboot helper: /sdcard/reboot_to_dsu.sh"
+fi
+if [ -f "${SELF_DIR}/skip_oobe.sh" ]; then
+    cp "${SELF_DIR}/skip_oobe.sh" "${TARGET_DIR}/skip_oobe.sh" 2>/dev/null || true
+    cp "${SELF_DIR}/skip_oobe.sh" "/sdcard/skip_oobe.sh" 2>/dev/null || true
+    echo "[INFO] Installed optional OOBE skip helper: /sdcard/skip_oobe.sh"
+fi
+
+# Free old /data/gsi/dsu images (shares /data with /sdcard, recovers ~2-6 GiB)
+echo "[INFO] Clearing prior DSU installation in /data/gsi/dsu to free space..."
+gsi_tool cancel 2>/dev/null || true
+gsi_tool wipe 2>/dev/null || true
+
+if [ -n "$PATCH_TO_APPLY" ]; then
+    # Check free space (~1.8 GiB needed for atomic system.img.tmp -> rename)
+    AVAIL_KB="$(df -Pk "$TARGET_DIR" 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)"
+    case "${AVAIL_KB:-}" in
+        ''|*[!0-9]*) AVAIL_KB=0 ;;
+    esac
+    if [ "$AVAIL_KB" -gt 0 ] && [ "$AVAIL_KB" -lt 1900000 ]; then
+        echo "[ERROR] Not enough free space in ${TARGET_DIR}: $((AVAIL_KB / 1024)) MiB free, need >= 1860 MiB." >&2
+        echo "        (Delete old .7z/.zip files on /sdcard to free ~2 GiB, then re-run.)" >&2
+        exit 1
+    fi
+
+    # 3. Stage static ARM32 applier to /data/local/tmp (bypasses /sdcard noexec)
+    cleanup() {
+        rm -f "$APPLIER_TMP" 2>/dev/null || true
+    }
+    trap cleanup EXIT INT TERM
+
+    cp "$APPLIER_SRC" "$APPLIER_TMP"
+    chmod 0755 "$APPLIER_TMP"
+
+    echo "[INFO] Applying fast 1-step delta (${PATCH_DESC})..."
+    "$APPLIER_TMP" "${TARGET_DIR}/system.img" "$PATCH_TO_APPLY" "${TARGET_DIR}/system.img"
+    rm -f "$APPLIER_TMP" 2>/dev/null || true
+fi
+
+# 4. Update SHA256SUMS.txt, MANIFEST.env, and install.sh in target folder
+cat > "${TARGET_DIR}/SHA256SUMS.txt" <<EOF
+${V0214_SYS_SHA}  system.img
+${SEXT_SHA}  system_ext.img
+${PROD_SHA}  product.img
+EOF
+
+cat > "${TARGET_DIR}/MANIFEST.env" <<EOF
+DONOR=oppo-watch-x2-cn-oww251-11-a.125
+TARGET=sm-l705f-l705fxxs3bzf4
+VERSION=oww251-stage2-v0.2.14
+MILESTONE=STAGE2_FULL_HARDWARE_SENSORS_WIFI_AUDIO_ADB5555_AVB_SWITCHROOT_SELINUX_BPF_BOOTCONFIG_DISPLAY_OAF_BT_MCU_GATT16_PUBADV_SMPDHKEY_BB15_WIFI
+STATUS=STAGE2_V0214_INCREMENTAL_PATCHED
+FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-fec2-rsa4096
+SYSTEM_BYTES=1723359232
+SYSTEM_EXT_BYTES=${SEXT_BYTES}
+PRODUCT_BYTES=${PROD_BYTES}
+EOF
+
+if [ -f "${SELF_DIR}/install.sh" ]; then
+    cp "${SELF_DIR}/install.sh" "${TARGET_DIR}/install.sh"
+fi
+
+echo ""
+echo "[PASS] system.img patched to v0.2.14 (SMP Public BD_ADDR conn_addr_type fix for DHKey Check + 0000bb15 GATT bridge + QR scan BLE Public BD_ADDR + cumulative v0.2.5-v0.2.13)!"
+echo "[INFO] One-tap no-wipe DSU reboot helper installed at: /sdcard/reboot_to_dsu.sh"
+echo "[INFO] Optional OOBE skip fallback helper installed at: /sdcard/skip_oobe.sh"
+echo "[INFO] Now installing patched v0.2.14 DSU via ${TARGET_DIR}/install.sh ..."
+echo ""
+
+/system/bin/sh "${TARGET_DIR}/install.sh"

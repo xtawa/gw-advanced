@@ -788,7 +788,7 @@ def test_v0213_gatt_cb_16b_hook_and_skip_oobe_helper() -> None:
     sys_part = cfg["partitions"]["system"]
     for prop_file in ("system/etc/prop.default", "system/build.prop"):
         sk = sys_part["prop_patches"][prop_file]["set_keys"]
-        assert sk["ro.gw_port.patch"] == "v0.2.13"
+        assert sk["ro.gw_port.patch"].startswith("v0.2.")
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.product.system.device"] == "projectx2ul"
 
@@ -817,4 +817,34 @@ def test_v0213_gatt_cb_16b_hook_and_skip_oobe_helper() -> None:
     assert apply_v213.index("\nCUR_SHA=") < apply_v213.index("\ngsi_tool wipe"), (
         "apply_patch_v0213.sh must validate CUR_SHA before calling gsi_tool wipe!"
     )
+
+
+def test_v0214_smp_public_conn_addr_fix() -> None:
+    """Guard v0.2.14 fix: btm_ble_refresh_local_resolvable_private_addr (0x1D3C6C: 90b1 -> 20b1) sets BLE_ADDR_PUBLIC + public BD_ADDR when local_rpa is all-zeros, fixing SMP LE SC DHKey Check failure (status=11), and dual-base apply_patch_v0214.sh."""
+    cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+    sys_part = cfg["partitions"]["system"]
+    for prop_file in ("system/etc/prop.default", "system/build.prop"):
+        sk = sys_part["prop_patches"][prop_file]["set_keys"]
+        assert sk["ro.gw_port.patch"] == "v0.2.14"
+    assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
+    assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.product.system.device"] == "projectx2ul"
+
+    adv_patcher = (PORT_DIR / "shims" / "patch_ble_public_adv.py").read_text(encoding="utf-8")
+    assert "0x1D3C6C" in adv_patcher
+    assert "90b1" in adv_patcher
+    assert "20b1" in adv_patcher
+
+    bt_conf = (OVERLAY_DIR / "bt_stack.conf").read_text(encoding="utf-8")
+    assert "TRC_BTM=5" in bt_conf
+
+    apply_v214 = (PORT_DIR / "apply_patch_v0214.sh").read_text(encoding="utf-8")
+    assert "system_v024_to_v0214.bdp" in apply_v214
+    assert "system_v0213_to_v0214.bdp" in apply_v214
+    assert "reboot_to_dsu.sh" in apply_v214
+    assert "skip_oobe.sh" in apply_v214
+    assert "oww251-stage2-v0.2.14" in apply_v214
+    assert apply_v214.index("\nCUR_SHA=") < apply_v214.index("\ngsi_tool wipe"), (
+        "apply_patch_v0214.sh must validate CUR_SHA before calling gsi_tool wipe!"
+    )
+
 
