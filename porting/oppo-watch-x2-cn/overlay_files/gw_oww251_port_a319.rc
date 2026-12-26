@@ -1,0 +1,235 @@
+# =============================================================================
+# China OPPO Watch X2 (OWW251_11_A.319, Android 11) on SM-L705F (Exynos W1000)
+# Stage-1 (Boot + Display + Default-On ADB :5555) + Stage-2 (Full Hardware/HAL)
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# 1. Pre-empt SM-L705F stock AIDL composer3 & displayoffload2
+#    Because /system/etc/init/*.rc is parsed before /vendor/etc/init/*.rc,
+#    pre-registering these names without `override` causes init to ignore
+#    /vendor/etc/init/hwc3.rc and vendor.samsung_slsi.hardware.displayoffload2,
+#    giving our HIDL composer@2.1 DRM bridge exclusive ownership of /dev/dri/card0
+#    with zero DRM master races or `onrestart restart surfaceflinger` loops.
+# -----------------------------------------------------------------------------
+service vendor.hwcomposer-3 /system/bin/true
+    disabled
+    oneshot
+    seclabel u:r:gw_oww251_bridge:s0
+
+service exynosdisplayoffload2 /system/bin/true
+    disabled
+    oneshot
+    seclabel u:r:gw_oww251_bridge:s0
+
+# -----------------------------------------------------------------------------
+# 2. Stage-1 Native ARM32 HAL Bridges (Boot + Display)
+# -----------------------------------------------------------------------------
+
+# Software HIDL Keymaster 4.0 (BoringSSL AES-256-GCM + HMAC-SHA256)
+# Starts in early_hal BEFORE mount_all --late / wait_for_keymaster / vold FBE.
+service oww_keymaster_soft /system/bin/hw/android.hardware.keymaster@4.0-service.soft
+    class early_hal
+    user system
+    group system drmrpc
+    seclabel u:r:gw_oww251_bridge:s0
+
+# HIDL graphics.allocator@4.0 -> SM-L705F vendor.gralloc-v1 AIDL V1 bridge
+service oww_allocator_bridge /system/bin/hw/android.hardware.graphics.allocator@4.0-service.bridge
+    class hal animation
+    user system
+    group graphics drmrpc
+    capabilities SYS_NICE
+    onrestart restart surfaceflinger
+    seclabel u:r:gw_oww251_bridge:s0
+
+# HIDL graphics.composer@2.1 -> Exynos W1000 /dev/dri/card0 atomic DRM/KMS bridge
+# Runs as root + graphics/drmrpc so drmSetMaster(), PRIME/dumb scanout, and
+# /sys/class/backlight/panel/brightness succeed cleanly.
+service oww_composer_bridge /system/bin/hw/android.hardware.graphics.composer@2.1-service.bridge
+    class hal animation
+    user root
+    group graphics drmrpc system
+    capabilities SYS_NICE SYS_ADMIN
+    onrestart restart surfaceflinger
+    seclabel u:r:gw_oww251_bridge:s0
+
+# HIDL health@2.1 -> /sys/class/power_supply/* sysfs bridge (prevents BatteryService crash)
+service oww_health_bridge /system/bin/hw/android.hardware.health@2.1-service.bridge
+    class hal
+    user system
+    group system
+    seclabel u:r:gw_oww251_bridge:s0
+
+# Harmless "dccservice" Binder stub (replaces OWW251 /system/etc/init/dccservice.rc
+# which otherwise crash-loops zygote without /dev/dcc_data).
+service oww_dcc_stub /system/bin/dccservice_stub
+    class core
+    user system
+    group system
+    seclabel u:r:gw_oww251_bridge:s0
+
+# -----------------------------------------------------------------------------
+# 3. Stage-2 Native ARM32 HAL Bridges (Sensors, Audio, Wi-Fi, Supplicant,
+#    Lights, Gatekeeper, NFC, Thermal)
+# -----------------------------------------------------------------------------
+
+# HIDL sensors@2.1 (+ @2.0) -> SM-L705F AIDL ISensors V3 multihal (memfd FMQ)
+service oww_sensors_bridge /system/bin/hw/android.hardware.sensors@2.1-service.bridge
+    class hal
+    user system
+    group system input wakelock
+    capabilities BLOCK_SUSPEND
+    seclabel u:r:gw_oww251_bridge:s0
+
+# HIDL audio@6.0 -> SM-L705F HIDL audio@7.0 (Exynos ABOX + zero-copy FMQ)
+service oww_audio_bridge /system/bin/hw/android.hardware.audio@6.0-service.bridge
+    class hal
+    user audioserver
+    group audio system
+    capabilities SYS_NICE
+    onrestart restart audioserver
+    seclabel u:r:gw_oww251_bridge:s0
+
+# HIDL wifi@1.4 -> SM-L705F AIDL IWifi V3 (scsc_wlan + wlbtd)
+service oww_wifi_bridge /system/bin/hw/android.hardware.wifi@1.4-service.bridge
+    class hal
+    user wifi
+    group wifi system net_admin net_raw
+    capabilities NET_ADMIN NET_RAW
+    seclabel u:r:gw_oww251_bridge:s0
+
+# HIDL wifi.supplicant@1.3 -> SM-L705F AIDL ISupplicant V4 (lazy ctl.start wpa_supplicant)
+service oww_supplicant_bridge /system/bin/hw/android.hardware.wifi.supplicant@1.3-service.bridge
+    class hal
+    user root
+    group wifi system
+    seclabel u:r:gw_oww251_bridge:s0
+
+# HIDL light@2.0 -> SM-L705F AIDL ILights V2 (+ /sys/class/backlight/panel/brightness fallback)
+service oww_light_bridge /system/bin/hw/android.hardware.light@2.0-service.bridge
+    class hal
+    user system
+    group system
+    seclabel u:r:gw_oww251_bridge:s0
+
+# HIDL gatekeeper@1.0 -> SM-L705F AIDL IGatekeeper V1 (TEEGRIS)
+service oww_gatekeeper_bridge /system/bin/hw/android.hardware.gatekeeper@1.0-service.bridge
+    class hal
+    user system
+    group system
+    seclabel u:r:gw_oww251_bridge:s0
+
+# HIDL nfc@1.2 -> SM-L705F AIDL INfc V1 (NXP SNxxx, lazy ctl.start vendor.nfc_hal_service)
+service oww_nfc_bridge /system/bin/hw/android.hardware.nfc@1.2-service.bridge
+    class hal
+    user root
+    group nfc system
+    seclabel u:r:gw_oww251_bridge:s0
+
+# HIDL thermal@2.0 -> Linux /sys/class/thermal + power_supply/battery sysfs
+service oww_thermal_bridge /system/bin/hw/android.hardware.thermal@2.0-service.bridge
+    class hal
+    user system
+    group system
+    seclabel u:r:gw_oww251_bridge:s0
+
+# -----------------------------------------------------------------------------
+# 4. Boot Triggers: Stage-1 Display/ADB :5555 + Stage-2 Audio/Memfd/Wi-Fi
+#    Note: ro.debuggable MUST remain 0 (init.s5e5535.rc:375 activates kgdboc on
+#    ttyFIQ1 when ro.debuggable=1). OWW251 adbd gates RSA auth solely on
+#    ro.adb.secure=0 (verified in adbd binary @ 0x7965e..0x79678).
+# -----------------------------------------------------------------------------
+on early-init
+    # Ensure Linux 6.1 ashmem-less memfd path is active before HALs/audioserver start
+    setprop sys.use_memfd true
+    # Restore donor OWW251 vendor/build.prop OAF flag (HeySetupWizard / HeyAccessory pairing)
+    setprop persist.sys.oaf.support true
+    setprop persist.sys.oaflog.enable true
+    setprop persist.sys.assert.panic true
+    setprop persist.sys.assert.enable true
+
+on fs
+    chmod 0666 /dev/dri/card0
+    chmod 0664 /sys/class/backlight/panel/brightness
+    chown system system /sys/class/backlight/panel/brightness
+
+on post-fs-data
+    # Force self-contained v1.0 Audio Policy XML (overriding SM-L705F vendor/build.prop
+    # persist.bluetooth.a2dp_offload.disabled=false) BEFORE audioserver parses XML!
+    setprop sys.use_memfd true
+    setprop persist.bluetooth.a2dp_offload.disabled true
+    setprop persist.bluetooth.bluetooth_audio_hal.disabled true
+    # Disable Qualcomm WFD (SM-L705F lacks android.hardware.wifi.direct; WifiDisplayAdapter throws RuntimeException)
+    setprop persist.debug.wfd.enable 0
+    # Restore donor OWW251 vendor/build.prop OAF flag (prevents 10s OLinkConnectService FGS crash loop)
+    setprop persist.sys.oaf.support true
+    setprop persist.sys.oaflog.enable true
+    setprop persist.sys.assert.panic true
+    setprop persist.sys.assert.enable true
+    setprop sys.build.display.id OWW251_11_A.319
+
+    # Ensure vendor Wi-Fi supplicant & gatekeeper runtime dirs exist cleanly
+    mkdir /data/vendor/wifi 0770 wifi wifi
+    mkdir /data/vendor/wifi/wpa 0770 wifi wifi
+    mkdir /data/vendor/wifi/wpa/sockets 0770 wifi wifi
+    mkdir /data/vendor/gatekeeper 0770 system system
+
+    # Pre-seed optional cached ADB public keys from /cache (copied by installer)
+    mkdir /data/misc/adb 02750 system shell
+    copy /cache/oww251_adb_keys /data/misc/adb/adb_keys
+    chown system shell /data/misc/adb/adb_keys
+    chmod 0640 /data/misc/adb/adb_keys
+
+    # Seed /system/reserve/* (57 dirs: WatchFaces + Hey* apps incl. HeyThemeStore + 3rd-party) -> /data/app
+    # and /data/adb/ksud (BakaSU userspace daemon) before PackageManagerService scans /data/app.
+    exec u:r:gw_oww251_bridge:s0 root root -- /system/bin/gw_seed_reserve.sh
+
+    # Enable TCP 5555 ADB out of the box as early as post-fs-data
+    setprop persist.adb.tcp.port 5555
+    setprop service.adb.tcp.port 5555
+    setprop persist.sys.usb.config adb
+    setprop sys.usb.config adb
+    start adbd
+
+on boot
+    # Belt-and-suspenders: ensure stock composer3 never grabs /dev/dri/card0
+    stop vendor.hwcomposer-3
+    stop exynosdisplayoffload2
+
+    # Ensure panel backlight is writable & non-zero once DRM driver probes
+    chmod 0666 /dev/dri/card0
+    chmod 0664 /sys/class/backlight/panel/brightness
+    chown system system /sys/class/backlight/panel/brightness
+    write /sys/class/backlight/panel/brightness 180
+
+    # Reinforce Stage-2 audio policy, WFD disable, OAF pairing, & memfd overrides
+    setprop sys.use_memfd true
+    setprop persist.bluetooth.a2dp_offload.disabled true
+    setprop persist.bluetooth.bluetooth_audio_hal.disabled true
+    setprop persist.debug.wfd.enable 0
+    setprop persist.sys.oaf.support true
+    setprop persist.sys.oaflog.enable true
+    setprop persist.sys.assert.panic true
+    setprop persist.sys.assert.enable true
+    setprop sys.build.display.id OWW251_11_A.319
+
+    # Ensure TCP 5555 ADB is active during boot
+    setprop persist.adb.tcp.port 5555
+    setprop service.adb.tcp.port 5555
+    setprop persist.sys.usb.config adb
+    setprop sys.usb.config adb
+    start adbd
+
+on property:sys.boot_completed=1
+    setprop persist.adb.tcp.port 5555
+    setprop service.adb.tcp.port 5555
+    setprop persist.sys.usb.config adb
+    setprop sys.usb.config adb
+    restart adbd
+
+# Galaxy Watch Ultra has no physical USB port; init.s5e5535.usb.rc stops adbd if
+# UsbDeviceManager resets sys.usb.config=none. Re-arm TCP :5555 ADB automatically.
+on property:sys.usb.config=none && property:persist.adb.tcp.port=5555
+    setprop service.adb.tcp.port 5555
+    setprop sys.usb.config adb
+    start adbd

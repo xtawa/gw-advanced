@@ -1452,7 +1452,83 @@ def test_v0226_bezel_ota_mtmanager_autodiag():
     )
 
 
+def test_a319_v030_config_and_bundle():
+    """A.319 (ColorOS 17.0.0 Watch 8.0) v0.3.0 must use real A.319 build_24908.prop identity/OTA props, keep all v0.2.25/v0.2.26 fixes, and leave A.125 untouched."""
+    cfg_path = PORT_DIR / "preadapt_config_a319.json"
+    cfg_txt = cfg_path.read_text(encoding="utf-8")
+    assert "A.125" not in cfg_txt and "a.125" not in cfg_txt
+    cfg = json.loads(cfg_txt)
+    assert "OWW251_11_A.319" in cfg["donor"]["build_id"]
 
+    sys_part = cfg["partitions"]["system"]
+    sext_part = cfg["partitions"]["system_ext"]
+    prod_part = cfg["partitions"]["product"]
 
+    # Real A.319 build_24908.prop identity/OTA props + retained safety/v0.2.26 props
+    for prop_file in ("system/etc/prop.default", "system/build.prop"):
+        sk = sys_part["prop_patches"][prop_file]["set_keys"]
+        assert sk["ro.product.name"] == "OWW251"
+        assert sk["ro.build.version.opporom"] == "V17.0.0"
+        assert sk["ro.build.version.ota"] == "OWW251_11.A.319_3190_202610212308"
+        assert sk["ro.build.display.id"] == "OWW251_11_A.319"
+        assert sk["ro.build.display.full_id"] == "OWW251_11_A.319_261021"
+        assert sk["sys.build.display.id"] == "OWW251_11_A.319"
+        assert sk["ro.vendor.build.policy"] == "24908,10,17.0.0;24912,10,17.0.0"
+        assert sk["ro.build.fingerprint"] == "OPPO/OWW251/OWW251:11/RKQ1.220916.001.11_A.319.261021233712/01:user/release-keys"
+        assert sk["ro.oppo.salemode.state"] == "3"
+        assert sk["bluetooth.gatt.over_bredr.enabled"] == "true"
+        assert sk["ro.adb.secure"] == "0"
+        assert sk["service.adb.tcp.port"] == "5555"
+        assert sk["sys.use_memfd"] == "true"
+        assert sk["persist.bluetooth.a2dp_offload.disabled"] == "true"
+        assert sk["persist.debug.wfd.enable"] == "0"
+        assert sk["persist.sys.oaf.support"] == "true"
+        assert sk["ro.gw_port.donor"] == "oppo-watch-x2-cn-oww251-11-a.319"
+        assert sk["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.0"
+        assert sk["ro.gw_port.patch"] == "v0.3.0"
 
+    assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
+    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.0"
+    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww251-a319-stage2-v0.3.0"
 
+    # Retain all v0.2.25 + v0.2.26 files/dirs
+    added_dirs = {d["path"] for d in sys_part["add_dirs"]}
+    for req_dir in ("second_stage_resources", "system/etc/bakasu", "system/etc/tools"):
+        assert req_dir in added_dirs
+    added_files = {f["path"]: f for f in sys_part["add_files"]}
+    assert added_files["system/etc/init/gw_oww251_port.rc"]["source"] == "overlay_files/gw_oww251_port_a319.rc"
+    for req_file in (
+        "system/usr/keylayout/s2mpw05-power-keys.kl",
+        "system/usr/keylayout/gpio_keys.kl",
+        "system/usr/idc/detent_bezel.idc",
+        "system/bin/gw_seed_reserve.sh",
+        "system/etc/bakasu/BakaSU-Wear.apk",
+        "system/etc/bakasu/ksud",
+        "system/etc/tools/MTManager.apk",
+        "system/bin/grab_hw_touch_logs.sh",
+        "system/lib/libstagefright.so",
+        "system/lib/libion.so",
+        "system/lib/libbluetooth.so",
+        "system/lib/libbluetoot0.so",
+        "system/lib/libbacktrac0.so",
+        "system/bin/init",
+    ):
+        assert req_file in added_files, f"Missing {req_file} in preadapt_config_a319.json"
+
+    # A.319 init RC sets sys.build.display.id OWW251_11_A.319 in both post-fs-data and boot
+    rc_a319 = (OVERLAY_DIR / "gw_oww251_port_a319.rc").read_text(encoding="utf-8")
+    assert "OWW251_11_A.125" not in rc_a319
+    assert rc_a319.count("setprop sys.build.display.id OWW251_11_A.319") == 2
+    assert "exec u:r:gw_oww251_bridge:s0 root root -- /system/bin/gw_seed_reserve.sh" in rc_a319
+
+    # Bundle builder invariants
+    bundle_a319 = (PORT_DIR / "build_dsu_bundle_a319.sh").read_text(encoding="utf-8")
+    assert "preadapt_config_a319.json" in bundle_a319
+    assert "gw_oww251_port_a319.rc" in bundle_a319
+    assert "DONOR=oppo-watch-x2-cn-oww251-11-a.319" in bundle_a319
+    assert "VERSION=oww251-a319-stage2-v0.3.0" in bundle_a319
+    assert "898cb340d3ed54637f7c49a79bca2e1d902a46229fd4cc6e2b874576674c6ff7" in bundle_a319
+    assert "0e1916d83d6aca3f464888ac035e765fdbe3d07eb26469d6b1b96f5fcba98a77" in bundle_a319
+    assert "44eb58584727b27161c502b9ced19166121877225ef3e8718904271ffa271058" in bundle_a319
+    assert (PORT_DIR / "install.sh").is_file()
+    assert "/sdcard/oww251_a319_stage2_v0.3.0" in (PORT_DIR / "install.sh").read_text(encoding="utf-8")
