@@ -788,13 +788,17 @@ static int mock_set_prop(const prop_t* p) {
     g_persisted_name[p->len] = '\0';
     return 0;
 }
+static uint32_t g_mock_client_cb = 0;
+static uint32_t g_mock_scanner_cb = 0;
 static int mock_gatt_init(const void* cbs) {
     const uint32_t* w = (const uint32_t*)cbs;
-    if (!w || w[0] != 12u || !w[2]) return 1;
+    if (!w || w[0] != 16u || !w[1] || !w[2] || !w[3]) return 1;
+    g_mock_client_cb = w[1];
     g_gatts_cb = (const uint32_t*)(uintptr_t)w[2];
+    g_mock_scanner_cb = w[3];
     return 0;
 }
-static void mock_gatt_cleanup(void) { g_gatts_cb = 0; }
+static void mock_gatt_cleanup(void) { g_gatts_cb = 0; g_mock_client_cb = 0; g_mock_scanner_cb = 0; }
 static int mock_gatts_add_service(int server_if, db_vec_t* vec) {
     if (!vec || !vec->begin || vec->end < vec->begin) return 1;
     size_t n = (size_t)(vec->end - vec->begin);
@@ -885,6 +889,10 @@ __attribute__((visibility("default")))
 int mock_get_deleted_count(void) { return g_deleted_count; }
 __attribute__((visibility("default")))
 int mock_get_deleted_handle(int i) { return (i >= 0 && i < g_deleted_count) ? g_deleted_handles[i] : 0; }
+__attribute__((visibility("default")))
+uint32_t mock_get_client_cb(void) { return g_mock_client_cb; }
+__attribute__((visibility("default")))
+uint32_t mock_get_scanner_cb(void) { return g_mock_scanner_cb; }
 __attribute__((visibility("default")))
 void mock_sim_conn(int conn_id, int server_if, int connected, const uint8_t bda[6]) {
     if (g_gatts_cb && g_gatts_cb[1]) {
@@ -1087,7 +1095,14 @@ int main(void) {
     java_gatts_cb[4] = (uint32_t)(uintptr_t)&java_svc_deleted_cb;
     java_gatts_cb[7] = (uint32_t)(uintptr_t)&java_write_char_cb;
     java_gatts_cb[8] = (uint32_t)(uintptr_t)&java_write_desc_cb;
-    uint32_t gatt_cb[3] = { 12u, 0u, (uint32_t)(uintptr_t)&java_gatts_cb[0] };
+    uint32_t dummy_cli_cb = 0x11111111u;
+    uint32_t dummy_scn_cb = 0x33333333u;
+    uint32_t gatt_cb[4] = {
+        16u,
+        (uint32_t)(uintptr_t)&dummy_cli_cb,
+        (uint32_t)(uintptr_t)&java_gatts_cb[0],
+        (uint32_t)(uintptr_t)&dummy_scn_cb,
+    };
     if (((gatt_init_fn)(uintptr_t)gatt[1])(gatt_cb) != 0) return 21;
 
     const uint32_t* gsrv = (const uint32_t*)(uintptr_t)gatt[4];
@@ -1099,6 +1114,14 @@ int main(void) {
     db_vec_t vec = { &elems[0], &elems[3], &elems[3] };
     if (((gatts_add_service_fn)(uintptr_t)gsrv[4])(4, &vec) != 0) return 12;
     void* mh = dlopen("libbluetoot0.so", RTLD_NOLOAD | RTLD_NOW);
+    typedef uint32_t (*get_u32_fn)(void);
+    get_u32_fn gcli = mh ? (get_u32_fn)dlsym(mh, "mock_get_client_cb") : NULL;
+    get_u32_fn gscn = mh ? (get_u32_fn)dlsym(mh, "mock_get_scanner_cb") : NULL;
+    if (!gcli || !gscn || gcli() != gatt_cb[1] || gscn() != gatt_cb[3]) {
+        fprintf(stderr, "FAIL case3 gatt_cb_ptrs: cli=0x%08x scn=0x%08x\n",
+                gcli ? gcli() : 0u, gscn ? gscn() : 0u);
+        return 29;
+    }
     get_perm_fn gdp = mh ? (get_perm_fn)dlsym(mh, "mock_get_last_desc_perm") : NULL;
     get_perm_fn gcp = mh ? (get_perm_fn)dlsym(mh, "mock_get_last_char_perm") : NULL;
     if (!gdp || !gcp || gdp() != 0x0140u || gcp() != 0x0144u) {

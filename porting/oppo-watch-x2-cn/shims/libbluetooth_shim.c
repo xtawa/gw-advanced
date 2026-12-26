@@ -51,7 +51,8 @@
 #define OPPO_HF_CLI_WORDS   20u
 #define AOSP_GATT_IFACE_WORDS       7u
 #define AOSP_GATT_SERVER_WORDS      11u
-#define AOSP_GATT_CB_WORDS          3u
+#define AOSP_GATT_CB_MIN_WORDS      3u
+#define GW_MAX_GATT_CB_WORDS        8u
 #define AOSP_GATT_SERVER_CB_WORDS   16u
 
 #define BT_IFACE_SLOT_INIT                  1u
@@ -226,7 +227,7 @@ static bt_gatts_send_indication_fn g_orig_gatts_send_indication = NULL;
 static bt_gatts_send_response_fn g_orig_gatts_send_response = NULL;
 static int g_gatt_ready = 0;
 
-static uint32_t g_shim_gatt_cb[AOSP_GATT_CB_WORDS];
+static uint32_t g_shim_gatt_cb[GW_MAX_GATT_CB_WORDS];
 static uint32_t g_shim_gatts_cb[AOSP_GATT_SERVER_CB_WORDS];
 static uint32_t g_orig_gatts_cb[AOSP_GATT_SERVER_CB_WORDS];
 static int g_orig_gatts_cb_valid = 0;
@@ -1308,15 +1309,24 @@ static void shim_gatts_rsp_confirm_cb(int status, int handle) {
 static int shim_gatt_init(const void* callbacks) {
     bt_gatt_init_fn orig_init = NULL;
     const void* pass_cb = callbacks;
+    uint32_t caller_cb_sz = 0u;
 
     pthread_mutex_lock(&g_shim_lock);
     orig_init = g_orig_gatt_init;
     reset_bb15_shadow_locked();
     if (callbacks) {
         const uint32_t* cb_words = (const uint32_t*)callbacks;
-        if (cb_words[0] == AOSP_GATT_CB_WORDS * sizeof(uint32_t) && cb_words[2] != 0u) {
+        caller_cb_sz = cb_words[0];
+        /* Android 11 / OPPO libbluetooth_jni_oppo.so passes 16 B (4 words:
+         * {size=16, client, server, scanner}); copy full caller struct so
+         * client & scanner pointers remain intact while wrapping server. */
+        if (caller_cb_sz >= AOSP_GATT_CB_MIN_WORDS * sizeof(uint32_t) &&
+            caller_cb_sz <= GW_MAX_GATT_CB_WORDS * sizeof(uint32_t) &&
+            (caller_cb_sz % sizeof(uint32_t)) == 0u &&
+            cb_words[2] != 0u) {
             const uint32_t* orig_srv_cb = (const uint32_t*)(uintptr_t)cb_words[2];
-            memcpy(g_shim_gatt_cb, cb_words, AOSP_GATT_CB_WORDS * sizeof(uint32_t));
+            memset(g_shim_gatt_cb, 0, sizeof(g_shim_gatt_cb));
+            memcpy(g_shim_gatt_cb, cb_words, caller_cb_sz);
             memcpy(g_orig_gatts_cb, orig_srv_cb, AOSP_GATT_SERVER_CB_WORDS * sizeof(uint32_t));
             memcpy(g_shim_gatts_cb, orig_srv_cb, AOSP_GATT_SERVER_CB_WORDS * sizeof(uint32_t));
 
@@ -1349,8 +1359,8 @@ static int shim_gatt_init(const void* callbacks) {
     if (!orig_init) {
         return 1; /* BT_STATUS_FAIL */
     }
-    ALOGI("shim_gatt_init wrapping btgatt_server_callbacks_t (hooked=%d)",
-          pass_cb == (const void*)&g_shim_gatt_cb[0]);
+    ALOGI("shim_gatt_init wrapping btgatt_server_callbacks_t (caller=%uB, hooked=%d)",
+          (unsigned)caller_cb_sz, pass_cb == (const void*)&g_shim_gatt_cb[0]);
     return orig_init(pass_cb);
 }
 

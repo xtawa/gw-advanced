@@ -742,7 +742,7 @@ def test_v0212_ble_public_adv_and_bb15_shadow_bridge() -> None:
     assert "system/app/NfcNci" in sys_part["delete_paths"]
     for prop_file in ("system/etc/prop.default", "system/build.prop"):
         sk = sys_part["prop_patches"][prop_file]["set_keys"]
-        assert sk["ro.gw_port.patch"] == "v0.2.12"
+        assert sk["ro.gw_port.patch"].startswith("v0.2.")
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.product.system.device"] == "projectx2ul"
 
@@ -780,3 +780,41 @@ def test_v0212_ble_public_adv_and_bb15_shadow_bridge() -> None:
     assert apply_v212.index("\nCUR_SHA=") < apply_v212.index("\ngsi_tool wipe"), (
         "apply_patch_v0212.sh must validate CUR_SHA before calling gsi_tool wipe!"
     )
+
+
+def test_v0213_gatt_cb_16b_hook_and_skip_oobe_helper() -> None:
+    """Guard v0.2.13 fix: 16-byte (4-word {size=16, client, server, scanner}) btgatt_callbacks_t hook in shim_gatt_init (fixes hooked=0 so 0000bb15 mounts), optional skip_oobe.sh helper, and dual-base apply_patch_v0213.sh."""
+    cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+    sys_part = cfg["partitions"]["system"]
+    for prop_file in ("system/etc/prop.default", "system/build.prop"):
+        sk = sys_part["prop_patches"][prop_file]["set_keys"]
+        assert sk["ro.gw_port.patch"] == "v0.2.13"
+    assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
+    assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.product.system.device"] == "projectx2ul"
+
+    bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
+    assert "AOSP_GATT_CB_MIN_WORDS" in bt_shim
+    assert "GW_MAX_GATT_CB_WORDS" in bt_shim
+    assert "memcpy(g_shim_gatt_cb, cb_words, caller_cb_sz);" in bt_shim
+    assert "(caller=%uB, hooked=%d)" in bt_shim
+
+    build_sh = (PORT_DIR / "build_bridges.sh").read_text(encoding="utf-8")
+    assert "w[0] != 16u" in build_sh
+    assert "mock_get_scanner_cb" in build_sh
+
+    skip_sh = (PORT_DIR / "skip_oobe.sh").read_text(encoding="utf-8")
+    assert "device_provisioned 1" in skip_sh
+    assert "user_setup_complete 1" in skip_sh
+    assert "setup_wizard_state 2" in skip_sh
+    assert "com.heytap.wearable.launcher/.Launcher" in skip_sh
+
+    apply_v213 = (PORT_DIR / "apply_patch_v0213.sh").read_text(encoding="utf-8")
+    assert "system_v024_to_v0213.bdp" in apply_v213
+    assert "system_v0212_to_v0213.bdp" in apply_v213
+    assert "reboot_to_dsu.sh" in apply_v213
+    assert "skip_oobe.sh" in apply_v213
+    assert "oww251-stage2-v0.2.13" in apply_v213
+    assert apply_v213.index("\nCUR_SHA=") < apply_v213.index("\ngsi_tool wipe"), (
+        "apply_patch_v0213.sh must validate CUR_SHA before calling gsi_tool wipe!"
+    )
+
