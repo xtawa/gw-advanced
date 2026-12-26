@@ -49,21 +49,39 @@
 #define AOSP_BT_CB_WORDS    14u
 #define AOSP_HF_CLI_WORDS   19u
 #define OPPO_HF_CLI_WORDS   20u
+#define AOSP_GATT_IFACE_WORDS       7u
+#define AOSP_GATT_SERVER_WORDS      11u
 
 #define BT_IFACE_SLOT_INIT                  1u
+#define BT_IFACE_SLOT_GET_ADAPTER_PROPERTY  6u
 #define BT_IFACE_SLOT_SET_ADAPTER_PROPERTY  7u
 #define BT_IFACE_SLOT_GET_PROFILE_IFACE     22u
 #define BT_IFACE_SLOT_UART_LOOPBACK_TEST    36u
 #define BT_IFACE_SLOT_I2S_LOOPBACK_TEST     37u
+
+#define BT_GATT_IFACE_SLOT_SERVER           4u
+#define BT_GATTS_SLOT_ADD_SERVICE           4u
 
 #define BT_CB_SLOT_ADAPTER_STATE_CHANGED    1u
 #define BT_CB_SLOT_ADAPTER_PROPERTIES       2u
 
 #define BT_STATE_OFF                        0
 #define BT_STATE_ON                         1
+/* OPPO AdapterService.stateChangeCallback custom stack-state replies */
+#define BT_STATE_OPPO_STACK_ON              5
+#define BT_STATE_OPPO_STACK_OFF             6
 
 #define BT_PROPERTY_BDNAME                  1
 #define BT_PROPERTY_BDADDR                  2
+/* OPPO AdapterService.pingMcuBTStack() & triggerNaiveAssert() custom props */
+#define OPPO_BT_PROP_MCU_STACK_STATE        20
+#define OPPO_BT_PROP_TRIGGER_ASSERT         21
+
+#define BTGATT_DB_DESCRIPTOR                4u
+#define GATT_PERM_WRITE                     0x0010u
+#define GATT_PERM_WRITE_ENCRYPTED           0x0020u
+#define GATT_PERM_WRITE_ENC_MITM            0x0040u
+#define GATT_PERM_WRITE_SIGNED_MITM         0x0100u
 
 typedef struct {
     int type;
@@ -71,10 +89,39 @@ typedef struct {
     void* val;
 } gw_bt_property_t;
 
+/* Exact AOSP 11 ARM32 btgatt_db_element_t (36 B, verified against libbluetooth_jni.so). */
+typedef struct {
+    uint16_t id;
+    uint8_t  uuid[16];
+    uint8_t  _pad0[2];
+    uint32_t type;
+    uint16_t attribute_handle;
+    uint16_t start_handle;
+    uint16_t end_handle;
+    uint8_t  properties;
+    uint8_t  _pad1;
+    uint16_t permissions;
+    uint8_t  _pad2[2];
+} gw_btgatt_db_element_t;
+
+_Static_assert(sizeof(gw_btgatt_db_element_t) == 36, "btgatt_db_element_t size must be 36");
+_Static_assert(__builtin_offsetof(gw_btgatt_db_element_t, type) == 0x14, "type offset");
+_Static_assert(__builtin_offsetof(gw_btgatt_db_element_t, properties) == 0x1e, "properties offset");
+_Static_assert(__builtin_offsetof(gw_btgatt_db_element_t, permissions) == 0x20, "permissions offset");
+
+/* libc++ std::vector<btgatt_db_element_t> layout passed by hidden pointer in r1 (ARM32 AAPCS). */
+typedef struct {
+    gw_btgatt_db_element_t* begin;
+    gw_btgatt_db_element_t* end;
+    gw_btgatt_db_element_t* end_cap;
+} gw_btgatt_db_vec_t;
+
 typedef int (*bt_init_fn)(void* callbacks, uintptr_t a1, uintptr_t a2,
                           uintptr_t a3, uintptr_t a4, uintptr_t a5);
+typedef int (*bt_get_adapter_property_fn)(int type);
 typedef int (*bt_set_adapter_property_fn)(const gw_bt_property_t* property);
 typedef const void* (*bt_get_profile_iface_fn)(const char* profile_id);
+typedef int (*bt_gatts_add_service_fn)(int server_if, gw_btgatt_db_vec_t* service);
 typedef void (*bt_adapter_state_changed_cb_fn)(int state);
 typedef void (*bt_adapter_properties_cb_fn)(int status, int num_properties,
                                             gw_bt_property_t* properties);
@@ -84,6 +131,7 @@ static pthread_mutex_t g_shim_lock = PTHREAD_MUTEX_INITIALIZER;
 static void* g_aosp_handle = NULL;
 static const uint32_t* g_aosp_iface = NULL;
 static bt_init_fn g_orig_init = NULL;
+static bt_get_adapter_property_fn g_orig_get_adapter_property = NULL;
 static bt_set_adapter_property_fn g_orig_set_adapter_property = NULL;
 static bt_get_profile_iface_fn g_orig_get_profile_iface = NULL;
 
@@ -97,9 +145,15 @@ static int g_bdname_committed_on = 0;
 static int g_bdname_committed_with_mac = 0;
 static int g_user_custom_name = 0;
 static int g_commit_in_progress = 0;
+static int g_pending_mcu_ping_reply = 0;
 
 static uint32_t g_hf_client_iface[OPPO_HF_CLI_WORDS];
 static int g_hf_client_ready = 0;
+
+static uint32_t g_gatt_iface[AOSP_GATT_IFACE_WORDS];
+static uint32_t g_gatt_server_iface[AOSP_GATT_SERVER_WORDS];
+static bt_gatts_add_service_fn g_orig_gatts_add_service = NULL;
+static int g_gatt_ready = 0;
 
 static void load_aosp_backend_once(void);
 
@@ -219,6 +273,7 @@ static void shim_adapter_state_changed_cb(int state) {
         g_bt_state_on = 0;
         g_bdname_committed_on = 0;
         g_bdname_committed_with_mac = 0;
+        g_pending_mcu_ping_reply = 0;
     }
     pthread_mutex_unlock(&g_shim_lock);
 
@@ -259,12 +314,21 @@ static int is_default_watch_mac_name(const char* val, int len) {
 static void shim_adapter_properties_cb(int status, int num_properties,
                                        gw_bt_property_t* properties) {
     bt_adapter_properties_cb_fn orig_cb = NULL;
+    bt_adapter_state_changed_cb_fn ping_state_cb = NULL;
+    int ping_reply_state = BT_STATE_OPPO_STACK_OFF;
+    int send_ping_reply = 0;
     int has_mac = 0;
     int newly_got_mac = 0;
     uint8_t mac_copy[6];
 
     pthread_mutex_lock(&g_shim_lock);
     orig_cb = g_orig_adapter_properties_cb;
+    if (g_pending_mcu_ping_reply > 0 && g_orig_adapter_state_cb != NULL) {
+        g_pending_mcu_ping_reply--;
+        ping_state_cb = g_orig_adapter_state_cb;
+        ping_reply_state = g_bt_state_on ? BT_STATE_OPPO_STACK_ON : BT_STATE_OPPO_STACK_OFF;
+        send_ping_reply = 1;
+    }
     if (properties && num_properties > 0) {
         for (int i = 0; i < num_properties; ++i) {
             if (properties[i].type == BT_PROPERTY_BDADDR &&
@@ -282,6 +346,14 @@ static void shim_adapter_properties_cb(int status, int num_properties,
         memcpy(mac_copy, g_bdaddr, 6);
     }
     pthread_mutex_unlock(&g_shim_lock);
+
+    /* Complete any pending OPPO MCU stack-state ping directly on bt_jni_thread
+     * (where libbluetooth_jni's CallbackEnv JNIEnv* is attached and valid). */
+    if (send_ping_reply && ping_state_cb) {
+        ALOGI("Answered OPPO MCU stack-state ping on bt_jni_thread (state=%d)",
+              ping_reply_state);
+        ping_state_cb(ping_reply_state);
+    }
 
     if (!orig_cb) {
         return;
@@ -425,6 +497,102 @@ static int shim_set_adapter_property(const gw_bt_property_t* property) {
     return rc;
 }
 
+/*
+ * Intercept OPPO's BES2700 MCU health-check property queries:
+ *   - type 20 (OPPO_BT_PROP_MCU_STACK_STATE): AdapterService.pingMcuBTStack()
+ *     expects AdapterService.stateChangeCallback(5 = BTSTACK_STATE_ON) on
+ *     bt_jni_thread; AOSP 11 libbluetoot0.so otherwise logs "Unknow prop type:20"
+ *     and AdapterState kills com.android.bluetooth with SIGKILL after 30 s.
+ *     Bouncing a read-only BT_PROPERTY_BDADDR query through AOSP Fluoride runs
+ *     shim_adapter_properties_cb() directly on bt_jni_thread where JNI's
+ *     CallbackEnv is attached and valid.
+ *   - type 21 (OPPO_BT_PROP_TRIGGER_ASSERT): AdapterService.triggerNaiveAssert()
+ *     is an MCU crash-dump trigger; safely return BT_STATUS_SUCCESS (0).
+ */
+static int shim_get_adapter_property(int type) {
+    pthread_once(&g_load_once, load_aosp_backend_once);
+    if (!g_orig_get_adapter_property) {
+        return 1; /* BT_STATUS_FAIL */
+    }
+    if (type == OPPO_BT_PROP_TRIGGER_ASSERT) {
+        ALOGI("get_adapter_property(21) ignored (no BES MCU assert)");
+        return 0;
+    }
+    if (type == OPPO_BT_PROP_MCU_STACK_STATE) {
+        pthread_mutex_lock(&g_shim_lock);
+        g_pending_mcu_ping_reply++;
+        pthread_mutex_unlock(&g_shim_lock);
+
+        int rc = g_orig_get_adapter_property(BT_PROPERTY_BDADDR);
+        if (rc != 0) {
+            pthread_mutex_lock(&g_shim_lock);
+            if (g_pending_mcu_ping_reply > 0) {
+                g_pending_mcu_ping_reply--;
+            }
+            pthread_mutex_unlock(&g_shim_lock);
+            ALOGI("MCU stack-state ping bounce deferred (rc=%d)", rc);
+        }
+        return rc;
+    }
+    return g_orig_get_adapter_property(type);
+}
+
+/*
+ * Normalize OPPO HeyAccessory GATT descriptor permissions for AOSP 11 Fluoride:
+ *   HeyAccessory's 0000afaf QuickPair/Discovery service registers its 0x2902
+ *   CCCD with permissions=0x0100 (PERMISSION_WRITE_SIGNED_MITM only, no
+ *   PERMISSION_WRITE_ENCRYPTED_MITM 0x0040), whereas its sibling 0000aa15 CCCD
+ *   uses 0x0140. On AOSP 11 gatt_sr.cc, standard ATT_REQ_WRITE (0x12) to a
+ *   0x0100-only descriptor returns GATT_WRITE_NOT_PERMIT (0x03) instead of
+ *   GATT_INSUF_AUTHENTICATION (0x05), preventing HeyTap Health from initiating
+ *   SMP pairing and causing immediate disconnect (reason=0x13) after MTU=517.
+ */
+static int shim_gatts_add_service(int server_if, gw_btgatt_db_vec_t* service) {
+    bt_gatts_add_service_fn orig_fn = NULL;
+    pthread_mutex_lock(&g_shim_lock);
+    orig_fn = g_orig_gatts_add_service;
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (!orig_fn) {
+        return 1; /* BT_STATUS_FAIL */
+    }
+
+    if (service && service->begin && service->end > service->begin) {
+        uintptr_t diff_bytes = (uintptr_t)service->end - (uintptr_t)service->begin;
+        if ((diff_bytes % sizeof(gw_btgatt_db_element_t)) == 0u) {
+            size_t count = diff_bytes / sizeof(gw_btgatt_db_element_t);
+            if (count <= 256u) {
+                uint16_t svc_uuid16 = 0;
+                int patched = 0;
+                for (size_t i = 0; i < count; ++i) {
+                    gw_btgatt_db_element_t* el = &service->begin[i];
+                    if (i == 0 && el->type == 0u) {
+                        svc_uuid16 = (uint16_t)(((uint16_t)el->uuid[2] << 8) | el->uuid[3]);
+                    }
+                    if (el->type == BTGATT_DB_DESCRIPTOR) {
+                        uint16_t p = el->permissions;
+                        const uint16_t std_write_bits =
+                            GATT_PERM_WRITE | GATT_PERM_WRITE_ENCRYPTED | GATT_PERM_WRITE_ENC_MITM;
+                        if ((p & GATT_PERM_WRITE_SIGNED_MITM) != 0u && (p & std_write_bits) == 0u) {
+                            el->permissions = (uint16_t)(p | GATT_PERM_WRITE_ENC_MITM);
+                            patched++;
+                            ALOGI("Normalized GATT descriptor perm 0x%04x -> 0x%04x "
+                                  "(server_if=%d, svc=0x%04x, id=%u)",
+                                  (unsigned)p, (unsigned)el->permissions,
+                                  server_if, (unsigned)svc_uuid16, (unsigned)el->id);
+                        }
+                    }
+                }
+                if (patched > 0) {
+                    ALOGI("add_service(server_if=%d, svc=0x%04x, elems=%zu): patched %d descriptor(s)",
+                          server_if, (unsigned)svc_uuid16, count, patched);
+                }
+            }
+        }
+    }
+    return orig_fn(server_if, service);
+}
+
 static int shim_bt_uart_loopback_test(int a0, int a1, int a2, int a3) {
     ALOGI("bt_uart_loopback_test(%d,%d,%d,%d) ignored (no BES MCU)", a0, a1, a2, a3);
     return 0;
@@ -469,12 +637,16 @@ static void load_aosp_backend_once(void) {
     bluetoothInterface[0] = OPPO_BT_IFACE_WORDS * sizeof(uint32_t);
 
     g_orig_init = (bt_init_fn)(uintptr_t)iface[BT_IFACE_SLOT_INIT];
+    g_orig_get_adapter_property =
+        (bt_get_adapter_property_fn)(uintptr_t)iface[BT_IFACE_SLOT_GET_ADAPTER_PROPERTY];
     g_orig_set_adapter_property =
         (bt_set_adapter_property_fn)(uintptr_t)iface[BT_IFACE_SLOT_SET_ADAPTER_PROPERTY];
     g_orig_get_profile_iface =
         (bt_get_profile_iface_fn)(uintptr_t)iface[BT_IFACE_SLOT_GET_PROFILE_IFACE];
 
     bluetoothInterface[BT_IFACE_SLOT_INIT] = (uint32_t)(uintptr_t)&shim_init;
+    bluetoothInterface[BT_IFACE_SLOT_GET_ADAPTER_PROPERTY] =
+        (uint32_t)(uintptr_t)&shim_get_adapter_property;
     bluetoothInterface[BT_IFACE_SLOT_SET_ADAPTER_PROPERTY] =
         (uint32_t)(uintptr_t)&shim_set_adapter_property;
     bluetoothInterface[BT_IFACE_SLOT_GET_PROFILE_IFACE] =
@@ -535,6 +707,7 @@ static int shim_init(void* callbacks, uintptr_t a1, uintptr_t a2,
     g_bdname_committed_with_mac = 0;
     g_user_custom_name = 0;
     g_commit_in_progress = 0;
+    g_pending_mcu_ping_reply = 0;
     pthread_mutex_unlock(&g_shim_lock);
 
     ALOGI("shim_init forwarding bt_callbacks_t (caller=%uB -> aosp=%uB, state_hook=%d, bdname_hook=%d)",
@@ -565,6 +738,29 @@ static const void* shim_get_profile_interface(const char* profile_id) {
             }
             pthread_mutex_unlock(&g_shim_lock);
             return g_hf_client_iface;
+        }
+    } else if (strcmp(profile_id, "gatt") == 0) {
+        const uint32_t* orig_gatt = (const uint32_t*)res;
+        if (orig_gatt[0] == AOSP_GATT_IFACE_WORDS * sizeof(uint32_t)) {
+            const uint32_t* orig_server =
+                (const uint32_t*)(uintptr_t)orig_gatt[BT_GATT_IFACE_SLOT_SERVER];
+            if (orig_server && orig_server[BT_GATTS_SLOT_ADD_SERVICE] != 0u) {
+                pthread_mutex_lock(&g_shim_lock);
+                if (!g_gatt_ready) {
+                    memcpy(g_gatt_iface, orig_gatt, AOSP_GATT_IFACE_WORDS * sizeof(uint32_t));
+                    memcpy(g_gatt_server_iface, orig_server,
+                           AOSP_GATT_SERVER_WORDS * sizeof(uint32_t));
+                    g_orig_gatts_add_service =
+                        (bt_gatts_add_service_fn)(uintptr_t)orig_server[BT_GATTS_SLOT_ADD_SERVICE];
+                    g_gatt_server_iface[BT_GATTS_SLOT_ADD_SERVICE] =
+                        (uint32_t)(uintptr_t)&shim_gatts_add_service;
+                    g_gatt_iface[BT_GATT_IFACE_SLOT_SERVER] =
+                        (uint32_t)(uintptr_t)&g_gatt_server_iface[0];
+                    g_gatt_ready = 1;
+                }
+                pthread_mutex_unlock(&g_shim_lock);
+                return g_gatt_iface;
+            }
         }
     }
     return res;

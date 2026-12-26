@@ -655,7 +655,7 @@ def test_v0210_bt_state_on_name_retry() -> None:
     sys_part = cfg["partitions"]["system"]
     for prop_file in ("system/etc/prop.default", "system/build.prop"):
         sk = sys_part["prop_patches"][prop_file]["set_keys"]
-        assert sk["ro.gw_port.patch"] == "v0.2.10"
+        assert sk["ro.gw_port.patch"].startswith("v0.2.")
         assert sk["ro.product.brand"] == "OPPO"
         assert sk["ro.product.system.brand"] == "OPPO"
         assert sk["ro.product.manufacturer"] == "OPPO"
@@ -691,4 +691,45 @@ def test_v0210_bt_state_on_name_retry() -> None:
     assert "oww251-stage2-v0.2.10" in apply_v210
     assert apply_v210.index("\nCUR_SHA=") < apply_v210.index("\ngsi_tool wipe"), (
         "apply_patch_v0210.sh must validate CUR_SHA before calling gsi_tool wipe!"
+    )
+
+
+def test_v0211_mcu_ping_gatt_perm_and_nfc_removal() -> None:
+    """Guard v0.2.11 fixes: OPPO MCU ping (type 20/21) via bt_jni_thread, GATT 0000afaf CCCD 0x0100->0x0140 normalization, persistent NfcNci removal, and bt_stack.conf diagnostics."""
+    cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+    sys_part = cfg["partitions"]["system"]
+    assert "system/app/NfcNci" in sys_part["delete_paths"], (
+        "Persistent system/app/NfcNci must be removed to stop 0.8s BES-eRPC SIGSEGV storm"
+    )
+    added_sys = {e["path"] for e in sys_part["add_files"]}
+    assert "system/etc/bluetooth/bt_stack.conf" in added_sys
+
+    for prop_file in ("system/etc/prop.default", "system/build.prop"):
+        sk = sys_part["prop_patches"][prop_file]["set_keys"]
+        assert sk["ro.gw_port.patch"] == "v0.2.11"
+    assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
+    assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.product.system.device"] == "projectx2ul"
+
+    bt_conf = (OVERLAY_DIR / "bt_stack.conf").read_text(encoding="utf-8")
+    assert "TraceConf=true" in bt_conf
+    assert "TRC_GATT=5" in bt_conf
+    assert "TRC_SMP=5" in bt_conf
+
+    bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
+    assert "BT_IFACE_SLOT_GET_ADAPTER_PROPERTY  6u" in bt_shim
+    assert "OPPO_BT_PROP_MCU_STACK_STATE        20" in bt_shim
+    assert "OPPO_BT_PROP_TRIGGER_ASSERT         21" in bt_shim
+    assert "BT_STATE_OPPO_STACK_ON              5" in bt_shim
+    assert "shim_get_adapter_property" in bt_shim
+    assert "shim_gatts_add_service" in bt_shim
+    assert "sizeof(gw_btgatt_db_element_t) == 36" in bt_shim
+    assert "GATT_PERM_WRITE_ENC_MITM" in bt_shim
+
+    apply_v211 = (PORT_DIR / "apply_patch_v0211.sh").read_text(encoding="utf-8")
+    assert "system_v024_to_v0211.bdp" in apply_v211
+    assert "system_v0210_to_v0211.bdp" in apply_v211
+    assert "reboot_to_dsu.sh" in apply_v211
+    assert "oww251-stage2-v0.2.11" in apply_v211
+    assert apply_v211.index("\nCUR_SHA=") < apply_v211.index("\ngsi_tool wipe"), (
+        "apply_patch_v0211.sh must validate CUR_SHA before calling gsi_tool wipe!"
     )

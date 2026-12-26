@@ -681,12 +681,31 @@ EOF
     unshare -Urpf env LD_LIBRARY_PATH=/system/lib \
         qemu-arm-static -L "$QROOT" "$WORK/qemu_bt_shim_test"
 
-    echo "=== [4d/5] Verifying libbluetooth.so BDNAME BT_STATUS_NOT_READY -> BT_STATE_ON retry in QEMU ==="
+    echo "=== [4d/5] Verifying libbluetooth.so BDNAME retry + MCU ping (20/21) + GATT 0x100->0x140 in QEMU ==="
     cat > "$WORK/mock_libbluetoot0.c" <<'EOF'
 #include <stdint.h>
 #include <string.h>
 
 typedef struct { int type; int len; void* val; } prop_t;
+typedef struct {
+    uint16_t id;
+    uint8_t  uuid[16];
+    uint8_t  _pad0[2];
+    uint32_t type;
+    uint16_t attribute_handle;
+    uint16_t start_handle;
+    uint16_t end_handle;
+    uint8_t  properties;
+    uint8_t  _pad1;
+    uint16_t permissions;
+    uint8_t  _pad2[2];
+} db_elem_t;
+typedef struct {
+    db_elem_t* begin;
+    db_elem_t* end;
+    db_elem_t* end_cap;
+} db_vec_t;
+
 typedef void (*adapter_state_cb_t)(int);
 typedef void (*adapter_props_cb_t)(int, int, prop_t*);
 
@@ -695,6 +714,8 @@ static adapter_props_cb_t g_cb = 0;
 static int g_ready = 0;
 static int g_mode = 0; /* 0 = placeholder "hello", 1 = persisted custom "My Watch" */
 static char g_persisted_name[64];
+static uint16_t g_last_desc_perm = 0;
+static uint16_t g_last_char_perm = 0;
 
 static int mock_init(void* cbs, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5) {
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
@@ -712,7 +733,6 @@ static int mock_init(void* cbs, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintpt
 }
 static int mock_enable(void) {
     if (!g_cb || !g_state_cb) return 1;
-    /* Phase 1: controller NOT ready yet -> set_adapter_property returns 2 (BT_STATUS_NOT_READY)! */
     uint8_t mac[6] = { 0x24, 0x24, 0xB7, 0x33, 0xAB, 0xCD };
     char name_buf[32];
     strcpy(name_buf, g_mode == 1 ? "My Watch" : "hello");
@@ -723,25 +743,53 @@ static int mock_enable(void) {
     g_ready = 0;
     g_cb(0, 2, props);
     if (g_mode == 0 && g_persisted_name[0] != '\0') return 10;
-    /* Phase 2: controller becomes ready and fires BT_STATE_ON (1)! */
     g_ready = 1;
     g_state_cb(1);
     return 0;
 }
+static int mock_get_prop(int type) {
+    if (!g_ready || !g_cb) return 2;
+    if (type == 2) {
+        uint8_t mac[6] = { 0x24, 0x24, 0xB7, 0x33, 0xAB, 0xCD };
+        prop_t p = { 2, 6, mac };
+        g_cb(0, 1, &p);
+        return 0;
+    }
+    return 1; /* AOSP rejects unknown custom props like 20/21 */
+}
 static int mock_set_prop(const prop_t* p) {
-    if (!g_ready) return 2; /* BT_STATUS_NOT_READY */
+    if (!g_ready) return 2;
     if (!p || p->type != 1 || !p->val || p->len <= 0 || p->len >= (int)sizeof(g_persisted_name)) return 1;
     memcpy(g_persisted_name, p->val, (size_t)p->len);
     g_persisted_name[p->len] = '\0';
     return 0;
 }
+static int mock_gatts_add_service(int server_if, db_vec_t* vec) {
+    (void)server_if;
+    if (!vec || !vec->begin || vec->end < vec->begin) return 1;
+    for (db_elem_t* el = vec->begin; el < vec->end; ++el) {
+        if (el->type == 3u) g_last_char_perm = el->permissions;
+        if (el->type == 4u) g_last_desc_perm = el->permissions;
+    }
+    return 0;
+}
 static int mock_noop(void) { return 0; }
+
+static uint32_t g_mock_gatt_server[11];
+static uint32_t g_mock_gatt_iface[7];
+static const void* mock_get_profile(const char* id) {
+    if (id && strcmp(id, "gatt") == 0) return g_mock_gatt_iface;
+    return 0;
+}
 
 __attribute__((visibility("default")))
 const char* mock_get_persisted_name(void) { return g_persisted_name; }
-
 __attribute__((visibility("default")))
 void mock_set_mode(int mode) { g_mode = mode; }
+__attribute__((visibility("default")))
+uint16_t mock_get_last_desc_perm(void) { return g_last_desc_perm; }
+__attribute__((visibility("default")))
+uint16_t mock_get_last_char_perm(void) { return g_last_char_perm; }
 
 __attribute__((visibility("default")))
 uint32_t bluetoothInterface[36];
@@ -752,7 +800,15 @@ static void mock_ctor(void) {
     for (unsigned i = 1; i < 36u; ++i) bluetoothInterface[i] = (uint32_t)(uintptr_t)&mock_noop;
     bluetoothInterface[1] = (uint32_t)(uintptr_t)&mock_init;
     bluetoothInterface[2] = (uint32_t)(uintptr_t)&mock_enable;
+    bluetoothInterface[6] = (uint32_t)(uintptr_t)&mock_get_prop;
     bluetoothInterface[7] = (uint32_t)(uintptr_t)&mock_set_prop;
+    bluetoothInterface[22] = (uint32_t)(uintptr_t)&mock_get_profile;
+
+    for (unsigned i = 0; i < 11u; ++i) g_mock_gatt_server[i] = (uint32_t)(uintptr_t)&mock_noop;
+    g_mock_gatt_server[4] = (uint32_t)(uintptr_t)&mock_gatts_add_service;
+    g_mock_gatt_iface[0] = 28u;
+    for (unsigned i = 1; i < 7u; ++i) g_mock_gatt_iface[i] = (uint32_t)(uintptr_t)&mock_noop;
+    g_mock_gatt_iface[4] = (uint32_t)(uintptr_t)&g_mock_gatt_server[0];
 }
 EOF
     "$CLANG" "${C_BASE_FLAGS[@]}" -fPIC -c "$WORK/mock_libbluetoot0.c" -o "$OBJ/mock_libbluetoot0.o"
@@ -768,13 +824,37 @@ EOF
 #include <string.h>
 
 typedef struct { int type; int len; void* val; } prop_t;
+typedef struct {
+    uint16_t id;
+    uint8_t  uuid[16];
+    uint8_t  _pad0[2];
+    uint32_t type;
+    uint16_t attribute_handle;
+    uint16_t start_handle;
+    uint16_t end_handle;
+    uint8_t  properties;
+    uint8_t  _pad1;
+    uint16_t permissions;
+    uint8_t  _pad2[2];
+} db_elem_t;
+typedef struct {
+    db_elem_t* begin;
+    db_elem_t* end;
+    db_elem_t* end_cap;
+} db_vec_t;
+
 typedef int (*bt_init_fn)(void*, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 typedef int (*bt_enable_fn)(void);
+typedef int (*bt_get_prop_fn)(int);
+typedef const void* (*bt_get_profile_fn)(const char*);
+typedef int (*gatts_add_service_fn)(int, db_vec_t*);
 typedef const char* (*get_persisted_fn)(void);
 typedef void (*set_mode_fn)(int);
+typedef uint16_t (*get_perm_fn)(void);
 
 static char g_seen_name[64];
 static int g_seen_state_on = 0;
+static int g_seen_stack_ping_on = 0;
 static char g_persisted_at_state_on[64];
 static void dummy_cb(void) {}
 static void on_state_changed(int state) {
@@ -785,6 +865,8 @@ static void on_state_changed(int state) {
         if (gp) {
             snprintf(g_persisted_at_state_on, sizeof(g_persisted_at_state_on), "%s", gp());
         }
+    } else if (state == 5) {
+        g_seen_stack_ping_on++;
     }
 }
 static void on_adapter_props(int status, int n, prop_t* props) {
@@ -816,8 +898,39 @@ int main(void) {
         return 4;
     }
 
-    /* Case 2: persisted user custom name "My Watch" survives BT restart / BT_STATE_ON */
+    /* Case 2: OPPO MCU ping get_adapter_property(20) -> state=5, prop 21 -> 0 (no crash) */
+    bt_get_prop_fn get_prop = (bt_get_prop_fn)(uintptr_t)iface[6];
+    if (get_prop(20) != 0 || g_seen_stack_ping_on != 1) {
+        fprintf(stderr, "FAIL case2 mcu_ping: ping_on=%d\n", g_seen_stack_ping_on);
+        return 9;
+    }
+    if (get_prop(21) != 0) {
+        fprintf(stderr, "FAIL case2 assert_prop_21\n");
+        return 10;
+    }
+
+    /* Case 3: GATT server add_service normalizes 0x0100 descriptor -> 0x0140, preserves 0x0144 char */
+    const uint32_t* gatt = (const uint32_t*)((bt_get_profile_fn)(uintptr_t)iface[22])("gatt");
+    if (!gatt || gatt[0] != 28u || !gatt[4]) return 11;
+    const uint32_t* gsrv = (const uint32_t*)(uintptr_t)gatt[4];
+    db_elem_t elems[3];
+    memset(elems, 0, sizeof(elems));
+    elems[0].type = 0u; /* PRIMARY_SERVICE 0xafaf */
+    elems[0].uuid[2] = 0xaf; elems[0].uuid[3] = 0xaf;
+    elems[1].type = 3u; elems[1].properties = 0x54; elems[1].permissions = 0x0144;
+    elems[2].type = 4u; elems[2].permissions = 0x0100; /* 0000afaf CCCD */
+    db_vec_t vec = { &elems[0], &elems[3], &elems[3] };
+    if (((gatts_add_service_fn)(uintptr_t)gsrv[4])(4, &vec) != 0) return 12;
     void* mh = dlopen("libbluetoot0.so", RTLD_NOLOAD | RTLD_NOW);
+    get_perm_fn gdp = mh ? (get_perm_fn)dlsym(mh, "mock_get_last_desc_perm") : NULL;
+    get_perm_fn gcp = mh ? (get_perm_fn)dlsym(mh, "mock_get_last_char_perm") : NULL;
+    if (!gdp || !gcp || gdp() != 0x0140u || gcp() != 0x0144u) {
+        fprintf(stderr, "FAIL case3 gatt_perm: desc=0x%04x char=0x%04x\n",
+                gdp ? gdp() : 0u, gcp ? gcp() : 0u);
+        return 13;
+    }
+
+    /* Case 4: persisted user custom name "My Watch" survives BT restart / BT_STATE_ON */
     set_mode_fn sm = mh ? (set_mode_fn)dlsym(mh, "mock_set_mode") : NULL;
     if (!sm) return 5;
     sm(1);
@@ -828,12 +941,12 @@ int main(void) {
     if (((bt_enable_fn)(uintptr_t)iface[2])() != 0) return 7;
     if (!g_seen_state_on || strcmp(g_seen_name, "My Watch") != 0 ||
         strcmp(g_persisted_at_state_on, "My Watch") != 0) {
-        fprintf(stderr, "FAIL case2: state_on=%d seen='%s' persisted='%s'\n",
+        fprintf(stderr, "FAIL case4: state_on=%d seen='%s' persisted='%s'\n",
                 g_seen_state_on, g_seen_name, g_persisted_at_state_on);
         return 8;
     }
 
-    printf("PASS: libbluetooth.so persisted 'OPPO Watch X2 ABCD' on BT_STATE_ON AND preserved custom 'My Watch' across restart\n");
+    printf("PASS: libbluetooth.so BDNAME persist + custom-name + MCU ping(20->state=5,21->0) + GATT desc(0x100->0x140)\n");
     return 0;
 }
 EOF
