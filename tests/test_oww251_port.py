@@ -660,9 +660,9 @@ def test_v0210_bt_state_on_name_retry() -> None:
         assert sk["ro.product.system.brand"] == "OPPO"
         assert sk["ro.product.manufacturer"] == "OPPO"
         assert sk["ro.product.system.manufacturer"] == "OPPO"
-        assert sk["ro.build.version.opporom"] == "V14.0"
+        assert sk["ro.build.version.opporom"] in ("V7.0", "V14.0")
         assert sk["ro.build.version.ota"].startswith("OWW251_11.A.125")
-        assert sk["ro.build.display.full_id"] == "OWW251_11_A.125"
+        assert sk["ro.build.display.full_id"].startswith("OWW251_11_A.125")
     assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.product.system.device"] == "projectx2ul"
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
 
@@ -1307,11 +1307,11 @@ def test_v0225_buttons_salemode_reserve_ancs_bakasu():
     cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
     sys_part = cfg["partitions"]["system"]
 
-    # 1. SaleMode=3 (exit retail sellmode) & v0.2.25 patch tag
+    # 1. SaleMode=3 (exit retail sellmode) & v0.2.x patch tag
     for prop_file in ("system/etc/prop.default", "system/build.prop"):
         sk = sys_part["prop_patches"][prop_file]["set_keys"]
         assert sk["ro.oppo.salemode.state"] == "3"
-        assert sk["ro.gw_port.patch"] == "v0.2.25"
+        assert sk["ro.gw_port.patch"].startswith("v0.2.")
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
 
     # 2. Reserve seeder + BakaSU Wear ARM32 staging entries (zero binaries in git)
@@ -1323,7 +1323,7 @@ def test_v0225_buttons_salemode_reserve_ancs_bakasu():
     assert added_files["system/etc/bakasu/ksud"]["source"] == "@BUILD_BRIDGES_DIR@/bakasu/ksud"
 
     bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
-    assert "VERSION=oww251-stage2-v0.2.25" in bundle_sh
+    assert "VERSION=oww251-stage2-v0.2." in bundle_sh
     assert "898cb340d3ed54637f7c49a79bca2e1d902a46229fd4cc6e2b874576674c6ff7" in bundle_sh
     assert "0e1916d83d6aca3f464888ac035e765fdbe3d07eb26469d6b1b96f5fcba98a77" in bundle_sh
 
@@ -1392,6 +1392,65 @@ def test_v0225_buttons_salemode_reserve_ancs_bakasu():
     assert apply_v225.index("\nCUR_SHA=") < apply_v225.index("\ngsi_tool wipe"), (
         "apply_patch_v0225.sh must validate CUR_SHA before calling gsi_tool wipe!"
     )
+
+
+def test_v0226_bezel_ota_mtmanager_autodiag():
+    """v0.2.26 must enable Zinitix virtual bezel (bezel_enable,1), fix real build_24908.prop OTA props, stage official MT Manager + grab_hw_touch_logs.sh, auto-collect hardware/touch logs to /cache, and ship dual-base apply_patch_v0226.sh."""
+    cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+    sys_part = cfg["partitions"]["system"]
+
+    # 1. Donor build_24908.prop OTA/identity props + v0.2.26 tag
+    for prop_file in ("system/etc/prop.default", "system/build.prop"):
+        sk = sys_part["prop_patches"][prop_file]["set_keys"]
+        assert sk["ro.product.name"] == "OWW251"
+        assert sk["ro.build.version.opporom"] == "V7.0"
+        assert sk["ro.build.version.ota"] == "OWW251_11.A.125_1250_202504302330"
+        assert sk["ro.build.display.id"] == "OWW251_11_A.125"
+        assert sk["ro.build.display.full_id"] == "OWW251_11_A.125_250430"
+        assert sk["ro.vendor.build.policy"] == "24908,3,7.0;24912,3,7.0"
+        assert sk["ro.gw_port.patch"] == "v0.2.26"
+    assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
+
+    # 2. MT Manager APK + grab_hw_touch_logs.sh staging (zero binaries in git)
+    added_dirs = {d["path"] for d in sys_part["add_dirs"]}
+    assert "system/etc/tools" in added_dirs
+    added_files = {f["path"]: f for f in sys_part["add_files"]}
+    assert added_files["system/etc/tools/MTManager.apk"]["source"] == "@BUILD_BRIDGES_DIR@/tools/MTManager.apk"
+    assert added_files["system/bin/grab_hw_touch_logs.sh"]["source"] == "scripts/grab_hw_touch_logs.sh"
+    assert added_files["system/bin/grab_hw_touch_logs.sh"]["selinux"] == "u:object_r:gw_oww251_bridge_exec:s0"
+
+    bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
+    assert "VERSION=oww251-stage2-v0.2.26" in bundle_sh
+    assert "44eb58584727b27161c502b9ced19166121877225ef3e8718904271ffa271058" in bundle_sh
+
+    # 3. Boot diag script: bezel_enable,1 + MT Manager install + auto /cache collector
+    diag_sh = (OVERLAY_DIR / "gw_oww251_diag.sh").read_text(encoding="utf-8")
+    assert "ensure_virtual_bezel()" in diag_sh
+    assert "bezel_enable,1" in diag_sh
+    assert "ensure_mt_manager_and_script()" in diag_sh
+    assert "bin.mt.plus" in diag_sh
+    assert "/system/etc/tools/MTManager.apk" in diag_sh
+    assert "start_auto_hw_touch_collector()" in diag_sh
+    assert "grab_hw_touch_logs.sh --auto" in diag_sh
+
+    grab_sh = (PORT_DIR / "scripts" / "grab_hw_touch_logs.sh").read_text(encoding="utf-8")
+    assert "--auto" in grab_sh
+    assert "/cache/oww251_hw_touch_logs.tar.gz" in grab_sh
+    assert "bezel_enable,1" in grab_sh
+    assert "getevent -lt" in grab_sh
+
+    # 4. Dual-base incremental patcher (v0.2.4 & v0.2.25 -> v0.2.26)
+    apply_v226 = (PORT_DIR / "apply_patch_v0226.sh").read_text(encoding="utf-8")
+    assert "system_v024_to_v0226.bdp" in apply_v226
+    assert "system_v0225_to_v0226.bdp" in apply_v226
+    assert "oww251-stage2-v0.2.26" in apply_v226
+    assert "73c98899043b389c866675769a98dbfeeae29780562db37c91bdb644b57b33c1" in apply_v226
+    assert "SYSTEM_BYTES=1777074176" in apply_v226
+    assert "adb shell" not in apply_v226
+    assert apply_v226.index("\nCUR_SHA=") < apply_v226.index("\ngsi_tool wipe"), (
+        "apply_patch_v0226.sh must validate CUR_SHA before calling gsi_tool wipe!"
+    )
+
 
 
 

@@ -40,6 +40,9 @@ BAKASU_APK="${BAKASU_WEAR_APK:-}"
 BAKASU_APK_URL="https://github.com/Baka-SU/BakaSU/releases/download/v1.0.0/BakaSU_v1.0.0_35341-wear-armeabi-v7a-release.apk"
 BAKASU_APK_SHA256="898cb340d3ed54637f7c49a79bca2e1d902a46229fd4cc6e2b874576674c6ff7"
 BAKASU_KSUD_SHA256="0e1916d83d6aca3f464888ac035e765fdbe3d07eb26469d6b1b96f5fcba98a77"
+MT_APK="${MT_MANAGER_APK:-}"
+MT_APK_URL="https://pan.mt2.cn/apk/26122081"
+MT_APK_SHA256="44eb58584727b27161c502b9ced19166121877225ef3e8718904271ffa271058"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -53,6 +56,7 @@ while [ $# -gt 0 ]; do
         --erofs-bin-dir)  EROFS_BIN_DIR="$2"; shift 2 ;;
         --aosp-bt-lib)    AOSP_BT_LIB="$2"; shift 2 ;;
         --bakasu-apk)     BAKASU_APK="$2"; shift 2 ;;
+        --mt-manager-apk) MT_APK="$2"; shift 2 ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
@@ -149,6 +153,36 @@ with open(out_ksud, "wb") as fp:
 os.chmod(out_ksud, 0o755)
 print(f"[PASS] Staged BakaSU-Wear.apk + ksud ({len(data)} B, sha256={got[:16]}...)")
 PY
+
+# Stage official MT Manager APK (bin.mt.plus v2.26.13, ARM32+ARM64 universal; zero binaries in git)
+TOOLS_STAGE_DIR="${BRIDGES_DIR}/tools"
+mkdir -p "$TOOLS_STAGE_DIR"
+if [ -z "$MT_APK" ]; then
+    for cand in \
+        "${TOOLS_STAGE_DIR}/MTManager.apk" \
+        "${WORK_DIR}/../tools_apks/MTManager.apk" \
+        "${WORK_DIR}/../../tools_apks/MTManager.apk"; do
+        if [ -f "$cand" ]; then
+            MT_APK="$cand"
+            break
+        fi
+    done
+fi
+if [ -z "$MT_APK" ] || [ ! -f "$MT_APK" ]; then
+    MT_APK="${TOOLS_STAGE_DIR}/MTManager.apk"
+    echo "[INFO] Fetching official MT Manager APK..."
+    curl -fsSL -A "Mozilla/5.0" "$MT_APK_URL" -o "${MT_APK}.tmp"
+    mv "${MT_APK}.tmp" "$MT_APK"
+fi
+GOT_MT_SHA="$(sha256sum "$MT_APK" | awk '{print $1}')"
+if [ "$GOT_MT_SHA" != "$MT_APK_SHA256" ]; then
+    echo "[ERROR] MTManager.apk SHA-256 mismatch: got ${GOT_MT_SHA}, expected ${MT_APK_SHA256}" >&2
+    exit 1
+fi
+if [ "$(readlink -f "$MT_APK")" != "$(readlink -f "${TOOLS_STAGE_DIR}/MTManager.apk")" ]; then
+    cp -f "$MT_APK" "${TOOLS_STAGE_DIR}/MTManager.apk"
+fi
+echo "[PASS] Staged MTManager.apk (sha256=${GOT_MT_SHA:0:16}...)"
 
 echo "========================================================================"
 echo "STEP 2/6: Static XML (xmllint) & Init RC (host_init_verifier) validation"
@@ -325,7 +359,7 @@ fi
     cat > MANIFEST.env <<EOF
 DONOR=oppo-watch-x2-cn-oww251-11-a.125
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=oww251-stage2-v0.2.25
+VERSION=oww251-stage2-v0.2.26
 MILESTONE=STAGE2_FULL_HARDWARE_SENSORS_WIFI_AUDIO_ADB5555_AVB_SWITCHROOT_SELINUX_BPF
 STATUS=STAGE2_P0_FIXED_QEMU_VERIFIED
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-fec2-rsa4096

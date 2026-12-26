@@ -164,6 +164,25 @@ NFC_DONE_FLAG="/dev/.oww251_nfc_disabled"
 WIFI_MODS_FLAG="/dev/.oww251_wifi_mods_checked"
 BAKASU_DONE_FLAG="/dev/.oww251_bakasu_checked"
 BAKASU_LOCK_DIR="/dev/.oww251_bakasu_lock"
+MT_DONE_FLAG="/dev/.oww251_mt_checked"
+MT_LOCK_DIR="/dev/.oww251_mt_lock"
+BEZEL_DONE_FLAG="/dev/.oww251_bezel_enabled"
+HWLOG_STARTED_FLAG="/dev/.oww251_hwlog_started"
+HWLOG_PID=""
+
+ensure_virtual_bezel() {
+    [ -f "$BEZEL_DONE_FLAG" ] && return 0
+    if [ -w /sys/class/sec/tsp/cmd ]; then
+        echo "bezel_enable,1" > /sys/class/sec/tsp/cmd 2>/dev/null || true
+        res="$(cat /sys/class/sec/tsp/cmd_result 2>/dev/null | tr -d '\r\n' || true)"
+        if echo "$res" | grep -qi "OK"; then
+            echo "--- [Bezel] Enabled Zinitix virtual bezel: ${res} ---" >> "$LOG"
+            touch "$BEZEL_DONE_FLAG" 2>/dev/null || true
+            return 0
+        fi
+    fi
+    return 1
+}
 
 ensure_wifi_modules() {
     [ -f "$WIFI_MODS_FLAG" ] && return 0
@@ -246,6 +265,62 @@ ensure_bakasu_manager() {
     return "$rc"
 }
 
+ensure_mt_manager_and_script() {
+    [ -f "$MT_DONE_FLAG" ] && return 0
+    [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
+    # Always mirror diagnostic log script to /sdcard for 1-tap execution in MT Manager
+    if [ -f /system/bin/grab_hw_touch_logs.sh ] && [ -d /sdcard ]; then
+        cp -f /system/bin/grab_hw_touch_logs.sh /sdcard/grab_hw_touch_logs.sh 2>/dev/null || true
+        chmod 0644 /sdcard/grab_hw_touch_logs.sh 2>/dev/null || true
+    fi
+    MT_APK="/system/etc/tools/MTManager.apk"
+    [ -f "$MT_APK" ] || { touch "$MT_DONE_FLAG" 2>/dev/null || true; return 0; }
+    mkdir "$MT_LOCK_DIR" 2>/dev/null || return 0
+    rc=1
+    if /system/bin/cmd package path bin.mt.plus 2>/dev/null | grep -q "^package:"; then
+        touch "$MT_DONE_FLAG" 2>/dev/null || true
+        rc=0
+    else
+        apk_sz="$(wc -c < "$MT_APK" 2>/dev/null | tr -d ' ' || echo 0)"
+        inst_out=""
+        if [ "${apk_sz:-0}" -gt 0 ]; then
+            inst_out="$(/system/bin/cmd package install -r -S "$apk_sz" < "$MT_APK" 2>&1 || true)"
+        fi
+        if ! echo "$inst_out" | grep -qi "Success"; then
+            inst_out="$(/system/bin/pm install -r "$MT_APK" 2>&1 || true)"
+        fi
+        if /system/bin/cmd package path bin.mt.plus 2>/dev/null | grep -q "^package:"; then
+            echo "--- [Tools] Installed MT Manager bin.mt.plus (${apk_sz} B): ${inst_out} ---" >> "$LOG"
+            touch "$MT_DONE_FLAG" 2>/dev/null || true
+            rc=0
+        else
+            echo "--- [Tools] MT Manager install retry pending: ${inst_out} ---" >> "$LOG"
+        fi
+    fi
+    rmdir "$MT_LOCK_DIR" 2>/dev/null || true
+    return "$rc"
+}
+
+start_auto_hw_touch_collector() {
+    [ -f "$HWLOG_STARTED_FLAG" ] && return 0
+    [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
+    [ -x /system/bin/grab_hw_touch_logs.sh ] || return 1
+    touch "$HWLOG_STARTED_FLAG" 2>/dev/null || true
+    (
+        sleep 10
+        echo "--- [AutoHwLog] Starting 45s live touch/bezel + full hardware capture -> /cache/oww251_hw_touch_logs.tar.gz ---" >> "$LOG"
+        /system/bin/sh /system/bin/grab_hw_touch_logs.sh --auto >> "$LOG" 2>&1 || true
+        if [ -f /cache/oww251_hw_touch_logs.done ]; then
+            echo "--- [AutoHwLog] Done: $(cat /cache/oww251_hw_touch_logs.done 2>/dev/null) ---" >> "$LOG"
+        else
+            echo "--- [AutoHwLog] Finished (no .done marker) ---" >> "$LOG"
+        fi
+        sync 2>/dev/null || true
+    ) >/dev/null 2>&1 &
+    HWLOG_PID="$!"
+    return 0
+}
+
 enable_oobe_skip_mcu() {
     mkdir "$OOBE_LOCK_DIR" 2>/dev/null || return 0
     rc=1
@@ -280,17 +355,21 @@ enable_oobe_skip_mcu() {
 
 ensure_adb_5555
 ensure_wifi_modules
+ensure_virtual_bezel || true
 snapshot "T+0s (early core)"
 
-# Fast watcher: set oobe_skip_update_mcu=1, silence NfcNci BES-eRPC storm, and
-# install BakaSU-Wear.apk once sys.boot_completed=1 so KernelSU pkg_observer
-# registers com.resukisu.resukisu automatically on first boot.
+# Fast watcher: set oobe_skip_update_mcu=1, enable virtual bezel (bezel_enable,1),
+# silence NfcNci BES-eRPC storm, install BakaSU-Wear.apk & MTManager.apk, and mirror
+# /system/bin/grab_hw_touch_logs.sh -> /sdcard/grab_hw_touch_logs.sh on boot_completed.
 (
     i=0
     while [ "$i" -lt 120 ]; do
         enable_oobe_skip_mcu || true
+        ensure_virtual_bezel || true
         ensure_bakasu_manager || true
-        if [ -f "$NFC_DONE_FLAG" ] && [ -f "$BAKASU_DONE_FLAG" ] &&
+        ensure_mt_manager_and_script || true
+        if [ -f "$NFC_DONE_FLAG" ] && [ -f "$BEZEL_DONE_FLAG" ] && \
+           [ -f "$BAKASU_DONE_FLAG" ] && [ -f "$MT_DONE_FLAG" ] && \
            [ "$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || true)" = "1" ]; then
             break
         fi
@@ -303,10 +382,18 @@ for delay in 5 10 15 30 60; do
     sleep "$delay"
     ensure_adb_5555
     ensure_wifi_modules || true
+    ensure_virtual_bezel || true
     enable_oobe_skip_mcu || true
     ensure_bakasu_manager || true
+    ensure_mt_manager_and_script || true
+    start_auto_hw_touch_collector || true
     snapshot "T+${delay}s step"
 done
+
+# Ensure the automatic hardware/touch log bundle finishes cleanly before oneshot exits
+if [ -n "$HWLOG_PID" ]; then
+    wait "$HWLOG_PID" 2>/dev/null || true
+fi
 
 exit 0
 

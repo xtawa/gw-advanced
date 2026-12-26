@@ -14,6 +14,13 @@
 
 set +e
 
+AUTO_MODE=0
+CAPTURE_SECS=20
+if [ "${1:-}" = "--auto" ]; then
+    AUTO_MODE=1
+    CAPTURE_SECS=45
+fi
+
 TS="$(date +%Y%m%d_%H%M%S 2>/dev/null || echo 00000000_000000)"
 WORK="/data/local/tmp/oww251_hwlog_${TS}"
 mkdir -p "$WORK" 2>/dev/null || {
@@ -23,10 +30,12 @@ mkdir -p "$WORK" 2>/dev/null || {
 mkdir -p "$WORK/live" "$WORK/hw" "$WORK/sys" "$WORK/cache_logs" "$WORK/crashes" 2>/dev/null
 
 UID_CUR="$(id -u 2>/dev/null || echo '?')"
-echo "============================================================"
-echo " OWW251 硬件 / 触控 / 虚拟表圈 / OTA 综合日志采集工具"
-echo " 工作目录: $WORK (uid=$UID_CUR)"
-echo "============================================================"
+if [ "$AUTO_MODE" -eq 0 ]; then
+    echo "============================================================"
+    echo " OWW251 硬件 / 触控 / 虚拟表圈 / OTA 综合日志采集工具"
+    echo " 工作目录: $WORK (uid=$UID_CUR)"
+    echo "============================================================"
+fi
 
 # Helper: run command with bounded wait (Android toybox timeout compatible)
 run_to() {
@@ -42,11 +51,10 @@ run_to() {
 # ------------------------------------------------------------------------------
 # 1. Virtual Bezel Live Enable Test (Zinitix ZTM730 sec_cmd: bezel_enable,1)
 # ------------------------------------------------------------------------------
-echo ""
-echo "[1/6] 检查并尝试开启虚拟表圈 (bezel_enable,1) ..."
+[ "$AUTO_MODE" -eq 0 ] && { echo ""; echo "[1/6] 检查并尝试开启虚拟表圈 (bezel_enable,1) ..."; }
 {
     echo "=== BEFORE bezel_enable ==="
-    echo "uid=$UID_CUR selinux=$(getenforce 2>&1)"
+    echo "uid=$UID_CUR selinux=$(getenforce 2>&1) auto_mode=$AUTO_MODE"
     ls -la /sys/class/sec/tsp/ 2>&1
     for f in enabled cmd_status cmd_result cmd_list; do
         if [ -r "/sys/class/sec/tsp/$f" ]; then
@@ -70,23 +78,25 @@ echo "[1/6] 检查并尝试开启虚拟表圈 (bezel_enable,1) ..."
     dmesg 2>&1 | grep -iE "sec_input|ztm730|bezel|detent|palm" | tail -n 60
 } > "$WORK/hw/01_tsp_bezel_test.txt" 2>&1
 
-grep -E "cmd_result:|WARN:|bezel:" "$WORK/hw/01_tsp_bezel_test.txt" | tail -n 8
+[ "$AUTO_MODE" -eq 0 ] && grep -E "cmd_result:|WARN:|bezel:" "$WORK/hw/01_tsp_bezel_test.txt" | tail -n 8
 
 # ------------------------------------------------------------------------------
-# 2. Interactive 20-second LIVE Capture: Touch + App Launch + Virtual Bezel
+# 2. Interactive / Auto LIVE Capture: Touch + App Launch + Virtual Bezel
 # ------------------------------------------------------------------------------
-echo ""
-echo "============================================================"
-echo "[2/6] 即将开始 20 秒实时触控 + 应用点击 + 虚拟表圈采集！"
-echo "请在倒计时开始后依次操作："
-echo "  1) 点击 2~3 个打不开的应用图标"
-echo "  2) 在屏幕右侧半圈上下滑动虚拟表圈数次"
-echo "  3) （可选）轻按一下实体按键"
-echo "============================================================"
-echo "3 秒后开始采集..."
-sleep 1; echo "2..."
-sleep 1; echo "1..."
-sleep 1; echo ">>> 开始采集（20 秒）！请操作手表！ <<<"
+if [ "$AUTO_MODE" -eq 0 ]; then
+    echo ""
+    echo "============================================================"
+    echo "[2/6] 即将开始 ${CAPTURE_SECS} 秒实时触控 + 应用点击 + 虚拟表圈采集！"
+    echo "请在倒计时开始后依次操作："
+    echo "  1) 点击 2~3 个打不开的应用图标"
+    echo "  2) 在屏幕右侧半圈上下滑动虚拟表圈数次"
+    echo "  3) （可选）轻按一下实体按键"
+    echo "============================================================"
+    echo "3 秒后开始采集..."
+    sleep 1; echo "2..."
+    sleep 1; echo "1..."
+    sleep 1; echo ">>> 开始采集（${CAPTURE_SECS} 秒）！请操作手表！ <<<"
+fi
 
 # Enable framework crown dispatch debug logging during live capture
 PREV_CROWN_DBG="$(getprop debug.crown_dispatch 2>/dev/null)"
@@ -95,19 +105,19 @@ setprop debug.crown_dispatch 1 2>/dev/null
 # Snapshot current logcat timestamp marker
 logcat -b all -t 1 > "$WORK/live/00_logcat_marker.txt" 2>&1
 
-# Record raw input events (getevent -lt) + live logcat in parallel for 20s
+# Record raw input events (getevent -lt) + live logcat in parallel
 getevent -lt > "$WORK/live/01_getevent_lt.txt" 2>&1 &
 PID_GE="$!"
 
 logcat -v threadtime -T 1 > "$WORK/live/02_live_logcat_full.txt" 2>&1 &
 PID_LC="$!"
 
-# Also capture kernel sec_input/bezel events during the 20s window
+# Also capture kernel sec_input/bezel events during the capture window
 dmesg -T 2>/dev/null | tail -n 30 > "$WORK/live/03_dmesg_before.txt" 2>&1 || dmesg | tail -n 30 > "$WORK/live/03_dmesg_before.txt" 2>&1
 
-sec=20
+sec="$CAPTURE_SECS"
 while [ "$sec" -gt 0 ]; do
-    if [ $((sec % 5)) -eq 0 ]; then
+    if [ "$AUTO_MODE" -eq 0 ] && [ $((sec % 5)) -eq 0 ]; then
         echo "  剩余 ${sec} 秒..."
     fi
     sleep 1
@@ -124,7 +134,7 @@ setprop debug.crown_dispatch "${PREV_CROWN_DBG:-0}" 2>/dev/null
 grep -iE "InputReader|InputDispatcher|EventHub|ViewRootImpl|ActivityTaskManager|ActivityManager|WindowManager|HeyLauncher|AllApps|HeySecurity|PackageManager|Oplus|crown|rotary|bezel|detent|sec_input|AndroidRuntime|FATAL|Exception|SecurityException|Error|denied" \
     "$WORK/live/02_live_logcat_full.txt" > "$WORK/live/05_live_touch_app_focused.txt" 2>&1
 
-echo ">>> 实时采集完成！(getevent 行数: $(wc -l < "$WORK/live/01_getevent_lt.txt" 2>/dev/null || echo 0)) <<<"
+[ "$AUTO_MODE" -eq 0 ] && echo ">>> 实时采集完成！(getevent 行数: $(wc -l < "$WORK/live/01_getevent_lt.txt" 2>/dev/null || echo 0)) <<<"
 
 # ------------------------------------------------------------------------------
 # 3. Trigger Software Update (HeyOTA) check & capture OTA logs
@@ -351,10 +361,15 @@ dmesg > "$WORK/sys/08_dmesg_full.txt" 2>&1
 grep -h "avc:.*denied" "$WORK/sys/07_logcat_all.txt" "$WORK/sys/08_dmesg_full.txt" 2>/dev/null \
     | sed 's/pid=[0-9]*//g; s/ino=[0-9]*//g' | sort -u > "$WORK/sys/09_selinux_avc_unique.txt" 2>&1
 
-# Copy persisted boot/diag logs from /cache & recent crashes
-for f in /cache/oww251_boot.log /cache/oww251_logcat.log /cache/oww251_logcat.log.1 /cache/oww251_logcat.log.2 /cache/oww251_seed_reserve.log; do
+# Copy persisted boot/seed logs from /cache & recent crashes
+for f in /cache/oww251_boot.log /cache/oww251_reserve_seed.log; do
     [ -r "$f" ] && cp "$f" "$WORK/cache_logs/" 2>/dev/null
 done
+if [ "$AUTO_MODE" -eq 0 ]; then
+    for f in /cache/oww251_logcat.log /cache/oww251_logcat.log.1; do
+        [ -r "$f" ] && cp "$f" "$WORK/cache_logs/" 2>/dev/null
+    done
+fi
 
 ls -lt /data/tombstones 2>/dev/null | head -n 20 > "$WORK/crashes/tombstones_list.txt" 2>&1
 for tb in $(ls -t /data/tombstones/tombstone_* 2>/dev/null | head -n 5); do
@@ -366,22 +381,39 @@ for anr in $(ls -t /data/anr/* 2>/dev/null | head -n 2); do
 done
 
 # ------------------------------------------------------------------------------
-# 6. Pack compressed tar.gz archive
+# 6. Pack compressed tar.gz archive (atomic write to /cache + /sdcard/Download)
 # ------------------------------------------------------------------------------
-echo "[6/6] 正在打包压缩日志..."
+[ "$AUTO_MODE" -eq 0 ] && echo "[6/6] 正在打包压缩日志..."
 mkdir -p /sdcard/Download 2>/dev/null
-OUT="/sdcard/Download/oww251_hw_touch_logs_${TS}.tar.gz"
-tar -czf "$OUT" -C "$(dirname "$WORK")" "$(basename "$WORK")" 2>&1
-if [ -s "$OUT" ]; then
-    cp "$OUT" /cache/oww251_hw_touch_logs_latest.tar.gz 2>/dev/null || true
-    SZ="$(wc -c < "$OUT" 2>/dev/null | tr -d ' ')"
-    echo "============================================================"
-    echo " 采集完成！"
-    echo " 压缩包路径: $OUT ($SZ bytes)"
-    echo " 镜像备份:   /cache/oww251_hw_touch_logs_latest.tar.gz"
-    echo " 请将该 .tar.gz 上传到 Google Drive 或发给我分析。"
-    echo "============================================================"
-    rm -rf "$WORK" 2>/dev/null
+if [ "$AUTO_MODE" -eq 1 ]; then
+    CACHE_OUT="/cache/oww251_hw_touch_logs.tar.gz"
+    CACHE_TMP="/cache/.oww251_hw_touch_logs.tar.gz.tmp"
+    [ -f "$CACHE_OUT" ] && mv "$CACHE_OUT" "${CACHE_OUT}.prev" 2>/dev/null || true
+    tar -czf "$CACHE_TMP" -C "$(dirname "$WORK")" "$(basename "$WORK")" 2>&1
+    if [ -s "$CACHE_TMP" ]; then
+        mv "$CACHE_TMP" "$CACHE_OUT" 2>/dev/null
+        chmod 0644 "$CACHE_OUT" 2>/dev/null || true
+        cp "$CACHE_OUT" /sdcard/Download/oww251_hw_touch_logs.tar.gz 2>/dev/null || true
+        SZ="$(wc -c < "$CACHE_OUT" 2>/dev/null | tr -d ' ')"
+        echo "ts=${TS} bytes=${SZ} path=${CACHE_OUT}" > /cache/oww251_hw_touch_logs.done 2>/dev/null || true
+        rm -rf "$WORK" 2>/dev/null
+    else
+        rm -f "$CACHE_TMP" 2>/dev/null || true
+    fi
 else
-    echo "打包失败！原始文件保留在: $WORK"
+    OUT="/sdcard/Download/oww251_hw_touch_logs_${TS}.tar.gz"
+    tar -czf "$OUT" -C "$(dirname "$WORK")" "$(basename "$WORK")" 2>&1
+    if [ -s "$OUT" ]; then
+        cp "$OUT" /cache/oww251_hw_touch_logs_latest.tar.gz 2>/dev/null || true
+        SZ="$(wc -c < "$OUT" 2>/dev/null | tr -d ' ')"
+        echo "============================================================"
+        echo " 采集完成！"
+        echo " 压缩包路径: $OUT ($SZ bytes)"
+        echo " 镜像备份:   /cache/oww251_hw_touch_logs_latest.tar.gz"
+        echo " 请将该 .tar.gz 上传到 Google Drive 或发给我分析。"
+        echo "============================================================"
+        rm -rf "$WORK" 2>/dev/null
+    else
+        echo "打包失败！原始文件保留在: $WORK"
+    fi
 fi
