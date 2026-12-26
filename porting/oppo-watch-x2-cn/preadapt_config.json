@@ -491,7 +491,9 @@
             "persist.bluetooth.bluetooth_audio_hal.disabled": "true",
             "persist.debug.wfd.enable": "0",
             "persist.sys.oaf.support": "true",
-            "persist.sys.oaflog.enable": "false",
+            "persist.sys.oaflog.enable": "true",
+            "persist.sys.assert.panic": "true",
+            "persist.sys.assert.enable": "true",
             "persist.sys.timezone": "Asia/Shanghai",
             "keyguard.no_require_sim": "true",
             "ro.com.google.clientidbase": "android-oppo",
@@ -522,7 +524,7 @@
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.125",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
             "ro.gw_port.version": "oww251-stage2-v0.2.4",
-            "ro.gw_port.patch": "v0.2.15"
+            "ro.gw_port.patch": "v0.2.16"
           }
         },
         "system/build.prop": {
@@ -587,7 +589,9 @@
             "persist.bluetooth.a2dp_offload.disabled": "true",
             "persist.bluetooth.bluetooth_audio_hal.disabled": "true",
             "persist.sys.oaf.support": "true",
-            "persist.sys.oaflog.enable": "false",
+            "persist.sys.oaflog.enable": "true",
+            "persist.sys.assert.panic": "true",
+            "persist.sys.assert.enable": "true",
             "persist.sys.timezone": "Asia/Shanghai",
             "keyguard.no_require_sim": "true",
             "ro.com.google.clientidbase": "android-oppo",
@@ -603,7 +607,7 @@
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.125",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
             "ro.gw_port.version": "oww251-stage2-v0.2.4",
-            "ro.gw_port.patch": "v0.2.15"
+            "ro.gw_port.patch": "v0.2.16"
           }
         }
       }

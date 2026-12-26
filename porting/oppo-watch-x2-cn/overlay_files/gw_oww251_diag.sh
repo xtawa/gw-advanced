@@ -6,9 +6,10 @@
 LOG="/cache/oww251_boot.log"
 LOGCAT="/cache/oww251_logcat.log"
 
-# Rotate previous boot log once
+# Rotate previous boot log once and drop stale rotated logcat files so boots don't mix
 [ -f "$LOG" ] && mv "$LOG" "${LOG}.prev" 2>/dev/null || true
 [ -f "$LOGCAT" ] && mv "$LOGCAT" "${LOGCAT}.prev" 2>/dev/null || true
+rm -f "${LOGCAT}".[0-9] "${LOGCAT}".[0-9][0-9] 2>/dev/null || true
 
 log_hdr() {
     {
@@ -19,9 +20,55 @@ log_hdr() {
     } >> "$LOG"
 }
 
+# Enable HeyTap / ColorOS Watch diagnostic logging early (v0.2.16)
+setprop persist.sys.assert.panic true 2>/dev/null || true
+setprop persist.sys.assert.enable true 2>/dev/null || true
+setprop persist.sys.oaflog.enable true 2>/dev/null || true
+
+# Size continuous background logcat recorder to <= ~60% of /cache free space
+# Target: logcat -G 16M, -r 8192 -n 8 (~64 MiB rotated, 72 MiB max incl. active file)
+CACHE_FREE_KB="$(df -Pk /cache 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+case "${CACHE_FREE_KB:-}" in
+    ''|*[!0-9]*)
+        CACHE_FREE_KB="$(stat -f -c '%a %S' /cache 2>/dev/null | awk '{print int(($1 * $2) / 1024)}' || echo 0)"
+        ;;
+esac
+case "${CACHE_FREE_KB:-}" in
+    ''|*[!0-9]*) CACHE_FREE_KB=0 ;;
+esac
+
+CACHE_BUDGET_KB=0
+LOGCAT_R=4096
+LOGCAT_N=2
+if [ "$CACHE_FREE_KB" -gt 0 ]; then
+    CACHE_BUDGET_KB=$((CACHE_FREE_KB * 60 / 100))
+    FIT_N8=$((CACHE_BUDGET_KB / 8192 - 1))
+    if [ "$FIT_N8" -ge 8 ]; then
+        LOGCAT_R=8192
+        LOGCAT_N=8
+    elif [ "$FIT_N8" -ge 2 ]; then
+        LOGCAT_R=8192
+        LOGCAT_N="$FIT_N8"
+    else
+        LOGCAT_R=4096
+        FIT_N4=$((CACHE_BUDGET_KB / 4096 - 1))
+        if [ "$FIT_N4" -gt 8 ]; then
+            LOGCAT_N=8
+        elif [ "$FIT_N4" -lt 2 ]; then
+            LOGCAT_N=2
+        else
+            LOGCAT_N="$FIT_N4"
+        fi
+    fi
+fi
+
+log_hdr "LOGCAT RECORDER CONFIG"
+echo "cache_free_kb=${CACHE_FREE_KB} budget_60pct_kb=${CACHE_BUDGET_KB} chosen_r=${LOGCAT_R} chosen_n=${LOGCAT_N} max_total_kb=$(((LOGCAT_N + 1) * LOGCAT_R))" >> "$LOG"
+
 # Start continuous background logcat recorder to /cache
 if [ -x /system/bin/logcat ]; then
-    /system/bin/logcat -b all -v threadtime -f "$LOGCAT" -r 2048 -n 2 >/dev/null 2>&1 &
+    /system/bin/logcat -G 16M >/dev/null 2>&1 || true
+    /system/bin/logcat -b all -v threadtime -f "$LOGCAT" -r "$LOGCAT_R" -n "$LOGCAT_N" >/dev/null 2>&1 &
 fi
 
 ensure_adb_5555() {
@@ -48,6 +95,7 @@ snapshot() {
             ro.adb.secure ro.debuggable service.adb.tcp.port persist.adb.tcp.port \
             sys.usb.config sys.usb.state sys.use_memfd \
             persist.sys.oaf.support persist.sys.oaflog.enable \
+            persist.sys.assert.panic persist.sys.assert.enable \
             persist.bluetooth.a2dp_offload.disabled persist.bluetooth.bluetooth_audio_hal.disabled \
             ro.crypto.state ro.crypto.type \
             ro.crypto.dm_default_key.options_format.version ro.crypto.set_dun \

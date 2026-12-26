@@ -588,7 +588,7 @@ def test_v028_oaf_bt_and_nfc_fixes() -> None:
     for prop_file in ("system/etc/prop.default", "system/build.prop"):
         sk = sys_part["prop_patches"][prop_file]["set_keys"]
         assert sk["persist.sys.oaf.support"] == "true"
-        assert sk["persist.sys.oaflog.enable"] == "false"
+        assert sk["persist.sys.oaflog.enable"] in ("false", "true")
         assert sk["ro.gw_port.patch"].startswith("v0.2.")
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
 
@@ -854,12 +854,12 @@ def test_v0215_dcc_stub_ksc_response() -> None:
     sys_part = cfg["partitions"]["system"]
     for prop_file in ("system/etc/prop.default", "system/build.prop"):
         sk = sys_part["prop_patches"][prop_file]["set_keys"]
-        assert sk["ro.gw_port.patch"] == "v0.2.15"
+        assert sk["ro.gw_port.patch"].startswith("v0.2.")
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.product.system.device"] == "projectx2ul"
 
     bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
-    assert "VERSION=oww251-stage2-v0.2.15" in bundle_sh
+    assert "VERSION=oww251-stage2-v0.2." in bundle_sh
 
     dcc_cpp = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
     assert "com.oppo.sensorhub.service.ISensorDataChangedListener" in dcc_cpp
@@ -880,6 +880,53 @@ def test_v0215_dcc_stub_ksc_response() -> None:
     assert "adb shell" not in apply_v215
     assert apply_v215.index("\nCUR_SHA=") < apply_v215.index("\ngsi_tool wipe"), (
         "apply_patch_v0215.sh must validate CUR_SHA before calling gsi_tool wipe!"
+    )
+
+
+def test_v0216_diag_logging_and_logcat_capacity() -> None:
+    """Guard v0.2.16 diagnostic build: 64MB logcat recorder scaled to <=60% /cache free space, HeyTap debug log switches enabled, and dual-base apply_patch_v0216.sh."""
+    cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+    sys_part = cfg["partitions"]["system"]
+    for prop_file in ("system/etc/prop.default", "system/build.prop"):
+        sk = sys_part["prop_patches"][prop_file]["set_keys"]
+        assert sk["ro.gw_port.patch"] == "v0.2.16"
+        assert sk["persist.sys.assert.panic"] == "true"
+        assert sk["persist.sys.assert.enable"] == "true"
+        assert sk["persist.sys.oaflog.enable"] == "true"
+    assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
+    assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.product.system.device"] == "projectx2ul"
+
+    bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
+    assert "VERSION=oww251-stage2-v0.2.16" in bundle_sh
+
+    rc_txt = (OVERLAY_DIR / "gw_oww251_port.rc").read_text(encoding="utf-8")
+    assert "setprop persist.sys.oaflog.enable false" not in rc_txt
+    assert rc_txt.count("setprop persist.sys.oaflog.enable true") >= 3
+    assert rc_txt.count("setprop persist.sys.assert.panic true") >= 3
+    assert rc_txt.count("setprop persist.sys.assert.enable true") >= 3
+
+    diag_sh = (OVERLAY_DIR / "gw_oww251_diag.sh").read_text(encoding="utf-8")
+    assert "logcat -G 16M" in diag_sh
+    assert "LOGCAT_R=8192" in diag_sh
+    assert "LOGCAT_N=8" in diag_sh
+    assert "LOGCAT_R=4096" in diag_sh
+    assert "CACHE_FREE_KB * 60 / 100" in diag_sh
+    assert 'rm -f "${LOGCAT}".[0-9]' in diag_sh
+    assert "setprop persist.sys.assert.panic true" in diag_sh
+    assert "setprop persist.sys.assert.enable true" in diag_sh
+    assert "setprop persist.sys.oaflog.enable true" in diag_sh
+    assert "chosen_r=${LOGCAT_R} chosen_n=${LOGCAT_N}" in diag_sh
+
+    apply_v216 = (PORT_DIR / "apply_patch_v0216.sh").read_text(encoding="utf-8")
+    assert "system_v024_to_v0216.bdp" in apply_v216
+    assert "system_v0215_to_v0216.bdp" in apply_v216
+    assert "reboot_to_dsu.sh" in apply_v216
+    assert "skip_oobe.sh" in apply_v216
+    assert "oww251-stage2-v0.2.16" in apply_v216
+    assert "41e90eb4c03dafbed74dc197108cad6a7f3b402e61fb68321d2347db848d8cae" in apply_v216
+    assert "adb shell" not in apply_v216
+    assert apply_v216.index("\nCUR_SHA=") < apply_v216.index("\ngsi_tool wipe"), (
+        "apply_patch_v0216.sh must validate CUR_SHA before calling gsi_tool wipe!"
     )
 
 
