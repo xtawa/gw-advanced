@@ -1891,8 +1891,21 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
             rsp.len = 0u;
             (void)orig_send_rsp(conn_id, trans_id, 0, &rsp);
         }
-        ALOGI("Isolated post-handoff 0000bb15 write (conn_id=%d, hdl=%d, need_rsp=%d, dm35=%d)",
-              conn_id, attr_handle, need_rsp, dm_task != NULL);
+        char hex[49];
+        size_t vlen = 0u;
+        hex[0] = '\0';
+        if (value_vec != NULL) {
+            const gw_byte_vec_t* bv = (const gw_byte_vec_t*)value_vec;
+            if (bv->begin != NULL && bv->end >= bv->begin) {
+                vlen = (size_t)(bv->end - bv->begin);
+                size_t show = vlen < 24u ? vlen : 24u;
+                for (size_t i = 0; i < show; ++i) {
+                    snprintf(hex + i * 2u, 3u, "%02X", bv->begin[i]);
+                }
+            }
+        }
+        ALOGI("Isolated post-handoff 0000bb15 write (conn_id=%d, hdl=%d, need_rsp=%d, dm35=%d, len=%zu, hex=%s)",
+              conn_id, attr_handle, need_rsp, dm_task != NULL, vlen, hex);
     } else {
         if (handoff_to_aa15 && orig_cb) {
             /* Synthesize iOS unsubscribe {0x00, 0x00} on bt_jni_thread so HeyAccessory

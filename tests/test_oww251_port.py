@@ -975,12 +975,12 @@ def test_v0218_bb15_to_aa15_handoff() -> None:
     sys_part = cfg["partitions"]["system"]
     for prop_file in ("system/etc/prop.default", "system/build.prop"):
         sk = sys_part["prop_patches"][prop_file]["set_keys"]
-        assert sk["ro.gw_port.patch"] == "v0.2.18"
+        assert sk["ro.gw_port.patch"].startswith("v0.2.")
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.product.system.device"] == "projectx2ul"
 
     bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
-    assert "VERSION=oww251-stage2-v0.2.18" in bundle_sh
+    assert "VERSION=oww251-stage2-v0.2." in bundle_sh
 
     bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
     assert "BT_GATTS_SLOT_DISCONNECT" in bt_shim
@@ -1006,3 +1006,42 @@ def test_v0218_bb15_to_aa15_handoff() -> None:
     assert apply_v218.index("\nCUR_SHA=") < apply_v218.index("\ngsi_tool wipe"), (
         "apply_patch_v0218.sh must validate CUR_SHA before calling gsi_tool wipe!"
     )
+
+
+def test_v0219_mediaextractor_memfd_seccomp() -> None:
+    """Guard v0.2.19 mediaextractor seccomp memfd_create/ftruncate fix (prevents PairMediaPlayer 2^N loop and Oobe ANR) and dual-base apply_patch_v0219.sh."""
+    cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+    sys_part = cfg["partitions"]["system"]
+    added_sys = {e["path"]: e for e in sys_part["add_files"]}
+    assert "system/apex/com.android.media/etc/seccomp_policy/mediaextractor.policy" in added_sys
+    assert "system/etc/seccomp_policy/mediaextractor.policy" in added_sys
+    assert added_sys["system/apex/com.android.media/etc/seccomp_policy/mediaextractor.policy"]["selinux"] == "u:object_r:system_file:s0"
+    assert added_sys["system/etc/seccomp_policy/mediaextractor.policy"]["selinux"] == "u:object_r:system_seccomp_policy_file:s0"
+
+    for prop_file in ("system/etc/prop.default", "system/build.prop"):
+        sk = sys_part["prop_patches"][prop_file]["set_keys"]
+        assert sk["ro.gw_port.patch"] == "v0.2.19"
+    assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
+    assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.product.system.device"] == "projectx2ul"
+
+    bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
+    assert "VERSION=oww251-stage2-v0.2.19" in bundle_sh
+
+    policy = (OVERLAY_DIR / "mediaextractor.policy").read_text(encoding="utf-8")
+    assert "memfd_create: 1" in policy
+    assert "ftruncate: 1" in policy
+    assert "ftruncate64: 1" in policy
+
+    apply_v219 = (PORT_DIR / "apply_patch_v0219.sh").read_text(encoding="utf-8")
+    assert "system_v024_to_v0219.bdp" in apply_v219
+    assert "system_v0218_to_v0219.bdp" in apply_v219
+    assert "reboot_to_dsu.sh" in apply_v219
+    assert "skip_oobe.sh" in apply_v219
+    assert "oww251-stage2-v0.2.19" in apply_v219
+    assert "931c2684d45872778f4b2e812d23ef77f4a63097942a6ea2e7227a69267019f4" in apply_v219
+    assert "SYSTEM_BYTES=1723392000" in apply_v219
+    assert "adb shell" not in apply_v219
+    assert apply_v219.index("\nCUR_SHA=") < apply_v219.index("\ngsi_tool wipe"), (
+        "apply_patch_v0219.sh must validate CUR_SHA before calling gsi_tool wipe!"
+    )
+

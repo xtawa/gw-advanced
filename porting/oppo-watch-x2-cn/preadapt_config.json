@@ -470,6 +470,22 @@
           "uid": 0,
           "gid": 0,
           "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/apex/com.android.media/etc/seccomp_policy/mediaextractor.policy",
+          "source": "overlay_files/mediaextractor.policy",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/seccomp_policy/mediaextractor.policy",
+          "source": "overlay_files/mediaextractor.policy",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_seccomp_policy_file:s0"
         }
       ],
       "prop_patches": {
@@ -524,7 +540,7 @@
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.125",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
             "ro.gw_port.version": "oww251-stage2-v0.2.4",
-            "ro.gw_port.patch": "v0.2.18"
+            "ro.gw_port.patch": "v0.2.19"
           }
         },
         "system/build.prop": {
@@ -607,7 +623,7 @@
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.125",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
             "ro.gw_port.version": "oww251-stage2-v0.2.4",
-            "ro.gw_port.patch": "v0.2.18"
+            "ro.gw_port.patch": "v0.2.19"
           }
         }
       }
