@@ -488,6 +488,14 @@
           "selinux": "u:object_r:system_seccomp_policy_file:s0"
         },
         {
+          "path": "system/apex/com.android.media.swcodec/etc/seccomp_policy/mediaswcodec.policy",
+          "source": "overlay_files/mediaswcodec.policy",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
           "path": "system/lib/libstagefright.so",
           "source": "@BUILD_BRIDGES_DIR@/lib/libstagefright.so",
           "mode": "0644",
@@ -572,7 +580,7 @@
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.125",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
             "ro.gw_port.version": "oww251-stage2-v0.2.4",
-            "ro.gw_port.patch": "v0.2.21"
+            "ro.gw_port.patch": "v0.2.22"
           }
         },
         "system/build.prop": {
@@ -655,7 +663,7 @@
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.125",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
             "ro.gw_port.version": "oww251-stage2-v0.2.4",
-            "ro.gw_port.patch": "v0.2.21"
+            "ro.gw_port.patch": "v0.2.22"
           }
         }
       }

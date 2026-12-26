@@ -362,11 +362,15 @@ static hidl_string toV7StreamType(C6::AudioStreamType s) {
         case C6::AudioStreamType::ALARM: return "AUDIO_STREAM_ALARM";
         case C6::AudioStreamType::NOTIFICATION: return "AUDIO_STREAM_NOTIFICATION";
         case C6::AudioStreamType::BLUETOOTH_SCO: return "AUDIO_STREAM_BLUETOOTH_SCO";
+        case C6::AudioStreamType::ENFORCED_AUDIBLE: return "AUDIO_STREAM_ENFORCED_AUDIBLE";
         case C6::AudioStreamType::DTMF: return "AUDIO_STREAM_DTMF";
         case C6::AudioStreamType::TTS: return "AUDIO_STREAM_TTS";
         case C6::AudioStreamType::ACCESSIBILITY: return "AUDIO_STREAM_ACCESSIBILITY";
         case C6::AudioStreamType::ASSISTANT: return "AUDIO_STREAM_ASSISTANT";
-        default: return "AUDIO_STREAM_DEFAULT";
+        // Audio HIDL 7.0 XSD has no "AUDIO_STREAM_DEFAULT" token; HidlUtils::audioStreamTypeToHal
+        // maps the empty string "" to AUDIO_STREAM_DEFAULT (and returns BAD_VALUE for anything else).
+        case C6::AudioStreamType::DEFAULT:
+        default: return "";
     }
 }
 
@@ -1687,6 +1691,12 @@ static bool runSelfTest() {
                                  static_cast<uint32_t>(C6::AudioOutputFlag::FAST));
     if (flags.size() != 2 || flags[0] != "AUDIO_OUTPUT_FLAG_PRIMARY" || flags[1] != "AUDIO_OUTPUT_FLAG_FAST") {
         fprintf(stderr, "[FAIL] AudioOutputFlag conversion failed\n");
+        return false;
+    }
+    if (toV7StreamType(C6::AudioStreamType::DEFAULT) != "" ||
+        toV7StreamType(C6::AudioStreamType::ENFORCED_AUDIBLE) != "AUDIO_STREAM_ENFORCED_AUDIBLE" ||
+        toV7StreamType(C6::AudioStreamType::MUSIC) != "AUDIO_STREAM_MUSIC") {
+        fprintf(stderr, "[FAIL] AudioStreamType conversion failed\n");
         return false;
     }
     C6::AudioConfig cfg6{};

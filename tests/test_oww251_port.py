@@ -1131,10 +1131,10 @@ def test_v0221_mediacodeclist_c1_and_c2():
     sys_part = cfg["partitions"]["system"]
     for prop_file in ("system/etc/prop.default", "system/build.prop"):
         sk = sys_part["prop_patches"][prop_file]["set_keys"]
-        assert sk["ro.gw_port.patch"] == "v0.2.21"
+        assert sk["ro.gw_port.patch"].startswith("v0.2.")
 
     bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
-    assert "VERSION=oww251-stage2-v0.2.21" in bundle_sh
+    assert "VERSION=oww251-stage2-v0.2." in bundle_sh
 
     patch_py = (PORT_DIR / "shims" / "patch_stagefright_codec2.py").read_text(encoding="utf-8")
     assert "0xA73C4" in patch_py
@@ -1152,6 +1152,57 @@ def test_v0221_mediacodeclist_c1_and_c2():
     assert "adb shell" not in apply_v221
     assert apply_v221.index("\nCUR_SHA=") < apply_v221.index("\ngsi_tool wipe"), (
         "apply_patch_v0221.sh must validate CUR_SHA before calling gsi_tool wipe!"
+    )
+
+
+def test_v0222_audio_stream_default_and_mediaswcodec_policy():
+    """v0.2.22 must fix HIDL 7.0 AUDIO_STREAM_DEFAULT -> empty string (+ ENFORCED_AUDIBLE), harden mediaswcodec.policy, and ship 3-base patcher."""
+    cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+    sys_part = cfg["partitions"]["system"]
+    add_files = {f["path"]: f for f in sys_part["add_files"]}
+
+    pol_path = "system/apex/com.android.media.swcodec/etc/seccomp_policy/mediaswcodec.policy"
+    assert pol_path in add_files
+    assert add_files[pol_path]["source"] == "overlay_files/mediaswcodec.policy"
+    assert add_files[pol_path]["mode"] == "0644"
+    assert add_files[pol_path]["selinux"] == "u:object_r:system_file:s0"
+
+    for prop_file in ("system/etc/prop.default", "system/build.prop"):
+        sk = sys_part["prop_patches"][prop_file]["set_keys"]
+        assert sk["ro.gw_port.patch"] == "v0.2.22"
+
+    bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
+    assert "VERSION=oww251-stage2-v0.2.22" in bundle_sh
+
+    audio_cpp = (BRIDGES_DIR / "audio_bridge" / "audio60_bridge_service.cpp").read_text(encoding="utf-8")
+    audio_code = "\n".join(line.split("//", 1)[0] for line in audio_cpp.splitlines())
+    assert '"AUDIO_STREAM_DEFAULT"' not in audio_code
+    assert 'case C6::AudioStreamType::ENFORCED_AUDIBLE: return "AUDIO_STREAM_ENFORCED_AUDIBLE";' in audio_cpp
+    assert 'case C6::AudioStreamType::DEFAULT:' in audio_cpp
+    assert 'default: return "";' in audio_cpp
+
+    sw_policy = (OVERLAY_DIR / "mediaswcodec.policy").read_text(encoding="utf-8")
+    for sc in (
+        "getpriority: 1", "sched_get_priority_max: 1", "sched_get_priority_min: 1",
+        "sched_setscheduler: 1", "statfs64: 1", "setsockopt: 1", "getsockopt: 1",
+        "sendmsg: 1", "dup2: 1", "dup3: 1", "eventfd2: 1", "epoll_create1: 1",
+        "epoll_ctl: 1", "epoll_pwait: 1", "sched_getaffinity: 1", "sched_setaffinity: 1",
+        "getppid: 1", "sysinfo: 1",
+    ):
+        assert sc in sw_policy, f"Missing syscall {sc} in mediaswcodec.policy"
+
+    apply_v222 = (PORT_DIR / "apply_patch_v0222.sh").read_text(encoding="utf-8")
+    assert "system_v024_to_v0222.bdp" in apply_v222
+    assert "system_v0220_to_v0222.bdp" in apply_v222
+    assert "system_v0221_to_v0222.bdp" in apply_v222
+    assert "reboot_to_dsu.sh" in apply_v222
+    assert "skip_oobe.sh" in apply_v222
+    assert "oww251-stage2-v0.2.22" in apply_v222
+    assert "f795c5435c811051af63e6382eebd676be7d36dc57d58ce8d1929afd66ce6a32" in apply_v222
+    assert "SYSTEM_BYTES=1723392000" in apply_v222
+    assert "adb shell" not in apply_v222
+    assert apply_v222.index("\nCUR_SHA=") < apply_v222.index("\ngsi_tool wipe"), (
+        "apply_patch_v0222.sh must validate CUR_SHA before calling gsi_tool wipe!"
     )
 
 
