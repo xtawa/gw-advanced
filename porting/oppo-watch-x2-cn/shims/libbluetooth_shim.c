@@ -68,6 +68,7 @@
 #define BT_GATT_IFACE_SLOT_SERVER           4u
 
 #define BT_GATTS_SLOT_UNREGISTER_SERVER     1u
+#define BT_GATTS_SLOT_DISCONNECT            3u
 #define BT_GATTS_SLOT_ADD_SERVICE           4u
 #define BT_GATTS_SLOT_STOP_SERVICE          5u
 #define BT_GATTS_SLOT_DELETE_SERVICE        6u
@@ -178,6 +179,7 @@ typedef const void* (*bt_get_profile_iface_fn)(const char* profile_id);
 typedef int (*bt_gatt_init_fn)(const void* callbacks);
 typedef void (*bt_gatt_cleanup_fn)(void);
 typedef int (*bt_gatts_unregister_server_fn)(int server_if);
+typedef int (*bt_gatts_disconnect_fn)(int server_if, const void* bda, int conn_id);
 typedef int (*bt_gatts_add_service_fn)(int server_if, gw_btgatt_db_vec_t* service);
 typedef int (*bt_gatts_stop_service_fn)(int server_if, int service_handle);
 typedef int (*bt_gatts_delete_service_fn)(int server_if, int service_handle);
@@ -236,6 +238,7 @@ static uint32_t g_gatt_server_iface[AOSP_GATT_SERVER_WORDS];
 static bt_gatt_init_fn g_orig_gatt_init = NULL;
 static bt_gatt_cleanup_fn g_orig_gatt_cleanup = NULL;
 static bt_gatts_unregister_server_fn g_orig_gatts_unregister_server = NULL;
+static bt_gatts_disconnect_fn g_orig_gatts_disconnect = NULL;
 static bt_gatts_add_service_fn g_orig_gatts_add_service = NULL;
 static bt_gatts_stop_service_fn g_orig_gatts_stop_service = NULL;
 static bt_gatts_delete_service_fn g_orig_gatts_delete_service = NULL;
@@ -267,6 +270,11 @@ static struct {
 static unsigned g_bb15_conn_cursor = 0;
 static struct {
     int in_use;
+    int conn_id;
+} g_bb15_handed_off_conns[GW_MAX_BB15_CONNS];
+static unsigned g_bb15_handed_off_cursor = 0;
+static struct {
+    int in_use;
     uint8_t bda[6];
 } g_bb15_bdas[GW_MAX_BB15_CONNS];
 static unsigned g_bb15_bda_cursor = 0;
@@ -277,6 +285,19 @@ static struct {
     uint16_t orig_bb_handle;
 } g_bb15_trans[GW_MAX_BB15_TRANS];
 static unsigned g_bb15_trans_cursor = 0;
+
+/*
+ * Seamless 0000bb15 -> 0000aa15 handoff state (v0.2.18):
+ *   After receiving DM_WORK_MODE(35) = 1 (Smart/AP mode) on 0000bb15, iOS
+ *   immediately subscribes to real 0000aa15 CCCD (handle 54) without closing
+ *   0000bb15 first. Injecting a synthetic 0000 unsubscribe into HeyAccessory
+ *   and swallowing its serverDisconnect() resets HeyAccessory back to
+ *   Discovery in ~67 ms so real 0000aa15 OAF (including wear:oobe) starts cleanly.
+ */
+static int g_aa15_handoff_in_progress = 0;
+static int g_aa15_handoff_disc_seen = 0;
+static int g_aa15_handoff_conn_id = -1;
+static int g_aa15_handoff_synth_tid = 0;
 
 /*
  * BES2700 MCU wear:devicemanager commandId=35 (DM_WORK_MODE) OAF reply state.
@@ -979,15 +1000,55 @@ static void reset_bb15_shadow_locked(void) {
     g_bb15_shadow_ready = 0;
     memset(g_bb15_conns, 0, sizeof(g_bb15_conns));
     g_bb15_conn_cursor = 0;
+    memset(g_bb15_handed_off_conns, 0, sizeof(g_bb15_handed_off_conns));
+    g_bb15_handed_off_cursor = 0;
     memset(g_bb15_bdas, 0, sizeof(g_bb15_bdas));
     g_bb15_bda_cursor = 0;
     memset(g_bb15_trans, 0, sizeof(g_bb15_trans));
     g_bb15_trans_cursor = 0;
+    g_aa15_handoff_in_progress = 0;
+    g_aa15_handoff_disc_seen = 0;
+    g_aa15_handoff_conn_id = -1;
+    g_aa15_handoff_synth_tid = 0;
     g_dm_session_id = 0;
     g_dm_session_conn_id = -1;
     g_dm_wm_resp_seq = 0;
     g_bb15_conn_gen++;
     gatts_ind_q_clear_locked();
+}
+
+static void conn_set_handed_off_locked(int conn_id, int handed_off) {
+    if (handed_off) {
+        int free_slot = -1;
+        for (unsigned i = 0; i < GW_MAX_BB15_CONNS; ++i) {
+            if (g_bb15_handed_off_conns[i].in_use && g_bb15_handed_off_conns[i].conn_id == conn_id) {
+                return;
+            }
+            if (!g_bb15_handed_off_conns[i].in_use && free_slot < 0) {
+                free_slot = (int)i;
+            }
+        }
+        unsigned slot = (free_slot >= 0) ? (unsigned)free_slot
+                                         : (g_bb15_handed_off_cursor++ % GW_MAX_BB15_CONNS);
+        g_bb15_handed_off_conns[slot].in_use = 1;
+        g_bb15_handed_off_conns[slot].conn_id = conn_id;
+    } else {
+        for (unsigned i = 0; i < GW_MAX_BB15_CONNS; ++i) {
+            if (g_bb15_handed_off_conns[i].in_use && g_bb15_handed_off_conns[i].conn_id == conn_id) {
+                g_bb15_handed_off_conns[i].in_use = 0;
+                g_bb15_handed_off_conns[i].conn_id = 0;
+            }
+        }
+    }
+}
+
+static int conn_handed_off_locked(int conn_id) {
+    for (unsigned i = 0; i < GW_MAX_BB15_CONNS; ++i) {
+        if (g_bb15_handed_off_conns[i].in_use && g_bb15_handed_off_conns[i].conn_id == conn_id) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static void bda_set_bb15_locked(const void* bda, int uses) {
@@ -1248,9 +1309,11 @@ static void shim_gatts_connection_cb(int conn_id, int server_if, int connected, 
         }
     } else {
         int was_bb15 = conn_uses_bb15_locked(conn_id);
+        int was_handed_off = conn_handed_off_locked(conn_id);
         conn_set_bb15_locked(conn_id, 0, 1);
+        conn_set_handed_off_locked(conn_id, 0);
         gatts_ind_q_purge_conn_locked(conn_id);
-        if (was_bb15 || g_dm_session_conn_id == conn_id) {
+        if (was_bb15 || was_handed_off || g_dm_session_conn_id == conn_id) {
             if (g_dm_session_conn_id == conn_id) {
                 g_dm_session_id = 0;
                 g_dm_session_conn_id = -1;
@@ -1483,7 +1546,10 @@ static void shim_gatts_service_deleted_cb(int status, int server_if, int srvc_ha
 static void dispatch_gatts_req_read(unsigned slot, int conn_id, int trans_id, const void* bda,
                                     int attr_handle, int offset, int is_long) {
     bt_gatts_req_read_cb_fn orig_cb = NULL;
+    bt_gatts_send_response_fn orig_send_rsp = NULL;
     int fwd_handle = attr_handle;
+    int swallow_bb15 = 0;
+    int is_cccd = 0;
 
     pthread_mutex_lock(&g_shim_lock);
     if (g_orig_gatts_cb_valid) {
@@ -1492,16 +1558,34 @@ static void dispatch_gatts_req_read(unsigned slot, int conn_id, int trans_id, co
     if (attr_handle > 0 && attr_handle <= 0xffff) {
         uint16_t mapped = map_bb_to_aa_locked((uint16_t)attr_handle);
         if (mapped != 0u) {
-            conn_set_bb15_locked(conn_id, 1, 0);
-            bda_set_bb15_locked(bda, 1);
-            trans_record_bb15_locked(conn_id, trans_id, (uint16_t)attr_handle);
-            fwd_handle = (int)mapped;
+            if (conn_handed_off_locked(conn_id)) {
+                swallow_bb15 = 1;
+                is_cccd = (mapped == g_aa15_handles[2]);
+                orig_send_rsp = g_orig_gatts_send_response;
+            } else {
+                conn_set_bb15_locked(conn_id, 1, 0);
+                bda_set_bb15_locked(bda, 1);
+                trans_record_bb15_locked(conn_id, trans_id, (uint16_t)attr_handle);
+                fwd_handle = (int)mapped;
+            }
         } else if (map_aa_to_bb_locked((uint16_t)attr_handle) != 0u) {
             conn_set_bb15_locked(conn_id, 0, 0);
             bda_set_bb15_locked(bda, 0);
         }
     }
     pthread_mutex_unlock(&g_shim_lock);
+
+    if (swallow_bb15) {
+        if (orig_send_rsp) {
+            gw_btgatt_response_t rsp;
+            memset(&rsp, 0, sizeof(rsp));
+            rsp.handle = (uint16_t)attr_handle;
+            rsp.offset = (uint16_t)offset;
+            rsp.len = is_cccd ? 2u : 0u;
+            (void)orig_send_rsp(conn_id, trans_id, 0, &rsp);
+        }
+        return;
+    }
 
     if (orig_cb) {
         orig_cb(conn_id, trans_id, bda, fwd_handle, offset, is_long);
@@ -1543,7 +1627,8 @@ static void* dm_work_mode_reply_thread(void* arg) {
         pthread_mutex_lock(&g_shim_lock);
         int alive = (g_bb15_conn_gen == task->gen &&
                      g_bb15_shadow_ready &&
-                     conn_uses_bb15_locked(task->conn_id));
+                     (conn_uses_bb15_locked(task->conn_id) ||
+                      conn_handed_off_locked(task->conn_id)));
         pthread_mutex_unlock(&g_shim_lock);
         if (!alive) {
             goto done;
@@ -1555,7 +1640,8 @@ static void* dm_work_mode_reply_thread(void* arg) {
         pthread_mutex_lock(&g_shim_lock);
         int alive = (g_bb15_conn_gen == task->gen &&
                      g_bb15_shadow_ready &&
-                     conn_uses_bb15_locked(task->conn_id));
+                     (conn_uses_bb15_locked(task->conn_id) ||
+                      conn_handed_off_locked(task->conn_id)));
         int busy = alive ? gatts_ind_q_has_conn_locked(task->conn_id) : 0;
         pthread_mutex_unlock(&g_shim_lock);
         if (!alive) {
@@ -1577,7 +1663,7 @@ static void* dm_work_mode_reply_thread(void* arg) {
     pthread_mutex_lock(&g_shim_lock);
     if (g_bb15_conn_gen == task->gen &&
         g_bb15_shadow_ready &&
-        conn_uses_bb15_locked(task->conn_id) &&
+        (conn_uses_bb15_locked(task->conn_id) || conn_handed_off_locked(task->conn_id)) &&
         g_aa15_server_if >= 0 &&
         g_bb15_handles[1] != 0u &&
         g_orig_gatts_send_indication != NULL) {
@@ -1723,8 +1809,13 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
                                      int attr_handle, int offset, int need_rsp,
                                      int is_prep, void* value_vec) {
     bt_gatts_req_write_cb_fn orig_cb = NULL;
+    bt_gatts_send_response_fn orig_send_rsp = NULL;
     gw_dm_reply_task_t* dm_task = NULL;
     int fwd_handle = attr_handle;
+    int swallow_bb15 = 0;
+    int handoff_to_aa15 = 0;
+    int synth_tid = 0;
+    uint32_t handoff_gen = 0u;
 
     pthread_mutex_lock(&g_shim_lock);
     if (g_orig_gatts_cb_valid) {
@@ -1733,27 +1824,113 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
     if (attr_handle > 0 && attr_handle <= 0xffff) {
         uint16_t mapped = map_bb_to_aa_locked((uint16_t)attr_handle);
         if (mapped != 0u) {
-            conn_set_bb15_locked(conn_id, 1, 0);
-            bda_set_bb15_locked(bda, 1);
-            if (need_rsp || is_prep) {
-                trans_record_bb15_locked(conn_id, trans_id, (uint16_t)attr_handle);
-            }
             if (slot == BT_GATTS_CB_SLOT_REQ_WRITE_CHAR &&
                 mapped == g_aa15_handles[4] &&
                 !is_prep && offset == 0 && value_vec != NULL) {
                 dm_task = maybe_prepare_dm_work_mode_reply_locked(conn_id,
                                                                   (const gw_byte_vec_t*)value_vec);
             }
-            fwd_handle = (int)mapped;
+            if (conn_handed_off_locked(conn_id)) {
+                /* Once iOS switches to real 0000aa15, isolate 0000bb15 so unsubscribes/writes
+                 * on 0000bb15 never tear down HeyAccessory's live 0000aa15 AP OAF session. */
+                swallow_bb15 = 1;
+                orig_send_rsp = g_orig_gatts_send_response;
+            } else {
+                conn_set_bb15_locked(conn_id, 1, 0);
+                bda_set_bb15_locked(bda, 1);
+                if (need_rsp || is_prep) {
+                    trans_record_bb15_locked(conn_id, trans_id, (uint16_t)attr_handle);
+                }
+                fwd_handle = (int)mapped;
+            }
         } else if (map_aa_to_bb_locked((uint16_t)attr_handle) != 0u) {
-            conn_set_bb15_locked(conn_id, 0, 0);
-            bda_set_bb15_locked(bda, 0);
+            int is_sub = 0;
+            int is_unsub = 0;
+            if (slot == BT_GATTS_CB_SLOT_REQ_WRITE_DESC &&
+                attr_handle == (int)g_aa15_handles[2] &&
+                !is_prep && offset == 0 && value_vec != NULL) {
+                const gw_byte_vec_t* bv = (const gw_byte_vec_t*)value_vec;
+                if (bv->begin && bv->end >= bv->begin + 2) {
+                    if (bv->begin[0] != 0u || bv->begin[1] != 0u) {
+                        is_sub = 1;
+                    } else {
+                        is_unsub = 1;
+                    }
+                }
+            }
+            if (is_sub && conn_uses_bb15_locked(conn_id)) {
+                conn_set_bb15_locked(conn_id, 0, 0);
+                bda_set_bb15_locked(bda, 0);
+                conn_set_handed_off_locked(conn_id, 1);
+                handoff_to_aa15 = 1;
+                handoff_gen = g_bb15_conn_gen;
+                synth_tid = 0x3f000000 | (trans_id & 0x00ffffff);
+                g_aa15_handoff_in_progress = 1;
+                g_aa15_handoff_disc_seen = 0;
+                g_aa15_handoff_conn_id = conn_id;
+                g_aa15_handoff_synth_tid = synth_tid;
+                ALOGI("Seamless 0000bb15->0000aa15 handoff started (conn_id=%d, real_tid=%d, synth_tid=0x%x)",
+                      conn_id, trans_id, synth_tid);
+            } else {
+                conn_set_bb15_locked(conn_id, 0, 0);
+                bda_set_bb15_locked(bda, 0);
+                if (is_unsub) {
+                    conn_set_handed_off_locked(conn_id, 0);
+                }
+            }
         }
     }
     pthread_mutex_unlock(&g_shim_lock);
 
-    if (orig_cb) {
-        orig_cb(conn_id, trans_id, bda, fwd_handle, offset, need_rsp, is_prep, value_vec);
+    if (swallow_bb15) {
+        if ((need_rsp || is_prep) && orig_send_rsp) {
+            gw_btgatt_response_t rsp;
+            memset(&rsp, 0, sizeof(rsp));
+            rsp.handle = (uint16_t)attr_handle;
+            rsp.offset = (uint16_t)offset;
+            rsp.len = 0u;
+            (void)orig_send_rsp(conn_id, trans_id, 0, &rsp);
+        }
+        ALOGI("Isolated post-handoff 0000bb15 write (conn_id=%d, hdl=%d, need_rsp=%d, dm35=%d)",
+              conn_id, attr_handle, need_rsp, dm_task != NULL);
+    } else {
+        if (handoff_to_aa15 && orig_cb) {
+            /* Synthesize iOS unsubscribe {0x00, 0x00} on bt_jni_thread so HeyAccessory
+             * tears down the bridged 0000bb15 session and returns to Discovery state
+             * while our shim swallows its sendResponse() and serverDisconnect(). */
+            uint8_t unsub_bytes[2] = { 0x00u, 0x00u };
+            gw_byte_vec_t unsub_vec = { unsub_bytes, unsub_bytes + 2, unsub_bytes + 2 };
+            orig_cb(conn_id, synth_tid, bda, fwd_handle, 0, 1, 0, &unsub_vec);
+
+            int disc_seen = 0;
+            int waited_ms = 0;
+            for (int i = 0; i < 80; ++i) {
+                pthread_mutex_lock(&g_shim_lock);
+                disc_seen = g_aa15_handoff_disc_seen;
+                int alive = (g_bb15_conn_gen == handoff_gen && g_bb15_shadow_ready);
+                pthread_mutex_unlock(&g_shim_lock);
+                if (disc_seen || !alive) {
+                    break;
+                }
+                usleep(5000);
+                waited_ms += 5;
+            }
+            if (disc_seen) {
+                usleep(30000);
+            }
+            pthread_mutex_lock(&g_shim_lock);
+            g_aa15_handoff_in_progress = 0;
+            g_aa15_handoff_disc_seen = 0;
+            g_aa15_handoff_conn_id = -1;
+            g_aa15_handoff_synth_tid = 0;
+            pthread_mutex_unlock(&g_shim_lock);
+            ALOGI("Seamless 0000bb15->0000aa15 handoff ready (conn_id=%d, disc_seen=%d, waited=%dms) -> forwarding real 0000aa15 subscribe",
+                  conn_id, disc_seen, waited_ms);
+        }
+
+        if (orig_cb) {
+            orig_cb(conn_id, trans_id, bda, fwd_handle, offset, need_rsp, is_prep, value_vec);
+        }
     }
 
     if (dm_task) {
@@ -1930,6 +2107,31 @@ static int shim_gatts_unregister_server(int server_if) {
     return orig_fn(server_if);
 }
 
+static int shim_gatts_disconnect(int server_if, const void* bda, int conn_id) {
+    bt_gatts_disconnect_fn orig_fn = NULL;
+    int swallow = 0;
+
+    pthread_mutex_lock(&g_shim_lock);
+    orig_fn = g_orig_gatts_disconnect;
+    if (g_aa15_handoff_in_progress &&
+        server_if == g_aa15_server_if &&
+        conn_id == g_aa15_handoff_conn_id) {
+        g_aa15_handoff_disc_seen = 1;
+        swallow = 1;
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (swallow) {
+        ALOGI("Swallowed HeyAccessory serverDisconnect during 0000bb15->0000aa15 handoff (server_if=%d, conn_id=%d)",
+              server_if, conn_id);
+        return 0;
+    }
+    if (!orig_fn) {
+        return 1;
+    }
+    return orig_fn(server_if, bda, conn_id);
+}
+
 static int shim_gatts_stop_service(int server_if, int service_handle) {
     bt_gatts_stop_service_fn orig_fn = NULL;
     uint16_t bb_srvc_hdl = 0u;
@@ -1968,8 +2170,14 @@ static int shim_gatts_delete_service(int server_if, int service_handle) {
         g_bb15_shadow_ready = 0;
         memset(g_bb15_conns, 0, sizeof(g_bb15_conns));
         g_bb15_conn_cursor = 0;
+        memset(g_bb15_handed_off_conns, 0, sizeof(g_bb15_handed_off_conns));
+        g_bb15_handed_off_cursor = 0;
         memset(g_bb15_trans, 0, sizeof(g_bb15_trans));
         g_bb15_trans_cursor = 0;
+        g_aa15_handoff_in_progress = 0;
+        g_aa15_handoff_disc_seen = 0;
+        g_aa15_handoff_conn_id = -1;
+        g_aa15_handoff_synth_tid = 0;
         g_dm_session_id = 0;
         g_dm_session_conn_id = -1;
         g_dm_wm_resp_seq = 0;
@@ -1998,14 +2206,18 @@ static int shim_gatts_send_indication(int server_if, int attribute_handle, int c
     pthread_mutex_lock(&g_shim_lock);
     orig_fn = g_orig_gatts_send_indication;
     if (g_bb15_shadow_ready && server_if == g_aa15_server_if &&
-        conn_uses_bb15_locked(conn_id) &&
         attribute_handle > 0 && attribute_handle <= 0xffff) {
-        uint16_t mapped = map_aa_to_bb_locked((uint16_t)attribute_handle);
-        if (mapped != 0u) {
-            if (attribute_handle == (int)g_aa15_handles[1] && value_vec != NULL) {
-                snoop_bb15_outgoing_oaf_locked(conn_id, (const gw_byte_vec_t*)value_vec);
+        if (conn_uses_bb15_locked(conn_id)) {
+            uint16_t mapped = map_aa_to_bb_locked((uint16_t)attribute_handle);
+            if (mapped != 0u) {
+                if (attribute_handle == (int)g_aa15_handles[1] && value_vec != NULL) {
+                    snoop_bb15_outgoing_oaf_locked(conn_id, (const gw_byte_vec_t*)value_vec);
+                }
+                fwd_handle = (int)mapped;
+                gatts_ind_q_push_locked(conn_id, 0);
+                tracked = 1;
             }
-            fwd_handle = (int)mapped;
+        } else if (conn_handed_off_locked(conn_id)) {
             gatts_ind_q_push_locked(conn_id, 0);
             tracked = 1;
         }
@@ -2030,14 +2242,24 @@ static int shim_gatts_send_response(int conn_id, int trans_id, int status,
     bt_gatts_send_response_fn orig_fn = NULL;
     uint16_t orig_bb_handle = 0u;
     int remap = 0;
+    int swallow = 0;
 
     pthread_mutex_lock(&g_shim_lock);
     orig_fn = g_orig_gatts_send_response;
-    if (trans_take_bb15_locked(conn_id, trans_id, &orig_bb_handle) && orig_bb_handle != 0u) {
+    if (g_aa15_handoff_in_progress &&
+        conn_id == g_aa15_handoff_conn_id &&
+        trans_id == g_aa15_handoff_synth_tid) {
+        swallow = 1;
+    } else if (trans_take_bb15_locked(conn_id, trans_id, &orig_bb_handle) && orig_bb_handle != 0u) {
         remap = 1;
     }
     pthread_mutex_unlock(&g_shim_lock);
 
+    if (swallow) {
+        ALOGI("Swallowed synthetic unsubscribe send_response (conn_id=%d, synth_tid=0x%x)",
+              conn_id, trans_id);
+        return 0;
+    }
     if (!orig_fn) {
         return 1;
     }
@@ -2283,6 +2505,12 @@ static const void* shim_get_profile_interface(const char* profile_id) {
                             orig_server[BT_GATTS_SLOT_UNREGISTER_SERVER];
                         g_gatt_server_iface[BT_GATTS_SLOT_UNREGISTER_SERVER] =
                             (uint32_t)(uintptr_t)&shim_gatts_unregister_server;
+                    }
+                    if (orig_server[BT_GATTS_SLOT_DISCONNECT] != 0u) {
+                        g_orig_gatts_disconnect = (bt_gatts_disconnect_fn)(uintptr_t)
+                            orig_server[BT_GATTS_SLOT_DISCONNECT];
+                        g_gatt_server_iface[BT_GATTS_SLOT_DISCONNECT] =
+                            (uint32_t)(uintptr_t)&shim_gatts_disconnect;
                     }
                     g_orig_gatts_add_service =
                         (bt_gatts_add_service_fn)(uintptr_t)orig_server[BT_GATTS_SLOT_ADD_SERVICE];

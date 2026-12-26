@@ -785,6 +785,8 @@ static uint16_t g_last_desc_perm = 0;
 static uint16_t g_last_char_perm = 0;
 static int g_bb15_added_ok = 0;
 static int g_last_rsp_handle = 0;
+static volatile int g_rsp_count = 0;
+static volatile int g_disc_count = 0;
 static int g_last_ind_handle = 0;
 static int g_last_ind_confirm = -1;
 static volatile int g_ind_count = 0;
@@ -855,6 +857,11 @@ static int mock_gatt_init(const void* cbs) {
     return 0;
 }
 static void mock_gatt_cleanup(void) { g_gatts_cb = 0; g_mock_client_cb = 0; g_mock_scanner_cb = 0; }
+static int mock_gatts_disconnect(int server_if, const void* bda, int conn_id) {
+    (void)server_if; (void)bda; (void)conn_id;
+    g_disc_count++;
+    return 0;
+}
 static int mock_gatts_add_service(int server_if, db_vec_t* vec) {
     if (!vec || !vec->begin || vec->end < vec->begin) return 1;
     size_t n = (size_t)(vec->end - vec->begin);
@@ -936,6 +943,7 @@ static int mock_gatts_send_indication(int server_if, int attr_hdl, int conn_id, 
 static int mock_gatts_send_response(int conn_id, int trans_id, int status, const gatt_resp_t* resp) {
     (void)conn_id; (void)trans_id; (void)status;
     g_last_rsp_handle = resp ? (int)resp->handle : -1;
+    g_rsp_count++;
     return 0;
 }
 static int mock_noop(void) { return 0; }
@@ -959,6 +967,10 @@ __attribute__((visibility("default")))
 int mock_get_bb15_added_ok(void) { return g_bb15_added_ok; }
 __attribute__((visibility("default")))
 int mock_get_last_rsp_handle(void) { return g_last_rsp_handle; }
+__attribute__((visibility("default")))
+int mock_get_rsp_count(void) { return g_rsp_count; }
+__attribute__((visibility("default")))
+int mock_get_disc_count(void) { return g_disc_count; }
 __attribute__((visibility("default")))
 int mock_get_last_ind_handle(void) { return g_last_ind_handle; }
 __attribute__((visibility("default")))
@@ -990,6 +1002,14 @@ void mock_sim_write_desc(int conn_id, int trans_id, const uint8_t bda[6], int hd
     }
 }
 __attribute__((visibility("default")))
+void mock_sim_write_desc_val(int conn_id, int trans_id, const uint8_t bda[6], int hdl, int need_rsp,
+                             uint8_t* data, size_t len) {
+    if (g_gatts_cb && g_gatts_cb[8]) {
+        byte_vec_t bv = { data, data + len, data + len };
+        ((gatts_req_write_cb_t)(uintptr_t)g_gatts_cb[8])(conn_id, trans_id, bda, hdl, 0, need_rsp, 0, &bv);
+    }
+}
+__attribute__((visibility("default")))
 void mock_sim_write_char(int conn_id, int trans_id, const uint8_t bda[6], int hdl, int need_rsp) {
     if (g_gatts_cb && g_gatts_cb[7]) {
         ((gatts_req_write_cb_t)(uintptr_t)g_gatts_cb[7])(conn_id, trans_id, bda, hdl, 0, need_rsp, 0, 0);
@@ -1018,6 +1038,7 @@ static void mock_ctor(void) {
     bluetoothInterface[22] = (uint32_t)(uintptr_t)&mock_get_profile;
 
     for (unsigned i = 0; i < 11u; ++i) g_mock_gatt_server[i] = (uint32_t)(uintptr_t)&mock_noop;
+    g_mock_gatt_server[3] = (uint32_t)(uintptr_t)&mock_gatts_disconnect;
     g_mock_gatt_server[4] = (uint32_t)(uintptr_t)&mock_gatts_add_service;
     g_mock_gatt_server[6] = (uint32_t)(uintptr_t)&mock_gatts_delete_service;
     g_mock_gatt_server[7] = (uint32_t)(uintptr_t)&mock_gatts_send_indication;
@@ -1080,6 +1101,7 @@ typedef int (*bt_enable_fn)(void);
 typedef int (*bt_get_prop_fn)(int);
 typedef const void* (*bt_get_profile_fn)(const char*);
 typedef int (*gatt_init_fn)(const void*);
+typedef int (*gatts_disconnect_fn)(int, const void*, int);
 typedef int (*gatts_add_service_fn)(int, db_vec_t*);
 typedef int (*gatts_delete_service_fn)(int, int);
 typedef int (*gatts_send_ind_fn)(int, int, int, int, void*);
@@ -1103,6 +1125,11 @@ static int g_java_last_del_hdl = 0;
 static int g_java_last_write_desc_hdl = 0;
 static int g_java_last_write_char_hdl = 0;
 static volatile int g_java_ind_sent_cnt = 0;
+static const uint32_t* g_gsrv_for_cb = 0;
+static int g_handoff_test_active = 0;
+static int g_java_handoff_unsub_seen = 0;
+static int g_java_handoff_sub_seen = 0;
+static int g_java_desc_write_cnt = 0;
 
 static void fill_bt_uuid(uint8_t out[16], uint16_t u16) {
     static const uint8_t tail[12] = {0x00,0x00,0x10,0x00,0x80,0x00,0x00,0x80,0x5f,0x9b,0x34,0xfb};
@@ -1146,8 +1173,25 @@ static void java_write_char_cb(int cid, int tid, const void* bda, int hdl, int o
     g_java_last_write_char_hdl = hdl;
 }
 static void java_write_desc_cb(int cid, int tid, const void* bda, int hdl, int off, int nrsp, int prep, void* v) {
-    (void)cid; (void)tid; (void)bda; (void)off; (void)nrsp; (void)prep; (void)v;
+    (void)off; (void)nrsp; (void)prep;
     g_java_last_write_desc_hdl = hdl;
+    g_java_desc_write_cnt++;
+    if (g_handoff_test_active && g_gsrv_for_cb && v) {
+        byte_vec_t* bv = (byte_vec_t*)v;
+        if (bv->begin && bv->end >= bv->begin + 2) {
+            gatt_resp_t rsp;
+            memset(&rsp, 0, sizeof(rsp));
+            rsp.handle = (uint16_t)hdl;
+            ((gatts_send_rsp_fn)(uintptr_t)g_gsrv_for_cb[8])(cid, tid, 0, &rsp);
+            if (bv->begin[0] == 0x00u && bv->begin[1] == 0x00u) {
+                g_java_handoff_unsub_seen++;
+                /* Simulate HeyAccessory BleServerConnection.close() -> serverDisconnect() */
+                ((gatts_disconnect_fn)(uintptr_t)g_gsrv_for_cb[3])(5, bda, cid);
+            } else if (bv->begin[0] == 0x01u && bv->begin[1] == 0x00u && g_java_handoff_unsub_seen == 1) {
+                g_java_handoff_sub_seen++;
+            }
+        }
+    }
 }
 static void java_ind_sent_cb(int conn_id, int status) {
     (void)conn_id; (void)status;
@@ -1211,6 +1255,7 @@ int main(void) {
     if (((gatt_init_fn)(uintptr_t)gatt[1])(gatt_cb) != 0) return 21;
 
     const uint32_t* gsrv = (const uint32_t*)(uintptr_t)gatt[4];
+    g_gsrv_for_cb = gsrv;
     db_elem_t elems[3];
     memset(elems, 0, sizeof(elems));
     elems[0].type = 0u; fill_bt_uuid(elems[0].uuid, 0xafafu);
@@ -1249,6 +1294,8 @@ int main(void) {
 
     get_int_fn g_bb_ok = (get_int_fn)dlsym(mh, "mock_get_bb15_added_ok");
     get_int_fn g_rsp_h = (get_int_fn)dlsym(mh, "mock_get_last_rsp_handle");
+    get_int_fn g_rsp_cnt = (get_int_fn)dlsym(mh, "mock_get_rsp_count");
+    get_int_fn g_disc_cnt = (get_int_fn)dlsym(mh, "mock_get_disc_count");
     get_int_fn g_ind_h = (get_int_fn)dlsym(mh, "mock_get_last_ind_handle");
     get_int_fn g_ind_cfm = (get_int_fn)dlsym(mh, "mock_get_last_ind_confirm");
     get_int_fn g_ind_cnt = (get_int_fn)dlsym(mh, "mock_get_ind_count");
@@ -1258,6 +1305,7 @@ int main(void) {
     get_int_idx_fn g_del_h = (get_int_idx_fn)dlsym(mh, "mock_get_deleted_handle");
     sim_conn_fn s_conn = (sim_conn_fn)dlsym(mh, "mock_sim_conn");
     sim_write_fn s_wdesc = (sim_write_fn)dlsym(mh, "mock_sim_write_desc");
+    sim_write_val_fn s_wdesc_val = (sim_write_val_fn)dlsym(mh, "mock_sim_write_desc_val");
     sim_write_fn s_wchar = (sim_write_fn)dlsym(mh, "mock_sim_write_char");
     sim_write_val_fn s_wchar_val = (sim_write_val_fn)dlsym(mh, "mock_sim_write_char_val");
     if (!g_bb_ok || !g_bb_ok() || g_java_svc_added_cnt != 1) {
@@ -1373,12 +1421,51 @@ int main(void) {
         return 35;
     }
 
+    /* Case 3d: Seamless 0000bb15 -> 0000aa15 handoff (v0.2.18).
+     * iOS writes {0x01, 0x00} to real 0000aa15 CCCD (hdl 53) while conn 5 is on 0000bb15:
+     *   1. Shim injects synthetic {0x00, 0x00} unsubscribe to Java and swallows its
+     *      sendResponse() + serverDisconnect() (so BLE link stays up!).
+     *   2. Shim then delivers real {0x01, 0x00} subscribe to Java on hdl 53.
+     *   3. Subsequent send_indication(hdl 51) stays on real 0000aa16 (hdl 51, NOT 61!).
+     *   4. Post-handoff 0000bb15 CCCD unsubscribe (hdl 62) is isolated locally (never hits Java). */
+    g_handoff_test_active = 1;
+    int pre_rsp_cnt = g_rsp_cnt();
+    int pre_disc_cnt = g_disc_cnt();
+    uint8_t sub_val[2] = { 0x01u, 0x00u };
+    s_wdesc_val(5, 31, phone_bda, 53, 1, sub_val, 2);
+    g_handoff_test_active = 0;
+    if (g_java_handoff_unsub_seen != 1 || g_java_handoff_sub_seen != 1 ||
+        g_disc_cnt() != pre_disc_cnt || g_rsp_cnt() != pre_rsp_cnt + 1 || g_rsp_h() != 53) {
+        fprintf(stderr, "FAIL case3d handoff: unsub=%d sub=%d disc=%d/%d rsp=%d/%d h=%d\n",
+                g_java_handoff_unsub_seen, g_java_handoff_sub_seen,
+                g_disc_cnt(), pre_disc_cnt, g_rsp_cnt(), pre_rsp_cnt + 1, g_rsp_h());
+        return 37;
+    }
+    /* Indication on aa16 (hdl 51) now targets real 0000aa16 (51), NOT bb16 (61), and forwards ind_sent_cb */
+    if (((gatts_send_ind_fn)(uintptr_t)gsrv[7])(5, 51, 5, 0, NULL) != 0 ||
+        g_ind_h() != 51 || g_java_ind_sent_cnt != 3) {
+        fprintf(stderr, "FAIL case3d post-handoff aa16 ind: h=%d jind=%d\n", g_ind_h(), g_java_ind_sent_cnt);
+        return 38;
+    }
+    /* Late 0000bb15 CCCD unsubscribe (hdl 62) must be answered locally (hdl 62) and NOT reach Java */
+    int pre_jdesc = g_java_desc_write_cnt;
+    uint8_t unsub_val[2] = { 0x00u, 0x00u };
+    s_wdesc_val(5, 32, phone_bda, 62, 1, unsub_val, 2);
+    if (g_java_desc_write_cnt != pre_jdesc || g_rsp_h() != 62) {
+        fprintf(stderr, "FAIL case3d post-handoff bb15 isolation: jdesc=%d/%d rsph=%d\n",
+                g_java_desc_write_cnt, pre_jdesc, g_rsp_h());
+        return 39;
+    }
+    /* Re-establish bb15 on conn 5 after real aa15 unsubscribe to keep reconnect affinity test intact */
+    s_wdesc_val(5, 33, phone_bda, 53, 1, unsub_val, 2);
+    s_wdesc(5, 34, phone_bda, 62, 1);
+
     /* Disconnect conn 5, reconnect phone_bda on conn 9 -> BDA affinity remaps unsolicited ind 51->61,
      * and stale sessionId=434 from conn 5 must NOT trigger on conn 9. */
     s_conn(5, 5, 0, phone_bda);
     s_conn(9, 5, 1, phone_bda);
     if (((gatts_send_ind_fn)(uintptr_t)gsrv[7])(5, 51, 9, 0, NULL) != 0 ||
-        g_ind_h() != 61 || g_java_ind_sent_cnt != 3) {
+        g_ind_h() != 61 || g_java_ind_sent_cnt != 4) {
         fprintf(stderr, "FAIL case3b reconnect affinity: h=%d jind=%d\n", g_ind_h(), g_java_ind_sent_cnt);
         return 28;
     }
@@ -1414,7 +1501,7 @@ int main(void) {
         return 8;
     }
 
-    printf("PASS: libbluetooth.so BDNAME + MCU ping(OFF->2,ON->5,21->0) + GATT(0x100->0x140) + 0000bb15 shadow + DM_WORK_MODE(35) reply\n");
+    printf("PASS: libbluetooth.so BDNAME + MCU ping(OFF->2,ON->5,21->0) + GATT(0x100->0x140) + 0000bb15 shadow + DM_WORK_MODE(35) + bb15->aa15 handoff\n");
     return 0;
 }
 EOF

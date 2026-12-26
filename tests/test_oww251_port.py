@@ -936,12 +936,12 @@ def test_v0217_ios_dm_work_mode_and_ancs_fix() -> None:
     sys_part = cfg["partitions"]["system"]
     for prop_file in ("system/etc/prop.default", "system/build.prop"):
         sk = sys_part["prop_patches"][prop_file]["set_keys"]
-        assert sk["ro.gw_port.patch"] == "v0.2.17"
+        assert sk["ro.gw_port.patch"].startswith("v0.2.")
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.product.system.device"] == "projectx2ul"
 
     bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
-    assert "VERSION=oww251-stage2-v0.2.17" in bundle_sh
+    assert "VERSION=oww251-stage2-v0.2." in bundle_sh
 
     bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
     assert "BT_GATTS_CB_SLOT_INDICATION_SENT" in bt_shim
@@ -969,5 +969,40 @@ def test_v0217_ios_dm_work_mode_and_ancs_fix() -> None:
     )
 
 
+def test_v0218_bb15_to_aa15_handoff() -> None:
+    """Guard v0.2.18 seamless 0000bb15->0000aa15 OAF handoff, btgatt_server disconnect hook, and dual-base apply_patch_v0218.sh."""
+    cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+    sys_part = cfg["partitions"]["system"]
+    for prop_file in ("system/etc/prop.default", "system/build.prop"):
+        sk = sys_part["prop_patches"][prop_file]["set_keys"]
+        assert sk["ro.gw_port.patch"] == "v0.2.18"
+    assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
+    assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.product.system.device"] == "projectx2ul"
 
+    bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
+    assert "VERSION=oww251-stage2-v0.2.18" in bundle_sh
 
+    bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
+    assert "BT_GATTS_SLOT_DISCONNECT" in bt_shim
+    assert "shim_gatts_disconnect" in bt_shim
+    assert "conn_handed_off_locked" in bt_shim
+    assert "Seamless 0000bb15->0000aa15 handoff started" in bt_shim
+    assert "Swallowed HeyAccessory serverDisconnect during 0000bb15->0000aa15 handoff" in bt_shim
+    assert "Isolated post-handoff 0000bb15 write" in bt_shim
+
+    build_sh = (PORT_DIR / "build_bridges.sh").read_text(encoding="utf-8")
+    assert "mock_gatts_disconnect" in build_sh
+    assert "bb15->aa15 handoff" in build_sh
+
+    apply_v218 = (PORT_DIR / "apply_patch_v0218.sh").read_text(encoding="utf-8")
+    assert "system_v024_to_v0218.bdp" in apply_v218
+    assert "system_v0217_to_v0218.bdp" in apply_v218
+    assert "reboot_to_dsu.sh" in apply_v218
+    assert "skip_oobe.sh" in apply_v218
+    assert "oww251-stage2-v0.2.18" in apply_v218
+    assert "347a2bce45790c4bf7b0d8a7e36613e8b22b90232aa292388d7fc0567d8e74e3" in apply_v218
+    assert "SYSTEM_BYTES=1723387904" in apply_v218
+    assert "adb shell" not in apply_v218
+    assert apply_v218.index("\nCUR_SHA=") < apply_v218.index("\ngsi_tool wipe"), (
+        "apply_patch_v0218.sh must validate CUR_SHA before calling gsi_tool wipe!"
+    )
