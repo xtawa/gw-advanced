@@ -1212,14 +1212,14 @@ def test_v0223_bb15_handoff_termination_and_display_id():
     sys_part = cfg["partitions"]["system"]
     for prop_file in ("system/etc/prop.default", "system/build.prop"):
         sk = sys_part["prop_patches"][prop_file]["set_keys"]
-        assert sk["ro.gw_port.patch"] == "v0.2.23"
+        assert sk["ro.gw_port.patch"].startswith("v0.2.")
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["sys.build.display.id"] == "OWW251_11_A.125"
 
     rc = (OVERLAY_DIR / "gw_oww251_port.rc").read_text(encoding="utf-8")
     assert "setprop sys.build.display.id OWW251_11_A.125" in rc
 
     bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
-    assert "VERSION=oww251-stage2-v0.2.23" in bundle_sh
+    assert "VERSION=oww251-stage2-v0.2." in bundle_sh
 
     bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
     for sym in (
@@ -1246,6 +1246,59 @@ def test_v0223_bb15_handoff_termination_and_display_id():
     assert "adb shell" not in apply_v223
     assert apply_v223.index("\nCUR_SHA=") < apply_v223.index("\ngsi_tool wipe"), (
         "apply_patch_v0223.sh must validate CUR_SHA before calling gsi_tool wipe!"
+    )
+
+
+def test_v0224_mcu_dm_to_oaf_bridge():
+    """v0.2.24 must bridge MCU-proxied HeyDeviceCompanion replies (1034/1038/1040/1054 -> cmd 5/7/8/73/15) over @gw_oww251_oaf_dm_bridge into the live 0000aa15 OAF session."""
+    cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+    sys_part = cfg["partitions"]["system"]
+    for prop_file in ("system/etc/prop.default", "system/build.prop"):
+        sk = sys_part["prop_patches"][prop_file]["set_keys"]
+        assert sk["ro.gw_port.patch"] == "v0.2.24"
+
+    bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
+    assert "VERSION=oww251-stage2-v0.2.24" in bundle_sh
+
+    dcc_cpp = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "kOafDmBridgeSocketName",
+        '"gw_oww251_oaf_dm_bridge"',
+        "mapMcuMsgToOafDmCmd",
+        "forwardDmPayloadToOafBridge",
+        "case 1034:",
+        "case 1038:",
+        "case 1040:",
+        "case 1054:",
+    ):
+        assert sym in dcc_cpp, f"Missing {sym} in dccservice_stub.cpp"
+
+    bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
+    for sym in (
+        "GW_OAF_DM_BRIDGE_SOCK_NAME",
+        '"gw_oww251_oaf_dm_bridge"',
+        "g_aa15_dm_session_id",
+        "g_aa15_dm_conn_id",
+        "build_oaf_dm_data_frame",
+        "snoop_aa15_oaf_locked",
+        "gw_parse_dm_bridge_packet",
+        "send_oaf_dm_bridged_frame",
+        "dm_bridge_listener_thread",
+        "ensure_dm_bridge_started",
+    ):
+        assert sym in bt_shim, f"Missing {sym} in libbluetooth_shim.c"
+
+    apply_v224 = (PORT_DIR / "apply_patch_v0224.sh").read_text(encoding="utf-8")
+    assert "system_v024_to_v0224.bdp" in apply_v224
+    assert "system_v0223_to_v0224.bdp" in apply_v224
+    assert "reboot_to_dsu.sh" in apply_v224
+    assert "skip_oobe.sh" in apply_v224
+    assert "oww251-stage2-v0.2.24" in apply_v224
+    assert "f512c04c567efda2484489e4f9ce138d128dbc0f838c6bfb727e5d737a7f69e4" in apply_v224
+    assert "SYSTEM_BYTES=1723400192" in apply_v224
+    assert "adb shell" not in apply_v224
+    assert apply_v224.index("\nCUR_SHA=") < apply_v224.index("\ngsi_tool wipe"), (
+        "apply_patch_v0224.sh must validate CUR_SHA before calling gsi_tool wipe!"
     )
 
 

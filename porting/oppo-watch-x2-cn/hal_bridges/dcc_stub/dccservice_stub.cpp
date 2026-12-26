@@ -45,14 +45,17 @@
 #include <binder/ProcessState.h>
 #include <log/log.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <utils/RefBase.h>
 #include <utils/String16.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -65,8 +68,11 @@ namespace {
 static const char* const kDeamonServiceDesc = "com.oppo.sensorhub.service.IDeamonService";
 static const char* const kDataEventConnDesc = "com.oppo.sensorhub.service.IDataEventConnection";
 static const char* const kSensorDataListenerDesc = "com.oppo.sensorhub.service.ISensorDataChangedListener";
+static const char* const kOafDmBridgeSocketName = "gw_oww251_oaf_dm_bridge";
 
 static constexpr int32_t kMaxPayloadBytes = 16364;  // Matches McuData.readFromParcel cap (0x3fec)
+static constexpr size_t kOafDmBridgeMaxPayload = 460;  // Fits single unfragmented BLE MTU=517 OAF frame
+static constexpr uint8_t kOafDmBridgeMagic[4] = {'G', 'W', 'D', 'M'};
 static constexpr size_t kMaxListeners = 64;
 static constexpr uint32_t kDefaultResponseDelayMs = 30;
 static constexpr uint32_t kLogFirstN = 200;
@@ -98,6 +104,82 @@ const McuAutoResponse* lookupResponse(int32_t reqMsgId) {
         }
     }
     return nullptr;
+}
+
+// HeyDeviceCompanion routes 5 wear:devicemanager responses through BES2700 MCU
+// (classId=4, msgId=10/14/16/30 -> DCC 1034/1038/1040/1054) instead of AP OAF
+// when persist.sys.oaf.support=true. Map them back to wear:devicemanager commandIds
+// so libbluetooth_shim.c delivers them over the live 0000aa15 OAF session.
+bool mapMcuMsgToOafDmCmd(int32_t msgId, size_t payloadLen, uint8_t* outCmd) {
+    if (!outCmd) return false;
+    switch (msgId) {
+        case 1034:  // (4<<8)+10: TimeMessageHandler -> commandId 5
+            *outCmd = 5u;
+            return true;
+        case 1038:  // (4<<8)+14: SystemInfoMessageHandler (ConnectDeviceInfo) -> commandId 7
+            *outCmd = 7u;
+            return true;
+        case 1040:  // (4<<8)+16: BatteryMessageHandler (cmd 8, non-empty) / KeepAliveMessageHandler (cmd 73, empty)
+            *outCmd = (payloadLen == 0u) ? 73u : 8u;
+            return true;
+        case 1054:  // (4<<8)+30: FindPhoneMessageHandler -> commandId 15
+            *outCmd = 15u;
+            return true;
+        default:
+            return false;
+    }
+}
+
+ssize_t forwardDmPayloadToOafBridge(int32_t msgId, uint8_t cmdId,
+                                    const uint8_t* payload, size_t payloadLen,
+                                    const char* sockNameOverride = nullptr) {
+    if (payloadLen > kOafDmBridgeMaxPayload) {
+        ALOGW("MCU DM msgId=%d cmd=%u payload=%zu exceeds bridge cap (%zu); dropping",
+              msgId, static_cast<unsigned>(cmdId), payloadLen, kOafDmBridgeMaxPayload);
+        return -1;
+    }
+    const char* sockName = sockNameOverride ? sockNameOverride : kOafDmBridgeSocketName;
+    const size_t nameLen = std::strlen(sockName);
+    if (nameLen == 0 || nameLen >= sizeof(sockaddr_un::sun_path) - 1) {
+        return -1;
+    }
+
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        ALOGW("MCU DM bridge socket() failed errno=%d", errno);
+        return -1;
+    }
+
+    sockaddr_un addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    addr.sun_path[0] = '\0';  // Abstract Unix namespace (zero filesystem permission friction)
+    std::memcpy(addr.sun_path + 1, sockName, nameLen);
+    const socklen_t addrLen = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + nameLen);
+
+    std::vector<uint8_t> pkt(8 + payloadLen);
+    std::memcpy(pkt.data(), kOafDmBridgeMagic, 4);
+    pkt[4] = cmdId;
+    pkt[5] = 0u;
+    pkt[6] = static_cast<uint8_t>((payloadLen >> 8) & 0xffu);
+    pkt[7] = static_cast<uint8_t>(payloadLen & 0xffu);
+    if (payloadLen > 0 && payload != nullptr) {
+        std::memcpy(pkt.data() + 8, payload, payloadLen);
+    }
+
+    const ssize_t rc = sendto(fd, pkt.data(), pkt.size(), MSG_DONTWAIT,
+                              reinterpret_cast<const sockaddr*>(&addr), addrLen);
+    const int savedErr = errno;
+    close(fd);
+
+    if (rc < 0) {
+        ALOGW("MCU DM bridge sendto(@%s, msgId=%d, cmd=%u, len=%zu) failed errno=%d",
+              sockName, msgId, static_cast<unsigned>(cmdId), payloadLen, savedErr);
+    } else {
+        ALOGI("Forwarded MCU DM msgId=%d -> OAF wear:devicemanager cmd=%u (len=%zu, sent=%zd)",
+              msgId, static_cast<unsigned>(cmdId), payloadLen, rc);
+    }
+    return rc;
 }
 
 // Encodes payload matching android.app.wear.IDataChangeListener$Stub.onTransact +
@@ -225,15 +307,33 @@ public:
                 }
                 int32_t payloadLen = 0;
                 bool payloadValid = true;
+                std::vector<uint8_t> payloadBytes;
                 if (nonNull != 0) {
-                    if (data.readInt32(&payloadLen) != android::OK ||
-                        payloadLen < 0 ||
-                        payloadLen > kMaxPayloadBytes ||
-                        static_cast<size_t>(payloadLen) > data.dataAvail()) {
+                    if (data.readInt32(&payloadLen) != android::OK) {
+                        ALOGW("sendInfo: failed to read payload len (msgId=%d)", msgId);
+                        payloadValid = false;
+                        payloadLen = -1;
+                    } else if (payloadLen == -1 && msgId == 1040 && data.dataAvail() == 0) {
+                        // KeepAliveMessageHandler sends null byte[] -> Parcel.writeByteArray(null) writes -1.
+                        payloadLen = 0;
+                    } else if (payloadLen < 0 ||
+                               payloadLen > kMaxPayloadBytes ||
+                               static_cast<size_t>(payloadLen) > data.dataAvail()) {
                         ALOGW("sendInfo: invalid/truncated payload len=%d avail=%zu (msgId=%d)",
                               payloadLen, data.dataAvail(), msgId);
                         payloadValid = false;
                         payloadLen = -1;
+                    } else if (payloadLen > 0) {
+                        uint8_t dmCmdPreview = 0;
+                        if (mapMcuMsgToOafDmCmd(msgId, static_cast<size_t>(payloadLen), &dmCmdPreview)) {
+                            payloadBytes.resize(static_cast<size_t>(payloadLen));
+                            if (data.read(payloadBytes.data(), payloadBytes.size()) != android::OK) {
+                                ALOGW("sendInfo: failed to read %d payload bytes (msgId=%d)",
+                                      payloadLen, msgId);
+                                payloadBytes.clear();
+                                payloadValid = false;
+                            }
+                        }
                     }
                 }
                 const uint32_t seq = mSendSeq.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -241,6 +341,12 @@ public:
                     ALOGI("sendInfo msgId=%d len=%d (seq=%u)", msgId, payloadLen, seq);
                 }
                 if (payloadValid) {
+                    uint8_t dmCmd = 0;
+                    if (mapMcuMsgToOafDmCmd(msgId, payloadBytes.size(), &dmCmd)) {
+                        (void)forwardDmPayloadToOafBridge(msgId, dmCmd,
+                                                          payloadBytes.empty() ? nullptr : payloadBytes.data(),
+                                                          payloadBytes.size());
+                    }
                     if (const McuAutoResponse* resp = lookupResponse(msgId)) {
                         scheduleResponseAsync(*resp, kDefaultResponseDelayMs);
                     }
@@ -717,7 +823,53 @@ int runSelfTest() {
         svc->removeListener(listener, "self-test cleanup");
     }
 
-    std::printf("[PASS] oww251 dccservice_stub self-test: 389->390 {08,01}, 391->392 {08,01}, 7215->7216 {08,00}, dedupe, unregister, tx2/conn3, bounds, FLAG_ONEWAY (iface=%s, cb=%s)\n",
+    // 8. Verify MCU->OAF wear:devicemanager bridge mapping & abstract SOCK_DGRAM forwarding.
+    {
+        uint8_t cmd = 0;
+        if (!mapMcuMsgToOafDmCmd(1034, 4, &cmd) || cmd != 5 ||
+            !mapMcuMsgToOafDmCmd(1038, 189, &cmd) || cmd != 7 ||
+            !mapMcuMsgToOafDmCmd(1040, 12, &cmd) || cmd != 8 ||
+            !mapMcuMsgToOafDmCmd(1040, 0, &cmd) || cmd != 73 ||
+            !mapMcuMsgToOafDmCmd(1054, 2, &cmd) || cmd != 15 ||
+            mapMcuMsgToOafDmCmd(1052, 8, &cmd)) {
+            std::fprintf(stderr, "[FAIL] mapMcuMsgToOafDmCmd mapping mismatch\n");
+            return 1;
+        }
+
+        const char* testSock = "gw_oww251_oaf_dm_bridge_selftest";
+        int rfd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        if (rfd < 0) {
+            std::fprintf(stderr, "[FAIL] self-test bridge receiver socket() failed\n");
+            return 1;
+        }
+        sockaddr_un addr;
+        std::memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        addr.sun_path[0] = '\0';
+        std::memcpy(addr.sun_path + 1, testSock, std::strlen(testSock));
+        socklen_t addrLen = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + std::strlen(testSock));
+        if (bind(rfd, reinterpret_cast<const sockaddr*>(&addr), addrLen) != 0) {
+            close(rfd);
+            std::fprintf(stderr, "[FAIL] self-test bridge receiver bind() failed errno=%d\n", errno);
+            return 1;
+        }
+        uint8_t sampleDm7[189];
+        for (size_t i = 0; i < sizeof(sampleDm7); ++i) sampleDm7[i] = static_cast<uint8_t>((i * 7 + 3) & 0xffu);
+        ssize_t sent = forwardDmPayloadToOafBridge(1038, 7, sampleDm7, sizeof(sampleDm7), testSock);
+        uint8_t rxBuf[256];
+        ssize_t got = recv(rfd, rxBuf, sizeof(rxBuf), MSG_DONTWAIT);
+        close(rfd);
+        if (sent != static_cast<ssize_t>(8 + sizeof(sampleDm7)) ||
+            got != sent ||
+            std::memcmp(rxBuf, kOafDmBridgeMagic, 4) != 0 ||
+            rxBuf[4] != 7 || rxBuf[6] != 0 || rxBuf[7] != 189 ||
+            std::memcmp(rxBuf + 8, sampleDm7, sizeof(sampleDm7)) != 0) {
+            std::fprintf(stderr, "[FAIL] self-test bridge SOCK_DGRAM round-trip failed (sent=%zd got=%zd)\n", sent, got);
+            return 1;
+        }
+    }
+
+    std::printf("[PASS] oww251 dccservice_stub self-test: 389->390 {08,01}, 391->392 {08,01}, 7215->7216 {08,00}, DM bridge 1034/1038/1040/1054, dedupe, unregister, tx2/conn3, bounds, FLAG_ONEWAY (iface=%s, cb=%s)\n",
                 kDeamonServiceDesc, kSensorDataListenerDesc);
     return 0;
 }
