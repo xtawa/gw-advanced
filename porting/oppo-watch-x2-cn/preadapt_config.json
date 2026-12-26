@@ -108,6 +108,14 @@
           "gid": 0,
           "selinux": "u:object_r:vendor_file:s0",
           "rationale": "Android 12+ odm_dlkm root mountpoint parity with SM-L705F stock rootfs"
+        },
+        {
+          "path": "system/etc/bakasu",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0",
+          "rationale": "Stages official BakaSU Wear ARM32 APK + ksud for host SM-L705F kernel built-in BakaSU"
         }
       ],
       "add_symlinks": [
@@ -526,6 +534,30 @@
           "uid": 0,
           "gid": 0,
           "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/bin/gw_seed_reserve.sh",
+          "source": "overlay_files/gw_seed_reserve.sh",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
+          "path": "system/etc/bakasu/BakaSU-Wear.apk",
+          "source": "@BUILD_BRIDGES_DIR@/bakasu/BakaSU-Wear.apk",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/bakasu/ksud",
+          "source": "@BUILD_BRIDGES_DIR@/bakasu/ksud",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
         }
       ],
       "prop_patches": {
@@ -568,6 +600,7 @@
             "ro.oppo.region": "CN",
             "ro.oppo.country": "CN",
             "ro.vendor.oplus.regionmark": "CN",
+            "ro.oppo.salemode.state": "3",
             "ro.build.version.opporom": "V14.0",
             "ro.build.version.ota": "OWW251_11.A.125_0125_202504302341",
             "ro.build.display.full_id": "OWW251_11_A.125",
@@ -581,7 +614,7 @@
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.125",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
             "ro.gw_port.version": "oww251-stage2-v0.2.4",
-            "ro.gw_port.patch": "v0.2.24"
+            "ro.gw_port.patch": "v0.2.25"
           }
         },
         "system/build.prop": {
@@ -628,6 +661,7 @@
             "ro.oppo.region": "CN",
             "ro.oppo.country": "CN",
             "ro.vendor.oplus.regionmark": "CN",
+            "ro.oppo.salemode.state": "3",
             "ro.build.version.opporom": "V14.0",
             "ro.build.version.ota": "OWW251_11.A.125_0125_202504302341",
             "ro.build.display.full_id": "OWW251_11_A.125",
@@ -665,7 +699,7 @@
             "ro.gw_port.donor": "oppo-watch-x2-cn-oww251-11-a.125",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
             "ro.gw_port.version": "oww251-stage2-v0.2.4",
-            "ro.gw_port.patch": "v0.2.24"
+            "ro.gw_port.patch": "v0.2.25"
           }
         }
       }

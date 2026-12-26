@@ -393,6 +393,12 @@ def generate_bridge(
             lines.append(f"(allow gw_oww251_bridge {peer} (fd (use)))")
             lines.append(f"(allow {peer} gw_oww251_bridge (fd (use)))")
 
+    # Bidirectional abstract Unix SOCK_DGRAM IPC between libbluetooth_shim (bluetooth) and dccservice_stub (gw_oww251_bridge)
+    # for @gw_oww251_oaf_dm_bridge (MCU->OAF replies) and @gw_oww251_dcc_events (dynamic ANCS 7216 sync).
+    if "bluetooth" in all_known_types:
+        lines.append("(allow bluetooth gw_oww251_bridge (unix_dgram_socket (sendto)))")
+        lines.append("(allow gw_oww251_bridge bluetooth (unix_dgram_socket (sendto)))")
+
     # Direct Stage-2 HAL IPC (bluetooth@1.0, gnss@2.1, vibrator AIDL, audio FMQ FD sharing)
     direct_ipc_pairs = [
         ("bluetooth", "hal_bluetooth_default"),
@@ -497,6 +503,7 @@ def main() -> None:
                 "/system/bin/hw/android\\.hardware\\.thermal@2\\.0-service\\.bridge               u:object_r:gw_oww251_bridge_exec:s0",
                 "/system/bin/dccservice_stub                                                      u:object_r:gw_oww251_bridge_exec:s0",
                 "/system/bin/gw_oww251_diag\\.sh                                                  u:object_r:gw_oww251_bridge_exec:s0",
+                "/system/bin/gw_seed_reserve\\.sh                                                 u:object_r:gw_oww251_bridge_exec:s0",
                 "# --- Linux 6.1 DMA-BUF heaps (SM-L705F mediacodec / gralloc4 / surfaceflinger) ---",
                 "/dev/dma_heap/system                                                             u:object_r:dmabuf_system_heap_device:s0",
                 "/dev/dma_heap/system-uncached                                                    u:object_r:dmabuf_system_heap_device:s0",

@@ -91,7 +91,7 @@ snapshot() {
         echo "getenforce=$(getenforce 2>&1 || true)"
         for p in \
             ro.gw_port.donor ro.gw_port.version ro.gw_port.patch ro.hardware ro.boot.hardware \
-            ro.vndk.version ro.apex.updatable \
+            ro.oppo.salemode.state ro.vndk.version ro.apex.updatable \
             ro.adb.secure ro.debuggable service.adb.tcp.port persist.adb.tcp.port \
             sys.usb.config sys.usb.state sys.use_memfd \
             persist.sys.oaf.support persist.sys.oaflog.enable \
@@ -118,6 +118,13 @@ snapshot() {
             init.svc.oww_nfc_bridge init.svc.oww_thermal_bridge; do
             printf "  %s=%s\n" "$p" "$(getprop "$p" 2>/dev/null)"
         done
+
+        echo "--- Reserve Apps / BakaSU / ANCS ---"
+        echo "data_app_dirs=$(ls -1 /data/app 2>/dev/null | wc -l || echo 0) sentinel=$(cat /data/system/.gw_reserve_seeded 2>/dev/null || echo none)"
+        ls -la /data/adb/ksud /system/etc/bakasu 2>&1 || true
+        echo "bakasu_pkg=$(/system/bin/cmd package path com.resukisu.resukisu 2>/dev/null | tr -d '\r\n' || true)"
+        echo "ancs_connect=$(/system/bin/cmd settings get global ancs_connect 2>/dev/null | tr -d '\r\n' || true)"
+        [ -f /cache/oww251_reserve_seed.log ] && tail -n 10 /cache/oww251_reserve_seed.log 2>&1 || true
 
         echo "--- DRM / Backlight / APEX / Input / WiFi & BT ---"
         ls -la /dev/dri /sys/class/drm /sys/class/backlight/panel /apex /system/lib/modules 2>&1 || true
@@ -155,6 +162,8 @@ snapshot() {
 OOBE_LOCK_DIR="/dev/.oww251_oobe_lock"
 NFC_DONE_FLAG="/dev/.oww251_nfc_disabled"
 WIFI_MODS_FLAG="/dev/.oww251_wifi_mods_checked"
+BAKASU_DONE_FLAG="/dev/.oww251_bakasu_checked"
+BAKASU_LOCK_DIR="/dev/.oww251_bakasu_lock"
 
 ensure_wifi_modules() {
     [ -f "$WIFI_MODS_FLAG" ] && return 0
@@ -196,6 +205,47 @@ silence_nfc_erpc_crash() {
     return 1
 }
 
+ensure_bakasu_manager() {
+    [ -f "$BAKASU_DONE_FLAG" ] && return 0
+    # Ensure /data/adb/ksud is always present for the host SM-L705F kernel's built-in BakaSU
+    if [ -f /system/etc/bakasu/ksud ] && [ ! -x /data/adb/ksud ]; then
+        mkdir -p /data/adb /data/adb/modules 2>/dev/null || true
+        chmod 0700 /data/adb 2>/dev/null || true
+        cp /system/etc/bakasu/ksud /data/adb/ksud.tmp 2>/dev/null && \
+            chmod 0755 /data/adb/ksud.tmp 2>/dev/null && \
+            chown 0:0 /data/adb/ksud.tmp 2>/dev/null && \
+            mv /data/adb/ksud.tmp /data/adb/ksud 2>/dev/null || rm -f /data/adb/ksud.tmp 2>/dev/null || true
+    fi
+    BAKASU_APK="/system/etc/bakasu/BakaSU-Wear.apk"
+    [ -f "$BAKASU_APK" ] || { touch "$BAKASU_DONE_FLAG" 2>/dev/null || true; return 0; }
+    # Wait until PackageManager + boot_completed are ready so install triggers KernelSU pkg_observer cleanly
+    [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
+    mkdir "$BAKASU_LOCK_DIR" 2>/dev/null || return 0
+    rc=1
+    if /system/bin/cmd package path com.resukisu.resukisu 2>/dev/null | grep -q "^package:"; then
+        touch "$BAKASU_DONE_FLAG" 2>/dev/null || true
+        rc=0
+    else
+        apk_sz="$(wc -c < "$BAKASU_APK" 2>/dev/null | tr -d ' ' || echo 0)"
+        inst_out=""
+        if [ "${apk_sz:-0}" -gt 0 ]; then
+            inst_out="$(/system/bin/cmd package install -r -S "$apk_sz" < "$BAKASU_APK" 2>&1 || true)"
+        fi
+        if ! echo "$inst_out" | grep -qi "Success"; then
+            inst_out="$(/system/bin/pm install -r "$BAKASU_APK" 2>&1 || true)"
+        fi
+        if /system/bin/cmd package path com.resukisu.resukisu 2>/dev/null | grep -q "^package:"; then
+            echo "--- [BakaSU] Installed com.resukisu.resukisu (${apk_sz} B): ${inst_out} ---" >> "$LOG"
+            touch "$BAKASU_DONE_FLAG" 2>/dev/null || true
+            rc=0
+        else
+            echo "--- [BakaSU] Install retry pending: ${inst_out} ---" >> "$LOG"
+        fi
+    fi
+    rmdir "$BAKASU_LOCK_DIR" 2>/dev/null || true
+    return "$rc"
+}
+
 enable_oobe_skip_mcu() {
     mkdir "$OOBE_LOCK_DIR" 2>/dev/null || return 0
     rc=1
@@ -232,12 +282,16 @@ ensure_adb_5555
 ensure_wifi_modules
 snapshot "T+0s (early core)"
 
-# Fast watcher: set oobe_skip_update_mcu=1 & silence NfcNci BES-eRPC storm as soon as
-# SettingsProvider / PackageManager are up.
+# Fast watcher: set oobe_skip_update_mcu=1, silence NfcNci BES-eRPC storm, and
+# install BakaSU-Wear.apk once sys.boot_completed=1 so KernelSU pkg_observer
+# registers com.resukisu.resukisu automatically on first boot.
 (
     i=0
-    while [ "$i" -lt 90 ]; do
-        if enable_oobe_skip_mcu && [ -f "$NFC_DONE_FLAG" ]; then
+    while [ "$i" -lt 120 ]; do
+        enable_oobe_skip_mcu || true
+        ensure_bakasu_manager || true
+        if [ -f "$NFC_DONE_FLAG" ] && [ -f "$BAKASU_DONE_FLAG" ] &&
+           [ "$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || true)" = "1" ]; then
             break
         fi
         sleep 1
@@ -250,6 +304,7 @@ for delay in 5 10 15 30 60; do
     ensure_adb_5555
     ensure_wifi_modules || true
     enable_oobe_skip_mcu || true
+    ensure_bakasu_manager || true
     snapshot "T+${delay}s step"
 done
 

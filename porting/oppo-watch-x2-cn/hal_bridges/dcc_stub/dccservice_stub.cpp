@@ -60,6 +60,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -69,10 +70,16 @@ static const char* const kDeamonServiceDesc = "com.oppo.sensorhub.service.IDeamo
 static const char* const kDataEventConnDesc = "com.oppo.sensorhub.service.IDataEventConnection";
 static const char* const kSensorDataListenerDesc = "com.oppo.sensorhub.service.ISensorDataChangedListener";
 static const char* const kOafDmBridgeSocketName = "gw_oww251_oaf_dm_bridge";
+static const char* const kDccEventsSocketName = "gw_oww251_dcc_events";
 
 static constexpr int32_t kMaxPayloadBytes = 16364;  // Matches McuData.readFromParcel cap (0x3fec)
 static constexpr size_t kOafDmBridgeMaxPayload = 460;  // Fits single unfragmented BLE MTU=517 OAF frame
 static constexpr uint8_t kOafDmBridgeMagic[4] = {'G', 'W', 'D', 'M'};
+static constexpr uint8_t kDccEventMagic[4] = {'G', 'W', 'E', 'V'};
+static constexpr uint8_t kDccEventTypeAncs = 1u;
+static constexpr uint8_t kOafBridgeChanDm = 0u;
+static constexpr uint8_t kOafBridgeChanHealth = 1u;
+static constexpr uint8_t kOafBridgeChanSports = 2u;
 static constexpr size_t kMaxListeners = 64;
 static constexpr uint32_t kDefaultResponseDelayMs = 30;
 static constexpr uint32_t kLogFirstN = 200;
@@ -87,14 +94,15 @@ struct McuAutoResponse {
 
 // HeyAccessory KscProto.SaveResponse / RemoveResponse: field 1 (errorCode, uint32) = 1 (success).
 static constexpr uint8_t kKscSuccessProto[] = {0x08, 0x01};
-// HeyAccessory AncsManager (Ld/a$b;): field 1 (status, int32) = 0 (ANCS not connected).
+// HeyAccessory AncsManager / HeyDeviceCompanion DmMcuDataService (7216): field 1 (status) = 0/1.
 static constexpr uint8_t kAncsDisconnectedProto[] = {0x08, 0x00};
+static constexpr uint8_t kAncsConnectedProto[] = {0x08, 0x01};
 
 // Add additional request->response entries here when future logs reveal required MCU ACKs.
 static constexpr McuAutoResponse kResponseTable[] = {
     {389, 390, kKscSuccessProto, sizeof(kKscSuccessProto)},            // KscProto SaveRequest -> SaveResponse
     {391, 392, kKscSuccessProto, sizeof(kKscSuccessProto)},            // KscProto RemoveRequest -> RemoveResponse
-    {7215, 7216, kAncsDisconnectedProto, sizeof(kAncsDisconnectedProto)},  // AncsManager status query -> disconnected
+    {7215, 7216, kAncsDisconnectedProto, sizeof(kAncsDisconnectedProto)},  // AncsManager status query (payload overridden dynamically by mAncsConnected)
 };
 
 const McuAutoResponse* lookupResponse(int32_t reqMsgId) {
@@ -104,6 +112,27 @@ const McuAutoResponse* lookupResponse(int32_t reqMsgId) {
         }
     }
     return nullptr;
+}
+
+const char* oafBridgeChannelName(uint8_t channel) {
+    switch (channel) {
+        case kOafBridgeChanDm: return "wear:devicemanager";
+        case kOafBridgeChanHealth: return "wear:health";
+        case kOafBridgeChanSports: return "wear:sports";
+        default: return "unknown";
+    }
+}
+
+bool parseDccEventPacket(const uint8_t* pkt, size_t n, uint8_t* outType, uint8_t* outVal) {
+    if (!pkt || n != 6u || !outType || !outVal) {
+        return false;
+    }
+    if (std::memcmp(pkt, kDccEventMagic, sizeof(kDccEventMagic)) != 0) {
+        return false;
+    }
+    *outType = pkt[4];
+    *outVal = pkt[5];
+    return true;
 }
 
 // HeyDeviceCompanion routes 5 wear:devicemanager responses through BES2700 MCU
@@ -130,12 +159,48 @@ bool mapMcuMsgToOafDmCmd(int32_t msgId, size_t payloadLen, uint8_t* outCmd) {
     }
 }
 
+// Extended multi-channel MCU->OAF mapper (v0.2.25):
+//   - Channel 0 (wear:devicemanager): 1034->5, 1038->7, 1040->8/73, 1054->15
+//   - Channel 1 (wear:health):        9907 ((38<<8)+179) -> 135 (HeyHealthService Lk4/e;.b)
+//   - Channel 2 (wear:sports):        10007 ((39<<8)+23) -> 12,
+//                                     10011 ((39<<8)+27) -> 14,
+//                                     10000 ((39<<8)+16) -> 44
+bool mapMcuMsgToOafBridge(int32_t msgId, size_t payloadLen, uint8_t* outChannel, uint8_t* outCmd) {
+    if (!outChannel || !outCmd) return false;
+    if (mapMcuMsgToOafDmCmd(msgId, payloadLen, outCmd)) {
+        *outChannel = kOafBridgeChanDm;
+        return true;
+    }
+    switch (msgId) {
+        case 9907:   // (38<<8)+179: HeyHealthService wear:health cmd 135
+            *outChannel = kOafBridgeChanHealth;
+            *outCmd = 135u;
+            return true;
+        case 10007:  // (39<<8)+23: HeyHealthService wear:sports cmd 12
+            *outChannel = kOafBridgeChanSports;
+            *outCmd = 12u;
+            return true;
+        case 10011:  // (39<<8)+27: HeyHealthService wear:sports cmd 14
+            *outChannel = kOafBridgeChanSports;
+            *outCmd = 14u;
+            return true;
+        case 10000:  // (39<<8)+16: HeyHealthService wear:sports cmd 44
+            *outChannel = kOafBridgeChanSports;
+            *outCmd = 44u;
+            return true;
+        default:
+            return false;
+    }
+}
+
 ssize_t forwardDmPayloadToOafBridge(int32_t msgId, uint8_t cmdId,
                                     const uint8_t* payload, size_t payloadLen,
-                                    const char* sockNameOverride = nullptr) {
+                                    const char* sockNameOverride = nullptr,
+                                    uint8_t channel = kOafBridgeChanDm) {
     if (payloadLen > kOafDmBridgeMaxPayload) {
-        ALOGW("MCU DM msgId=%d cmd=%u payload=%zu exceeds bridge cap (%zu); dropping",
-              msgId, static_cast<unsigned>(cmdId), payloadLen, kOafDmBridgeMaxPayload);
+        ALOGW("MCU OAF bridge msgId=%d ch=%u cmd=%u payload=%zu exceeds bridge cap (%zu); dropping",
+              msgId, static_cast<unsigned>(channel), static_cast<unsigned>(cmdId),
+              payloadLen, kOafDmBridgeMaxPayload);
         return -1;
     }
     const char* sockName = sockNameOverride ? sockNameOverride : kOafDmBridgeSocketName;
@@ -146,7 +211,7 @@ ssize_t forwardDmPayloadToOafBridge(int32_t msgId, uint8_t cmdId,
 
     int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
-        ALOGW("MCU DM bridge socket() failed errno=%d", errno);
+        ALOGW("MCU OAF bridge socket() failed errno=%d", errno);
         return -1;
     }
 
@@ -160,7 +225,7 @@ ssize_t forwardDmPayloadToOafBridge(int32_t msgId, uint8_t cmdId,
     std::vector<uint8_t> pkt(8 + payloadLen);
     std::memcpy(pkt.data(), kOafDmBridgeMagic, 4);
     pkt[4] = cmdId;
-    pkt[5] = 0u;
+    pkt[5] = channel;
     pkt[6] = static_cast<uint8_t>((payloadLen >> 8) & 0xffu);
     pkt[7] = static_cast<uint8_t>(payloadLen & 0xffu);
     if (payloadLen > 0 && payload != nullptr) {
@@ -173,11 +238,12 @@ ssize_t forwardDmPayloadToOafBridge(int32_t msgId, uint8_t cmdId,
     close(fd);
 
     if (rc < 0) {
-        ALOGW("MCU DM bridge sendto(@%s, msgId=%d, cmd=%u, len=%zu) failed errno=%d",
-              sockName, msgId, static_cast<unsigned>(cmdId), payloadLen, savedErr);
+        ALOGW("MCU OAF bridge sendto(@%s, msgId=%d, ch=%s, cmd=%u, len=%zu) failed errno=%d",
+              sockName, msgId, oafBridgeChannelName(channel),
+              static_cast<unsigned>(cmdId), payloadLen, savedErr);
     } else {
-        ALOGI("Forwarded MCU DM msgId=%d -> OAF wear:devicemanager cmd=%u (len=%zu, sent=%zd)",
-              msgId, static_cast<unsigned>(cmdId), payloadLen, rc);
+        ALOGI("Forwarded MCU msgId=%d -> OAF %s cmd=%u (len=%zu, sent=%zd)",
+              msgId, oafBridgeChannelName(channel), static_cast<unsigned>(cmdId), payloadLen, rc);
     }
     return rc;
 }
@@ -313,9 +379,17 @@ public:
                         ALOGW("sendInfo: failed to read payload len (msgId=%d)", msgId);
                         payloadValid = false;
                         payloadLen = -1;
-                    } else if (payloadLen == -1 && msgId == 1040 && data.dataAvail() == 0) {
-                        // KeepAliveMessageHandler sends null byte[] -> Parcel.writeByteArray(null) writes -1.
-                        payloadLen = 0;
+                    } else if (payloadLen == -1 && data.dataAvail() == 0) {
+                        uint8_t ch = 0, cmd = 0;
+                        if (mapMcuMsgToOafBridge(msgId, 0u, &ch, &cmd)) {
+                            // KeepAliveMessageHandler etc. may send null byte[] -> Parcel.writeByteArray(null) writes -1.
+                            payloadLen = 0;
+                        } else {
+                            ALOGW("sendInfo: invalid/truncated payload len=%d avail=%zu (msgId=%d)",
+                                  payloadLen, data.dataAvail(), msgId);
+                            payloadValid = false;
+                            payloadLen = -1;
+                        }
                     } else if (payloadLen < 0 ||
                                payloadLen > kMaxPayloadBytes ||
                                static_cast<size_t>(payloadLen) > data.dataAvail()) {
@@ -324,8 +398,10 @@ public:
                         payloadValid = false;
                         payloadLen = -1;
                     } else if (payloadLen > 0) {
-                        uint8_t dmCmdPreview = 0;
-                        if (mapMcuMsgToOafDmCmd(msgId, static_cast<size_t>(payloadLen), &dmCmdPreview)) {
+                        uint8_t oafChanPreview = 0;
+                        uint8_t oafCmdPreview = 0;
+                        if (mapMcuMsgToOafBridge(msgId, static_cast<size_t>(payloadLen),
+                                                 &oafChanPreview, &oafCmdPreview)) {
                             payloadBytes.resize(static_cast<size_t>(payloadLen));
                             if (data.read(payloadBytes.data(), payloadBytes.size()) != android::OK) {
                                 ALOGW("sendInfo: failed to read %d payload bytes (msgId=%d)",
@@ -341,14 +417,23 @@ public:
                     ALOGI("sendInfo msgId=%d len=%d (seq=%u)", msgId, payloadLen, seq);
                 }
                 if (payloadValid) {
-                    uint8_t dmCmd = 0;
-                    if (mapMcuMsgToOafDmCmd(msgId, payloadBytes.size(), &dmCmd)) {
-                        (void)forwardDmPayloadToOafBridge(msgId, dmCmd,
+                    uint8_t oafChan = 0;
+                    uint8_t oafCmd = 0;
+                    if (mapMcuMsgToOafBridge(msgId, payloadBytes.size(), &oafChan, &oafCmd)) {
+                        (void)forwardDmPayloadToOafBridge(msgId, oafCmd,
                                                           payloadBytes.empty() ? nullptr : payloadBytes.data(),
-                                                          payloadBytes.size());
+                                                          payloadBytes.size(),
+                                                          nullptr,
+                                                          oafChan);
                     }
                     if (const McuAutoResponse* resp = lookupResponse(msgId)) {
-                        scheduleResponseAsync(*resp, kDefaultResponseDelayMs);
+                        McuAutoResponse dynResp = *resp;
+                        if (msgId == 7215) {
+                            const bool ancsOn = mAncsConnected.load(std::memory_order_acquire);
+                            dynResp.payload = ancsOn ? kAncsConnectedProto : kAncsDisconnectedProto;
+                            dynResp.payloadLen = sizeof(kAncsDisconnectedProto);
+                        }
+                        scheduleResponseAsync(dynResp, kDefaultResponseDelayMs);
                     }
                 }
                 replyInt(reply, 0);
@@ -420,6 +505,91 @@ public:
                 replyInt(reply, 0);
                 return android::NO_ERROR;
         }
+    }
+
+    bool isAncsConnected() const {
+        return mAncsConnected.load(std::memory_order_acquire);
+    }
+
+    // Updates ANCS state from libbluetooth_shim (@gw_oww251_dcc_events) and broadcasts
+    // MCU 7216 ONLY on state transitions (prev != connected). DmMcuDataService toggles
+    // Settings.Global.ancs_connect 1->0->1 on duplicate 1->1 events, so deduping is essential.
+    void onAncsStateEvent(bool connected) {
+        const bool prev = mAncsConnected.exchange(connected, std::memory_order_acq_rel);
+        if (prev == connected) {
+            ALOGI("ANCS state unchanged (%d); skipping duplicate 7216 broadcast",
+                  connected ? 1 : 0);
+            return;
+        }
+        ALOGI("ANCS state transition %d -> %d; broadcasting MCU 7216 {0x08, 0x%02x}",
+              prev ? 1 : 0, connected ? 1 : 0, connected ? 1u : 0u);
+        McuAutoResponse resp = {
+            7215,
+            7216,
+            connected ? kAncsConnectedProto : kAncsDisconnectedProto,
+            sizeof(kAncsDisconnectedProto),
+        };
+        scheduleResponseAsync(resp, 0);
+    }
+
+    void startEventListener(const char* sockName = kDccEventsSocketName) {
+        android::sp<DccStubService> self(this);
+        std::string name(sockName ? sockName : kDccEventsSocketName);
+        std::thread([self, name]() {
+            int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+            if (fd < 0) {
+                ALOGE("DCC event listener socket() failed errno=%d", errno);
+                return;
+            }
+            sockaddr_un addr;
+            std::memset(&addr, 0, sizeof(addr));
+            addr.sun_family = AF_UNIX;
+            addr.sun_path[0] = '\0';
+            if (name.empty() || name.size() >= sizeof(addr.sun_path) - 1) {
+                close(fd);
+                return;
+            }
+            std::memcpy(addr.sun_path + 1, name.data(), name.size());
+            const socklen_t addrLen =
+                static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size());
+            bool bound = false;
+            for (int attempt = 0; attempt < 5; ++attempt) {
+                if (bind(fd, reinterpret_cast<const sockaddr*>(&addr), addrLen) == 0) {
+                    bound = true;
+                    break;
+                }
+                const int err = errno;
+                ALOGW("DCC event listener bind(@%s) attempt %d failed errno=%d",
+                      name.c_str(), attempt + 1, err);
+                if (err != EADDRINUSE) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+            if (!bound) {
+                close(fd);
+                return;
+            }
+            ALOGI("Started DCC event listener on @%s (fd=%d)", name.c_str(), fd);
+            uint8_t buf[32];
+            for (;;) {
+                ssize_t n = recv(fd, buf, sizeof(buf), 0);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    ALOGW("DCC event listener recv() error errno=%d", errno);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    continue;
+                }
+                uint8_t evType = 0, evVal = 0;
+                if (!parseDccEventPacket(buf, static_cast<size_t>(n), &evType, &evVal)) {
+                    ALOGW("DCC event listener ignored malformed datagram (n=%zd)", n);
+                    continue;
+                }
+                if (evType == kDccEventTypeAncs) {
+                    self->onAncsStateEvent(evVal != 0u);
+                }
+            }
+        }).detach();
     }
 
     ~DccStubService() override {
@@ -520,6 +690,7 @@ private:
     android::sp<ListenerDeathRecipient> mDeathRecipient;
 
     std::atomic<uint32_t> mSendSeq{0};
+    std::atomic<bool> mAncsConnected{false};
     std::mutex mDispatchLock;
     std::condition_variable mDispatchCv;
     size_t mPendingDispatches = 0;
@@ -823,9 +994,10 @@ int runSelfTest() {
         svc->removeListener(listener, "self-test cleanup");
     }
 
-    // 8. Verify MCU->OAF wear:devicemanager bridge mapping & abstract SOCK_DGRAM forwarding.
+    // 8. Verify MCU->OAF multi-channel bridge mapping (DM + health + sports) & abstract SOCK_DGRAM forwarding.
     {
         uint8_t cmd = 0;
+        uint8_t ch = 0;
         if (!mapMcuMsgToOafDmCmd(1034, 4, &cmd) || cmd != 5 ||
             !mapMcuMsgToOafDmCmd(1038, 189, &cmd) || cmd != 7 ||
             !mapMcuMsgToOafDmCmd(1040, 12, &cmd) || cmd != 8 ||
@@ -833,6 +1005,14 @@ int runSelfTest() {
             !mapMcuMsgToOafDmCmd(1054, 2, &cmd) || cmd != 15 ||
             mapMcuMsgToOafDmCmd(1052, 8, &cmd)) {
             std::fprintf(stderr, "[FAIL] mapMcuMsgToOafDmCmd mapping mismatch\n");
+            return 1;
+        }
+        if (!mapMcuMsgToOafBridge(9907, 16, &ch, &cmd) || ch != kOafBridgeChanHealth || cmd != 135 ||
+            !mapMcuMsgToOafBridge(10007, 8, &ch, &cmd) || ch != kOafBridgeChanSports || cmd != 12 ||
+            !mapMcuMsgToOafBridge(10011, 8, &ch, &cmd) || ch != kOafBridgeChanSports || cmd != 14 ||
+            !mapMcuMsgToOafBridge(10000, 8, &ch, &cmd) || ch != kOafBridgeChanSports || cmd != 44 ||
+            mapMcuMsgToOafBridge(1052, 8, &ch, &cmd)) {
+            std::fprintf(stderr, "[FAIL] mapMcuMsgToOafBridge health/sports mapping mismatch\n");
             return 1;
         }
 
@@ -858,18 +1038,87 @@ int runSelfTest() {
         ssize_t sent = forwardDmPayloadToOafBridge(1038, 7, sampleDm7, sizeof(sampleDm7), testSock);
         uint8_t rxBuf[256];
         ssize_t got = recv(rfd, rxBuf, sizeof(rxBuf), MSG_DONTWAIT);
-        close(rfd);
         if (sent != static_cast<ssize_t>(8 + sizeof(sampleDm7)) ||
             got != sent ||
             std::memcmp(rxBuf, kOafDmBridgeMagic, 4) != 0 ||
-            rxBuf[4] != 7 || rxBuf[6] != 0 || rxBuf[7] != 189 ||
+            rxBuf[4] != 7 || rxBuf[5] != kOafBridgeChanDm || rxBuf[6] != 0 || rxBuf[7] != 189 ||
             std::memcmp(rxBuf + 8, sampleDm7, sizeof(sampleDm7)) != 0) {
-            std::fprintf(stderr, "[FAIL] self-test bridge SOCK_DGRAM round-trip failed (sent=%zd got=%zd)\n", sent, got);
+            close(rfd);
+            std::fprintf(stderr, "[FAIL] self-test DM bridge SOCK_DGRAM round-trip failed (sent=%zd got=%zd)\n", sent, got);
+            return 1;
+        }
+        const uint8_t sampleHealth[4] = {0x08, 0x2A, 0x10, 0x01};
+        sent = forwardDmPayloadToOafBridge(9907, 135, sampleHealth, sizeof(sampleHealth), testSock, kOafBridgeChanHealth);
+        got = recv(rfd, rxBuf, sizeof(rxBuf), MSG_DONTWAIT);
+        close(rfd);
+        if (sent != static_cast<ssize_t>(8 + sizeof(sampleHealth)) ||
+            got != sent ||
+            rxBuf[4] != 135 || rxBuf[5] != kOafBridgeChanHealth || rxBuf[6] != 0 || rxBuf[7] != 4 ||
+            std::memcmp(rxBuf + 8, sampleHealth, sizeof(sampleHealth)) != 0) {
+            std::fprintf(stderr, "[FAIL] self-test health bridge SOCK_DGRAM round-trip failed (sent=%zd got=%zd)\n", sent, got);
             return 1;
         }
     }
 
-    std::printf("[PASS] oww251 dccservice_stub self-test: 389->390 {08,01}, 391->392 {08,01}, 7215->7216 {08,00}, DM bridge 1034/1038/1040/1054, dedupe, unregister, tx2/conn3, bounds, FLAG_ONEWAY (iface=%s, cb=%s)\n",
+    // 9. Verify dynamic ANCS event parser + 0->1->1(deduped)->7215(1)->0->7215(0) state transitions.
+    {
+        const uint8_t goodEv[6] = {'G', 'W', 'E', 'V', kDccEventTypeAncs, 1u};
+        const uint8_t badEv[5] = {'G', 'W', 'E', 'V', 1u};
+        uint8_t evType = 0, evVal = 0;
+        if (!parseDccEventPacket(goodEv, sizeof(goodEv), &evType, &evVal) ||
+            evType != kDccEventTypeAncs || evVal != 1u ||
+            parseDccEventPacket(badEv, sizeof(badEv), &evType, &evVal)) {
+            std::fprintf(stderr, "[FAIL] parseDccEventPacket validation failed\n");
+            return 1;
+        }
+
+        svc->addListener(listener, 7216);
+        const size_t baseCount = listener->snapshot().size();
+        // Transition 0 -> 1 pushes 7216 {0x08, 0x01}.
+        svc->onAncsStateEvent(true);
+        if (!listener->waitForCount(baseCount + 1, 500) || !svc->waitForPendingDispatches(500)) {
+            std::fprintf(stderr, "[FAIL] timed out waiting for ANCS 0->1 broadcast\n");
+            return 1;
+        }
+        // Duplicate 1 -> 1 must NOT push another 7216 (prevents DmMcuDataService 1->0->1 flicker).
+        svc->onAncsStateEvent(true);
+        if (!svc->waitForPendingDispatches(500) || listener->snapshot().size() != baseCount + 1) {
+            std::fprintf(stderr, "[FAIL] duplicate ANCS=1 triggered unwanted 7216 broadcast\n");
+            return 1;
+        }
+        // Explicit 7215 query while connected must reply {0x08, 0x01}.
+        if (!callSendInfo(7215, fakeSaveReq, 0) ||
+            !listener->waitForCount(baseCount + 2, 500) ||
+            !svc->waitForPendingDispatches(500)) {
+            std::fprintf(stderr, "[FAIL] dynamic 7215 (ANCS=1) failed\n");
+            return 1;
+        }
+        // Transition 1 -> 0 pushes 7216 {0x08, 0x00}.
+        svc->onAncsStateEvent(false);
+        if (!listener->waitForCount(baseCount + 3, 500) || !svc->waitForPendingDispatches(500)) {
+            std::fprintf(stderr, "[FAIL] timed out waiting for ANCS 1->0 broadcast\n");
+            return 1;
+        }
+        // Explicit 7215 query while disconnected must reply {0x08, 0x00}.
+        if (!callSendInfo(7215, fakeSaveReq, 0) ||
+            !listener->waitForCount(baseCount + 4, 500) ||
+            !svc->waitForPendingDispatches(500)) {
+            std::fprintf(stderr, "[FAIL] dynamic 7215 (ANCS=0) failed\n");
+            return 1;
+        }
+        auto evs = listener->snapshot();
+        if (evs.size() != baseCount + 4 ||
+            evs[baseCount + 0].msgType != 7216 || evs[baseCount + 0].bytes != std::vector<uint8_t>({0x08, 0x01}) ||
+            evs[baseCount + 1].msgType != 7216 || evs[baseCount + 1].bytes != std::vector<uint8_t>({0x08, 0x01}) ||
+            evs[baseCount + 2].msgType != 7216 || evs[baseCount + 2].bytes != std::vector<uint8_t>({0x08, 0x00}) ||
+            evs[baseCount + 3].msgType != 7216 || evs[baseCount + 3].bytes != std::vector<uint8_t>({0x08, 0x00})) {
+            std::fprintf(stderr, "[FAIL] dynamic ANCS 7216 sequence mismatch\n");
+            return 1;
+        }
+        svc->removeListener(listener, "self-test ANCS cleanup");
+    }
+
+    std::printf("[PASS] oww251 dccservice_stub self-test: 389->390 {08,01}, 391->392 {08,01}, dynamic ANCS 7215/7216 (0->1->0 deduped), OAF bridge DM/health/sports, dedupe, unregister, tx2/conn3, bounds, FLAG_ONEWAY (iface=%s, cb=%s)\n",
                 kDeamonServiceDesc, kSensorDataListenerDesc);
     return 0;
 }
@@ -881,7 +1130,7 @@ int main(int argc, char** argv) {
         return runSelfTest();
     }
 
-    ALOGI("Starting OWW251 deamonserver/dccservice binder stub with KSC response emulation (no BES MCU on SM-L705F)");
+    ALOGI("Starting OWW251 deamonserver/dccservice binder stub with KSC + dynamic ANCS + multi-channel OAF bridge (no BES MCU on SM-L705F)");
     android::sp<android::ProcessState> proc(android::ProcessState::self());
     android::sp<android::IServiceManager> sm = android::defaultServiceManager();
     if (!sm) {
@@ -903,6 +1152,8 @@ int main(int argc, char** argv) {
     } else {
         ALOGI("Registered compatibility alias 'dccservice'");
     }
+
+    svc->startEventListener();
 
     proc->startThreadPool();
     android::IPCThreadState::self()->joinThreadPool();

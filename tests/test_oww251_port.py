@@ -270,10 +270,10 @@ def test_input_overlays_match_sm_l705f_hardware() -> None:
     assert "device.scalingFactor = -1.0" in bezel
 
     pwr = (OVERLAY_DIR / "s2mpw05-power-keys.kl").read_text(encoding="utf-8")
-    assert re.search(r"key\s+116\s+POWER\s+WAKE", pwr)
+    assert re.search(r"key\s+116\s+F1\s+WAKE", pwr)
 
     gpio = (OVERLAY_DIR / "gpio_keys.kl").read_text(encoding="utf-8")
-    assert re.search(r"key\s+580\s+BACK\s+WAKE", gpio)
+    assert re.search(r"key\s+580\s+F2\s+WAKE", gpio)
 
     ts = (OVERLAY_DIR / "sec_touchscreen.idc").read_text(encoding="utf-8")
     assert "touch.deviceType = touchScreen" in ts
@@ -1255,10 +1255,10 @@ def test_v0224_mcu_dm_to_oaf_bridge():
     sys_part = cfg["partitions"]["system"]
     for prop_file in ("system/etc/prop.default", "system/build.prop"):
         sk = sys_part["prop_patches"][prop_file]["set_keys"]
-        assert sk["ro.gw_port.patch"] == "v0.2.24"
+        assert sk["ro.gw_port.patch"].startswith("v0.2.")
 
     bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
-    assert "VERSION=oww251-stage2-v0.2.24" in bundle_sh
+    assert "VERSION=oww251-stage2-v0.2." in bundle_sh
 
     dcc_cpp = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
     for sym in (
@@ -1300,6 +1300,99 @@ def test_v0224_mcu_dm_to_oaf_bridge():
     assert apply_v224.index("\nCUR_SHA=") < apply_v224.index("\ngsi_tool wipe"), (
         "apply_patch_v0224.sh must validate CUR_SHA before calling gsi_tool wipe!"
     )
+
+
+def test_v0225_buttons_salemode_reserve_ancs_bakasu():
+    """v0.2.25 must remap F1/F2 keys, set ro.oppo.salemode.state=3 (fixes demo prompt + charging animation), seed /system/reserve + /data/adb/ksud, bridge dynamic ANCS 7216 + wear:health/sports OAF, and stage BakaSU Wear ARM32."""
+    cfg = json.loads((PORT_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+    sys_part = cfg["partitions"]["system"]
+
+    # 1. SaleMode=3 (exit retail sellmode) & v0.2.25 patch tag
+    for prop_file in ("system/etc/prop.default", "system/build.prop"):
+        sk = sys_part["prop_patches"][prop_file]["set_keys"]
+        assert sk["ro.oppo.salemode.state"] == "3"
+        assert sk["ro.gw_port.patch"] == "v0.2.25"
+    assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
+
+    # 2. Reserve seeder + BakaSU Wear ARM32 staging entries (zero binaries in git)
+    added_dirs = {d["path"] for d in sys_part["add_dirs"]}
+    assert "system/etc/bakasu" in added_dirs
+    added_files = {f["path"]: f for f in sys_part["add_files"]}
+    assert added_files["system/bin/gw_seed_reserve.sh"]["selinux"] == "u:object_r:gw_oww251_bridge_exec:s0"
+    assert added_files["system/etc/bakasu/BakaSU-Wear.apk"]["source"] == "@BUILD_BRIDGES_DIR@/bakasu/BakaSU-Wear.apk"
+    assert added_files["system/etc/bakasu/ksud"]["source"] == "@BUILD_BRIDGES_DIR@/bakasu/ksud"
+
+    bundle_sh = (PORT_DIR / "build_dsu_bundle.sh").read_text(encoding="utf-8")
+    assert "VERSION=oww251-stage2-v0.2.25" in bundle_sh
+    assert "898cb340d3ed54637f7c49a79bca2e1d902a46229fd4cc6e2b874576674c6ff7" in bundle_sh
+    assert "0e1916d83d6aca3f464888ac035e765fdbe3d07eb26469d6b1b96f5fcba98a77" in bundle_sh
+
+    # 3. post-fs-data seeder + post-boot BakaSU APK installer
+    rc_txt = (OVERLAY_DIR / "gw_oww251_port.rc").read_text(encoding="utf-8")
+    assert "exec u:r:gw_oww251_bridge:s0 root root -- /system/bin/gw_seed_reserve.sh" in rc_txt
+
+    seed_sh = (OVERLAY_DIR / "gw_seed_reserve.sh").read_text(encoding="utf-8")
+    assert 'BAKASU_KSUD_DST="/data/adb/ksud"' in seed_sh
+    assert 'SENTINEL="/data/system/.gw_reserve_seeded"' in seed_sh
+    assert "HeyThemeStore" in seed_sh
+    assert "restorecon -RF" in seed_sh
+
+    diag_sh = (OVERLAY_DIR / "gw_oww251_diag.sh").read_text(encoding="utf-8")
+    assert "ensure_bakasu_manager()" in diag_sh
+    assert "com.resukisu.resukisu" in diag_sh
+    assert "/system/etc/bakasu/BakaSU-Wear.apk" in diag_sh
+
+    # 4. Dynamic ANCS (@gw_oww251_dcc_events -> 7216) + wear:health/sports OAF bridge
+    dcc_cpp = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "kDccEventsSocketName",
+        '"gw_oww251_dcc_events"',
+        "kAncsConnectedProto",
+        "mapMcuMsgToOafBridge",
+        "onAncsStateEvent",
+        "startEventListener",
+        "case 9907:",
+        "case 10007:",
+        "case 10011:",
+        "case 10000:",
+    ):
+        assert sym in dcc_cpp, f"Missing {sym} in dccservice_stub.cpp"
+
+    bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
+    for sym in (
+        "GW_DCC_EVENTS_SOCK_NAME",
+        '"gw_oww251_dcc_events"',
+        "notify_dcc_ancs_state",
+        "oaf_profile_matches",
+        "g_aa15_health_session_id",
+        "g_aa15_sports_session_id",
+        "g_aa15_ancs_conn_id",
+        '"wear:health"',
+        '"wear:sports"',
+    ):
+        assert sym in bt_shim, f"Missing {sym} in libbluetooth_shim.c"
+
+    se_py = SELINUX_SCRIPT.read_text(encoding="utf-8")
+    assert "(allow bluetooth gw_oww251_bridge (unix_dgram_socket (sendto)))" in se_py
+    assert "(allow gw_oww251_bridge bluetooth (unix_dgram_socket (sendto)))" in se_py
+    assert "/system/bin/gw_seed_reserve\\\\.sh" in se_py
+
+    # 5. Dual-base incremental patcher (v0.2.4 & v0.2.24 -> v0.2.25)
+    apply_v225 = (PORT_DIR / "apply_patch_v0225.sh").read_text(encoding="utf-8")
+    assert "system_v024_to_v0225.bdp" in apply_v225
+    assert "system_v0224_to_v0225.bdp" in apply_v225
+    assert "reboot_to_dsu.sh" in apply_v225
+    assert "skip_oobe.sh" in apply_v225
+    assert "oww251-stage2-v0.2.25" in apply_v225
+    assert "71d604afba6e2ea99d49cef35af13ec01175d20fe82ebc008db676ea5581925f" in apply_v225
+    assert "e5dd2b8b90bbaf934f651a8595c2092717607ea753e4d4ba95cd3d682d34f8b3" in apply_v225
+    assert "bdc2f0e1b8b28261fd3901a663d184837bbbe142b82334263573f3b5da2182ba" in apply_v225
+    assert "SYSTEM_BYTES=1736544256" in apply_v225
+    assert "adb shell" not in apply_v225
+    assert apply_v225.index("\nCUR_SHA=") < apply_v225.index("\ngsi_tool wipe"), (
+        "apply_patch_v0225.sh must validate CUR_SHA before calling gsi_tool wipe!"
+    )
+
 
 
 

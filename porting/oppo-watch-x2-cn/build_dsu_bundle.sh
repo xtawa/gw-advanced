@@ -36,6 +36,10 @@ AOSP_SRC="/home/antigravity/twrp_build/src"
 WORK_DIR=""
 EROFS_BIN_DIR=""
 AOSP_BT_LIB="${AOSP_LIBBLUETOOTH:-}"
+BAKASU_APK="${BAKASU_WEAR_APK:-}"
+BAKASU_APK_URL="https://github.com/Baka-SU/BakaSU/releases/download/v1.0.0/BakaSU_v1.0.0_35341-wear-armeabi-v7a-release.apk"
+BAKASU_APK_SHA256="898cb340d3ed54637f7c49a79bca2e1d902a46229fd4cc6e2b874576674c6ff7"
+BAKASU_KSUD_SHA256="0e1916d83d6aca3f464888ac035e765fdbe3d07eb26469d6b1b96f5fcba98a77"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -48,12 +52,13 @@ while [ $# -gt 0 ]; do
         --work-dir)       WORK_DIR="$2"; shift 2 ;;
         --erofs-bin-dir)  EROFS_BIN_DIR="$2"; shift 2 ;;
         --aosp-bt-lib)    AOSP_BT_LIB="$2"; shift 2 ;;
+        --bakasu-apk)     BAKASU_APK="$2"; shift 2 ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
 
 if [ -z "$OWW_PARTS" ] || [ -z "$VENDOR_SELINUX" ] || [ -z "$ODM_SELINUX" ] || [ -z "$OUT_DIR" ]; then
-    echo "Usage: $0 --oww-parts <dir> --vendor-selinux <dir> --odm-selinux <dir> --out-dir <dir> [--vendor-root <dir>] [--aosp-src <src>] [--work-dir <dir>] [--erofs-bin-dir <dir>] [--aosp-bt-lib <path>]" >&2
+    echo "Usage: $0 --oww-parts <dir> --vendor-selinux <dir> --odm-selinux <dir> --out-dir <dir> [--vendor-root <dir>] [--aosp-src <src>] [--work-dir <dir>] [--erofs-bin-dir <dir>] [--aosp-bt-lib <path>] [--bakasu-apk <path>]" >&2
     exit 2
 fi
 
@@ -102,6 +107,48 @@ bash "${SCRIPT_DIR}/build_bridges.sh" \
     --aosp-src   "$AOSP_SRC" \
     --out-dir    "$BRIDGES_DIR" \
     "${BRIDGE_EXTRA[@]}"
+
+# Stage official BakaSU Wear ARM32 APK + libksud.so (no binaries committed to git)
+BAKASU_STAGE_DIR="${BRIDGES_DIR}/bakasu"
+mkdir -p "$BAKASU_STAGE_DIR"
+if [ -z "$BAKASU_APK" ]; then
+    for cand in \
+        "${BAKASU_STAGE_DIR}/BakaSU-Wear.apk" \
+        "${WORK_DIR}/../bakasu_apks/bakasu_v1.0.0_wear_arm32.apk" \
+        "${WORK_DIR}/../../bakasu_apks/bakasu_v1.0.0_wear_arm32.apk"; do
+        if [ -f "$cand" ]; then
+            BAKASU_APK="$cand"
+            break
+        fi
+    done
+fi
+if [ -z "$BAKASU_APK" ] || [ ! -f "$BAKASU_APK" ]; then
+    BAKASU_APK="${BAKASU_STAGE_DIR}/BakaSU-Wear.apk"
+    echo "[INFO] Fetching official BakaSU Wear ARM32 APK from GitHub release..."
+    curl -fsSL "$BAKASU_APK_URL" -o "${BAKASU_APK}.tmp"
+    mv "${BAKASU_APK}.tmp" "$BAKASU_APK"
+fi
+GOT_APK_SHA="$(sha256sum "$BAKASU_APK" | awk '{print $1}')"
+if [ "$GOT_APK_SHA" != "$BAKASU_APK_SHA256" ]; then
+    echo "[ERROR] BakaSU APK SHA-256 mismatch: got ${GOT_APK_SHA}, expected ${BAKASU_APK_SHA256}" >&2
+    exit 1
+fi
+if [ "$(readlink -f "$BAKASU_APK")" != "$(readlink -f "${BAKASU_STAGE_DIR}/BakaSU-Wear.apk")" ]; then
+    cp -f "$BAKASU_APK" "${BAKASU_STAGE_DIR}/BakaSU-Wear.apk"
+fi
+python3 - "${BAKASU_STAGE_DIR}/BakaSU-Wear.apk" "${BAKASU_STAGE_DIR}/ksud" "$BAKASU_KSUD_SHA256" <<'PY'
+import hashlib, os, sys, zipfile
+apk_path, out_ksud, want_sha = sys.argv[1:4]
+with zipfile.ZipFile(apk_path, "r") as zf:
+    data = zf.read("lib/armeabi-v7a/libksud.so")
+got = hashlib.sha256(data).hexdigest()
+if got != want_sha:
+    raise SystemExit(f"[ERROR] Extracted libksud.so SHA-256 mismatch: {got} != {want_sha}")
+with open(out_ksud, "wb") as fp:
+    fp.write(data)
+os.chmod(out_ksud, 0o755)
+print(f"[PASS] Staged BakaSU-Wear.apk + ksud ({len(data)} B, sha256={got[:16]}...)")
+PY
 
 echo "========================================================================"
 echo "STEP 2/6: Static XML (xmllint) & Init RC (host_init_verifier) validation"
@@ -278,7 +325,7 @@ fi
     cat > MANIFEST.env <<EOF
 DONOR=oppo-watch-x2-cn-oww251-11-a.125
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=oww251-stage2-v0.2.24
+VERSION=oww251-stage2-v0.2.25
 MILESTONE=STAGE2_FULL_HARDWARE_SENSORS_WIFI_AUDIO_ADB5555_AVB_SWITCHROOT_SELINUX_BPF
 STATUS=STAGE2_P0_FIXED_QEMU_VERIFIED
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-fec2-rsa4096
