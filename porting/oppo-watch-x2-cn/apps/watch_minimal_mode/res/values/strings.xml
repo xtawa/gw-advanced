@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">极简时钟</string>
+    <string name="hold_to_exit">长按 3 秒退出极简模式</string>
+    <string name="exiting_hint">正在恢复设置并退出…</string>
+    <string name="power_save_badge">极简省电</string>
+</resources>

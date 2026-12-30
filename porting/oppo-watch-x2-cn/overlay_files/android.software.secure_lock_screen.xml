@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Secure lock screen & device admin feature declarations for OPPO Watch X2/X3
+  (OWW251 / OWW261) running on Samsung Galaxy Watch Ultra (SM-L705F / SM-L705U).
+
+  On stock OWW251/OWW261, android.software.secure_lock_screen and
+  android.software.device_admin were declared in /vendor/etc/permissions/handheld_core_hardware.xml.
+  SM-L705F's stock vendor partition does not declare android.software.secure_lock_screen,
+  causing LockPatternUtils.setLockCredential() to throw
+  UnsupportedOperationException("This operation requires the lock screen feature.")
+  whenever the user tries to set a PIN or pattern lock screen password.
+-->
+<permissions>
+    <feature name="android.software.secure_lock_screen" />
+    <feature name="android.software.device_admin" />
+</permissions>

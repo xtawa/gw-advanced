@@ -223,6 +223,7 @@ struct NfcRuntimeState {
 
     jint mcuNfcState = kNfcStateOff;
     jint defaultRoute = 0x00;
+    bool hasOffHostEe = false;
     jint lastScreenState = 8;
     int techTimeouts[16] = {};
 };
@@ -273,6 +274,13 @@ uint16_t normalizeEeHandle(int route) {
         r = static_cast<uint16_t>(kNfaEeHandleGroup | (r & 0x00ffu));
     }
     return r;
+}
+
+uint16_t resolveRuntimeEeHandle(int route) {
+    if (!gState.hasOffHostEe) {
+        return kNfaEeHandleDh;
+    }
+    return normalizeEeHandle(route);
 }
 
 void resetTimeoutsLocked() {
@@ -667,23 +675,13 @@ jint aidRouting_doGetDefaultRouteDestination(JNIEnv*, jobject) {
     return gState.defaultRoute;
 }
 jint aidRouting_doGetDefaultOffHostRouteDestination(JNIEnv*, jobject) {
-    return 0x81; /* eSE default off-host route ID */
+    return 0x00; /* Device Host (HCE): SM-L705F eSE 0xC0 is locked/unsupported in Android 11 NFA */
 }
 jbyteArray aidRouting_doGetOffHostUiccDestination(JNIEnv* e, jobject) {
-    jbyteArray arr = e->NewByteArray(1);
-    if (arr) {
-        const jbyte v = static_cast<jbyte>(0x82);
-        e->SetByteArrayRegion(arr, 0, 1, &v);
-    }
-    return arr;
+    return e->NewByteArray(0);
 }
 jbyteArray aidRouting_doGetOffHostEseDestination(JNIEnv* e, jobject) {
-    jbyteArray arr = e->NewByteArray(1);
-    if (arr) {
-        const jbyte v = static_cast<jbyte>(0x81);
-        e->SetByteArrayRegion(arr, 0, 1, &v);
-    }
-    return arr;
+    return e->NewByteArray(0);
 }
 jint aidRouting_doGetAidMatchingMode(JNIEnv*, jobject) {
     return 0x01; /* AID_MATCHING_EXACT_OR_PREFIX */
@@ -813,8 +811,14 @@ jboolean mgr_doInitialize(JNIEnv*, jobject) {
     /* Enable any discovered off-host NFCEEs (eSE) and configure DH ISO-DEP + Type-A/B HCE routing. */
     alignas(8) uint8_t eeInfoStorage[2048] = {};
     uint8_t numEe = 4;
+    bool foundOffHostEe = false;
     if (NFA_EeGetInfo(&numEe, reinterpret_cast<tNFA_EE_INFO*>(eeInfoStorage)) == kNfaStatusOk) {
         ALOGI("doInitialize: discovered %u NFCEE(s)", static_cast<unsigned>(numEe));
+        foundOffHostEe = (numEe > 0);
+    }
+    {
+        std::lock_guard<std::mutex> lk(gState.mtx);
+        gState.hasOffHostEe = foundOffHostEe;
     }
     (void)NFA_EeSetDefaultProtoRouting(kNfaEeHandleDh,
                                        kNfaProtocolMaskIsoDep, 0, 0,
@@ -884,7 +888,7 @@ jboolean mgr_routeAid(JNIEnv* e, jobject, jbyteArray aid, jint route, jint aidIn
             e->GetByteArrayRegion(aid, 0, len, reinterpret_cast<jbyte*>(buf.data()));
         }
     }
-    uint16_t eeHandle = normalizeEeHandle(route);
+    uint16_t eeHandle = resolveRuntimeEeHandle(route);
     uint8_t pwr = (power != 0) ? static_cast<uint8_t>(power & 0xff) : 0x11u;
     uint8_t info = static_cast<uint8_t>(aidInfo & 0xff);
     uint8_t st = NFA_EeAddAidRouting(eeHandle,
@@ -922,7 +926,7 @@ jboolean mgr_unrouteAid(JNIEnv* e, jobject, jbyteArray aid) {
 }
 
 jboolean mgr_doSetRoutingEntry(JNIEnv*, jobject, jint type, jint value, jint route, jint power) {
-    uint16_t ee = normalizeEeHandle(route);
+    uint16_t ee = resolveRuntimeEeHandle(route);
     uint8_t pwr = (power != 0) ? static_cast<uint8_t>(power & 0xff) : 0x11u;
     uint8_t st = kNfaStatusOk;
     if (type == 0x01) { /* Technology routing */

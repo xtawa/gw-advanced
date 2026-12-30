@@ -249,7 +249,7 @@ static constexpr Display kPrimaryDisplay = 1;
 static constexpr Config kPrimaryConfig = 1;
 static constexpr uint32_t kDefaultWidth = 480;
 static constexpr uint32_t kDefaultHeight = 480;
-static constexpr int32_t kDefaultDpiX1000 = 340000; /* 340 dpi on SM-L705F */
+static constexpr int32_t kDefaultDpiX1000 = 320000; /* 320 dpi (2.0x exact scale, 240dp on 480x480, matches X3 stock) */
 static constexpr int32_t kVsyncPeriodNs = 16666667; /* 60 Hz */
 
 /* Gralloc4 StandardMetadataType::PLANE_LAYOUTS (value 15) binary decoder.

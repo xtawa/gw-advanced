@@ -130,7 +130,15 @@ public class MainActivity extends Activity {
                         !range(f, "accel", 0, 1) || !range(f, "angle", -1, 59) ||
                         !range(f, "grabbed", 0, 1) ||
                         !optRange(f, "haptic", 0, 1) ||
-                        !optRange(f, "haptic_strength", 1, 100)) return null;
+                        !optRange(f, "haptic_strength", 1, 100) ||
+                        !optRange(f, "full_ring", 0, 1) ||
+                        !optRange(f, "ctrl_horiz", 0, 1) ||
+                        !optRange(f, "wf_horiz", 0, 1) ||
+                        !optRange(f, "edge_back", 0, 2)) return null;
+                String focus = f.get("focus");
+                if (focus != null && !("normal".equals(focus)
+                        || "ctrl_panel".equals(focus)
+                        || "watchface".equals(focus))) return null;
                 long total = Long.parseLong(f.get("total"));
                 long passed = Long.parseLong(f.get("passed"));
                 long filtered = Long.parseLong(f.get("filtered"));
@@ -159,6 +167,11 @@ public class MainActivity extends Activity {
     private boolean accel = true;
     private boolean haptic = true;
     private int hapticStrength = 55;
+    private boolean fullRingAfterRight = true;
+    private boolean ctrlPanelHoriz = true;
+    private boolean watchfaceHoriz = true;
+    private int edgeBackMode = 1; // 0=off, 1=smart (3rd-party/Compose), 2=force-all
+    private String focusMode = "normal";
     private int lastAngle = -1;
     private long totalEvents = 0;
     private long passedEvents = 0;
@@ -179,10 +192,16 @@ public class MainActivity extends Activity {
     private TextView sensValueText;
     private SeekBar sensSeekBar;
     private Switch rightOnlySwitch;
+    private Switch fullRingSwitch;
     private TextView arcSummaryText;
     private Button btnArcHalf;
     private Button btnArcTight;
     private Button btnArcFull;
+    private Switch ctrlHorizSwitch;
+    private Switch wfHorizSwitch;
+    private Switch edgeBackSwitch;
+    private Button btnEdgeSmart;
+    private Button btnEdgeForce;
     private Switch accelSwitch;
     private Switch hapticSwitch;
     private TextView hapticValueText;
@@ -320,7 +339,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // 1. Header + live badge
-        TextView title = makeLabel("表圈调节 v2", 16f, COL_TEXT, true);
+        TextView title = makeLabel("表圈调节 v3", 16f, COL_TEXT, true);
         title.setGravity(Gravity.CENTER);
         root.addView(title);
 
@@ -437,15 +456,20 @@ public class MainActivity extends Activity {
         sensCard.addView(presetRow);
         root.addView(sensCard);
 
-        // 6. Active arc / right-only card
+        // 6. Active arc / right-only + Behavior A full-ring continuation card
         LinearLayout arcCard = makeCard();
-        rightOnlySwitch = makeSwitchRow(arcCard, "仅右侧半圈生效", (btn, isChecked) -> {
+        rightOnlySwitch = makeSwitchRow(arcCard, "仅右侧半圈激活", (btn, isChecked) -> {
             if (updatingUi) return;
             rightOnly = isChecked;
             if (rightOnly && arcMin == 0 && arcMax == 59) {
                 arcMin = 0;
                 arcMax = 30;
             }
+            pushCurrentConfig();
+        });
+        fullRingSwitch = makeSwitchRow(arcCard, "激活后全圈 360° 连滑", (btn, isChecked) -> {
+            if (updatingUi) return;
+            fullRingAfterRight = isChecked;
             pushCurrentConfig();
         });
 
@@ -468,7 +492,7 @@ public class MainActivity extends Activity {
             arcMax = 25;
             pushCurrentConfig();
         });
-        btnArcFull = makeChipButton("全圈 360°", v -> {
+        btnArcFull = makeChipButton("全圈 360° 随时激活", v -> {
             rightOnly = false;
             pushCurrentConfig();
         });
@@ -481,6 +505,55 @@ public class MainActivity extends Activity {
         arcCard.addView(btnArcFull, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(arcCard);
+
+        // 6b. Smart horizontal routing (Behavior B & C) + strict Edge Back card
+        LinearLayout smartCard = makeCard();
+        smartCard.addView(makeLabel("场景切换与返回手势", 12.5f, COL_ACCENT, true));
+        ctrlHorizSwitch = makeSwitchRow(smartCard, "控制中心左右翻页", (btn, isChecked) -> {
+            if (updatingUi) return;
+            ctrlPanelHoriz = isChecked;
+            pushCurrentConfig();
+        });
+        wfHorizSwitch = makeSwitchRow(smartCard, "表盘/卡片左右切换", (btn, isChecked) -> {
+            if (updatingUi) return;
+            watchfaceHoriz = isChecked;
+            pushCurrentConfig();
+        });
+        edgeBackSwitch = makeSwitchRow(smartCard, "左边缘横滑返回", (btn, isChecked) -> {
+            if (updatingUi) return;
+            edgeBackMode = isChecked ? (edgeBackMode == 2 ? 2 : 1) : 0;
+            pushCurrentConfig();
+        });
+        LinearLayout edgeRow = new LinearLayout(this);
+        edgeRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams erlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        erlp.topMargin = dp(4);
+        smartCard.addView(edgeRow, erlp);
+        btnEdgeSmart = makeChipButton("智能防冲突(推荐)", v -> {
+            edgeBackMode = 1;
+            pushCurrentConfig();
+        });
+        btnEdgeForce = makeChipButton("全应用强制", v -> {
+            edgeBackMode = 2;
+            pushCurrentConfig();
+        });
+        LinearLayout.LayoutParams elp1 = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        elp1.rightMargin = dp(4);
+        LinearLayout.LayoutParams elp2 = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        elp2.leftMargin = dp(4);
+        edgeRow.addView(btnEdgeSmart, elp1);
+        edgeRow.addView(btnEdgeForce, elp2);
+        TextView smartHint = makeLabel(
+                "需开启「返回」无障碍服务以感知控制中心与表盘；左滑需水平主导(dx>1.8×dy)防纵滑误触",
+                10f, COL_SUBTEXT, false);
+        LinearLayout.LayoutParams shlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        shlp.topMargin = dp(5);
+        smartCard.addView(smartHint, shlp);
+        root.addView(smartCard);
 
         // 7. Accel + Samsung CS40L26 Haptic + Invert + reset card
         LinearLayout optCard = makeCard();
@@ -567,10 +640,13 @@ public class MainActivity extends Activity {
     private void pushCurrentConfig() {
         String cmd = String.format(
                 Locale.US,
-                "SET enabled=%d mode=%s sens=%d right_only=%d arc_min=%d arc_max=%d invert=%d accel=%d haptic=%d haptic_strength=%d",
+                "SET enabled=%d mode=%s sens=%d right_only=%d arc_min=%d arc_max=%d invert=%d accel=%d "
+                        + "haptic=%d haptic_strength=%d full_ring=%d ctrl_horiz=%d wf_horiz=%d edge_back=%d",
                 enabled ? 1 : 0, mode, sensitivity,
                 rightOnly ? 1 : 0, arcMin, arcMax, invert ? 1 : 0, accel ? 1 : 0,
-                haptic ? 1 : 0, hapticStrength);
+                haptic ? 1 : 0, hapticStrength,
+                fullRingAfterRight ? 1 : 0, ctrlPanelHoriz ? 1 : 0,
+                watchfaceHoriz ? 1 : 0, edgeBackMode);
         refreshUi();
         sendDaemonCommand(cmd, true);
     }
@@ -586,7 +662,7 @@ public class MainActivity extends Activity {
                     sock.connect(InetAddress.getByName(DAEMON_HOST), DAEMON_PORT);
                     byte[] tx = (cmd + "\n").getBytes(StandardCharsets.UTF_8);
                     sock.send(new DatagramPacket(tx, tx.length));
-                    byte[] rx = new byte[512];
+                    byte[] rx = new byte[1024];
                     DatagramPacket in = new DatagramPacket(rx, rx.length);
                     sock.receive(in);
                     // Reject potentially truncated packets rather than infer settings.
@@ -628,6 +704,12 @@ public class MainActivity extends Activity {
         accel = reply.integer("accel") == 1;
         haptic = reply.integerOrDefault("haptic", 1) == 1;
         if (!draggingHapticSeek) hapticStrength = reply.integerOrDefault("haptic_strength", 55);
+        fullRingAfterRight = reply.integerOrDefault("full_ring", 1) == 1;
+        ctrlPanelHoriz = reply.integerOrDefault("ctrl_horiz", 1) == 1;
+        watchfaceHoriz = reply.integerOrDefault("wf_horiz", 1) == 1;
+        edgeBackMode = reply.integerOrDefault("edge_back", 1);
+        String f = reply.string("focus");
+        focusMode = (f != null) ? f : "normal";
         lastAngle = reply.integer("angle");
         totalEvents = reply.counter("total");
         passedEvents = reply.counter("passed");
@@ -666,6 +748,12 @@ public class MainActivity extends Activity {
         return String.format(Locale.US, "%.1f点 (%d/60)", hour, angle);
     }
 
+    private String formatFocusLabel(String focus) {
+        if ("ctrl_panel".equals(focus)) return "控制中心(横翻)";
+        if ("watchface".equals(focus)) return "表盘/卡片(横切)";
+        return "普通列表(纵滚)";
+    }
+
     private void refreshUi() {
         updatingUi = true;
         try {
@@ -687,12 +775,13 @@ public class MainActivity extends Activity {
                 telemetryText.setText("实时状态不可用，等待有效回复");
             } else if (lastAngle >= 0) {
                 telemetryText.setText(String.format(
-                        Locale.US, "当前位置: %s\n生效 %d · 拦截 %d (总 %d)",
-                        formatClockHour(lastAngle), passedEvents, filteredEvents, totalEvents));
+                        Locale.US, "位置: %s · %s\n生效 %d · 拦截 %d (总 %d)",
+                        formatClockHour(lastAngle), formatFocusLabel(focusMode),
+                        passedEvents, filteredEvents, totalEvents));
             } else {
                 telemetryText.setText(String.format(
-                        Locale.US, "滑动右侧边缘查看实时位置\n生效 %d · 拦截 %d",
-                        passedEvents, filteredEvents));
+                        Locale.US, "滑动右侧边缘查看位置 · %s\n生效 %d · 拦截 %d",
+                        formatFocusLabel(focusMode), passedEvents, filteredEvents));
             }
 
             // Do not write unverified defaults while disconnected / loading.
@@ -701,14 +790,21 @@ public class MainActivity extends Activity {
             btnModeTouch.setEnabled(connected);
             sensSeekBar.setEnabled(connected);
             rightOnlySwitch.setEnabled(connected);
+            fullRingSwitch.setEnabled(connected && rightOnly);
             btnArcHalf.setEnabled(connected);
             btnArcTight.setEnabled(connected);
             btnArcFull.setEnabled(connected);
+            ctrlHorizSwitch.setEnabled(connected);
+            wfHorizSwitch.setEnabled(connected);
+            edgeBackSwitch.setEnabled(connected);
+            btnEdgeSmart.setEnabled(connected);
+            btnEdgeForce.setEnabled(connected);
             accelSwitch.setEnabled(connected);
             hapticSwitch.setEnabled(connected);
             hapticSeekBar.setEnabled(connected && haptic);
             invertSwitch.setEnabled(connected);
             btnReset.setEnabled(connected);
+
             enableSwitch.setChecked(enabled);
             boolean isRotary = "rotary".equals(mode);
             styleToggleButton(btnModeRotary, isRotary);
@@ -723,16 +819,27 @@ public class MainActivity extends Activity {
             updateSensLabel();
 
             rightOnlySwitch.setChecked(rightOnly);
+            fullRingSwitch.setChecked(fullRingAfterRight);
             if (!rightOnly) {
-                arcSummaryText.setText("当前范围: 全圈 360° 均响应");
+                arcSummaryText.setText("当前范围: 全圈 360° 随时响应");
+            } else if (fullRingAfterRight) {
+                arcSummaryText.setText(String.format(
+                        Locale.US, "起始激活弧: %s ~ %s (激活后可整圈连滑，停顿0.45s复位)",
+                        formatClockHour(arcMin), formatClockHour(arcMax)));
             } else {
                 arcSummaryText.setText(String.format(
-                        Locale.US, "当前有效弧段: %s ~ %s (左侧误触自动屏蔽)",
+                        Locale.US, "当前有效弧段: %s ~ %s (左侧严格屏蔽)",
                         formatClockHour(arcMin), formatClockHour(arcMax)));
             }
             styleToggleButton(btnArcHalf, rightOnly && arcMin == 0 && arcMax == 30);
             styleToggleButton(btnArcTight, rightOnly && arcMin == 5 && arcMax == 25);
             styleToggleButton(btnArcFull, !rightOnly);
+
+            ctrlHorizSwitch.setChecked(ctrlPanelHoriz);
+            wfHorizSwitch.setChecked(watchfaceHoriz);
+            edgeBackSwitch.setChecked(edgeBackMode != 0);
+            styleToggleButton(btnEdgeSmart, edgeBackMode == 1);
+            styleToggleButton(btnEdgeForce, edgeBackMode == 2);
 
             accelSwitch.setChecked(accel);
             hapticSwitch.setChecked(haptic);

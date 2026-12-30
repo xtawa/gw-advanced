@@ -228,16 +228,18 @@ on boot
     write /sys/class/power_supply/battery/siop_level 100
 
     # Exynos W1000 (s5e5535: 4x Cortex-A55 cpu0..3 + 1x Cortex-A78 cpu4) power & heat tuning:
+    # Preserves all kernel/PMIC thermal, battery, and JEITA safety cutoffs intact.
     write /dev/cpuset/background/cpus 0-1
     write /dev/cpuset/system-background/cpus 0-2
     write /dev/cpuset/restricted/cpus 0-1
-    write /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq 1300000
-    write /sys/devices/system/cpu/cpufreq/policy0/schedutil/up_rate_limit_us 4000
+    write /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq 1200000
+    write /sys/devices/system/cpu/cpufreq/policy0/schedutil/up_rate_limit_us 5000
     write /sys/devices/system/cpu/cpufreq/policy0/schedutil/down_rate_limit_us 500
-    write /sys/devices/system/cpu/cpufreq/policy4/schedutil/up_rate_limit_us 4000
+    write /sys/devices/system/cpu/cpufreq/policy4/schedutil/up_rate_limit_us 10000
     write /sys/devices/system/cpu/cpufreq/policy4/schedutil/down_rate_limit_us 500
     write /sys/module/workqueue/parameters/power_efficient Y
-    write /proc/sys/vm/dirty_writeback_centisecs 1500
+    write /proc/sys/vm/dirty_writeback_centisecs 3000
+    write /proc/sys/vm/laptop_mode 5
 
     # Reinforce Stage-2 audio policy, WFD disable, OAF pairing, & memfd overrides
     setprop sys.use_memfd true

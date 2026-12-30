@@ -531,6 +531,55 @@ def generate_bridge(
             lines.append(f"(allow {src_dom} {dst_dom} (fd (use)))")
             lines.append(f"(allow {dst_dom} {src_dom} (fd (use)))")
 
+    # Silence recurring runtime auditd AVC storms observed on OWW261 A.318 / SM-L705F
+    # (major standby wakeup & logd overhead reduction + clean NFC/media/RenderThread operation).
+    if "storaged" in all_known_types:
+        lines.append("(allow gw_oww251_bridge storaged (binder (call transfer)))")
+        lines.append("(allow storaged gw_oww251_bridge (binder (call transfer)))")
+    if "system_server" in all_known_types:
+        lines.append("(allow gw_oww251_bridge system_server (unix_stream_socket (read write getattr getopt setopt)))")
+        lines.append("(allow system_server gw_oww251_bridge (unix_stream_socket (read write getattr getopt setopt)))")
+    if "settings_service" in all_known_types:
+        lines.append("(allow gw_oww251_bridge settings_service (service_manager (find)))")
+    for app_dom in ("system_app", "platform_app", "priv_app", "untrusted_app",
+                    "untrusted_app_29", "untrusted_app_27", "untrusted_app_25"):
+        if app_dom in all_known_types:
+            if app_dom in ("system_app", "platform_app", "priv_app"):
+                lines.append(f"(allow {app_dom} gw_oww251_bridge (binder (call transfer)))")
+                lines.append(f"(allow gw_oww251_bridge {app_dom} (binder (call transfer)))")
+            if "vendor_default_prop" in all_known_types:
+                lines.append(f"(allow {app_dom} vendor_default_prop (file (read open getattr map)))")
+            if "default_android_service" in all_known_types:
+                lines.append(f"(allow {app_dom} default_android_service (service_manager (find)))")
+    if "system_app" in all_known_types and "tmpfs" in all_known_types:
+        lines.append("(allow system_app tmpfs (file (read write getattr map)))")
+    if "hal_nfc_default" in all_known_types:
+        if "servicemanager" in all_known_types:
+            lines.append("(allow hal_nfc_default servicemanager (binder (call transfer)))")
+        if "default_android_service" in all_known_types:
+            lines.append("(allow hal_nfc_default default_android_service (service_manager (add find)))")
+        if "hal_nfc_service" in all_known_types:
+            lines.append("(allow hal_nfc_default hal_nfc_service (service_manager (add find)))")
+        if "default_prop" in all_known_types:
+            lines.append("(allow hal_nfc_default default_prop (file (read open getattr map)))")
+    if "hal_sensors_default" in all_known_types:
+        if "sysfs_ski_display_writable" in all_known_types:
+            lines.append("(allow hal_sensors_default sysfs_ski_display_writable (dir (search read open getattr)))")
+        if "sysfs_ski_display_readable" in all_known_types:
+            lines.append("(allow hal_sensors_default sysfs_ski_display_readable (file (read open getattr)))")
+    if "mediaserver" in all_known_types:
+        if "mediaextractor_tmpfs" in all_known_types:
+            lines.append("(allow mediaserver mediaextractor_tmpfs (file (read write getattr map)))")
+        if "vendor_audio_prop" in all_known_types:
+            lines.append("(allow mediaserver vendor_audio_prop (file (read open getattr map)))")
+    if "mediaswcodec" in all_known_types:
+        if "tmpfs" in all_known_types:
+            lines.append("(allow mediaswcodec tmpfs (file (read write getattr map)))")
+        if "appdomain_tmpfs" in all_known_types:
+            lines.append("(allow mediaswcodec appdomain_tmpfs (file (read write getattr map)))")
+        if "dmabuf_system_heap_device" in all_known_types:
+            lines.append("(allow mediaswcodec dmabuf_system_heap_device (chr_file (ioctl read write open getattr map)))")
+
     if permissive_bringup:
         lines.append("")
         lines.append("; --- 5. Stage-1 + Stage-2 bringup per-domain permissive (honored by SM-L705F permissive_map) ---")

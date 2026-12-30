@@ -382,6 +382,19 @@ python3 "$SCRIPT_DIR/shims/patch_swcodec_avc_delay.py" "$WORK/libcodec2_soft_avc
     -L"$SYSROOT/lib" -lnfc-nci -llog -lc++ -lc -ldl -lm "$RT_BUILTINS" "$CRT_SO_END" \
     -o "$LIB_OUT/libnfc_nci_jni.so"
 
+# 9b. libqti_performance.so -> zero-IPC no-op JNI shim (eliminates ~955/160s QTI IPerf/IIop
+#     hwservicemanager lookups & ANDR-PERF-CLIENT-SYS log spam on Exynos W1000)
+"$CLANG" "${C_BASE_FLAGS[@]}" \
+    -I"$AOSP_SRC/libnativehelper/include_jni" \
+    -I"$AOSP_SRC/libnativehelper/include" \
+    -c "$SCRIPT_DIR/shims/libqti_performance_noop.c" -o "$OBJ/libqti_performance_noop.o"
+"$CLANG" --target=armv7a-linux-androideabi30 -fuse-ld=lld -nostdlib -shared \
+    -Wl,-soname,libqti_performance.so \
+    -Wl,--hash-style=gnu -Wl,--no-undefined \
+    "$CRT_SO_BEG" "$OBJ/libqti_performance_noop.o" \
+    -L"$SYSROOT/lib" -lc "$RT_BUILTINS" "$CRT_SO_END" \
+    -o "$LIB_OUT/libqti_performance.so"
+
 # Helper to link ARM32 Android 11 PIE executables
 link_exe() {
     local obj="$1"

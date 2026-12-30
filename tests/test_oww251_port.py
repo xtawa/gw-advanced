@@ -2007,12 +2007,12 @@ def test_a319_v040_crashes_power_vibrator_bt_engmenu() -> None:
         "sleep 600",
         "ensure_watch_eng_menu_app",
         "WatchEngMenu.apk",
-        'want_ver="4"',
+        'want_ver="5"',
         "haptic_feedback_enabled 1",
     ):
         assert sym in diag_sh, f"Missing {sym} in gw_oww251_diag.sh"
 
-    # 6. Lazy gw_bezel_touch + Samsung CS40L26 bezel haptics + WatchBezelTune v4 UI
+    # 6. Lazy gw_bezel_touch + Samsung CS40L26 bezel haptics + WatchBezelTune v5 UI
     bezel_cpp = (BRIDGES_DIR / "bezel_daemon" / "gw_bezel_daemon.cpp").read_text(encoding="utf-8")
     for sym in (
         "BezelHapticClient",
@@ -2024,7 +2024,7 @@ def test_a319_v040_crashes_power_vibrator_bt_engmenu() -> None:
     bezel_java = (PORT_DIR / "apps" / "watch_bezel_tune" / "src" / "com" / "gwadvanced" / "bezeltune" / "MainActivity.java").read_text(encoding="utf-8")
     assert "haptic_strength" in bezel_java and "hapticSwitch" in bezel_java
     bezel_manifest = (PORT_DIR / "apps" / "watch_bezel_tune" / "AndroidManifest.xml").read_text(encoding="utf-8")
-    assert 'android:versionCode="4"' in bezel_manifest
+    assert 'android:versionCode="5"' in bezel_manifest
 
     # 7. Android BLE 0xaa18 descriptor handoff in libbluetooth_shim.c + NFC pvdd + dynamic reserve JNI
     bt_shim = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
@@ -2838,13 +2838,17 @@ def test_a319_v042_all_fixes_and_host_units(tmp_path: Path) -> None:
         "fnv1a32",
     ):
         assert sym in dcc_txt, f"Missing {sym} in dccservice_stub.cpp"
-    # Verify premature 1548 status=1 motion reminder was removed from SpO2 start handler
+    # Verify premature 1548 status=1 motion reminder is never emitted from SpO2 start handler
+    # (only status=0 fresh real Samsung SpO2 cache is permitted when AFE4510S ECG is busy)
     spo2_req_idx = dcc_txt.index("case kMcuMsgSpo2MeasureReq:")
     spo2_req_end = dcc_txt.index("return true;", spo2_req_idx)
     spo2_req_blk = dcc_txt[spo2_req_idx:spo2_req_end]
-    assert "encodeSpo2MeasureRespProto(" not in spo2_req_blk, (
+    assert "encodeSpo2MeasureRespProto(0, 0u, 0u, 1u)" not in spo2_req_blk
+    assert ", 1u)" not in spo2_req_blk, (
         "SpO2 START must NOT emit premature 1548 status=1 (causes HeyOxygen text overlap)"
     )
+    assert "if (emitFreshRealSpo2)" in spo2_req_blk
+    assert "encodeSpo2MeasureRespProto(freshAltM, freshSpo2Pct, 2u, 0u)" in spo2_req_blk
     assert "kMcuMsgOwStatusResp" in spo2_req_blk
 
     bezel_txt = (BRIDGES_DIR / "bezel_daemon" / "gw_bezel_daemon.cpp").read_text(encoding="utf-8")
@@ -3105,12 +3109,13 @@ def test_x3_oww261_a318_port_invariants_and_host_bt_units(tmp_path: Path) -> Non
         assert sk["ro.oppo.salemode.state"] == "3"
         assert sk["ro.adb.secure"] == "0"
         assert sk["ro.gw_port.donor"] == "oppo-watch-x3-cn-oww261-11-a.318"
-        assert sk["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.2"
-        assert sk["ro.gw_port.patch"] == "v0.4.2"
+        assert sk["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.3"
+        assert sk["ro.gw_port.patch"] == "v0.4.3"
 
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
-    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.2"
-    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.2"
+    assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.sf.lcd_density"] == "320"
+    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.3"
+    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.3"
 
     # No leaked X2 identity strings in donor metadata or prop_patches
     for part in cfg["partitions"].values():
@@ -3121,6 +3126,7 @@ def test_x3_oww261_a318_port_invariants_and_host_bt_units(tmp_path: Path) -> Non
 
     # Every static add_files entry resolves to an existing file on disk
     added_files = {f["path"]: f for f in sys_part["add_files"]}
+    sext_added_files = {f["path"]: f for f in sext_part["add_files"]}
     for part in cfg["partitions"].values():
         for f in part.get("add_files", []):
             src = f["source"]
@@ -3135,6 +3141,7 @@ def test_x3_oww261_a318_port_invariants_and_host_bt_units(tmp_path: Path) -> Non
     for req_file in (
         "system/bin/gw_bezel_daemon",
         "system/etc/permissions/android.hardware.nfc.xml",
+        "system/etc/permissions/android.software.secure_lock_screen.xml",
         "system/lib/libnfc_nci_jni.so",
         "system/apex/com.android.media.swcodec/lib/libcodec2_soft_avcdec.so",
         "system/lib/libstagefright.so",
@@ -3147,9 +3154,13 @@ def test_x3_oww261_a318_port_invariants_and_host_bt_units(tmp_path: Path) -> Non
         "system/etc/tools/WatchBezelTune.apk",
         "system/etc/tools/WatchLogRecorder.apk",
         "system/etc/tools/WatchEngMenu.apk",
+        "system/etc/tools/WatchPhotoPicker.apk",
+        "system/etc/tools/WatchKeyRemap.apk",
+        "system/etc/tools/WatchMinimalMode.apk",
         "system/reserve/HeyEcg/lib/arm/libecglib.so",
     ):
         assert req_file in added_files, f"Missing {req_file} in preadapt_config_a318.json"
+    assert "lib/libqti_performance.so" in sext_added_files, "Missing zero-IPC libqti_performance.so in system_ext"
 
     # 3. X3 init RC + build/install script invariants (and zero battery/thermal safety bypass)
     rc_txt = (x3_dir / "overlay_files" / "gw_oww261_port_a318.rc").read_text(encoding="utf-8")
@@ -3169,10 +3180,13 @@ def test_x3_oww261_a318_port_invariants_and_host_bt_units(tmp_path: Path) -> Non
     assert "preadapt_config_a318.json" in build_sh
     assert "gw_oww261_port_a318.rc" in build_sh
     assert "DONOR=oppo-watch-x3-cn-oww261-11-a.318" in build_sh
-    assert "VERSION=oww261-a318-stage2-v0.4.2" in build_sh
+    assert "VERSION=oww261-a318-stage2-v0.4.3" in build_sh
+    assert "WatchPhotoPicker.apk" in build_sh
+    assert "WatchKeyRemap.apk" in build_sh
+    assert "WatchMinimalMode.apk" in build_sh
     assert "reserve_libs" in build_sh
     install_sh = install_sh_path.read_text(encoding="utf-8")
-    assert "/sdcard/oww261_a318_stage2_v0.4.2" in install_sh
+    assert "/sdcard/oww261_a318_stage2_v0.4.3" in install_sh
     assert "dsu_install_on_watch.sh" in install_sh
 
     # 4. Host C execution test of libbluetooth_shim.c dynamic X3 vs X2 naming via mocked __system_property_get
@@ -3264,3 +3278,168 @@ int main(void) {{
         assert r_cc.returncode == 0, f"BT dynamic name host compile failed for {model_id}:\n{r_cc.stderr}"
         r_run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
         assert f"BT_DYNAMIC_NAME_PASS {model_id} -> {expected_base} A1B2" in r_run.stdout
+
+
+def test_x3_oww261_a318_v043_all_fixes_and_host_units(tmp_path: Path) -> None:
+    """Verify all X3 v0.4.3 fixes across NFC, Lockscreen, 320dpi, Power/Nighttime Sleep, Health/OSA/SkinTemp/60s, Touch/Bezel/Back/KeyRemap, and companion apps."""
+    import shutil
+    import subprocess
+
+    # 1. NFC DH-only config + bridge sanitizer + JNI DH-only runtime routing
+    nfc_conf = (PORT_DIR / "overlay_files" / "libnfc-nci.conf").read_text(encoding="utf-8")
+    assert "NFA_MAX_EE_SUPPORTED=0" in nfc_conf
+    assert "NXP_SE_APDU_GATE_SUPPORT=0" in nfc_conf
+    nfc12_cpp = (BRIDGES_DIR / "nfc_bridge" / "nfc12_bridge_service.cpp").read_text(encoding="utf-8")
+    assert "sanitizeHostOnlyNfcConfig" in nfc12_cpp
+    nfc_jni_cpp = (BRIDGES_DIR / "nfc_bridge" / "nfc_nci_jni_bridge.cpp").read_text(encoding="utf-8")
+    assert "resolveRuntimeEeHandle" in nfc_jni_cpp and "hasOffHostEe" in nfc_jni_cpp
+
+    # 2. Lockscreen secure_lock_screen XML + 320dpi composer default + zero-IPC libqti_performance_noop.c
+    lock_xml = (PORT_DIR / "overlay_files" / "android.software.secure_lock_screen.xml").read_text(encoding="utf-8")
+    assert 'android.software.secure_lock_screen' in lock_xml
+    assert 'android.software.device_admin' in lock_xml
+    comp_cpp = (BRIDGES_DIR / "composer_drm_bridge" / "composer_drm_bridge.cpp").read_text(encoding="utf-8")
+    assert "kDefaultDpiX1000 = 320000" in comp_cpp
+
+    qti_c = (PORT_DIR / "shims" / "libqti_performance_noop.c").resolve()
+    assert qti_c.is_file()
+    qti_txt = qti_c.read_text(encoding="utf-8")
+    for fn_name in (
+        "native_perf_lock_acq",
+        "native_perf_lock_rel",
+        "native_perf_hint",
+        "native_perf_get_feedback",
+        "native_perf_io_prefetch_start",
+        "native_perf_uxEngine_events",
+        "native_perf_uxEngine_trigger",
+        "JNI_OnLoad",
+    ):
+        assert fn_name in qti_txt, f"Missing {fn_name} in libqti_performance_noop.c"
+    gcc = shutil.which("gcc")
+    assert gcc is not None
+    javac = shutil.which("javac")
+    assert javac is not None
+    jdk_inc = Path(javac).resolve().parent.parent / "include"
+    qti_so = tmp_path / "libqti_performance_host.so"
+    r_qti = subprocess.run(
+        [
+            gcc,
+            "-std=gnu11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-shared",
+            "-fPIC",
+            f"-I{jdk_inc}",
+            f"-I{jdk_inc / 'linux'}",
+            str(qti_c),
+            "-o",
+            str(qti_so),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert r_qti.returncode == 0, f"libqti_performance_noop.c host compile failed:\n{r_qti.stderr}"
+
+    # 3. Runtime diag script & SELinux AVC cleanup invariants
+    diag_sh = (PORT_DIR / "overlay_files" / "gw_oww251_diag.sh").read_text(encoding="utf-8")
+    for sym in (
+        "device_deep_sleep 0",
+        "stay_on_while_plugged_in 0",
+        "aod_switch_watchface",
+        "doze_enabled 0",
+        "hidden_api_policy 1",
+        "captive_portal_mode 0",
+        "connect.rom.miui.com/generate_204",
+        "camera_assistant_ability 1",
+        "com.heytap.wearable.temperature android.permission.BODY_SENSORS",
+        "com.heytap.wearable.osa android.permission.BODY_SENSORS",
+        "com.oplus.wearable.safety android.permission.CALL_PHONE",
+        "ensure_watch_photo_picker_app",
+        "ensure_watch_key_remap_app",
+        "ensure_watch_minimal_mode_app",
+        "com.gwadvanced.minimalmode WRITE_SETTINGS allow",
+    ):
+        assert sym in diag_sh, f"Missing {sym} in gw_oww251_diag.sh"
+
+    selinux_py = (PORT_DIR / "selinux" / "generate_202504_bridge.py").read_text(encoding="utf-8")
+    for sym in ("storaged", "settings_service", "vendor_default_prop", "mediaextractor_tmpfs", "appdomain_tmpfs"):
+        assert sym in selinux_py, f"Missing SELinux AVC rule for {sym}"
+
+    # 4. SensorHub / MCU / Health (Lift-to-Wake 372 + SleepMode 3329, 24h scheduler, MLX90632 SkinTemp, HeyOsa, AFE4510S exclusion, Password/BmSwitch/Safety)
+    dcc_cpp = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "kMcuMsgPreferenceBody",
+        "parsePreferenceLiftWristSwitch",
+        "isLiftWristAllowedLocked",
+        "mSleepModeActive",
+        "kMcuMsgHealthSwitchSet",
+        "parseHealthSwitchMcuSet",
+        "kMcuMsgTempDetailReq",
+        "kMcuMsgTempStateSet",
+        "encodeTemperatureStatsPacketProto",
+        "encodeOsaActiveProto",
+        "encodeOsaStateProto",
+        "encodeOsaDataProto",
+        "kDccEventTypeAfeEcgActive",
+        "onAfeEcgActiveEvent",
+        "kAfeEcgCooldownMs",
+        "encodeBmSwitchResponseProto",
+        "camera_assistant_ability",
+        "3347",
+        "17165",
+    ):
+        assert sym in dcc_cpp, f"Missing {sym} in dccservice_stub.cpp"
+
+    sens_cpp = (BRIDGES_DIR / "sensors_bridge" / "sensors21_bridge_service.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "kDccEventTypeAfeEcgActive",
+        "notifyDccAfeEcgActive",
+        "extractEmbeddedPpgFromSamsungEcgPacket",
+    ):
+        assert sym in sens_cpp, f"Missing {sym} in sensors21_bridge_service.cpp"
+
+    # 5. Live host C++17 compile + --self-test execution of gw_bezel_daemon v3 (Touch v3, RightArc->360, CtrlPanel/WatchFace horiz, EdgeBack, KeyRemap/Siren)
+    gxx = shutil.which("g++")
+    assert gxx is not None
+    (tmp_path / "log").mkdir(exist_ok=True)
+    (tmp_path / "log" / "log.h").write_text(
+        "#pragma once\n"
+        "#include <stdio.h>\n"
+        "#define ALOGV(...) do {} while (0)\n"
+        "#define ALOGD(...) do {} while (0)\n"
+        "#define ALOGI(...) do {} while (0)\n"
+        "#define ALOGW(...) do {} while (0)\n"
+        "#define ALOGE(...) do {} while (0)\n",
+        encoding="utf-8",
+    )
+    bezel_src = (BRIDGES_DIR / "bezel_daemon" / "gw_bezel_daemon.cpp").resolve()
+    bezel_txt = bezel_src.read_text(encoding="utf-8")
+    assert "com.gwadvanced.minimalmode/.MinimalClockActivity" in bezel_txt
+    bezel_exe = tmp_path / "gw_bezel_daemon_host"
+    r_bz = subprocess.run(
+        [gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2", f"-I{tmp_path}", str(bezel_src), "-lpthread", "-ldl", "-o", str(bezel_exe)],
+        capture_output=True,
+        text=True,
+    )
+    assert r_bz.returncode == 0, f"gw_bezel_daemon.cpp host compile failed:\n{r_bz.stderr}"
+    r_bz_run = subprocess.run([str(bezel_exe), "--self-test"], capture_output=True, text=True, check=True)
+    assert "[PASS] gw_bezel_daemon" in r_bz_run.stdout
+    assert "RightArc->360" in r_bz_run.stdout
+    assert "KeyRemap/Siren" in r_bz_run.stdout
+
+    # 6. Pure-source companion apps exist with ZERO binary blobs committed
+    banned_suffixes = {".so", ".apk", ".img", ".zip", ".bin", ".o", ".a", ".pem", ".jks", ".dex", ".png"}
+    for app_dir_name, req_files in (
+        ("watch_photo_picker", ["AndroidManifest.xml", "build_apk.sh", "src/com/gwadvanced/photopicker/PhotoPickerActivity.java", "src/com/gwadvanced/photopicker/PhotoContentProvider.java"]),
+        ("watch_key_siren", ["AndroidManifest.xml", "build_apk.sh", "src/com/gwadvanced/keyremap/SirenService.java", "src/com/gwadvanced/keyremap/SirenActivity.java", "src/com/gwadvanced/keyremap/MainActivity.java"]),
+        ("watch_minimal_mode", ["AndroidManifest.xml", "build_apk.sh", "src/com/gwadvanced/minimalmode/MinimalClockActivity.java", "src/com/gwadvanced/minimalmode/PowerStateController.java"]),
+    ):
+        app_dir = PORT_DIR / "apps" / app_dir_name
+        assert app_dir.is_dir(), f"Missing companion app dir: {app_dir}"
+        for rf in req_files:
+            assert (app_dir / rf).is_file(), f"Missing {rf} in {app_dir_name}"
+        for p in app_dir.rglob("*"):
+            if p.is_file():
+                assert p.suffix.lower() not in banned_suffixes, f"Binary committed in {app_dir_name}: {p}"
+

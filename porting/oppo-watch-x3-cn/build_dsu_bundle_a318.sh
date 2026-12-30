@@ -1,21 +1,22 @@
 #!/usr/bin/env bash
 # Reproducible China OPPO Watch X3 (OWW261_11_A.318, project 25901, ColorOS 17.0.0 Watch 8.0)
-# -> SM-L705F Stage-2 EROFS DSU Bundle Builder (v0.4.2)
+# -> SM-L705F Stage-2 EROFS DSU Bundle Builder (v0.4.3)
 #
 # Reuses all shared Android 11 ARM32 HAL bridges, shims, SELinux bridge generator, and
 # companion Watch* apps from ../oppo-watch-x2-cn/ while applying X3-specific identity props
-# (OWW261 / 25901 / XL901 / SKU 00202511 / Simple.ogg), dynamic BT model name ("OPPO Watch X3"),
-# 140-method NFC JNI bridge, and X3 /system/reserve/* JNI .so pre-extraction.
+# (OWW261 / 25901 / XL901 / SKU 00202511 / Simple.ogg), 320dpi density, dynamic BT model
+# name ("OPPO Watch X3"), DH-only 140-method NFC JNI bridge, zero-IPC QPerformance stub,
+# and X3 /system/reserve/* JNI .so pre-extraction.
 #
 # Usage:
 #   ./build_dsu_bundle_a318.sh \
 #     (--oww-parts /path/to/oww261_a318/parts | --oww-zip /path/to/OWW261_11_OTA_3180_all_*.zip) \
 #     --vendor-selinux  /path/to/l705f/vendor/etc/selinux \
 #     --odm-selinux     /path/to/l705f/odm/etc/selinux \
-#     --out-dir         /path/to/dsu_out_oww261_a318_v0.4.2 \
+#     --out-dir         /path/to/dsu_out_oww261_a318_v0.4.3 \
 #     [--vendor-root    /path/to/l705f/vendor/root] \
 #     [--aosp-src       /home/antigravity/twrp_build/src] \
-#     [--work-dir       /path/to/build_oww261_v0.4.2] \
+#     [--work-dir       /path/to/build_oww261_v0.4.3] \
 #     [--erofs-bin-dir  /path/to/erofs-utils-1.8.9/bin] \
 #     [--aosp-bt-lib    /path/to/libbluetooth_aosp11.so] \
 #     [--bakasu-apk     /path/to/BakaSU-Wear.apk] \
@@ -51,28 +52,34 @@ WATCH_BACK_APK="${WATCH_BACK_KEY_APK:-}"
 WATCH_BEZEL_APK="${WATCH_BEZEL_TUNE_APK:-}"
 WATCH_LOGREC_APK="${WATCH_LOG_RECORDER_APK:-}"
 WATCH_ENGMENU_APK="${WATCH_ENG_MENU_APK:-}"
+WATCH_PHOTOPICKER_APK="${WATCH_PHOTO_PICKER_APK:-}"
+WATCH_KEYREMAP_APK="${WATCH_KEY_REMAP_APK:-}"
+WATCH_MINIMAL_APK="${WATCH_MINIMAL_MODE_APK:-}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --oww-parts)         OWW_PARTS="$2"; shift 2 ;;
-        --oww-zip)           OWW_ZIP="$2"; shift 2 ;;
-        --vendor-selinux)    VENDOR_SELINUX="$2"; shift 2 ;;
-        --odm-selinux)       ODM_SELINUX="$2"; shift 2 ;;
-        --vendor-root)       VENDOR_ROOT="$2"; shift 2 ;;
-        --out-dir)           OUT_DIR="$2"; shift 2 ;;
-        --aosp-src)          AOSP_SRC="$2"; shift 2 ;;
-        --work-dir)          WORK_DIR="$2"; shift 2 ;;
-        --erofs-bin-dir)     EROFS_BIN_DIR="$2"; shift 2 ;;
-        --aosp-bt-lib)       AOSP_BT_LIB="$2"; shift 2 ;;
-        --aosp-nfc-jni)      AOSP_NFC_JNI="$2"; shift 2 ;;
-        --aosp-nfc-apk)      AOSP_NFC_APK="$2"; shift 2 ;;
-        --bakasu-apk)        BAKASU_APK="$2"; shift 2 ;;
-        --mt-manager-apk)    MT_APK="$2"; shift 2 ;;
-        --watch-back-apk)    WATCH_BACK_APK="$2"; shift 2 ;;
-        --watch-bezel-apk)   WATCH_BEZEL_APK="$2"; shift 2 ;;
-        --watch-logrec-apk)  WATCH_LOGREC_APK="$2"; shift 2 ;;
-        --watch-engmenu-apk) WATCH_ENGMENU_APK="$2"; shift 2 ;;
-        --run-full-qemu)     RUN_FULL_QEMU=1; shift ;;
+        --oww-parts)             OWW_PARTS="$2"; shift 2 ;;
+        --oww-zip)               OWW_ZIP="$2"; shift 2 ;;
+        --vendor-selinux)        VENDOR_SELINUX="$2"; shift 2 ;;
+        --odm-selinux)           ODM_SELINUX="$2"; shift 2 ;;
+        --vendor-root)           VENDOR_ROOT="$2"; shift 2 ;;
+        --out-dir)               OUT_DIR="$2"; shift 2 ;;
+        --aosp-src)              AOSP_SRC="$2"; shift 2 ;;
+        --work-dir)              WORK_DIR="$2"; shift 2 ;;
+        --erofs-bin-dir)         EROFS_BIN_DIR="$2"; shift 2 ;;
+        --aosp-bt-lib)           AOSP_BT_LIB="$2"; shift 2 ;;
+        --aosp-nfc-jni)          AOSP_NFC_JNI="$2"; shift 2 ;;
+        --aosp-nfc-apk)          AOSP_NFC_APK="$2"; shift 2 ;;
+        --bakasu-apk)            BAKASU_APK="$2"; shift 2 ;;
+        --mt-manager-apk)        MT_APK="$2"; shift 2 ;;
+        --watch-back-apk)        WATCH_BACK_APK="$2"; shift 2 ;;
+        --watch-bezel-apk)       WATCH_BEZEL_APK="$2"; shift 2 ;;
+        --watch-logrec-apk)      WATCH_LOGREC_APK="$2"; shift 2 ;;
+        --watch-engmenu-apk)     WATCH_ENGMENU_APK="$2"; shift 2 ;;
+        --watch-photopicker-apk) WATCH_PHOTOPICKER_APK="$2"; shift 2 ;;
+        --watch-keyremap-apk)    WATCH_KEYREMAP_APK="$2"; shift 2 ;;
+        --watch-minimal-apk)     WATCH_MINIMAL_APK="$2"; shift 2 ;;
+        --run-full-qemu)         RUN_FULL_QEMU=1; shift ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
@@ -99,7 +106,7 @@ if echo "${MKFS_VER:-}" | grep -qE '^1\.[0-7](\.|$)'; then
     exit 1
 fi
 
-[ -n "$WORK_DIR" ] || WORK_DIR="${OUT_DIR}/../build_oww261_v0.4.2"
+[ -n "$WORK_DIR" ] || WORK_DIR="${OUT_DIR}/../build_oww261_v0.4.3"
 BRIDGES_DIR="${WORK_DIR}/bridges"
 SELINUX_SRC="${WORK_DIR}/selinux_src"
 SELINUX_OUT="${WORK_DIR}/selinux"
@@ -308,10 +315,13 @@ stage_source_apk() {
     echo "[PASS] Staged ${apk_name} (sha256=${sha:0:16}...)"
 }
 
-stage_source_apk "$WATCH_BACK_APK"    "WatchBackKey.apk"     "watch_back_key"
-stage_source_apk "$WATCH_BEZEL_APK"   "WatchBezelTune.apk"   "watch_bezel_tune"
-stage_source_apk "$WATCH_LOGREC_APK"  "WatchLogRecorder.apk" "watch_log_recorder"
-stage_source_apk "$WATCH_ENGMENU_APK" "WatchEngMenu.apk"     "watch_eng_menu"
+stage_source_apk "$WATCH_BACK_APK"        "WatchBackKey.apk"     "watch_back_key"
+stage_source_apk "$WATCH_BEZEL_APK"       "WatchBezelTune.apk"   "watch_bezel_tune"
+stage_source_apk "$WATCH_LOGREC_APK"      "WatchLogRecorder.apk" "watch_log_recorder"
+stage_source_apk "$WATCH_ENGMENU_APK"     "WatchEngMenu.apk"     "watch_eng_menu"
+stage_source_apk "$WATCH_PHOTOPICKER_APK" "WatchPhotoPicker.apk" "watch_photo_picker"
+stage_source_apk "$WATCH_KEYREMAP_APK"    "WatchKeyRemap.apk"    "watch_key_siren"
+stage_source_apk "$WATCH_MINIMAL_APK"     "WatchMinimalMode.apk" "watch_minimal_mode"
 
 # Auto-discover optional clean AOSP 11 ARM32 libnfc_nci_jni.so override
 if [ -z "$AOSP_NFC_JNI" ] && [ -n "$AOSP_BT_LIB" ]; then
@@ -779,9 +789,9 @@ fi
     cat > MANIFEST.env <<EOF
 DONOR=oppo-watch-x3-cn-oww261-11-a.318
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=oww261-a318-stage2-v0.4.2
-MILESTONE=STAGE2_COLOROS17_OWW261_A318_FULL_X2_V042_PORT_BT_X3_NFC_140_SKU_25901
-STATUS=STAGE2_OWW261_A318_V042_VERIFIED
+VERSION=oww261-a318-stage2-v0.4.3
+MILESTONE=STAGE2_COLOROS17_OWW261_A318_V043_SLEEP_POWER_HEALTH_TOUCH_BEZEL_NFC_SIREN_MINIMAL
+STATUS=STAGE2_OWW261_A318_V043_VERIFIED
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-fec2-rsa4096
 SYSTEM_BYTES=$(stat -c%s system.img)
 SYSTEM_EXT_BYTES=$(stat -c%s system_ext.img)

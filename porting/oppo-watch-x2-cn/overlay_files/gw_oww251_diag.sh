@@ -231,6 +231,12 @@ LOGREC_APP_DONE_FLAG="/dev/.oww251_watchlogrec_checked"
 LOGREC_APP_LOCK_DIR="/dev/.oww251_watchlogrec_lock"
 ENGMENU_APP_DONE_FLAG="/dev/.oww251_watchengmenu_checked"
 ENGMENU_APP_LOCK_DIR="/dev/.oww251_watchengmenu_lock"
+PHOTOPICKER_APP_DONE_FLAG="/dev/.oww251_watchphotopicker_checked"
+PHOTOPICKER_APP_LOCK_DIR="/dev/.oww251_watchphotopicker_lock"
+KEYREMAP_APP_DONE_FLAG="/dev/.oww251_watchkeyremap_checked"
+KEYREMAP_APP_LOCK_DIR="/dev/.oww251_watchkeyremap_lock"
+MINIMALMODE_APP_DONE_FLAG="/dev/.oww251_watchminimalmode_checked"
+MINIMALMODE_APP_LOCK_DIR="/dev/.oww251_watchminimalmode_lock"
 RTOS_PS_DONE_FLAG="/dev/.oww251_rtos_ps_disabled"
 BT_KEEPALIVE_DONE_FLAG="/dev/.oww251_bt_keepalive_done"
 BEZEL_DONE_FLAG="/dev/.oww251_bezel_enabled"
@@ -389,7 +395,9 @@ ensure_watch_back_app() {
     [ -f "$BACK_APK" ] || { touch "$BACK_DONE_FLAG" 2>/dev/null || true; return 0; }
     mkdir "$BACK_LOCK_DIR" 2>/dev/null || return 0
     rc=1
-    if ! /system/bin/cmd package path com.gwadvanced.watchback 2>/dev/null | grep -q "^package:"; then
+    want_ver="2"
+    cur_ver="$(/system/bin/dumpsys package com.gwadvanced.watchback 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' || true)"
+    if ! watch_bezel_version_ok "$cur_ver" "$want_ver"; then
         apk_sz="$(wc -c < "$BACK_APK" 2>/dev/null | tr -d ' ' || echo 0)"
         inst_out=""
         if [ "${apk_sz:-0}" -gt 0 ]; then
@@ -398,9 +406,11 @@ ensure_watch_back_app() {
         if ! echo "$inst_out" | grep -qi "Success"; then
             inst_out="$(/system/bin/pm install -r "$BACK_APK" 2>&1 || true)"
         fi
-        echo "--- [Tools] WatchBackKey install (${apk_sz} B): ${inst_out} ---" >> "$LOG"
+        echo "--- [Tools] WatchBackKey install v${want_ver} (${apk_sz} B, prev=${cur_ver:-none}): ${inst_out} ---" >> "$LOG"
     fi
-    if /system/bin/cmd package path com.gwadvanced.watchback 2>/dev/null | grep -q "^package:"; then
+    cur_ver="$(/system/bin/dumpsys package com.gwadvanced.watchback 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' || true)"
+    if watch_bezel_version_ok "$cur_ver" "$want_ver" &&
+       /system/bin/cmd package path com.gwadvanced.watchback 2>/dev/null | grep -q "^package:"; then
         SVC="com.gwadvanced.watchback/com.gwadvanced.watchback.BackAccessibilityService"
         CUR_A11Y="$(/system/bin/cmd settings get secure enabled_accessibility_services 2>/dev/null | tr -d '\r\n' || true)"
         case "$CUR_A11Y" in
@@ -414,7 +424,7 @@ ensure_watch_back_app() {
                 ;;
         esac
         /system/bin/cmd settings put secure accessibility_enabled 1 >/dev/null 2>&1 || true
-        echo "--- [Tools] WatchBackKey ready + BackAccessibilityService enabled ---" >> "$LOG"
+        echo "--- [Tools] WatchBackKey ready v${cur_ver} + BackAccessibilityService enabled ---" >> "$LOG"
         touch "$BACK_DONE_FLAG" 2>/dev/null || true
         rc=0
     fi
@@ -450,11 +460,46 @@ ensure_bt_doze_keepalive() {
     done
     # Keep BMManager in SMART mode (0), never dormant BALANCE mode (1).
     /system/bin/cmd settings put system smart_mode_switch 0 >/dev/null 2>&1 || true
-    # Disable dock Dream/screensaver so wireless charging never traps display in Doze/stay-on.
+    # Disable BES2700 nighttime DeepinSleepManager (23:00-05:30 default) which acquires
+    # *DeepinSleepManager* wakelock and attempts nonexistent /proc/switch/lcd MCU handoff.
+    /system/bin/cmd settings put system device_deep_sleep 0 >/dev/null 2>&1 || true
+    # Disable dock Dream/screensaver & charger stay-on so screen always sleeps cleanly day & night.
     /system/bin/cmd settings put secure screensaver_enabled 0 >/dev/null 2>&1 || true
     /system/bin/cmd settings put secure screensaver_activate_on_dock 0 >/dev/null 2>&1 || true
     /system/bin/cmd settings put secure screensaver_activate_on_sleep 0 >/dev/null 2>&1 || true
-    echo "--- [BT KeepAlive] Whitelisted HeyTap OAF/BT packages from Doze, smart_mode=0, dock screensaver=0 ---" >> "$LOG"
+    /system/bin/cmd settings put global stay_on_while_plugged_in 0 >/dev/null 2>&1 || true
+    # When user has WatchFace AOD OFF, prevent AppAodController's default app list from
+    # silently forcing doze_enabled=1 (which routes timeouts into AodDreamService instead of Asleep).
+    wf_aod="$(/system/bin/cmd settings get system aod_switch_watchface 2>/dev/null | tr -d '\r\n' || true)"
+    legacy_aod="$(/system/bin/cmd settings get system always_on_screen 2>/dev/null | tr -d '\r\n' || true)"
+    if [ "$wf_aod" != "1" ] && [ "$legacy_aod" != "1" ]; then
+        /system/bin/cmd settings put global aod_switch_apps "" >/dev/null 2>&1 || true
+        /system/bin/cmd settings put global aod_switch_all_apps 0 >/dev/null 2>&1 || true
+        /system/bin/cmd settings put system aod_switch_watchface_time 0 >/dev/null 2>&1 || true
+        /system/bin/cmd settings put secure doze_enabled 0 >/dev/null 2>&1 || true
+    fi
+    # Unblock IJKPlayer / third-party watch media JNI reflection (MediaDrm$ProvisionRequest/KeyRequest)
+    # and prevent CN captive-portal probe failures (gstatic.com blocked in CN) from triggering
+    # WifiSwitchManager's close_wifi_switch alarm mid-playback (fixes Bilibili video load failures).
+    /system/bin/cmd settings put global hidden_api_policy 1 >/dev/null 2>&1 || true
+    /system/bin/cmd settings put global captive_portal_mode 0 >/dev/null 2>&1 || true
+    /system/bin/cmd settings put global captive_portal_detection_enabled 0 >/dev/null 2>&1 || true
+    /system/bin/cmd settings put global captive_portal_http_url "http://connect.rom.miui.com/generate_204" >/dev/null 2>&1 || true
+    /system/bin/cmd settings put global captive_portal_https_url "https://connect.rom.miui.com/generate_204" >/dev/null 2>&1 || true
+    # Keep HeyCameraAssistant PreviewActivity natively on AP (instead of BES2700 MCU handoff)
+    /system/bin/cmd settings put global camera_assistant_ability 1 >/dev/null 2>&1 || true
+    # Pre-grant BODY_SENSORS / phone / location permissions for HeyTemperature, HeyOsa & HeySafety
+    /system/bin/pm grant com.heytap.wearable.temperature android.permission.BODY_SENSORS >/dev/null 2>&1 || true
+    /system/bin/pm grant com.heytap.wearable.osa android.permission.BODY_SENSORS >/dev/null 2>&1 || true
+    /system/bin/pm grant com.oplus.wearable.safety android.permission.CALL_PHONE >/dev/null 2>&1 || true
+    /system/bin/pm grant com.oplus.wearable.safety android.permission.BODY_SENSORS >/dev/null 2>&1 || true
+    /system/bin/pm grant com.oplus.wearable.safety android.permission.ACCESS_COARSE_LOCATION >/dev/null 2>&1 || true
+    /system/bin/pm grant com.oplus.wearable.safety android.permission.ACCESS_FINE_LOCATION >/dev/null 2>&1 || true
+    # Enable 802.11 Wi-Fi PSM (keeps Wi-Fi connected at low idle current without dropping links).
+    if [ -d /sys/class/net/wlan0 ] && command -v iw >/dev/null 2>&1; then
+        iw dev wlan0 set power_save on >/dev/null 2>&1 || true
+    fi
+    echo "--- [BT/Power/WiFi] Whitelisted OAF/BT, smart_mode=0, deep_sleep=0, AOD-guard, hidden_api=1, CN captive_portal=0, camera_ability=1, health/safety grants ---" >> "$LOG"
     touch "$BT_KEEPALIVE_DONE_FLAG" 2>/dev/null || true
     return 0
 }
@@ -518,7 +563,7 @@ ensure_watch_bezel_app() {
     }
     mkdir "$BEZEL_APP_LOCK_DIR" 2>/dev/null || return 0
     rc=1
-    want_ver="4"
+    want_ver="5"
     cur_ver="$(/system/bin/dumpsys package com.gwadvanced.bezeltune 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' || true)"
     if ! watch_bezel_version_ok "$cur_ver" "$want_ver"; then
         apk_sz="$(wc -c < "$BEZEL_APK" 2>/dev/null | tr -d ' ' || echo 0)"
@@ -617,6 +662,117 @@ ensure_watch_eng_menu_app() {
     return "$rc"
 }
 
+ensure_watch_photo_picker_app() {
+    [ -f "$PHOTOPICKER_APP_DONE_FLAG" ] && return 0
+    [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
+    PHOTO_APK="/system/etc/tools/WatchPhotoPicker.apk"
+    [ -f "$PHOTO_APK" ] || {
+        echo "--- [Tools] WatchPhotoPicker APK absent; optional update skipped ---" >> "$LOG"
+        touch "$PHOTOPICKER_APP_DONE_FLAG" 2>/dev/null || true
+        return 0
+    }
+    mkdir "$PHOTOPICKER_APP_LOCK_DIR" 2>/dev/null || return 0
+    rc=1
+    want_ver="1"
+    cur_ver="$(/system/bin/dumpsys package com.gwadvanced.photopicker 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' || true)"
+    if ! watch_bezel_version_ok "$cur_ver" "$want_ver"; then
+        apk_sz="$(wc -c < "$PHOTO_APK" 2>/dev/null | tr -d ' ' || echo 0)"
+        inst_out=""
+        if [ "${apk_sz:-0}" -gt 0 ]; then
+            inst_out="$(/system/bin/cmd package install -r -S "$apk_sz" < "$PHOTO_APK" 2>&1 || true)"
+        fi
+        if ! echo "$inst_out" | grep -qi "Success"; then
+            inst_out="$(/system/bin/pm install -r "$PHOTO_APK" 2>&1 || true)"
+        fi
+        echo "--- [Tools] WatchPhotoPicker install v${want_ver} (${apk_sz} B, prev=${cur_ver:-none}): ${inst_out} ---" >> "$LOG"
+    fi
+    cur_ver="$(/system/bin/dumpsys package com.gwadvanced.photopicker 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' || true)"
+    if watch_bezel_version_ok "$cur_ver" "$want_ver" &&
+       /system/bin/cmd package path com.gwadvanced.photopicker 2>/dev/null | grep -q "^package:"; then
+        /system/bin/pm grant com.gwadvanced.photopicker android.permission.READ_EXTERNAL_STORAGE >/dev/null 2>&1 || true
+        /system/bin/pm grant com.gwadvanced.photopicker android.permission.WRITE_EXTERNAL_STORAGE >/dev/null 2>&1 || true
+        echo "--- [Tools] WatchPhotoPicker ready v${cur_ver} (com.gwadvanced.photopicker) ---" >> "$LOG"
+        touch "$PHOTOPICKER_APP_DONE_FLAG" 2>/dev/null || true
+        rc=0
+    fi
+    rmdir "$PHOTOPICKER_APP_LOCK_DIR" 2>/dev/null || true
+    return "$rc"
+}
+
+ensure_watch_key_remap_app() {
+    [ -f "$KEYREMAP_APP_DONE_FLAG" ] && return 0
+    [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
+    KEYREMAP_APK="/system/etc/tools/WatchKeyRemap.apk"
+    [ -f "$KEYREMAP_APK" ] || {
+        echo "--- [Tools] WatchKeyRemap APK absent; optional update skipped ---" >> "$LOG"
+        touch "$KEYREMAP_APP_DONE_FLAG" 2>/dev/null || true
+        return 0
+    }
+    mkdir "$KEYREMAP_APP_LOCK_DIR" 2>/dev/null || return 0
+    rc=1
+    want_ver="1"
+    cur_ver="$(/system/bin/dumpsys package com.gwadvanced.keyremap 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' || true)"
+    if ! watch_bezel_version_ok "$cur_ver" "$want_ver"; then
+        apk_sz="$(wc -c < "$KEYREMAP_APK" 2>/dev/null | tr -d ' ' || echo 0)"
+        inst_out=""
+        if [ "${apk_sz:-0}" -gt 0 ]; then
+            inst_out="$(/system/bin/cmd package install -r -S "$apk_sz" < "$KEYREMAP_APK" 2>&1 || true)"
+        fi
+        if ! echo "$inst_out" | grep -qi "Success"; then
+            inst_out="$(/system/bin/pm install -r "$KEYREMAP_APK" 2>&1 || true)"
+        fi
+        echo "--- [Tools] WatchKeyRemap install v${want_ver} (${apk_sz} B, prev=${cur_ver:-none}): ${inst_out} ---" >> "$LOG"
+    fi
+    cur_ver="$(/system/bin/dumpsys package com.gwadvanced.keyremap 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' || true)"
+    if watch_bezel_version_ok "$cur_ver" "$want_ver" &&
+       /system/bin/cmd package path com.gwadvanced.keyremap 2>/dev/null | grep -q "^package:"; then
+        /system/bin/cmd deviceidle whitelist +com.gwadvanced.keyremap >/dev/null 2>&1 || true
+        /system/bin/cmd appops set com.gwadvanced.keyremap RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true
+        /system/bin/cmd appops set com.gwadvanced.keyremap RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
+        echo "--- [Tools] WatchKeyRemap ready v${cur_ver} (com.gwadvanced.keyremap) ---" >> "$LOG"
+        touch "$KEYREMAP_APP_DONE_FLAG" 2>/dev/null || true
+        rc=0
+    fi
+    rmdir "$KEYREMAP_APP_LOCK_DIR" 2>/dev/null || true
+    return "$rc"
+}
+
+ensure_watch_minimal_mode_app() {
+    [ -f "$MINIMALMODE_APP_DONE_FLAG" ] && return 0
+    [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
+    MINIMAL_APK="/system/etc/tools/WatchMinimalMode.apk"
+    [ -f "$MINIMAL_APK" ] || {
+        echo "--- [Tools] WatchMinimalMode APK absent; optional update skipped ---" >> "$LOG"
+        touch "$MINIMALMODE_APP_DONE_FLAG" 2>/dev/null || true
+        return 0
+    }
+    mkdir "$MINIMALMODE_APP_LOCK_DIR" 2>/dev/null || return 0
+    rc=1
+    want_ver="1"
+    cur_ver="$(/system/bin/dumpsys package com.gwadvanced.minimalmode 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' || true)"
+    if ! watch_bezel_version_ok "$cur_ver" "$want_ver"; then
+        apk_sz="$(wc -c < "$MINIMAL_APK" 2>/dev/null | tr -d ' ' || echo 0)"
+        inst_out=""
+        if [ "${apk_sz:-0}" -gt 0 ]; then
+            inst_out="$(/system/bin/cmd package install -r -S "$apk_sz" < "$MINIMAL_APK" 2>&1 || true)"
+        fi
+        if ! echo "$inst_out" | grep -qi "Success"; then
+            inst_out="$(/system/bin/pm install -r "$MINIMAL_APK" 2>&1 || true)"
+        fi
+        echo "--- [Tools] WatchMinimalMode install v${want_ver} (${apk_sz} B, prev=${cur_ver:-none}): ${inst_out} ---" >> "$LOG"
+    fi
+    cur_ver="$(/system/bin/dumpsys package com.gwadvanced.minimalmode 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' || true)"
+    if watch_bezel_version_ok "$cur_ver" "$want_ver" &&
+       /system/bin/cmd package path com.gwadvanced.minimalmode 2>/dev/null | grep -q "^package:"; then
+        /system/bin/cmd appops set com.gwadvanced.minimalmode WRITE_SETTINGS allow >/dev/null 2>&1 || true
+        echo "--- [Tools] WatchMinimalMode ready v${cur_ver} (com.gwadvanced.minimalmode, WRITE_SETTINGS granted) ---" >> "$LOG"
+        touch "$MINIMALMODE_APP_DONE_FLAG" 2>/dev/null || true
+        rc=0
+    fi
+    rmdir "$MINIMALMODE_APP_LOCK_DIR" 2>/dev/null || true
+    return "$rc"
+}
+
 start_auto_hw_touch_collector() {
     [ -f "$HWLOG_STARTED_FLAG" ] && return 0
     [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
@@ -703,7 +859,8 @@ snapshot "T+0s (early core)"
 # whitelist HeyTap BT/OAF packages from Doze, unlock upper-key Home, enable clean NFC,
 # disable BES2700 RTOS EnterPowerSaverModeService, sync vibrator intensity, install
 # BakaSU-Wear.apk, MTManager.apk, WatchBackKey.apk, WatchBezelTune.apk,
-# WatchLogRecorder.apk & WatchEngMenu.apk, and mirror grab_hw_touch_logs.sh on boot_completed.
+# WatchLogRecorder.apk, WatchEngMenu.apk, WatchPhotoPicker.apk, WatchKeyRemap.apk & WatchMinimalMode.apk,
+# and mirror grab_hw_touch_logs.sh on boot_completed.
 (
     i=0
     while [ "$i" -lt 120 ]; do
@@ -717,11 +874,15 @@ snapshot "T+0s (early core)"
         ensure_watch_bezel_app || true
         ensure_watch_log_recorder_app || true
         ensure_watch_eng_menu_app || true
+        ensure_watch_photo_picker_app || true
+        ensure_watch_key_remap_app || true
+        ensure_watch_minimal_mode_app || true
         sync_vibrator_intensity || true
         if [ -f "$NFC_DONE_FLAG" ] && [ -f "$RTOS_PS_DONE_FLAG" ] && [ -f "$BT_KEEPALIVE_DONE_FLAG" ] && \
            [ -f "$BEZEL_DONE_FLAG" ] && [ -f "$BAKASU_DONE_FLAG" ] && [ -f "$MT_DONE_FLAG" ] && \
            [ -f "$BACK_DONE_FLAG" ] && [ -f "$BEZEL_APP_DONE_FLAG" ] && [ -f "$LOGREC_APP_DONE_FLAG" ] && \
-           [ -f "$ENGMENU_APP_DONE_FLAG" ] && \
+           [ -f "$ENGMENU_APP_DONE_FLAG" ] && [ -f "$PHOTOPICKER_APP_DONE_FLAG" ] && \
+           [ -f "$KEYREMAP_APP_DONE_FLAG" ] && [ -f "$MINIMALMODE_APP_DONE_FLAG" ] && \
            [ "$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || true)" = "1" ]; then
             break
         fi
@@ -744,6 +905,9 @@ for delay in 5 10 15 30 60; do
     ensure_watch_bezel_app || true
     ensure_watch_log_recorder_app || true
     ensure_watch_eng_menu_app || true
+    ensure_watch_photo_picker_app || true
+    ensure_watch_key_remap_app || true
+    ensure_watch_minimal_mode_app || true
     sync_vibrator_intensity || true
     start_auto_hw_touch_collector || true
     mirror_crashes_to_cache || true

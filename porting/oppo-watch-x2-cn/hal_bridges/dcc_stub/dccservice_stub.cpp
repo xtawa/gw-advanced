@@ -141,6 +141,7 @@ static constexpr uint8_t kOafDmBridgeMagic[4] = {'G', 'W', 'D', 'M'};
 static constexpr uint8_t kDccEventMagic[4] = {'G', 'W', 'E', 'V'};
 static constexpr uint8_t kDccEventTypeAncs = 1u;
 static constexpr uint8_t kDccEventTypeEcgLead = 2u;
+static constexpr uint8_t kDccEventTypeAfeEcgActive = 3u;
 static constexpr uint8_t kOafBridgeChanDm = 0u;
 static constexpr uint8_t kOafBridgeChanHealth = 1u;
 static constexpr uint8_t kOafBridgeChanSports = 2u;
@@ -157,7 +158,8 @@ static constexpr uint32_t kPowerTxIsInteractive = 16u;
 static constexpr int32_t kWakeReasonGesture = 4;        // PowerManager.WAKE_REASON_GESTURE
 static constexpr int32_t kGoToSleepReasonTimeout = 2;   // PowerManager.GO_TO_SLEEP_REASON_TIMEOUT
 
-// Verified OWW251 MCU message IDs (raw msgType or (classId << 8) | msgId).
+// Verified OWW251/OWW261 MCU message IDs (raw msgType or (classId << 8) | msgId).
+static constexpr int32_t kMcuMsgPreferenceBody = 372;     // PreferenceProvider$PreferenceBody (cmd=7 lift-wrist switch, cmd=8 screen status)
 static constexpr int32_t kMcuMsgOwSwitchResp = 405;       // PreferenceProvider$ResponseOWSwitchStatus
 static constexpr int32_t kMcuMsgOwSwitchReq = 406;
 static constexpr int32_t kMcuMsgOwStatusResp = 407;       // PreferenceProvider$OWStatus (1=on-wrist, 0=off-wrist)
@@ -173,7 +175,7 @@ static constexpr int32_t kMcuMsgHrvMeasureStopResp = (5 << 8) | 30;  // 1310: St
 static constexpr int32_t kMcuMsgHrvMeasureDataResp = (5 << 8) | 38;  // 1318: Stress$HrvMeasureDataResponse
 
 static constexpr int32_t kMcuMsgSpo2MeasureReq = (6 << 8) | 11;      // 1547: SpO2$SpO2MeasureRequest {1:switch, 2:interval}
-static constexpr int32_t kMcuMsgSpo2MeasureResp = (6 << 8) | 12;     // 1548: SpO2$Spo2MeasureResponse
+static constexpr int32_t kMcuMsgSpo2MeasureResp = (6 << 8) | 12;     // 1548: SpO2$SpO2MeasureResponse
 static constexpr int32_t kMcuMsgAssessmentPwvReq = (6 << 8) | 17;    // 1553: Assessment$PwvStatusSetRequest {1:status}
 
 static constexpr int32_t kMcuMsgDailyStatsReq = (7 << 8) | 3;     // 1795: ActivityStatsFetcher
@@ -216,7 +218,12 @@ static constexpr int32_t kMcuMsgHrStatsResp = (9 << 8) | 8;       // 2312: Heart
 static constexpr int32_t kMcuMsgHrSwitchReq = (9 << 8) | 13;      // 2317: HeartRate$Switch {1:enable, 2:interval}
 static constexpr int32_t kMcuMsgHrRealtimeResp = (9 << 8) | 14;   // 2318: HeartRate$Heart {1:hr, 2:accuracy, 3:state}
 
-static constexpr int32_t kMcuMsgEcgLeadOnResp = (13 << 8) | 58;   // 3386: Ecg$EcgLeadOnStatus {1:status, 2:ts}
+static constexpr int32_t kMcuMsgSleepBreathDetailReq = (10 << 8) | 3;  // 2563: SleepBreathDetailFetcher
+static constexpr int32_t kMcuMsgSleepBreathDetailResp = (10 << 8) | 4; // 2564: SensorOsa$SensorOsaPacket
+
+static constexpr int32_t kMcuMsgPasswordSyncReq = (13 << 8) | 19;  // 3347: PasswordProto$SyncSettingPasswordStatus
+static constexpr int32_t kMcuMsgPasswordSyncResp = (13 << 8) | 20; // 3348: PasswordSet(SyncMcu)Activity ACK
+static constexpr int32_t kMcuMsgEcgLeadOnResp = (13 << 8) | 58;    // 3386: Ecg$EcgLeadOnStatus {1:status, 2:ts}
 
 static constexpr int32_t kMcuMsgCombinedStatsReq = (31 << 8) | 7; // 7943: Common$CombinedStatsDataReq (A.319)
 static constexpr int32_t kMcuMsgCombinedStatsResp = (31 << 8) | 8;// 7944: Common$CombinedStatsDataRsp (A.319)
@@ -225,8 +232,29 @@ static constexpr int32_t kMcuMsgAltitudeReq = (59 << 8) | 1;      // 15105: Alti
 static constexpr int32_t kMcuMsgAltitudeResp = (59 << 8) | 2;     // 15106: AltitudePressure$AltitudePressureData
 static constexpr int32_t kMcuMsgAltitudePush = (59 << 8) | 5;     // 15109: AltitudePressure$AltitudePressureData (live)
 
+static constexpr int32_t kMcuMsgTempDetailReq = (62 << 8) | 3;    // 15875: TemperatureStatsDetailFetcher
+static constexpr int32_t kMcuMsgTempDetailResp = (62 << 8) | 4;   // 15876: Temperature$TemperatureStatsPacket
 static constexpr int32_t kMcuMsgTempStatsReq = (62 << 8) | 5;     // 15877: TemperatureMcuDataFetcher
 static constexpr int32_t kMcuMsgTempStatsResp = (62 << 8) | 6;    // 15878: Temperature$McuTemperatureStatsRecord
+static constexpr int32_t kMcuMsgTempStateSet = (62 << 8) | 9;     // 15881: Temperature$TemperatureState {1:symptoms, 2:behaviors}
+
+static constexpr int32_t kMcuMsgHealthSwitchSet = (63 << 8) | 1;  // 16129: HealthSwitchFetcher Settings$McuSet
+static constexpr int32_t kMcuMsgHealthSwitchAck = (63 << 8) | 2;  // 16130: HealthSwitchFetcher ACK
+
+static constexpr int32_t kMcuMsgSafetyPrepareRsp = (67 << 8) | 13;// 17165: HeySafety Safety$SafetyPrepareRsp
+
+static constexpr int32_t kMcuMsgOsaDataReq = (69 << 8) | 1;       // 17665 -> 17666 Osa$OsaData
+static constexpr int32_t kMcuMsgOsaDataResp = (69 << 8) | 2;      // 17666: Osa$OsaData
+static constexpr int32_t kMcuMsgOsaStateReq = (69 << 8) | 3;      // 17667 -> 17668 Osa$OsaState
+static constexpr int32_t kMcuMsgOsaStateResp = (69 << 8) | 4;     // 17668: Osa$OsaState
+static constexpr int32_t kMcuMsgOsaStateSet = (69 << 8) | 5;      // 17669: AP -> MCU Osa$OsaState
+static constexpr int32_t kMcuMsgOsaActiveQueryReq = (69 << 8) | 7;// 17671: OsaBinderImpl.queryActive()
+static constexpr int32_t kMcuMsgOsaActiveQueryResp = (69 << 8) | 8;// 17672: Osa$OsaActive {1:state, 2:errorCode}
+
+static constexpr int32_t kMcuMsgBmSwitchReq = (110 << 8) | 1;         // 28161: BmSwitchProto$switch_screen_mcu_request_t
+static constexpr int32_t kMcuMsgBmSwitchResp = (110 << 8) | 2;        // 28162: BmSwitchProto$switch_screen_mcu_response_t
+static constexpr int32_t kMcuMsgBmSwitchSuccessReq = (110 << 8) | 3;  // 28163: BmSwitchProto$switch_screen_mcu_success_request_t
+static constexpr int32_t kMcuMsgBmSwitchSuccessResp = (110 << 8) | 4; // 28164: BmSwitchToMcu ACK
 static constexpr int32_t kMcuMsgBmScreenshotTransfer = (110 << 8) | 49;  // 28209: BmSwitchProto$host_transfer_screenshot_info_t
 
 // SM-L705F hardware sensor types exposed by oww_sensors_bridge.
@@ -248,7 +276,7 @@ static constexpr int32_t kSemClientIdDcc = 0x4f57;    // Unique clientId for oww
 static constexpr const char* kDisplayOffGuardPath = "/dev/.oww251_display_off";
 static constexpr const char* kDefaultHealthStatePath = "/data/system/oww251_health_state.dat";
 
-// Standard sensor timing/retention policy (strictly on-demand, zero idle drain).
+// Standard sensor timing/retention policy (on-demand + low-duty background health scheduler).
 static constexpr int64_t kHrMeasureMaxDurationMs = 75000;   // Safety cap if HeyHeartRate dies without enable=0
 static constexpr int64_t kHrOpticalWarmupMs = 12000;        // Samsung BioActive PPG optical AGC cold-start lock window
 static constexpr int64_t kHrFreshOffbodyGraceMs = 5000;     // Grace window even after fresh post-start Offbody=0
@@ -260,12 +288,26 @@ static constexpr int64_t kSpo2ReminderMinIntervalMs = 2500; // Throttle genuine 
 static constexpr int64_t kHrvMeasureMaxDurationMs = 65000;  // Safety cap for HRV/Stress & 60s checkup
 static constexpr int64_t kAssessmentLeadWatchMaxMs = 30000; // Capped 30s on-demand ECG leadoff watcher (also auto-cancels on screen-off)
 static constexpr int64_t kBaroSampleDurationMs = 15000;     // Keep barometer active 15s on Altitude app open
-static constexpr int64_t kTempSampleDurationMs = 10000;     // Keep MLX90632 skin temp active 10s on request
+static constexpr int64_t kTempSampleDurationMs = 12000;     // Keep MLX90632 skin temp active 12s on request
 static constexpr int64_t kGestureDebounceMs = 1200;
 static constexpr int64_t kStepPushMinIntervalMs = 3000;
 static constexpr int64_t kBaroPushMinIntervalMs = 2000;
 static constexpr int64_t kHealthStateSaveMinIntervalMs = 15000;
+static constexpr int64_t kAfeEcgCooldownMs = 450;           // AFE4510S settle guard after ECG stops before SemSensor SpO2/HRV
+// Low-duty-cycle 24h background health scheduler (strictly ON-WRIST only; stops sensor immediately on first valid sample).
+static constexpr int64_t kBgBootWarmupDelayMs = 20000;      // Wait 20s after boot before initial background probes
+static constexpr int64_t kBgHrIntervalMs = 300000;          // 5 min periodic HR (disables immediately on valid BPM)
+static constexpr int64_t kBgHrProbeMaxMs = 18000;
+static constexpr int64_t kBgTempIntervalMs = 900000;        // 15 min periodic MLX90632 wrist skin temperature
+static constexpr int64_t kBgTempProbeMaxMs = 12000;
+static constexpr int64_t kBgStressIntervalMs = 900000;      // 15 min periodic HRV/Stress
+static constexpr int64_t kBgStressProbeMaxMs = 35000;
+static constexpr int64_t kBgSpo2IntervalMs = 1800000;       // 30 min periodic SpO2 (15 min during Sleep Mode + OSA)
+static constexpr int64_t kBgSpo2SleepOsaIntervalMs = 900000;
+static constexpr int64_t kBgSpo2ProbeMaxMs = 35000;
+static constexpr int64_t kBgOpticalStaggerMs = 20000;       // Minimum gap between optical background probes
 static constexpr size_t kMaxAltitudeHistory = 24;
+static constexpr size_t kMaxSkinTempRecords = 32;
 static constexpr float kSeaLevelHpa = 1013.25f;
 static constexpr float kWristSkinBaselineC = 33.5f;
 
@@ -556,16 +598,167 @@ std::vector<uint8_t> encodeAltitudePressureProto(const AltitudeSample& cur,
     return out;
 }
 
+struct SkinTempRecordItem {
+    uint32_t tsSec = 0u;
+    int32_t typicalDeltaHundredths = 0;  // signed hundredths C vs rolling wrist baseline
+    uint32_t confidence = 100u;
+    uint32_t baselineDay = 5u;
+    uint32_t symptoms = 0u;
+    uint32_t behaviors = 0u;
+};
+
 // Temperature$McuTemperatureStatsRecord (msgId 15878)
+// Verified from X3 HeyTemperature TemperatureContentView.b():
+//   remainingDays == 0 && (state == 1 || state == 2) renders TemperatureDetailView curve + baseline!
+//   state == 0 renders empty/unmeasured (honest when no real MLX90632 readings exist yet).
 // 1=remainingDays, 2=state, 3=yAxisRange (hundredths C, e.g. 200 = +-2.0C), 4=timestamp, 5=repeated int32 temps (delta*100)
 std::vector<uint8_t> encodeTemperatureStatsProto(uint32_t timestampSec,
                                                  const std::vector<int32_t>& deltaHundredths) {
     std::vector<uint8_t> out;
-    pbAppendUInt32(&out, 1u, 0u, true);    // remainingDays = 0 (baseline ready)
-    pbAppendUInt32(&out, 2u, 0u, true);    // state = 0 (normal)
-    pbAppendUInt32(&out, 3u, 200u, true);  // yAxisRange = 200 (+-2.00 C)
+    const uint32_t state = deltaHundredths.empty()
+        ? 0u
+        : ((deltaHundredths.back() >= 50 || deltaHundredths.back() <= -100) ? 2u : 1u);
+    pbAppendUInt32(&out, 1u, 0u, true);      // remainingDays = 0 (baseline ready)
+    pbAppendUInt32(&out, 2u, state, true);   // state: 1=normal, 2=deviation alert, 0=no data yet
+    pbAppendUInt32(&out, 3u, 200u, true);    // yAxisRange = 200 (+-2.00 C)
     pbAppendUInt32(&out, 4u, timestampSec, true);
     pbAppendPackedInt32(&out, 5u, deltaHundredths);
+    return out;
+}
+
+// Temperature$TemperatureStatsPacket (msgId 15876, HeyHealthService Lc2/b;.g):
+//   1=hasMore (bool), 2=startTime (int32), 3=endTime (int32), 4=repeated TemperatureStatsRecord
+//   Temperature$TemperatureStatsRecord:
+//     1=timeStamp, 2=typicalValue, 3=confidence, 4=baselineDay, 5=symptoms, 6=behaviors
+std::vector<uint8_t> encodeTemperatureStatsPacketProto(const std::vector<SkinTempRecordItem>& items) {
+    std::vector<uint8_t> pkt;
+    pbAppendUInt32(&pkt, 1u, 0u, true);  // hasMore = false
+    if (!items.empty()) {
+        pbAppendUInt32(&pkt, 2u, items.front().tsSec, true);
+        pbAppendUInt32(&pkt, 3u, items.back().tsSec, true);
+        for (const auto& it : items) {
+            std::vector<uint8_t> rec;
+            pbAppendUInt32(&rec, 1u, it.tsSec, true);
+            pbAppendInt32(&rec, 2u, it.typicalDeltaHundredths, true);
+            pbAppendUInt32(&rec, 3u, it.confidence, true);
+            pbAppendUInt32(&rec, 4u, it.baselineDay, true);
+            pbAppendUInt32(&rec, 5u, it.symptoms, false);
+            pbAppendUInt32(&rec, 6u, it.behaviors, false);
+            pbAppendBytes(&pkt, 4u, rec);
+        }
+    }
+    return pkt;
+}
+
+// Osa$OsaActive (msgId 17672, class 69 msg 8): 1=state_ (1=active), 2=errorCode_ (0=OK)
+std::vector<uint8_t> encodeOsaActiveProto(uint32_t state, uint32_t errorCode) {
+    std::vector<uint8_t> out;
+    pbAppendUInt32(&out, 1u, state, true);
+    pbAppendUInt32(&out, 2u, errorCode, true);
+    return out;
+}
+
+// Osa$OsaState (msgId 17668, class 69 msg 4): 1=statement_, 2=permission_, 3=active_, 4=measure_
+std::vector<uint8_t> encodeOsaStateProto(bool statement, bool permission, bool active, bool measure) {
+    std::vector<uint8_t> out;
+    pbAppendUInt32(&out, 1u, statement ? 1u : 0u, true);
+    pbAppendUInt32(&out, 2u, permission ? 1u : 0u, true);
+    pbAppendUInt32(&out, 3u, active ? 1u : 0u, true);
+    pbAppendUInt32(&out, 4u, measure ? 1u : 0u, true);
+    return out;
+}
+
+// Osa$OsaData (msgId 17666, class 69 msg 2):
+//   1=timestamp_, 2=todayLevel_, 3=totalOsaResult_, 4=repeated OsaDetails {1=timestamp_, 2=level_}
+std::vector<uint8_t> encodeOsaDataProto(uint32_t timestampSec,
+                                        uint32_t todayLevel,
+                                        uint32_t totalOsaResult,
+                                        const std::vector<std::pair<uint32_t, uint32_t>>& details) {
+    std::vector<uint8_t> out;
+    pbAppendUInt32(&out, 1u, timestampSec, true);
+    pbAppendUInt32(&out, 2u, todayLevel, true);
+    pbAppendUInt32(&out, 3u, totalOsaResult, true);
+    for (const auto& d : details) {
+        std::vector<uint8_t> item;
+        pbAppendUInt32(&item, 1u, d.first, true);
+        pbAppendUInt32(&item, 2u, d.second, true);
+        pbAppendBytes(&out, 4u, item);
+    }
+    return out;
+}
+
+// BmSwitchProto$switch_screen_mcu_response_t (msgId 28162, class 110 msg 2): 1=ackResult
+// Verified in BmSwitchToMcu.waitForMcuResponse: 0=success, 1=fail (immediate return, no 1.5s stall,
+// keeps AP screen active instead of handing off to nonexistent BES2700 MCU).
+std::vector<uint8_t> encodeBmSwitchResponseProto(uint32_t ackResult) {
+    std::vector<uint8_t> out;
+    pbAppendUInt32(&out, 1u, ackResult, true);
+    return out;
+}
+
+// Decodes wear-services WearGestureCtrlUtils.sendMessageToMcu (msgId 372, PreferenceProvider$PreferenceBody):
+//   f1=cmd(7), f6=oppo_set_switch_cmd_t { f1=cmd(2), f3=SWITCH_T { f1=sw(0|1) } }.
+// Returns true and sets *outEnable when a lift-to-wake switch update is present.
+bool parsePreferenceLiftWristSwitch(const uint8_t* data, size_t len, bool* outEnable) {
+    if (!data || len == 0u || !outEnable) return false;
+    uint64_t topCmd = 0u;
+    if (!pbFindVarintField(data, len, 1u, &topCmd) || topCmd != 7u) {
+        return false;
+    }
+    std::vector<uint8_t> swCmdBuf;
+    if (!pbFindBytesField(data, len, 6u, &swCmdBuf) || swCmdBuf.empty()) {
+        return false;
+    }
+    uint64_t subCmd = 0u;
+    (void)pbFindVarintField(swCmdBuf.data(), swCmdBuf.size(), 1u, &subCmd);
+    std::vector<uint8_t> liftBuf;
+    if (pbFindBytesField(swCmdBuf.data(), swCmdBuf.size(), 3u, &liftBuf)) {
+        uint64_t swVal = 0u;
+        if (!liftBuf.empty()) {
+            (void)pbFindVarintField(liftBuf.data(), liftBuf.size(), 1u, &swVal);
+        }
+        *outEnable = (swVal == 1u);
+        return true;
+    }
+    if (subCmd == 2u) {
+        // Empty SWITCH_T submessage (sw omitted in proto3 because sw==0 -> OFF).
+        *outEnable = false;
+        return true;
+    }
+    return false;
+}
+
+struct ParsedHealthSwitchUpdate {
+    bool hasHr = false;
+    bool hrEnable = false;
+    bool hasStress = false;
+    bool stressEnable = false;
+    bool hasOsa = false;
+    bool osaEnable = false;
+    bool hasAllSpo2 = false;
+    bool allSpo2Enable = false;
+};
+
+// Decodes HeyHealthService HealthSwitchFetcher (msgId 16129, class 63 msg 1, Settings$McuSet oneof):
+//   f5=HR, f7=STRESS, f8=OSA, f26=ALLSPO (each submessage has f1=enable/switch varint).
+ParsedHealthSwitchUpdate parseHealthSwitchMcuSet(const uint8_t* data, size_t len) {
+    ParsedHealthSwitchUpdate out{};
+    if (!data || len == 0u) return out;
+    auto readSwitchSub = [&](uint32_t fieldNum, bool* hasFlag, bool* enFlag) {
+        std::vector<uint8_t> sub;
+        if (pbFindBytesField(data, len, fieldNum, &sub)) {
+            *hasFlag = true;
+            uint64_t v = 0u;
+            if (!sub.empty()) {
+                (void)pbFindVarintField(sub.data(), sub.size(), 1u, &v);
+            }
+            *enFlag = (v != 0u);
+        }
+    };
+    readSwitchSub(5u, &out.hasHr, &out.hrEnable);
+    readSwitchSub(7u, &out.hasStress, &out.stressEnable);
+    readSwitchSub(8u, &out.hasOsa, &out.osaEnable);
+    readSwitchSub(26u, &out.hasAllSpo2, &out.allSpo2Enable);
     return out;
 }
 
@@ -866,6 +1059,15 @@ int32_t localCalendarDay() {
         return static_cast<int32_t>(now / 86400);
     }
     return (lt.tm_year + 1900) * 1000 + lt.tm_yday;
+}
+
+bool isNighttimeHour() {
+    const time_t now = std::time(nullptr);
+    struct tm lt {};
+    if (localtime_r(&now, &lt) == nullptr) {
+        return false;
+    }
+    return (lt.tm_hour >= 22 || lt.tm_hour < 8);
 }
 
 struct McuAutoResponse {
@@ -1756,7 +1958,14 @@ public:
                             msgId == kMcuMsgHrStatsReq ||
                             msgId == kMcuMsgCombinedStatsReq ||
                             msgId == kMcuMsgAltitudeReq ||
+                            msgId == kMcuMsgTempDetailReq ||
                             msgId == kMcuMsgTempStatsReq ||
+                            msgId == kMcuMsgSleepBreathDetailReq ||
+                            msgId == kMcuMsgOsaDataReq ||
+                            msgId == kMcuMsgOsaStateReq ||
+                            msgId == kMcuMsgOsaActiveQueryReq ||
+                            msgId == kMcuMsgBmSwitchReq ||
+                            msgId == kMcuMsgBmSwitchSuccessReq ||
                             msgId == kMcuMsgSportTypeListReq ||
                             msgId == kMcuMsgSportTargetReq ||
                             msgId == kMcuMsgSportCoachDataReq ||
@@ -1820,16 +2029,29 @@ public:
                         uint64_t swState = 0;
                         if (pbFindVarintField(payloadBytes.data(), payloadBytes.size(), 1u, &swId)) {
                             (void)pbFindVarintField(payloadBytes.data(), payloadBytes.size(), 2u, &swState);
+                            const uint32_t stVal = (swState != 0u) ? 1u : 0u;
                             if (swId == 5u || swId == 23u) {
+                                bool wakeSensors = false;
+                                {
+                                    std::lock_guard<std::mutex> lk(mSensorLock);
+                                    if (swId == 5u) {
+                                        mSleepModeActive = (stVal != 0u);
+                                        mSensorConfigDirty = true;
+                                        wakeSensors = true;
+                                    } else if (swId == 23u) {
+                                        mDndModeActive = (stVal != 0u);
+                                    }
+                                }
+                                if (wakeSensors) wakeSensorLooper();
                                 const int32_t respId = (swId == 5u) ? 3383 /* 13:55 SleepMode */
                                                                     : 3407 /* 13:79 DisturbMode */;
-                                const uint32_t stVal = (swState != 0u) ? 1u : 0u;
                                 const uint32_t cntVal = mSleepSyncCnt.fetch_add(1u, std::memory_order_relaxed) + 1u;
                                 std::vector<uint8_t> respBuf;
                                 pbAppendUInt32(&respBuf, 1u, stVal, true);  // sync_sleep_mode_t.state
                                 pbAppendUInt32(&respBuf, 2u, cntVal, true); // sync_sleep_mode_t.cnt
-                                ALOGI("SystemSettings switch loopback: id=%llu state=%u -> respMsgId=%d (cnt=%u)",
-                                      static_cast<unsigned long long>(swId), stVal, respId, cntVal);
+                                ALOGI("SystemSettings switch loopback: id=%llu state=%u -> respMsgId=%d (cnt=%u sleepMode=%d)",
+                                      static_cast<unsigned long long>(swId), stVal, respId, cntVal,
+                                      (swId == 5u) ? static_cast<int>(stVal) : -1);
                                 scheduleDynamicResponseAsync(msgId, respId, std::move(respBuf), 10u);
                             }
                         }
@@ -1999,6 +2221,8 @@ public:
     //      button (KEYCODE_F1) inside any app to exit back to the watchface.
     //   2. Restores screen_off_timeout from our 120000ms OOBE keep-awake value back to stock
     //      15000ms (preserving any user-chosen timeout).
+    //   3. Ensures Settings.Global.camera_assistant_ability=1 so HeyCameraAssistant PreviewActivity
+    //      stays on AP instead of calling BmManager.noteStartMcuApplication("camera_assist_app") & finish().
     void ensurePostOobeUxUnlocked(const char* reason) {
         if (!mRuntimeHelpersEnabled.load(std::memory_order_acquire)) {
             return;
@@ -2015,6 +2239,65 @@ public:
             if (writeAndroidSetting("system", "screen_off_timeout", "15000")) {
                 ALOGI("Post-OOBE UX (%s): restored screen_off_timeout 120000 -> 15000", reason);
             }
+        }
+        std::string curCamAbility = readAndroidSetting("global", "camera_assistant_ability");
+        if (curCamAbility.empty() || curCamAbility == "0") {
+            if (writeAndroidSetting("global", "camera_assistant_ability", "1")) {
+                ALOGI("Post-OOBE UX (%s): set camera_assistant_ability=1 (keep HeyCameraAssistant on AP)",
+                      reason);
+            }
+        }
+    }
+
+    // Reads live Android Settings keys observed by X3 McuGestureController & SleepModeController
+    // (system:input_wrist, system:sleep_mode, global:theater_mode_on) so lift-to-wake hardware
+    // gating stays 100% consistent even across reboots or Settings UI changes.
+    // Must only be called on background worker threads while display is ON (zero nighttime wakeups).
+    void syncGestureAndModeSettings(const char* reason) {
+        if (!mRuntimeHelpersEnabled.load(std::memory_order_acquire)) {
+            return;
+        }
+        const std::string wristStr = readAndroidSetting("system", "input_wrist");
+        const std::string sleepStr = readAndroidSetting("system", "sleep_mode");
+        const std::string theaterStr = readAndroidSetting("global", "theater_mode_on");
+        bool changed = false;
+        bool liftNow = true;
+        bool sleepNow = false;
+        bool theaterNow = false;
+        {
+            std::lock_guard<std::mutex> lk(mSensorLock);
+            if (wristStr == "0" || wristStr == "1") {
+                const bool v = (wristStr == "1");
+                if (v != mLiftWristEnabled) {
+                    mLiftWristEnabled = v;
+                    changed = true;
+                }
+            }
+            if (sleepStr == "0" || sleepStr == "1") {
+                const bool v = (sleepStr == "1");
+                if (v != mSleepModeActive) {
+                    mSleepModeActive = v;
+                    changed = true;
+                }
+            }
+            if (theaterStr == "0" || theaterStr == "1") {
+                const bool v = (theaterStr == "1");
+                if (v != mTheaterModeActive) {
+                    mTheaterModeActive = v;
+                    changed = true;
+                }
+            }
+            if (changed) {
+                mSensorConfigDirty = true;
+            }
+            liftNow = mLiftWristEnabled;
+            sleepNow = mSleepModeActive;
+            theaterNow = mTheaterModeActive;
+        }
+        if (changed) {
+            ALOGI("SensorHubBridge (%s): synced Settings -> input_wrist=%d sleep_mode=%d theater=%d",
+                  reason, liftNow ? 1 : 0, sleepNow ? 1 : 0, theaterNow ? 1 : 0);
+            wakeSensorLooper();
         }
     }
 
@@ -2166,10 +2449,16 @@ public:
                             if (!self->mHasOffbody || self->mOnWristState != 0u) {
                                 self->mHasOffbody = true;
                                 self->mOnWristState = 0u;
+                                self->mBgHrProbeActive = false;
+                                self->mBgTempProbeActive = false;
+                                self->mBgStressProbeActive = false;
+                                self->mBgSpo2ProbeActive = false;
+                                self->mSensorConfigDirty = true;
                                 pushOff = true;
                             }
                         }
                         if (pushOff) {
+                            self->wakeSensorLooper();
                             ALOGI("SensorHubBridge: Offbody confirmed OFF-WRIST after 1800ms debounce; pushing MCU %d",
                                   kMcuMsgOwStatusResp);
                             self->scheduleDynamicResponseAsync(kMcuMsgOwStatusReq, kMcuMsgOwStatusResp,
@@ -2188,10 +2477,18 @@ public:
                     if (!mHasOffbody || mOnWristState != newState) {
                         mHasOffbody = true;
                         mOnWristState = newState;
+                        if (newState == 0u) {
+                            mBgHrProbeActive = false;
+                            mBgTempProbeActive = false;
+                            mBgStressProbeActive = false;
+                            mBgSpo2ProbeActive = false;
+                        }
+                        mSensorConfigDirty = true;
                         changed = true;
                     }
                 }
                 if (changed) {
+                    wakeSensorLooper();
                     ALOGI("SensorHubBridge: Offbody -> %s (status=%u); pushing MCU %d",
                           newState ? "ON-WRIST" : "OFF-WRIST", newState, kMcuMsgOwStatusResp);
                     scheduleDynamicResponseAsync(kMcuMsgOwStatusReq, kMcuMsgOwStatusResp,
@@ -2201,12 +2498,26 @@ public:
             }
             case kSensorTypeWristTiltGesture: {
                 bool shouldWake = false;
+                bool blockedByMode = false;
+                bool liftOn = false, sleepOn = false, theaterOn = false;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
-                    if (mLiftWristEnabled && (nowMs - mLastLiftWakeMs >= kGestureDebounceMs)) {
-                        mLastLiftWakeMs = nowMs;
-                        shouldWake = true;
+                    liftOn = mLiftWristEnabled;
+                    sleepOn = mSleepModeActive;
+                    theaterOn = mTheaterModeActive;
+                    if (isLiftWristAllowedLocked()) {
+                        if (nowMs - mLastLiftWakeMs >= kGestureDebounceMs) {
+                            mLastLiftWakeMs = nowMs;
+                            shouldWake = true;
+                        }
+                    } else if (nowMs - mLastLiftBlockedLogMs >= 5000LL) {
+                        mLastLiftBlockedLogMs = nowMs;
+                        blockedByMode = true;
                     }
+                }
+                if (blockedByMode) {
+                    ALOGI("SensorHubBridge: suppressed wrist_tilt_gesture (lift=%d sleepMode=%d theater=%d)",
+                          liftOn ? 1 : 0, sleepOn ? 1 : 0, theaterOn ? 1 : 0);
                 }
                 if (shouldWake) {
                     ALOGI("SensorHubBridge: wrist_tilt_gesture -> LIFT_WRIST");
@@ -2222,7 +2533,7 @@ public:
                 bool shouldDrop = false;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
-                    if (mLiftWristEnabled && (nowMs - mLastDropWristMs >= kGestureDebounceMs)) {
+                    if (isLiftWristAllowedLocked() && (nowMs - mLastDropWristMs >= kGestureDebounceMs)) {
                         mLastDropWristMs = nowMs;
                         shouldDrop = true;
                     }
@@ -2244,6 +2555,7 @@ public:
                 bool pushOnWristRecovery = false;
                 bool pushSportSensor = false;
                 bool shouldSave = false;
+                bool stopBgHr = false;
                 uint32_t rtHr = 0u, rtAcc = 0u, rtState = 3u;
                 uint32_t sportHr = 0u, sportCal = 0u;
                 std::vector<uint8_t> statsProto;
@@ -2275,6 +2587,18 @@ public:
                             if (mHrHistory.size() >= kMaxHealthHistory) mHrHistory.pop_front();
                             mHrHistory.push_back(HrHistoryItem{nowSec, ubpm, rtAcc});
                             shouldSave = true;
+                        }
+                        if (mBgHrProbeActive) {
+                            mBgHrProbeActive = false;
+                            mLastBgHrMs = nowMs;
+                            mLastBgOpticalDoneMs = nowMs;
+                            mSensorConfigDirty = true;
+                            stopBgHr = true;
+                            pushStats = true;
+                            shouldSave = true;
+                            statsProto = encodeHrStatsProto(mLatestHrBpm, mLatestHrTs,
+                                                            mMinHrBpm, mMinHrTs,
+                                                            mMaxHrBpm, mMaxHrTs);
                         }
                         if (mHrOneShotPending) {
                             mHrOneShotPending = false;
@@ -2323,6 +2647,10 @@ public:
                     if (shouldSave && mHealthPersistenceEnabled) {
                         saveHealthStateLocked(nowMs);
                     }
+                }
+                if (stopBgHr) {
+                    ALOGI("SensorHubBridge: background HR sample=%u bpm recorded; disabling HR sensor", rtHr);
+                    wakeSensorLooper();
                 }
                 if (pushOnWristRecovery) {
                     scheduleDynamicResponseAsync(kMcuMsgOwStatusReq, kMcuMsgOwStatusResp,
@@ -2489,27 +2817,64 @@ public:
                 if (!(v0 >= 20.0f && v0 <= 45.0f)) {
                     break;
                 }
-                const int32_t deltaH = std::max<int32_t>(
-                    -150, std::min<int32_t>(150, static_cast<int32_t>(std::lround((v0 - kWristSkinBaselineC) * 100.0))));
                 bool pushTemp = false;
+                bool logSample = false;
+                float baselineUsed = kWristSkinBaselineC;
+                int32_t deltaH = 0;
                 std::vector<uint8_t> tempProto;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
+                    if (!mHasSkinTempBaseline) {
+                        // Anchor rolling wrist baseline strictly to first real measured skin temp (clamped physiological range)
+                        // or kWristSkinBaselineC if ambient/cold outlier; smoothly EMA-adapt on subsequent real samples.
+                        mSkinTempBaselineC = std::max(30.0f, std::min(37.5f, v0));
+                        mHasSkinTempBaseline = true;
+                    } else if (v0 >= 28.0f && v0 <= 41.0f) {
+                        mSkinTempBaselineC = mSkinTempBaselineC * 0.95f + v0 * 0.05f;
+                    }
+                    baselineUsed = mSkinTempBaselineC;
+                    deltaH = std::max<int32_t>(
+                        -150, std::min<int32_t>(150, static_cast<int32_t>(std::lround((v0 - baselineUsed) * 100.0))));
                     mHasSkinTemp = true;
+                    mLatestSkinTempC = v0;
                     mLatestSkinTempTs = nowSec;
-                    if (mSkinTempHistory.size() >= 7u) {
+                    if (mSkinTempHistory.size() >= 14u) {
                         mSkinTempHistory.erase(mSkinTempHistory.begin());
                     }
                     mSkinTempHistory.push_back(deltaH);
-                    if (mHealthPersistenceEnabled) {
-                        saveHealthStateLocked(nowMs);
+                    // Record daily/periodic TemperatureStatsRecord for 15875->15876 (TemperatureStatsDetailFetcher).
+                    if (nowSec > 1000000000u) {
+                        if (!mSkinTempRecords.empty() &&
+                            nowSec < mSkinTempRecords.back().tsSec + 1800u) {
+                            mSkinTempRecords.back().typicalDeltaHundredths = deltaH;
+                            mSkinTempRecords.back().tsSec = nowSec;
+                        } else {
+                            if (mSkinTempRecords.size() >= kMaxSkinTempRecords) {
+                                mSkinTempRecords.pop_front();
+                            }
+                            mSkinTempRecords.push_back(SkinTempRecordItem{
+                                nowSec, deltaH, 100u, 5u, mCurTempSymptoms, mCurTempBehaviors});
+                        }
                     }
-                    if (mTempOneShotPending) {
+                    if (mSkinTempLogged < 5u) {
+                        ++mSkinTempLogged;
+                        logSample = true;
+                    }
+                    if (mTempOneShotPending || mBgTempProbeActive) {
                         mTempOneShotPending = false;
+                        mBgTempProbeActive = false;
+                        mLastBgTempMs = nowMs;
                         mSensorConfigDirty = true;
                         pushTemp = true;
                         tempProto = encodeTemperatureStatsProto(mLatestSkinTempTs, mSkinTempHistory);
                     }
+                    if (mHealthPersistenceEnabled) {
+                        saveHealthStateLocked(nowMs);
+                    }
+                }
+                if (logSample) {
+                    ALOGI("SensorHubBridge: real MLX90632 SkinTemp=%.2f C (baseline=%.2f C delta=%+.2f C)",
+                          v0, baselineUsed, static_cast<double>(deltaH) / 100.0);
                 }
                 if (pushTemp) {
                     wakeSensorLooper();
@@ -2566,17 +2931,21 @@ public:
         if (semType == kSemTypeSpo2Manual) {
             const ParsedSamsungSpo2 p = parseSamsungSpo2ManualPacket(data, len);
             int32_t altM = 0;
-            bool active = false;
+            bool fgActive = false;
+            bool bgActive = false;
             bool emitResp = false;
             bool stopHardware = false;
+            bool pushOsaData = false;
+            std::vector<uint8_t> osaProto;
             uint32_t emitSpo2 = 0u;
             uint32_t emitRel = 0u;
             uint32_t emitStatus = 0u;
             {
                 std::lock_guard<std::mutex> lk(mSensorLock);
-                active = mSpo2MeasureActive;
+                fgActive = mSpo2MeasureActive;
+                bgActive = mBgSpo2ProbeActive;
                 if (mHasBaro) altM = mCurAlt.altitudeM;
-                if (!active) return;
+                if (!fgActive && !bgActive) return;
 
                 // Exact A.319 HeyOxygen SpO2MeasureFragment.handleMeasureStatusChange + Lo0/b$a;.a codes:
                 //   0 = COMPLETE (stops sensor + displays OxygenBean.spo2)
@@ -2608,26 +2977,66 @@ public:
                         mLatestHrTs = nowSec;
                         mLatestHrMonoMs = nowMs;
                     }
-                    mSpo2GotResult = true;
-                    mSpo2MeasureActive = false;
-                    mSpo2MeasureDeadlineMs = 0;
+                    // Record real overnight SpO2 samples for Sleep Apnea (HeyOsa) when Sleep Mode or nighttime.
+                    if ((mSleepModeActive || isNighttimeHour()) && nowSec > 1000000000u) {
+                        ++mOsaOvernightSamples;
+                        const bool desat = (p.spo2Pct < 90u);
+                        if (desat) ++mOsaDesatEvents;
+                        const uint32_t level = (mOsaDesatEvents == 0u) ? 0u
+                                             : (mOsaDesatEvents <= 2u) ? 1u
+                                             : (mOsaDesatEvents <= 5u) ? 2u : 3u;
+                        const uint32_t dayBucket = (nowSec / 86400u) * 86400u;
+                        if (!mOsaDetails.empty() && mOsaDetails.back().first == dayBucket) {
+                            mOsaDetails.back().second = level;
+                        } else {
+                            if (mOsaDetails.size() >= 14u) mOsaDetails.erase(mOsaDetails.begin());
+                            mOsaDetails.emplace_back(dayBucket, level);
+                        }
+                        if (mOsaBreathItems.size() >= kMaxHealthHistory) mOsaBreathItems.pop_front();
+                        mOsaBreathItems.emplace_back(nowSec, desat ? 1u : 0u);
+                        if (mOsaActive && mOsaMeasure) {
+                            pushOsaData = true;
+                            osaProto = encodeOsaDataProto(nowSec, level, level, mOsaDetails);
+                        }
+                    }
+                    if (fgActive) {
+                        mSpo2GotResult = true;
+                        mSpo2MeasureActive = false;
+                        mSpo2MeasureDeadlineMs = 0;
+                        mSpo2DeferredForAfe = false;
+                        emitResp = true;
+                        emitSpo2 = p.spo2Pct;
+                        emitRel = p.reliability;
+                        emitStatus = 0u;
+                    }
+                    if (bgActive) {
+                        mBgSpo2ProbeActive = false;
+                        mBgSpo2ProbeDeadlineMs = 0;
+                        mLastBgSpo2Ms = nowMs;
+                        mLastBgOpticalDoneMs = nowMs;
+                    }
                     mSensorConfigDirty = true;
                     stopHardware = true;
-                    emitResp = true;
-                    emitSpo2 = p.spo2Pct;
-                    emitRel = p.reliability;
-                    emitStatus = 0u;
                     if (mHealthPersistenceEnabled) {
                         saveHealthStateLocked(nowMs);
                     }
                 } else if (p.isTimeout) {
-                    mSpo2MeasureActive = false;
-                    mSpo2MeasureDeadlineMs = 0;
+                    if (fgActive) {
+                        mSpo2MeasureActive = false;
+                        mSpo2MeasureDeadlineMs = 0;
+                        mSpo2DeferredForAfe = false;
+                        emitResp = true;
+                        emitStatus = 4u;
+                    }
+                    if (bgActive) {
+                        mBgSpo2ProbeActive = false;
+                        mBgSpo2ProbeDeadlineMs = 0;
+                        mLastBgSpo2Ms = nowMs;
+                        mLastBgOpticalDoneMs = nowMs;
+                    }
                     mSensorConfigDirty = true;
                     stopHardware = true;
-                    emitResp = true;
-                    emitStatus = 4u;
-                } else if (p.isMotionWarning) {
+                } else if (fgActive && p.isMotionWarning) {
                     const bool inWarmup =
                         (mSpo2MeasureStartMs > 0 && (nowMs - mSpo2MeasureStartMs) < kSpo2OpticalWarmupMs);
                     if (!inWarmup && (nowMs - mLastSpo2ProgressMs) >= kSpo2ReminderMinIntervalMs) {
@@ -2635,7 +3044,7 @@ public:
                         emitResp = true;
                         emitStatus = 1u;  // True motion reminder ONLY when Samsung reports MOTION (-4)
                     }
-                } else if (p.isLowSignal) {
+                } else if (fgActive && p.isLowSignal) {
                     const bool inWarmup =
                         (mSpo2MeasureStartMs > 0 && (nowMs - mSpo2MeasureStartMs) < kSpo2OpticalWarmupMs);
                     if (!inWarmup && (nowMs - mLastSpo2ProgressMs) >= kSpo2ReminderMinIntervalMs) {
@@ -2656,6 +3065,13 @@ public:
                 }
                 scheduleDynamicResponseAsync(kMcuMsgSpo2MeasureReq, kMcuMsgSpo2MeasureResp,
                                              encodeSpo2MeasureRespProto(altM, emitSpo2, emitRel, emitStatus), 0);
+            } else if (bgActive && stopHardware && p.isComplete && p.spo2Pct >= 70u && p.spo2Pct <= 100u) {
+                ALOGI("SensorHubBridge: background SpO2=%u%% recorded; disabling SPO2ManualSensor",
+                      p.spo2Pct);
+            }
+            if (pushOsaData) {
+                scheduleDynamicResponseAsync(kMcuMsgOsaDataReq, kMcuMsgOsaDataResp,
+                                             std::move(osaProto), 0);
             }
             return;
         }
@@ -2668,6 +3084,7 @@ public:
             uint32_t stress = 0u;
             uint32_t level = 0u;
             bool active = false;
+            bool stopBgStress = false;
             {
                 std::lock_guard<std::mutex> lk(mSensorLock);
                 active = mHrvMeasureActive;
@@ -2690,12 +3107,26 @@ public:
                     mHrvHistory.push_back(HrvHistoryItem{nowSec, hrvMs, stress, level});
                 }
                 mHrvGotResult = true;
+                if (mBgStressProbeActive) {
+                    mBgStressProbeActive = false;
+                    mBgStressProbeDeadlineMs = 0;
+                    mLastBgStressMs = nowMs;
+                    mLastBgOpticalDoneMs = nowMs;
+                    mSensorConfigDirty = true;
+                    stopBgStress = true;
+                }
                 if (mHealthPersistenceEnabled) {
                     saveHealthStateLocked(nowMs);
                 }
             }
-            ALOGI("SensorHubBridge: real HRV sdnn=%u rmssd=%u pnn50=%u -> hrv=%ums stress=%u lvl=%u hr=%u",
-                  p.sdnnMs, p.rmssdMs, p.pnn50Pct, hrvMs, stress, level, hrBpm);
+            if (stopBgStress) {
+                ALOGI("SensorHubBridge: background HRV=%ums stress=%u recorded; disabling HRV/Stress SemSensors",
+                      hrvMs, stress);
+                wakeSensorLooper();
+            } else {
+                ALOGI("SensorHubBridge: real HRV sdnn=%u rmssd=%u pnn50=%u -> hrv=%ums stress=%u lvl=%u hr=%u",
+                      p.sdnnMs, p.rmssdMs, p.pnn50Pct, hrvMs, stress, level, hrBpm);
+            }
             if (active) {
                 scheduleDynamicResponseAsync(kMcuMsgHrvMeasureReq, kMcuMsgHrvMeasureDataResp,
                                              encodeHrvMeasureDataRespProto(level, hrvMs, hrBpm, stress, 3u), 0);
@@ -2710,6 +3141,7 @@ public:
             uint32_t hrBpm = 0u;
             const uint32_t level = stressScoreToOppoLevel(score);
             bool active = false;
+            bool stopBgStress = false;
             {
                 std::lock_guard<std::mutex> lk(mSensorLock);
                 active = mHrvMeasureActive;
@@ -2724,12 +3156,26 @@ public:
                     mHrvHistory.push_back(HrvHistoryItem{nowSec, hrvMs, score, level});
                 }
                 mHrvGotResult = true;
+                if (mBgStressProbeActive) {
+                    mBgStressProbeActive = false;
+                    mBgStressProbeDeadlineMs = 0;
+                    mLastBgStressMs = nowMs;
+                    mLastBgOpticalDoneMs = nowMs;
+                    mSensorConfigDirty = true;
+                    stopBgStress = true;
+                }
                 if (mHealthPersistenceEnabled) {
                     saveHealthStateLocked(nowMs);
                 }
             }
-            ALOGI("SensorHubBridge: real StressSensor score=%u lvl=%u (hrv=%ums hr=%u)",
-                  score, level, hrvMs, hrBpm);
+            if (stopBgStress) {
+                ALOGI("SensorHubBridge: background StressSensor score=%u recorded; disabling HRV/Stress SemSensors",
+                      score);
+                wakeSensorLooper();
+            } else {
+                ALOGI("SensorHubBridge: real StressSensor score=%u lvl=%u (hrv=%ums hr=%u)",
+                      score, level, hrvMs, hrBpm);
+            }
             if (active) {
                 scheduleDynamicResponseAsync(kMcuMsgHrvMeasureReq, kMcuMsgHrvMeasureDataResp,
                                              encodeHrvMeasureDataRespProto(level, hrvMs, hrBpm, score, 3u), 0);
@@ -2862,6 +3308,19 @@ public:
                 scheduleDynamicResponseAsync(msgId, 1282, std::move(pkt), kDefaultResponseDelayMs);
                 return true;
             }
+            case kMcuMsgPreferenceBody: {  // 372: PreferenceProvider$PreferenceBody (McuGestureController lift-wrist switch)
+                bool enable = true;
+                if (parsePreferenceLiftWristSwitch(payload.data(), payload.size(), &enable)) {
+                    {
+                        std::lock_guard<std::mutex> lk(mSensorLock);
+                        mLiftWristEnabled = enable;
+                        mSensorConfigDirty = true;
+                    }
+                    ALOGI("SensorHubBridge: MCU 372 lift-wrist switch -> %s", enable ? "ON" : "OFF");
+                    wakeSensorLooper();
+                }
+                return true;
+            }
             case kMcuMsgOwSwitchReq: {  // 406 -> 405
                 scheduleDynamicResponseAsync(msgId, kMcuMsgOwSwitchResp,
                                              encodeSimpleStatusProto(1u), kDefaultResponseDelayMs);
@@ -2906,24 +3365,66 @@ public:
                 (void)pbFindVarintField(payload.data(), payload.size(), 1u, &sw);
                 const bool start = (sw != 0u);
                 uint32_t onWrist = 1u;
+                bool deferredForAfe = false;
+                bool emitFreshRealSpo2 = false;
+                uint32_t freshSpo2Pct = 0u;
+                int32_t freshAltM = 0;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
                     onWrist = mOnWristState;
-                    mSpo2MeasureActive = start;
-                    mSpo2MeasureDeadlineMs = start ? (nowMs + kSpo2MeasureMaxDurationMs) : 0;
                     if (start) {
-                        mSpo2MeasureStartMs = nowMs;
-                        mLastSpo2ProgressMs = 0;
-                        mSpo2GotResult = false;
-                        mReprimeOffbodyPending = true;
+                        // Cancel any background optical probes so foreground SpO2 has exclusive AFE4510S access.
+                        mBgHrProbeActive = false;
+                        mBgStressProbeActive = false;
+                        mBgSpo2ProbeActive = false;
+                        const bool afeBusy = mBridgeAfeEcgActive || mAssessmentLeadWatchActive;
+                        if (afeBusy) {
+                            // Never enable Samsung SPO2ManualSensor(35) concurrently with AFE4510S ECG/PWV!
+                            // Doing so triggers CHUB '[ECG]E Mode:3' register storm -> Nanohub Silent Reset (RC:4).
+                            if (mLatestSpo2Pct >= 70u && mLatestSpo2Pct <= 100u &&
+                                mLatestSpo2MonoMs > 0 && (nowMs - mLatestSpo2MonoMs) < 900000LL) {
+                                // Return recent real Samsung SpO2 (<15 min old) cleanly without contending with ECG.
+                                emitFreshRealSpo2 = true;
+                                freshSpo2Pct = mLatestSpo2Pct;
+                                freshAltM = mHasBaro ? mCurAlt.altitudeM : 0;
+                                mSpo2MeasureActive = false;
+                                mSpo2DeferredForAfe = false;
+                                mSpo2MeasureDeadlineMs = 0;
+                            } else {
+                                // Serialize cleanly: hold SpO2 until ECG finishes + kAfeEcgCooldownMs settle.
+                                deferredForAfe = true;
+                                mSpo2MeasureActive = true;
+                                mSpo2DeferredForAfe = true;
+                                mSpo2MeasureStartMs = nowMs;
+                                mSpo2MeasureDeadlineMs = nowMs + kSpo2MeasureMaxDurationMs + 35000LL;
+                                mLastSpo2ProgressMs = 0;
+                                mSpo2GotResult = false;
+                            }
+                        } else {
+                            mSpo2MeasureActive = true;
+                            mSpo2DeferredForAfe = false;
+                            mSpo2MeasureDeadlineMs = nowMs + kSpo2MeasureMaxDurationMs;
+                            mSpo2MeasureStartMs = nowMs;
+                            mLastSpo2ProgressMs = 0;
+                            mSpo2GotResult = false;
+                            mReprimeOffbodyPending = true;
+                        }
                     } else {
+                        mSpo2MeasureActive = false;
+                        mSpo2DeferredForAfe = false;
+                        mSpo2MeasureDeadlineMs = 0;
                         mSpo2MeasureStartMs = 0;
                     }
                     mSensorConfigDirty = true;
                 }
-                ALOGI("SensorHubBridge: SpO2 manual measure -> %s (onWrist=%u)", start ? "START" : "STOP", onWrist);
+                ALOGI("SensorHubBridge: SpO2 manual measure -> %s (onWrist=%u afeDeferred=%d freshCache=%d)",
+                      start ? "START" : "STOP", onWrist, deferredForAfe ? 1 : 0, emitFreshRealSpo2 ? 1 : 0);
                 wakeSensorLooper();
-                if (start && onWrist == 1u) {
+                if (emitFreshRealSpo2) {
+                    scheduleDynamicResponseAsync(kMcuMsgSpo2MeasureReq, kMcuMsgSpo2MeasureResp,
+                                                 encodeSpo2MeasureRespProto(freshAltM, freshSpo2Pct, 2u, 0u),
+                                                 kDefaultResponseDelayMs);
+                } else if (start && onWrist == 1u) {
                     // Refresh on-wrist state (407=1) so HeyOxygen hides tvMeasureNoWearTip ("请佩戴手表").
                     // NEVER emit 1548 status=1 here: in A.319 HeyOxygen SpO2MeasureFragment, status=1 is
                     // MOTION REMINDER ("请保持静止") which overlays tvMeasuringTip on top of tvMeasureNoWearTip!
@@ -2938,6 +3439,9 @@ public:
                 uint32_t cachedHrv = 0u, cachedHr = 0u, cachedStress = 0u;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
+                    mBgHrProbeActive = false;
+                    mBgSpo2ProbeActive = false;
+                    mBgStressProbeActive = false;
                     mHrvMeasureActive = true;
                     mHrvMeasureMode = static_cast<uint32_t>(mode);
                     mHrvMeasureDeadlineMs = nowMs + kHrvMeasureMaxDurationMs;
@@ -3379,6 +3883,217 @@ public:
                 scheduleDynamicResponseAsync(msgId, kMcuMsgSportFatMaxResp, std::move(resp), 10u);
                 return true;
             }
+            // =========================================================================
+            // X3 (OWW261) Wrist Temperature detail/state, Background Health Switches,
+            // Sleep Apnea (HeyOsa), Password Sync, BmSwitchToMcu, and HeySafety
+            // =========================================================================
+            case kMcuMsgTempDetailReq: {  // 15875 -> 15876: TemperatureStatsDetailFetcher
+                uint64_t reqStart = 0u;
+                (void)pbFindVarintField(payload.data(), payload.size(), 1u, &reqStart);
+                std::vector<SkinTempRecordItem> items;
+                bool triggerProbe = false;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    for (const auto& rec : mSkinTempRecords) {
+                        if (rec.tsSec >= reqStart) items.push_back(rec);
+                    }
+                    if (mOnWristState == 1u &&
+                        (!mHasSkinTemp || nowSec > mLatestSkinTempTs + 900u)) {
+                        mTempOneShotPending = true;
+                        mTempDeadlineMs = nowMs + kTempSampleDurationMs;
+                        mSensorConfigDirty = true;
+                        triggerProbe = true;
+                    }
+                }
+                if (triggerProbe) wakeSensorLooper();
+                scheduleDynamicResponseAsync(msgId, kMcuMsgTempDetailResp,
+                                             encodeTemperatureStatsPacketProto(items),
+                                             kDefaultResponseDelayMs);
+                return true;
+            }
+            case kMcuMsgTempStateSet: {  // 15881: Temperature$TemperatureState {1:symptoms, 2:behaviors}
+                uint64_t symptoms = 0u, behaviors = 0u;
+                (void)pbFindVarintField(payload.data(), payload.size(), 1u, &symptoms);
+                (void)pbFindVarintField(payload.data(), payload.size(), 2u, &behaviors);
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    mCurTempSymptoms = static_cast<uint32_t>(symptoms);
+                    mCurTempBehaviors = static_cast<uint32_t>(behaviors);
+                    if (!mSkinTempRecords.empty()) {
+                        mSkinTempRecords.back().symptoms = mCurTempSymptoms;
+                        mSkinTempRecords.back().behaviors = mCurTempBehaviors;
+                    }
+                    if (mHealthPersistenceEnabled) {
+                        saveHealthStateLocked(nowMs);
+                    }
+                }
+                ALOGI("SensorHubBridge: TemperatureState updated (symptoms=%llu behaviors=%llu)",
+                      static_cast<unsigned long long>(symptoms),
+                      static_cast<unsigned long long>(behaviors));
+                return true;
+            }
+            case kMcuMsgHealthSwitchSet: {  // 16129 -> 16130: HealthSwitchFetcher Settings$McuSet
+                const ParsedHealthSwitchUpdate sw =
+                    parseHealthSwitchMcuSet(payload.data(), payload.size());
+                bool wake = false;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    if (sw.hasHr) {
+                        mBgHrEnabled = sw.hrEnable;
+                        wake = true;
+                    }
+                    if (sw.hasStress) {
+                        mBgStressEnabled = sw.stressEnable;
+                        wake = true;
+                    }
+                    if (sw.hasOsa) {
+                        mBgOsaEnabled = sw.osaEnable;
+                        mOsaMeasure = sw.osaEnable;
+                        wake = true;
+                    }
+                    if (sw.hasAllSpo2) {
+                        mBgSpo2Enabled = sw.allSpo2Enable;
+                        wake = true;
+                    }
+                    if (wake) {
+                        mSensorConfigDirty = true;
+                        if (mHealthPersistenceEnabled) {
+                            saveHealthStateLocked(nowMs);
+                        }
+                    }
+                }
+                ALOGI("SensorHubBridge: HealthSwitch(16129) hr=%d(%d) stress=%d(%d) osa=%d(%d) spo2=%d(%d)",
+                      sw.hasHr ? 1 : 0, sw.hrEnable ? 1 : 0,
+                      sw.hasStress ? 1 : 0, sw.stressEnable ? 1 : 0,
+                      sw.hasOsa ? 1 : 0, sw.osaEnable ? 1 : 0,
+                      sw.hasAllSpo2 ? 1 : 0, sw.allSpo2Enable ? 1 : 0);
+                if (wake) wakeSensorLooper();
+                scheduleDynamicResponseAsync(msgId, kMcuMsgHealthSwitchAck,
+                                             std::vector<uint8_t>({0x08u, 0x00u}), 10u);
+                return true;
+            }
+            case kMcuMsgOsaActiveQueryReq: {  // 17671 -> 17672: HeyOsa OsaBinderImpl.queryActive()
+                std::vector<uint8_t> stateProto;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    mOsaActive = true;
+                    mOsaStatement = true;
+                    mOsaPermission = true;
+                    stateProto = encodeOsaStateProto(mOsaStatement, mOsaPermission, mOsaActive, mOsaMeasure);
+                    if (mHealthPersistenceEnabled) {
+                        saveHealthStateLocked(nowMs);
+                    }
+                }
+                ALOGI("SensorHubBridge: HeyOsa queryActive(17671) -> OsaActive(17672 state=1 err=0)");
+                scheduleDynamicResponseAsync(msgId, kMcuMsgOsaActiveQueryResp,
+                                             encodeOsaActiveProto(1u /*active*/, 0u /*OK*/), 0);
+                scheduleDynamicResponseAsync(kMcuMsgOsaStateReq, kMcuMsgOsaStateResp,
+                                             std::move(stateProto), 10u);
+                return true;
+            }
+            case kMcuMsgOsaStateSet: {  // 17669 -> 17668: HeyOsa OsaBinderImpl.setUiState()
+                uint64_t f1 = 0u, f2 = 0u, f3 = 0u, f4 = 0u;
+                (void)pbFindVarintField(payload.data(), payload.size(), 1u, &f1);
+                (void)pbFindVarintField(payload.data(), payload.size(), 2u, &f2);
+                (void)pbFindVarintField(payload.data(), payload.size(), 3u, &f3);
+                (void)pbFindVarintField(payload.data(), payload.size(), 4u, &f4);
+                std::vector<uint8_t> stateProto;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    mOsaStatement = (f1 != 0u);
+                    mOsaPermission = (f2 != 0u);
+                    mOsaActive = (f3 != 0u);
+                    mOsaMeasure = (f4 != 0u);
+                    mBgOsaEnabled = mOsaMeasure;
+                    mSensorConfigDirty = true;
+                    stateProto = encodeOsaStateProto(mOsaStatement, mOsaPermission, mOsaActive, mOsaMeasure);
+                    if (mHealthPersistenceEnabled) {
+                        saveHealthStateLocked(nowMs);
+                    }
+                }
+                ALOGI("SensorHubBridge: HeyOsa setUiState(17669) stmt=%llu perm=%llu act=%llu meas=%llu",
+                      static_cast<unsigned long long>(f1), static_cast<unsigned long long>(f2),
+                      static_cast<unsigned long long>(f3), static_cast<unsigned long long>(f4));
+                wakeSensorLooper();
+                scheduleDynamicResponseAsync(msgId, kMcuMsgOsaStateResp, std::move(stateProto), 10u);
+                return true;
+            }
+            case kMcuMsgOsaStateReq: {  // 17667 -> 17668: Osa$OsaState
+                std::vector<uint8_t> stateProto;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    stateProto = encodeOsaStateProto(mOsaStatement, mOsaPermission, mOsaActive, mOsaMeasure);
+                }
+                scheduleDynamicResponseAsync(msgId, kMcuMsgOsaStateResp, std::move(stateProto), 10u);
+                return true;
+            }
+            case kMcuMsgOsaDataReq: {  // 17665 -> 17666: Osa$OsaData (real overnight SpO2-derived only)
+                std::vector<uint8_t> dataProto;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    const uint32_t level = (mOsaDesatEvents == 0u) ? 0u
+                                         : (mOsaDesatEvents <= 2u) ? 1u
+                                         : (mOsaDesatEvents <= 5u) ? 2u : 3u;
+                    const uint32_t ts = mOsaDetails.empty() ? nowSec : mOsaDetails.back().first;
+                    dataProto = encodeOsaDataProto(ts, level, level, mOsaDetails);
+                }
+                scheduleDynamicResponseAsync(msgId, kMcuMsgOsaDataResp, std::move(dataProto), 10u);
+                return true;
+            }
+            case kMcuMsgSleepBreathDetailReq: {  // 2563 -> 2564: SleepBreathDetailFetcher SensorOsa$SensorOsaPacket
+                uint64_t reqStart = 0u;
+                (void)pbFindVarintField(payload.data(), payload.size(), 1u, &reqStart);
+                std::vector<uint8_t> pkt;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    std::vector<std::pair<uint32_t, uint32_t>> items;
+                    for (const auto& it : mOsaBreathItems) {
+                        if (it.first >= reqStart) items.push_back(it);
+                    }
+                    pbAppendUInt32(&pkt, 1u, 0u, true);  // hasMore = false
+                    if (!items.empty()) {
+                        const uint32_t baseMin = (items.front().first / 60u) * 60u;
+                        pbAppendUInt32(&pkt, 2u, baseMin, true);              // startTime_
+                        pbAppendUInt32(&pkt, 3u, items.back().first, true);   // endTime_
+                        for (const auto& it : items) {
+                            std::vector<uint8_t> sub;
+                            const uint32_t offMin = (it.first >= baseMin) ? ((it.first - baseMin) / 60u) : 0u;
+                            pbAppendUInt32(&sub, 1u, offMin, true);     // minOffset_
+                            pbAppendUInt32(&sub, 2u, it.second, true);  // state_
+                            pbAppendBytes(&pkt, 4u, sub);               // data_
+                        }
+                    }
+                }
+                scheduleDynamicResponseAsync(msgId, kMcuMsgSleepBreathDetailResp,
+                                             std::move(pkt), kDefaultResponseDelayMs);
+                return true;
+            }
+            case kMcuMsgPasswordSyncReq: {  // 3347 -> 3348: PasswordSetActivity / PasswordSetSyncMcuActivity ACK
+                ALOGI("SensorHubBridge: PasswordSync(3347, %zu B) -> immediate ACK(3348, status=0)",
+                      payload.size());
+                scheduleDynamicResponseAsync(msgId, kMcuMsgPasswordSyncResp,
+                                             std::vector<uint8_t>({0x08u, 0x00u}), 0);
+                return true;
+            }
+            case kMcuMsgBmSwitchReq: {  // 28161 -> 28162: BmSwitchToMcu (no BES2700 MCU on SM-L705F)
+                // Reply immediately (0ms) with ackResult=1 (fail) so BmSwitchToMcu exits cleanly
+                // without stalling 3x1.5s or shutting down the AP display.
+                ALOGI("SensorHubBridge: BmSwitchToMcu(28161) -> immediate ackResult=1(28162) keeping AP active");
+                scheduleDynamicResponseAsync(msgId, kMcuMsgBmSwitchResp,
+                                             encodeBmSwitchResponseProto(1u), 0);
+                return true;
+            }
+            case kMcuMsgBmSwitchSuccessReq: {  // 28163 -> 28164: BmSwitchToMcu completion ACK
+                scheduleDynamicResponseAsync(msgId, kMcuMsgBmSwitchSuccessResp, {}, 0);
+                return true;
+            }
+            case kMcuMsgSafetyPrepareRsp: {  // 17165 (67:13): HeySafety SafetyMcuService prepare ACK
+                uint64_t res = 0u;
+                (void)pbFindVarintField(payload.data(), payload.size(), 1u, &res);
+                ALOGI("SensorHubBridge: HeySafety SafetyPrepareRsp(17165) result=%llu",
+                      static_cast<unsigned long long>(res));
+                return true;
+            }
             default:
                 return false;
         }
@@ -3401,6 +4116,36 @@ public:
                   curLead, kMcuMsgEcgLeadOnResp);
             scheduleDynamicResponseAsync(kMcuMsgAssessmentPwvReq, kMcuMsgEcgLeadOnResp,
                                          encodeEcgLeadOnStatusProto(static_cast<uint32_t>(curLead), nowWallMs), 0);
+        }
+    }
+
+    void onAfeEcgActiveEvent(bool active) {
+        const int64_t nowMs = monotonicMs();
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lk(mSensorLock);
+            if (mBridgeAfeEcgActive != active) {
+                mBridgeAfeEcgActive = active;
+                changed = true;
+                if (active) {
+                    // Immediately suspend any background optical probes and defer any active SpO2
+                    // so AFE4510S never experiences concurrent ECG + SpO2/HRV contention (Nanohub Silent Reset).
+                    mBgHrProbeActive = false;
+                    mBgStressProbeActive = false;
+                    mBgSpo2ProbeActive = false;
+                    if (mSpo2MeasureActive) {
+                        mSpo2DeferredForAfe = true;
+                    }
+                } else {
+                    mLastAfeEcgOffMs = nowMs;
+                }
+                mSensorConfigDirty = true;
+            }
+        }
+        if (changed) {
+            ALOGI("SensorHubBridge: AFE4510S ECG active event -> %s (mutually excluding SemSensor SpO2/HRV)",
+                  active ? "ON" : "OFF");
+            wakeSensorLooper();
         }
     }
 
@@ -3635,6 +4380,8 @@ public:
                     self->onAncsStateEvent(evVal != 0u, bleMac, btMac, true);
                 } else if (evType == kDccEventTypeEcgLead) {
                     self->onEcgLeadEvent(evVal != 0u);
+                } else if (evType == kDccEventTypeAfeEcgActive) {
+                    self->onAfeEcgActiveEvent(evVal != 0u);
                 }
             }
         }).detach();
@@ -3699,18 +4446,60 @@ public:
 
             auto runContinuousPostOobeLoop = [&]() {
                 self->ensurePostOobeUxUnlocked("boot");
+                self->syncGestureAndModeSettings("boot");
                 syncLiveOafState("boot", true);
                 // Fast cold-start guard (9 x 5s = 45s) catches HeyLauncher's guide reset,
-                // then drop to 60s low-power cadence (live BLE transitions fire immediately via onAncsStateEvent).
+                // then drop to display-gated 60s cadence with ZERO CPU/subprocess wakeups while screen is off.
                 for (int fast = 0; fast < 9; ++fast) {
                     std::this_thread::sleep_for(std::chrono::seconds(5));
-                    self->ensurePostOobeUxUnlocked("post-boot");
-                    syncLiveOafState("post-boot", false);
+                    if (!isDisplayOffGuardActive()) {
+                        self->ensurePostOobeUxUnlocked("post-boot");
+                        self->syncGestureAndModeSettings("post-boot");
+                        syncLiveOafState("post-boot", false);
+                    }
                 }
+                const int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+                if (ifd >= 0) {
+                    (void)inotify_add_watch(ifd, "/dev", IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM);
+                }
+                bool wasDisplayOff = false;
                 for (;;) {
-                    std::this_thread::sleep_for(std::chrono::seconds(60));
-                    self->ensurePostOobeUxUnlocked("monitor");
-                    syncLiveOafState("monitor", false);
+                    if (isDisplayOffGuardActive()) {
+                        wasDisplayOff = true;
+                        // Sleep with zero cmd-settings wakeups while screen is off (especially overnight).
+                        if (ifd >= 0) {
+                            struct pollfd pfd{ifd, POLLIN, 0};
+                            int rc = poll(&pfd, 1, -1);
+                            if (rc > 0 && (pfd.revents & POLLIN)) {
+                                uint8_t ibuf[256];
+                                while (read(ifd, ibuf, sizeof(ibuf)) > 0) {}
+                            }
+                        } else {
+                            std::this_thread::sleep_for(std::chrono::seconds(60));
+                        }
+                        continue;
+                    }
+                    if (wasDisplayOff) {
+                        wasDisplayOff = false;
+                        self->ensurePostOobeUxUnlocked("display-on");
+                        self->syncGestureAndModeSettings("display-on");
+                        syncLiveOafState("display-on", false);
+                    }
+                    if (ifd >= 0) {
+                        struct pollfd pfd{ifd, POLLIN, 0};
+                        int rc = poll(&pfd, 1, 60000);
+                        if (rc > 0 && (pfd.revents & POLLIN)) {
+                            uint8_t ibuf[256];
+                            while (read(ifd, ibuf, sizeof(ibuf)) > 0) {}
+                        }
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::seconds(60));
+                    }
+                    if (!isDisplayOffGuardActive()) {
+                        self->ensurePostOobeUxUnlocked("monitor");
+                        self->syncGestureAndModeSettings("monitor");
+                        syncLiveOafState("monitor", false);
+                    }
                 }
             };
 
@@ -3944,8 +4733,25 @@ private:
                         break;
                 }
             }
+            // Fallback discovery for MLX90632 / Samsung skin temperature sensor if vendor type differs across firmware revisions.
+            if (!sSkinTemp) {
+                for (ssize_t i = 0; i < count; ++i) {
+                    const android::Sensor* s = list[i];
+                    if (!s) continue;
+                    std::string lname(s->getName().c_str());
+                    for (char& c : lname) {
+                        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    }
+                    if (lname.find("skin_temp") != std::string::npos ||
+                        lname.find("skin temp") != std::string::npos ||
+                        lname.find("mlx90632") != std::string::npos) {
+                        sSkinTemp = s;
+                        break;
+                    }
+                }
+            }
 
-            ALOGI("SensorHubBridge: bound SM-L705F sensors (total=%zd): offbody=%s tilt=%s down=%s step=%s hr=%s baro=%s temp=%s",
+            ALOGI("SensorHubBridge: bound SM-L705F sensors (total=%zd): offbody=%s tilt=%s down=%s step=%s hr=%s baro=%s temp=%s(type=%d)",
                   count,
                   sOffbody ? sOffbody->getName().c_str() : "NONE",
                   sWristTilt ? sWristTilt->getName().c_str() : "NONE",
@@ -3953,7 +4759,8 @@ private:
                   sStepCounter ? sStepCounter->getName().c_str() : "NONE",
                   sHeartRate ? sHeartRate->getName().c_str() : "NONE",
                   sBaro ? sBaro->getName().c_str() : "NONE",
-                  sSkinTemp ? sSkinTemp->getName().c_str() : "NONE");
+                  sSkinTemp ? sSkinTemp->getName().c_str() : "NONE",
+                  sSkinTemp ? sSkinTemp->getType() : -1);
 
             android::sp<android::SensorEventQueue> queue = mgr.createEventQueue(android::String8("android"), 0);
             if (!queue) {
@@ -3987,12 +4794,13 @@ private:
             bool enAssessmentLead = false;
 
             mSemClient.setCallback(&DccStubService::semSensorDataTrampoline, this);
+            const int64_t bootStartMs = monotonicMs();
 
             // Schedule a brief initial barometer probe (5 s) so Altitude/Pressure has real data at boot.
             {
                 std::lock_guard<std::mutex> lk(mSensorLock);
                 mBaroBootProbePending = true;
-                mBaroDeadlineMs = monotonicMs() + 5000LL;
+                mBaroDeadlineMs = bootStartMs + 5000LL;
                 mSensorConfigDirty = true;
             }
 
@@ -4013,6 +4821,8 @@ private:
                 bool emitHrvTimeout = false;
                 uint32_t hrvTimeoutMode = 0u, hrvTimeoutStress = 0u, hrvTimeoutLevel = 0u;
                 bool hrvTimeoutHadResult = false;
+                int64_t nextBgWaitMs = -1;
+                bool waitAfeCooldown = false;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
                     if (mHrMeasureActive && mHrMeasureDeadlineMs > 0 && nowMs >= mHrMeasureDeadlineMs) {
@@ -4031,6 +4841,7 @@ private:
                     }
                     if (mSpo2MeasureActive && mSpo2MeasureDeadlineMs > 0 && nowMs >= mSpo2MeasureDeadlineMs) {
                         mSpo2MeasureActive = false;
+                        mSpo2DeferredForAfe = false;
                         mSpo2MeasureDeadlineMs = 0;
                         if (!mSpo2GotResult) {
                             emitSpo2Timeout = true;
@@ -4060,13 +4871,137 @@ private:
                     if (mSportPreWarmDeadlineMs > 0 && nowMs >= mSportPreWarmDeadlineMs) {
                         mSportPreWarmDeadlineMs = 0;
                     }
-                    wantGestures = mLiftWristEnabled;
-                    wantHr = mHrMeasureActive || mHrOneShotPending || mHrvMeasureActive ||
-                             (mSportActive && !mSportPaused) || (nowMs < mSportPreWarmDeadlineMs);
+                    // Expire any timed-out low-duty background probes immediately so sensors never spin.
+                    if (mBgHrProbeActive && mBgHrProbeDeadlineMs > 0 && nowMs >= mBgHrProbeDeadlineMs) {
+                        mBgHrProbeActive = false;
+                        mBgHrProbeDeadlineMs = 0;
+                        mLastBgHrMs = nowMs;
+                        mLastBgOpticalDoneMs = nowMs;
+                    }
+                    if (mBgTempProbeActive && mBgTempProbeDeadlineMs > 0 && nowMs >= mBgTempProbeDeadlineMs) {
+                        mBgTempProbeActive = false;
+                        mBgTempProbeDeadlineMs = 0;
+                        mLastBgTempMs = nowMs;
+                    }
+                    if (mBgStressProbeActive && mBgStressProbeDeadlineMs > 0 && nowMs >= mBgStressProbeDeadlineMs) {
+                        mBgStressProbeActive = false;
+                        mBgStressProbeDeadlineMs = 0;
+                        mLastBgStressMs = nowMs;
+                        mLastBgOpticalDoneMs = nowMs;
+                    }
+                    if (mBgSpo2ProbeActive && mBgSpo2ProbeDeadlineMs > 0 && nowMs >= mBgSpo2ProbeDeadlineMs) {
+                        mBgSpo2ProbeActive = false;
+                        mBgSpo2ProbeDeadlineMs = 0;
+                        mLastBgSpo2Ms = nowMs;
+                        mLastBgOpticalDoneMs = nowMs;
+                    }
+
+                    // Strict AFE4510S mutual exclusion: never run SemSensor SpO2/HRV while ECG is active or settling.
+                    const bool afeFree = !mBridgeAfeEcgActive &&
+                        (mLastAfeEcgOffMs == 0 || (nowMs - mLastAfeEcgOffMs) >= kAfeEcgCooldownMs);
+                    if (mSpo2MeasureActive && mSpo2DeferredForAfe) {
+                        if (afeFree && !mAssessmentLeadWatchActive) {
+                            mSpo2DeferredForAfe = false;
+                            mSpo2MeasureStartMs = nowMs;
+                            mSpo2MeasureDeadlineMs = nowMs + kSpo2MeasureMaxDurationMs;
+                            ALOGI("SensorHubBridge: AFE4510S ECG idle; releasing deferred SpO2 measure");
+                        } else if (!mBridgeAfeEcgActive && !mAssessmentLeadWatchActive) {
+                            waitAfeCooldown = true;
+                        }
+                    }
+
+                    // Low-duty-cycle 24h background health scheduler (strictly ON-WRIST only, single optical probe at a time).
+                    if (mOnWristState == 1u) {
+                        const bool fgBusy = mHrMeasureActive || mSpo2MeasureActive || mHrvMeasureActive ||
+                                            mSportActive || (nowMs < mSportPreWarmDeadlineMs) ||
+                                            mHrOneShotPending || mTempOneShotPending ||
+                                            mAssessmentLeadWatchActive || !afeFree;
+                        const bool bgProbeRunning = mBgHrProbeActive || mBgTempProbeActive ||
+                                                    mBgStressProbeActive || mBgSpo2ProbeActive;
+                        const bool warmedUp = (nowMs - bootStartMs) >= kBgBootWarmupDelayMs;
+                        const bool nightOrSleep = mSleepModeActive || isNighttimeHour();
+                        const bool spo2BgWanted = mBgSpo2Enabled || (mBgOsaEnabled && nightOrSleep);
+                        const int64_t spo2IntervalMs =
+                            (mBgOsaEnabled && nightOrSleep) ? kBgSpo2SleepOsaIntervalMs : kBgSpo2IntervalMs;
+
+                        if (!fgBusy && !bgProbeRunning && warmedUp) {
+                            const bool optStaggerReady =
+                                (mLastBgOpticalDoneMs == 0) ||
+                                ((nowMs - mLastBgOpticalDoneMs) >= kBgOpticalStaggerMs);
+                            const bool tempDue = (sSkinTemp != nullptr) && mBgTempEnabled &&
+                                                 ((mLastBgTempMs == 0 && !mHasSkinTemp) ||
+                                                  (mLastBgTempMs == 0 && (nowMs - bootStartMs) >= 30000LL) ||
+                                                  (mLastBgTempMs > 0 && (nowMs - mLastBgTempMs) >= kBgTempIntervalMs));
+                            const bool hrDue = (sHeartRate != nullptr) && mBgHrEnabled && optStaggerReady &&
+                                               (mLastBgHrMs == 0 || (nowMs - mLastBgHrMs) >= kBgHrIntervalMs);
+                            const bool stressDue = mBgStressEnabled && optStaggerReady &&
+                                                   ((mLastBgStressMs == 0 && (nowMs - bootStartMs) >= 60000LL) ||
+                                                    (mLastBgStressMs > 0 && (nowMs - mLastBgStressMs) >= kBgStressIntervalMs));
+                            const bool spo2Due = spo2BgWanted && optStaggerReady &&
+                                                 ((mLastBgSpo2Ms == 0 && (nowMs - bootStartMs) >= 90000LL) ||
+                                                  (mLastBgSpo2Ms > 0 && (nowMs - mLastBgSpo2Ms) >= spo2IntervalMs));
+                            if (tempDue) {
+                                mBgTempProbeActive = true;
+                                mBgTempProbeDeadlineMs = nowMs + kBgTempProbeMaxMs;
+                                ALOGI("SensorHubBridge: starting low-duty background SkinTemp probe");
+                            } else if (hrDue) {
+                                mBgHrProbeActive = true;
+                                mBgHrProbeDeadlineMs = nowMs + kBgHrProbeMaxMs;
+                                ALOGI("SensorHubBridge: starting low-duty background HR probe");
+                            } else if (stressDue) {
+                                mBgStressProbeActive = true;
+                                mBgStressProbeDeadlineMs = nowMs + kBgStressProbeMaxMs;
+                                ALOGI("SensorHubBridge: starting low-duty background HRV/Stress probe");
+                            } else if (spo2Due) {
+                                mBgSpo2ProbeActive = true;
+                                mBgSpo2ProbeDeadlineMs = nowMs + kBgSpo2ProbeMaxMs;
+                                ALOGI("SensorHubBridge: starting low-duty background SpO2 probe (osa=%d sleep=%d)",
+                                      mBgOsaEnabled ? 1 : 0, nightOrSleep ? 1 : 0);
+                            }
+                        }
+
+                        // Compute exact sleep duration until next scheduled background probe (zero busy polling!).
+                        int64_t earliestDueMs = -1;
+                        auto considerWait = [&](int64_t rem) {
+                            const int64_t clamped = std::max<int64_t>(5000LL, rem);
+                            if (earliestDueMs < 0 || clamped < earliestDueMs) earliestDueMs = clamped;
+                        };
+                        if (!warmedUp) {
+                            considerWait((bootStartMs + kBgBootWarmupDelayMs) - nowMs);
+                        } else {
+                            if (sSkinTemp != nullptr && mBgTempEnabled) {
+                                considerWait(mLastBgTempMs > 0 ? (mLastBgTempMs + kBgTempIntervalMs - nowMs) : 30000LL);
+                            }
+                            if (sHeartRate != nullptr && mBgHrEnabled) {
+                                considerWait(mLastBgHrMs > 0 ? (mLastBgHrMs + kBgHrIntervalMs - nowMs) : kBgOpticalStaggerMs);
+                            }
+                            if (mBgStressEnabled) {
+                                considerWait(mLastBgStressMs > 0 ? (mLastBgStressMs + kBgStressIntervalMs - nowMs) : 60000LL);
+                            }
+                            if (spo2BgWanted) {
+                                considerWait(mLastBgSpo2Ms > 0 ? (mLastBgSpo2Ms + spo2IntervalMs - nowMs) : 90000LL);
+                            }
+                        }
+                        if (earliestDueMs > 0) {
+                            nextBgWaitMs = std::min<int64_t>(earliestDueMs, 300000LL);
+                        }
+                    } else {
+                        // Strictly OFF-WRIST: guarantee zero background optical/temp probes run.
+                        mBgHrProbeActive = false;
+                        mBgTempProbeActive = false;
+                        mBgStressProbeActive = false;
+                        mBgSpo2ProbeActive = false;
+                    }
+
+                    wantGestures = isLiftWristAllowedLocked();
+                    wantHr = (mHrMeasureActive || mHrOneShotPending || mHrvMeasureActive ||
+                              (mSportActive && !mSportPaused) || (nowMs < mSportPreWarmDeadlineMs) ||
+                              mBgHrProbeActive) &&
+                             (afeFree || mHrMeasureActive || (mSportActive && !mSportPaused));
                     wantBaro = (nowMs < mBaroDeadlineMs);
-                    wantTemp = (nowMs < mTempDeadlineMs) && mTempOneShotPending;
-                    wantSpo2 = mSpo2MeasureActive;
-                    wantHrv = mHrvMeasureActive;
+                    wantTemp = ((nowMs < mTempDeadlineMs) && mTempOneShotPending) || mBgTempProbeActive;
+                    wantSpo2 = afeFree && ((mSpo2MeasureActive && !mSpo2DeferredForAfe) || mBgSpo2ProbeActive);
+                    wantHrv = afeFree && (mHrvMeasureActive || mBgStressProbeActive);
                     wantAssessmentLead = mAssessmentLeadWatchActive;
                     reprimeOffbody = mReprimeOffbodyPending;
                     mReprimeOffbodyPending = false;
@@ -4154,9 +5089,15 @@ private:
                 }
                 enAssessmentLead = wantAssessmentLead;
 
-                // Zero idle wakeups when no timed on-demand sensor is active (infinite poll(-1) on eventfd+qfd).
+                // Zero idle wakeups when off-wrist or no probes pending; exact sleep to next on-wrist probe otherwise.
                 const bool anyTimed = enHr || enBaro || enTemp || enSpo2 || enHrv || enAssessmentLead;
-                const int pollTimeoutMs = anyTimed ? 1000 : ((wakeFd >= 0) ? -1 : 5000);
+                const int pollTimeoutMs = anyTimed
+                    ? 1000
+                    : (waitAfeCooldown
+                           ? static_cast<int>(kAfeEcgCooldownMs)
+                           : ((nextBgWaitMs > 0)
+                                  ? static_cast<int>(nextBgWaitMs)
+                                  : ((wakeFd >= 0) ? -1 : 5000)));
                 struct pollfd pfds[2];
                 pfds[0].fd = qfd;
                 pfds[0].events = POLLIN;
@@ -4325,8 +5266,16 @@ private:
     int64_t mLastOffbodyOffMs = 0;
     std::atomic<uint32_t> mOffbodyDebounceEpoch{0u};
     bool mLiftWristEnabled = true;
+    bool mSleepModeActive = false;
+    bool mDndModeActive = false;
+    bool mTheaterModeActive = false;
     int64_t mLastLiftWakeMs = 0;
+    int64_t mLastLiftBlockedLogMs = 0;
     int64_t mLastDropWristMs = 0;
+
+    bool isLiftWristAllowedLocked() const {
+        return mLiftWristEnabled && !mSleepModeActive && !mTheaterModeActive;
+    }
 
     static constexpr size_t kMaxHealthHistory = 128u;
     struct HrHistoryItem {
@@ -4366,8 +5315,9 @@ private:
     std::deque<StepHistoryItem> mStepHistory;
     std::deque<HrvHistoryItem> mHrvHistory;
 
-    // On-demand SpO2 / HRV / Stress / 60s Assessment state
+    // On-demand SpO2 / HRV / Stress / 60s Assessment state + AFE4510S ECG mutual exclusion
     bool mSpo2MeasureActive = false;
+    bool mSpo2DeferredForAfe = false;
     bool mSpo2GotResult = false;
     int64_t mSpo2MeasureStartMs = 0;
     int64_t mSpo2MeasureDeadlineMs = 0;
@@ -4394,6 +5344,28 @@ private:
     int64_t mAssessmentLeadWatchDeadlineMs = 0;
     int mLastReportedEcgLeadOn = -1;
     int mLiveEcgLeadOn = -1;
+    bool mBridgeAfeEcgActive = false;
+    int64_t mLastAfeEcgOffMs = 0;
+
+    // Low-duty-cycle 24h background health monitoring switches & active probe state
+    bool mBgHrEnabled = true;
+    bool mBgTempEnabled = true;
+    bool mBgStressEnabled = true;
+    bool mBgSpo2Enabled = true;
+    bool mBgOsaEnabled = false;
+    bool mBgHrProbeActive = false;
+    int64_t mBgHrProbeDeadlineMs = 0;
+    int64_t mLastBgHrMs = 0;
+    bool mBgTempProbeActive = false;
+    int64_t mBgTempProbeDeadlineMs = 0;
+    int64_t mLastBgTempMs = 0;
+    bool mBgStressProbeActive = false;
+    int64_t mBgStressProbeDeadlineMs = 0;
+    int64_t mLastBgStressMs = 0;
+    bool mBgSpo2ProbeActive = false;
+    int64_t mBgSpo2ProbeDeadlineMs = 0;
+    int64_t mLastBgSpo2Ms = 0;
+    int64_t mLastBgOpticalDoneMs = 0;
 
     uint32_t mSemSpo2Logged = 0u;
     uint32_t mSemHrvLogged = 0u;
@@ -4421,10 +5393,27 @@ private:
     uint32_t mLatestLightLux = 0u;
 
     bool mHasSkinTemp = false;
+    bool mHasSkinTempBaseline = false;
+    float mSkinTempBaselineC = 34.0f;
+    float mLatestSkinTempC = 0.0f;
+    uint32_t mSkinTempLogged = 0u;
     bool mTempOneShotPending = false;
     int64_t mTempDeadlineMs = 0;
     uint32_t mLatestSkinTempTs = 0u;
+    uint32_t mCurTempSymptoms = 0u;
+    uint32_t mCurTempBehaviors = 0u;
     std::vector<int32_t> mSkinTempHistory;
+    std::deque<SkinTempRecordItem> mSkinTempRecords;
+
+    // Sleep Apnea / Sleep Breathing Detection (HeyOsa, class 69 + class 10)
+    bool mOsaStatement = false;
+    bool mOsaPermission = false;
+    bool mOsaActive = false;
+    bool mOsaMeasure = false;
+    uint32_t mOsaOvernightSamples = 0u;
+    uint32_t mOsaDesatEvents = 0u;
+    std::vector<std::pair<uint32_t, uint32_t>> mOsaDetails;
+    std::deque<std::pair<uint32_t, uint32_t>> mOsaBreathItems;
 
     // Active Sports & AI SportCoach state
     bool mSportActive = false;
@@ -4484,6 +5473,26 @@ private:
         uint32_t nAlt;
     };
 
+    // Appended right after v1 slices when hdr.version == 2u (keeps v1 files 100% readable!).
+    struct HealthStateV2Ext {
+        uint32_t hasSkinTempBaseline;
+        float skinTempBaselineC;
+        float latestSkinTempC;
+        uint32_t curTempSymptoms;
+        uint32_t curTempBehaviors;
+        uint32_t osaFlags;        // bit0=stmt, bit1=perm, bit2=active, bit3=measure
+        uint32_t bgSwitchFlags;   // bit0=hr, bit1=temp, bit2=stress, bit3=spo2, bit4=osa
+        uint32_t osaOvernightSamples;
+        uint32_t osaDesatEvents;
+        uint32_t nSkinTempRecords;
+        uint32_t nOsaDetails;
+    };
+
+    struct OsaDetailPod {
+        uint32_t tsSec;
+        uint32_t level;
+    };
+
     static uint32_t fnv1a32(const uint8_t* data, size_t len) {
         uint32_t h = 2166136261u;
         for (size_t i = 0; i < len; ++i) {
@@ -4514,7 +5523,7 @@ private:
         hdr.magic[1] = 'W';
         hdr.magic[2] = 'H';
         hdr.magic[3] = 'S';
-        hdr.version = 1u;
+        hdr.version = 2u;
         hdr.stepBaseDay = (mStepBaseDay != 0) ? mStepBaseDay : localCalendarDay();
         hdr.dailySteps = mDailySteps;
         hdr.latestHrBpm = mLatestHrBpm;
@@ -4549,6 +5558,26 @@ private:
         hdr.nTemp = static_cast<uint32_t>(std::min<size_t>(mSkinTempHistory.size(), 16u));
         hdr.nAlt = static_cast<uint32_t>(std::min<size_t>(mAltitudeHistory.size(), kMaxAltitudeHistory));
 
+        HealthStateV2Ext ext{};
+        ext.hasSkinTempBaseline = mHasSkinTempBaseline ? 1u : 0u;
+        ext.skinTempBaselineC = mSkinTempBaselineC;
+        ext.latestSkinTempC = mLatestSkinTempC;
+        ext.curTempSymptoms = mCurTempSymptoms;
+        ext.curTempBehaviors = mCurTempBehaviors;
+        ext.osaFlags = (mOsaStatement ? 1u : 0u) |
+                       (mOsaPermission ? 2u : 0u) |
+                       (mOsaActive ? 4u : 0u) |
+                       (mOsaMeasure ? 8u : 0u);
+        ext.bgSwitchFlags = (mBgHrEnabled ? 1u : 0u) |
+                            (mBgTempEnabled ? 2u : 0u) |
+                            (mBgStressEnabled ? 4u : 0u) |
+                            (mBgSpo2Enabled ? 8u : 0u) |
+                            (mBgOsaEnabled ? 16u : 0u);
+        ext.osaOvernightSamples = mOsaOvernightSamples;
+        ext.osaDesatEvents = mOsaDesatEvents;
+        ext.nSkinTempRecords = static_cast<uint32_t>(std::min<size_t>(mSkinTempRecords.size(), kMaxSkinTempRecords));
+        ext.nOsaDetails = static_cast<uint32_t>(std::min<size_t>(mOsaDetails.size(), 14u));
+
         std::vector<uint8_t> blob;
         blob.reserve(sizeof(hdr) +
                      hdr.nHr * sizeof(HrHistoryItem) +
@@ -4557,6 +5586,9 @@ private:
                      hdr.nHrv * sizeof(HrvHistoryItem) +
                      hdr.nTemp * sizeof(int32_t) +
                      hdr.nAlt * sizeof(AltitudeSample) +
+                     sizeof(ext) +
+                     ext.nSkinTempRecords * sizeof(SkinTempRecordItem) +
+                     ext.nOsaDetails * sizeof(OsaDetailPod) +
                      sizeof(uint32_t));
         auto appendRaw = [&blob](const void* ptr, size_t n) {
             const auto* p = static_cast<const uint8_t*>(ptr);
@@ -4569,6 +5601,14 @@ private:
         for (uint32_t i = 0; i < hdr.nHrv; ++i) appendRaw(&mHrvHistory[i], sizeof(HrvHistoryItem));
         for (uint32_t i = 0; i < hdr.nTemp; ++i) appendRaw(&mSkinTempHistory[i], sizeof(int32_t));
         for (uint32_t i = 0; i < hdr.nAlt; ++i) appendRaw(&mAltitudeHistory[i], sizeof(AltitudeSample));
+        appendRaw(&ext, sizeof(ext));
+        for (uint32_t i = 0; i < ext.nSkinTempRecords; ++i) {
+            appendRaw(&mSkinTempRecords[i], sizeof(SkinTempRecordItem));
+        }
+        for (uint32_t i = 0; i < ext.nOsaDetails; ++i) {
+            OsaDetailPod pod{mOsaDetails[i].first, mOsaDetails[i].second};
+            appendRaw(&pod, sizeof(pod));
+        }
         const uint32_t crc = fnv1a32(blob.data(), blob.size());
         appendRaw(&crc, sizeof(crc));
 
@@ -4619,6 +5659,31 @@ public:
         return mLatestSpo2Pct;
     }
 
+    bool isLiftWristAllowedSnapshot() {
+        std::lock_guard<std::mutex> lk(mSensorLock);
+        return isLiftWristAllowedLocked();
+    }
+
+    bool isSpo2DeferredForAfeSnapshot() {
+        std::lock_guard<std::mutex> lk(mSensorLock);
+        return mSpo2DeferredForAfe;
+    }
+
+    bool isOsaActiveSnapshot() {
+        std::lock_guard<std::mutex> lk(mSensorLock);
+        return mOsaActive;
+    }
+
+    size_t getSkinTempRecordCountSnapshot() {
+        std::lock_guard<std::mutex> lk(mSensorLock);
+        return mSkinTempRecords.size();
+    }
+
+    float getSkinTempBaselineSnapshot() {
+        std::lock_guard<std::mutex> lk(mSensorLock);
+        return mSkinTempBaselineC;
+    }
+
 private:
     bool loadHealthStateLocked(int32_t todayOverride = 0) {
         if (mHealthStatePath.empty()) return false;
@@ -4644,21 +5709,32 @@ private:
         HealthStateHeader hdr{};
         std::memcpy(&hdr, blob.data(), sizeof(hdr));
         if (hdr.magic[0] != 'G' || hdr.magic[1] != 'W' || hdr.magic[2] != 'H' || hdr.magic[3] != 'S' ||
-            hdr.version != 1u ||
+            (hdr.version != 1u && hdr.version != 2u) ||
             hdr.nHr > kMaxHealthHistory || hdr.nSpo2 > kMaxHealthHistory ||
             hdr.nStep > kMaxHealthHistory || hdr.nHrv > kMaxHealthHistory ||
             hdr.nTemp > 16u || hdr.nAlt > kMaxAltitudeHistory) {
             return false;
         }
-        const size_t expectedSize = sizeof(hdr) +
-                                    hdr.nHr * sizeof(HrHistoryItem) +
-                                    hdr.nSpo2 * sizeof(Spo2HistoryItem) +
-                                    hdr.nStep * sizeof(StepHistoryItem) +
-                                    hdr.nHrv * sizeof(HrvHistoryItem) +
-                                    hdr.nTemp * sizeof(int32_t) +
-                                    hdr.nAlt * sizeof(AltitudeSample) +
-                                    sizeof(uint32_t);
-        if (blob.size() != expectedSize) return false;
+        const size_t baseV1Size = sizeof(hdr) +
+                                  hdr.nHr * sizeof(HrHistoryItem) +
+                                  hdr.nSpo2 * sizeof(Spo2HistoryItem) +
+                                  hdr.nStep * sizeof(StepHistoryItem) +
+                                  hdr.nHrv * sizeof(HrvHistoryItem) +
+                                  hdr.nTemp * sizeof(int32_t) +
+                                  hdr.nAlt * sizeof(AltitudeSample);
+        HealthStateV2Ext ext{};
+        if (hdr.version == 1u) {
+            if (blob.size() != baseV1Size + sizeof(uint32_t)) return false;
+        } else {
+            if (blob.size() < baseV1Size + sizeof(ext) + sizeof(uint32_t)) return false;
+            std::memcpy(&ext, blob.data() + baseV1Size, sizeof(ext));
+            if (ext.nSkinTempRecords > kMaxSkinTempRecords || ext.nOsaDetails > 14u) return false;
+            const size_t expectedV2Size = baseV1Size + sizeof(ext) +
+                                          ext.nSkinTempRecords * sizeof(SkinTempRecordItem) +
+                                          ext.nOsaDetails * sizeof(OsaDetailPod) +
+                                          sizeof(uint32_t);
+            if (blob.size() != expectedV2Size) return false;
+        }
 
         size_t off = sizeof(hdr);
         auto readSlice = [&](void* dst, size_t bytes) {
@@ -4677,6 +5753,20 @@ private:
         for (uint32_t i = 0; i < hdr.nTemp; ++i) readSlice(&mSkinTempHistory[i], sizeof(int32_t));
         mAltitudeHistory.resize(hdr.nAlt);
         for (uint32_t i = 0; i < hdr.nAlt; ++i) readSlice(&mAltitudeHistory[i], sizeof(AltitudeSample));
+        if (hdr.version == 2u) {
+            off += sizeof(ext);
+            mSkinTempRecords.resize(ext.nSkinTempRecords);
+            for (uint32_t i = 0; i < ext.nSkinTempRecords; ++i) {
+                readSlice(&mSkinTempRecords[i], sizeof(SkinTempRecordItem));
+            }
+            mOsaDetails.clear();
+            mOsaDetails.reserve(ext.nOsaDetails);
+            for (uint32_t i = 0; i < ext.nOsaDetails; ++i) {
+                OsaDetailPod pod{};
+                readSlice(&pod, sizeof(pod));
+                mOsaDetails.emplace_back(pod.tsSec, pod.level);
+            }
+        }
 
         const int32_t today = (todayOverride > 0) ? todayOverride : localCalendarDay();
         const bool clockUnsynced = (hdr.stepBaseDay >= 2024000 && today < 2024000);
@@ -4724,11 +5814,32 @@ private:
         mMinAlt = hdr.minAlt;
         mMaxPres = hdr.maxPres;
         mMinPres = hdr.minPres;
+        if (hdr.version == 2u) {
+            mHasSkinTempBaseline = (ext.hasSkinTempBaseline != 0u);
+            if (mHasSkinTempBaseline && ext.skinTempBaselineC >= 28.0f && ext.skinTempBaselineC <= 41.0f) {
+                mSkinTempBaselineC = ext.skinTempBaselineC;
+            }
+            mLatestSkinTempC = ext.latestSkinTempC;
+            mCurTempSymptoms = ext.curTempSymptoms;
+            mCurTempBehaviors = ext.curTempBehaviors;
+            mOsaStatement = (ext.osaFlags & 1u) != 0u;
+            mOsaPermission = (ext.osaFlags & 2u) != 0u;
+            mOsaActive = (ext.osaFlags & 4u) != 0u;
+            mOsaMeasure = (ext.osaFlags & 8u) != 0u;
+            mBgHrEnabled = (ext.bgSwitchFlags & 1u) != 0u;
+            mBgTempEnabled = (ext.bgSwitchFlags & 2u) != 0u;
+            mBgStressEnabled = (ext.bgSwitchFlags & 4u) != 0u;
+            mBgSpo2Enabled = (ext.bgSwitchFlags & 8u) != 0u;
+            mBgOsaEnabled = (ext.bgSwitchFlags & 16u) != 0u;
+            mOsaOvernightSamples = sameDay ? ext.osaOvernightSamples : 0u;
+            mOsaDesatEvents = sameDay ? ext.osaDesatEvents : 0u;
+        }
         mLastSavedSteps = mDailySteps;
 
-        ALOGI("HealthState: restored from %s (day=%d sameDay=%d steps=%u hr=%u spo2=%u hrv=%u stress=%u hist=[hr:%u spo2:%u step:%u])",
-              mHealthStatePath.c_str(), hdr.stepBaseDay, sameDay ? 1 : 0,
+        ALOGI("HealthState: restored v%u from %s (day=%d sameDay=%d steps=%u hr=%u spo2=%u hrv=%u stress=%u tempRec=%zu osaAct=%d hist=[hr:%u spo2:%u step:%u])",
+              hdr.version, mHealthStatePath.c_str(), hdr.stepBaseDay, sameDay ? 1 : 0,
               mDailySteps, mLatestHrBpm, mLatestSpo2Pct, mLatestHrvMs, mLatestStressScore,
+              mSkinTempRecords.size(), mOsaActive ? 1 : 0,
               hdr.nHr, hdr.nSpo2, hdr.nStep);
         return true;
     }
@@ -5283,7 +6394,7 @@ int runSelfTest() {
         auto evs = listener->snapshot();
         for (int32_t reqId : kDetailReqs) {
             bool found = false;
-            const bool expectPopulated = (reqId == 1793 || reqId == 2305);
+            const bool expectPopulated = (reqId == 1793 || reqId == 2305 || reqId == 15875);
             for (size_t i = baseCount; i < evs.size(); ++i) {
                 if (evs[i].msgType == reqId + 1 && evs[i].bytes.size() >= 2u &&
                     evs[i].bytes[0] == 0x08 && evs[i].bytes[1] == 0x00 &&
@@ -5650,7 +6761,249 @@ int runSelfTest() {
         unlink(testStatePath.c_str());
     }
 
-    std::printf("[PASS] oww251 dccservice_stub self-test: KSC(389/391), ANCS(7215/7216 3-field+MAC-preserve), GuideUnlock, WatchfaceIdle, OAF(DM 1095+health 7941/9907 16KB+sports+oobe), DetailFetchers(17/17), Sleep/DND(3329->3383/3407), SensorHubBridge(Offbody 405/407, Wrist 410/412, HR 2317/2318 12s-warmup, SpO2 1547/1548 data_type0/1 no-overlap, HRV/Stress 1307/1308/1309/1310/1318, ECGLead 3386, Baro/Alt 15105/15106/15109, Steps 1795/1796, SkinTemp 15877/15878, CombinedStats 7943/7944), Sports+AICoach(2153..2262+341), RebootHealthPersist OK\n");
+    auto sendToSvc = [&](const android::sp<DccStubService>& target,
+                         int32_t msgId, const uint8_t* buf, int32_t len) -> bool {
+        android::Parcel req, rep;
+        req.writeInterfaceToken(android::String16(kDeamonServiceDesc));
+        req.writeInt32(msgId);
+        req.writeInt32(1);  // McuData non-null
+        if (!buf) {
+            req.writeInt32(-1);  // Java null byte[] inside McuData
+        } else {
+            static const uint8_t kEmpty = 0;
+            req.writeByteArray(static_cast<size_t>(len), len > 0 ? buf : &kEmpty);
+        }
+        req.setDataPosition(0);
+        if (target->onTransact(1, req, &rep, 0) != android::NO_ERROR) return false;
+        rep.setDataPosition(0);
+        int32_t rc = -1;
+        return rep.readExceptionCode() == 0 && rep.readInt32(&rc) == android::OK && rc == 0;
+    };
+
+    // 17. Verify MCU 372 lift-to-wake switch & Sleep Mode (3329 id=5) strictly suppress wrist_tilt_gesture (410)
+    {
+        android::sp<DccStubService> gsvc = new DccStubService();
+        gsvc->addListener(listener, -1);
+        // Send MCU 372 PreferenceBody {1:7, 6:{1:2, 3:{1:0}}} -> lift-to-wake OFF
+        std::vector<uint8_t> swT, subCmd, prefOff;
+        pbAppendUInt32(&swT, 1u, 0u, true);
+        pbAppendUInt32(&subCmd, 1u, 2u, true);
+        pbAppendBytes(&subCmd, 3u, swT);
+        pbAppendUInt32(&prefOff, 1u, 7u, true);
+        pbAppendBytes(&prefOff, 6u, subCmd);
+        if (!sendToSvc(gsvc, kMcuMsgPreferenceBody, prefOff.data(), static_cast<int32_t>(prefOff.size())) ||
+            gsvc->isLiftWristAllowedSnapshot()) {
+            std::fprintf(stderr, "[FAIL] MCU 372 lift-wrist OFF did not gate lift-to-wake\n");
+            return 1;
+        }
+        const size_t beforeOff = listener->snapshot().size();
+        gsvc->onHardwareSensorSample(kSensorTypeWristTiltGesture, 1.0f, 3, 0u, false);
+        gsvc->waitForPendingDispatches(500);
+        if (listener->snapshot().size() != beforeOff) {
+            std::fprintf(stderr, "[FAIL] wrist_tilt_gesture emitted 410 while MCU 372 lift-wrist OFF\n");
+            return 1;
+        }
+        // Re-enable lift-to-wake via MCU 372 {1:7, 6:{1:2, 3:{1:1}}}, then turn Sleep Mode ON via 3329 {1:5, 2:1}
+        std::vector<uint8_t> swOn, subOn, prefOn;
+        pbAppendUInt32(&swOn, 1u, 1u, true);
+        pbAppendUInt32(&subOn, 1u, 2u, true);
+        pbAppendBytes(&subOn, 3u, swOn);
+        pbAppendUInt32(&prefOn, 1u, 7u, true);
+        pbAppendBytes(&prefOn, 6u, subOn);
+        if (!sendToSvc(gsvc, kMcuMsgPreferenceBody, prefOn.data(), static_cast<int32_t>(prefOn.size())) ||
+            !gsvc->isLiftWristAllowedSnapshot()) {
+            std::fprintf(stderr, "[FAIL] MCU 372 lift-wrist ON did not re-enable lift-to-wake\n");
+            return 1;
+        }
+        std::vector<uint8_t> sleepOn;
+        pbAppendUInt32(&sleepOn, 1u, 5u, true);
+        pbAppendUInt32(&sleepOn, 2u, 1u, true);
+        if (!sendToSvc(gsvc, 3329, sleepOn.data(), static_cast<int32_t>(sleepOn.size())) ||
+            gsvc->isLiftWristAllowedSnapshot()) {
+            std::fprintf(stderr, "[FAIL] Sleep Mode (3329 id=5 state=1) did not suppress lift-to-wake\n");
+            return 1;
+        }
+        gsvc->waitForPendingDispatches(500);
+        const size_t beforeSleep = listener->snapshot().size();
+        gsvc->onHardwareSensorSample(kSensorTypeWristTiltGesture, 1.0f, 3, 0u, false);
+        gsvc->waitForPendingDispatches(500);
+        if (listener->snapshot().size() != beforeSleep) {
+            std::fprintf(stderr, "[FAIL] wrist_tilt_gesture emitted 410 during Sleep Mode!\n");
+            return 1;
+        }
+        gsvc->removeListener(listener, "self-test lift/sleep cleanup");
+    }
+
+    // 18. Verify Wrist Skin Temperature (15875->15876, 15877->15878 state=1/2 vs 0, 15881 state set)
+    {
+        android::sp<DccStubService> tsvc = new DccStubService();
+        tsvc->addListener(listener, -1);
+        const size_t b0 = listener->snapshot().size();
+        // Before any real MLX90632 reading -> 15878 must report state=0 (honest empty)
+        if (!sendToSvc(tsvc, kMcuMsgTempStatsReq, nullptr, 0)) return 1;
+        tsvc->waitForPendingDispatches(500);
+        auto ev0 = listener->snapshot();
+        bool sawEmptyState0 = false;
+        for (size_t i = b0; i < ev0.size(); ++i) {
+            if (ev0[i].msgType == kMcuMsgTempStatsResp) {
+                uint64_t f2 = 99u;
+                (void)pbFindVarintField(ev0[i].bytes.data(), ev0[i].bytes.size(), 2u, &f2);
+                if (f2 == 0u) sawEmptyState0 = true;
+            }
+        }
+        // Feed real MLX90632 readings (34.20 C baseline, then 34.45 C = +0.25 C) -> state=1 + record in 15876!
+        tsvc->onHardwareSensorSample(kSensorTypeSamsungSkinTemp, 34.20f, 3, 0u, false);
+        tsvc->onHardwareSensorSample(kSensorTypeSamsungSkinTemp, 34.45f, 3, 0u, false);
+        std::vector<uint8_t> stSet;
+        pbAppendUInt32(&stSet, 1u, 3u, true);
+        pbAppendUInt32(&stSet, 2u, 5u, true);
+        if (!sendToSvc(tsvc, kMcuMsgTempStateSet, stSet.data(), static_cast<int32_t>(stSet.size()))) return 1;
+        const size_t b1 = listener->snapshot().size();
+        if (!sendToSvc(tsvc, kMcuMsgTempStatsReq, nullptr, 0) ||
+            !sendToSvc(tsvc, kMcuMsgTempDetailReq, nullptr, 0)) return 1;
+        tsvc->waitForPendingDispatches(500);
+        auto ev1 = listener->snapshot();
+        bool sawState1 = false, sawDetailRec = false;
+        for (size_t i = b1; i < ev1.size(); ++i) {
+            if (ev1[i].msgType == kMcuMsgTempStatsResp) {
+                uint64_t f2 = 0u;
+                if (pbFindVarintField(ev1[i].bytes.data(), ev1[i].bytes.size(), 2u, &f2) && f2 == 1u) {
+                    sawState1 = true;
+                }
+            }
+            if (ev1[i].msgType == kMcuMsgTempDetailResp) {
+                std::vector<uint8_t> rec;
+                uint64_t symp = 0u;
+                if (pbFindBytesField(ev1[i].bytes.data(), ev1[i].bytes.size(), 4u, &rec) &&
+                    pbFindVarintField(rec.data(), rec.size(), 5u, &symp) && symp == 3u) {
+                    sawDetailRec = true;
+                }
+            }
+        }
+        if (!(sawEmptyState0 && sawState1 && sawDetailRec)) {
+            std::fprintf(stderr, "[FAIL] SkinTemp self-test mismatch: empty0=%d state1=%d detail=%d\n",
+                         sawEmptyState0 ? 1 : 0, sawState1 ? 1 : 0, sawDetailRec ? 1 : 0);
+            return 1;
+        }
+        tsvc->removeListener(listener, "self-test skintemp cleanup");
+    }
+
+    // 19. Verify HeyOsa activation & state/data (17671->17672, 17669->17668, 17665->17666, 2563->2564)
+    {
+        android::sp<DccStubService> osvc = new DccStubService();
+        osvc->addListener(listener, -1);
+        const size_t b0 = listener->snapshot().size();
+        // queryActive (17671) with null byte[] -> 17672 {1:1, 2:0} + 17668 state
+        if (!sendToSvc(osvc, kMcuMsgOsaActiveQueryReq, nullptr, 0)) return 1;
+        std::vector<uint8_t> osaState;
+        pbAppendUInt32(&osaState, 1u, 1u, true);
+        pbAppendUInt32(&osaState, 2u, 1u, true);
+        pbAppendUInt32(&osaState, 3u, 1u, true);
+        pbAppendUInt32(&osaState, 4u, 1u, true);
+        if (!sendToSvc(osvc, kMcuMsgOsaStateSet, osaState.data(), static_cast<int32_t>(osaState.size())) ||
+            !sendToSvc(osvc, kMcuMsgOsaDataReq, nullptr, 0) ||
+            !sendToSvc(osvc, kMcuMsgSleepBreathDetailReq, nullptr, 0)) return 1;
+        osvc->waitForPendingDispatches(500);
+        auto ev = listener->snapshot();
+        bool saw17672 = false, saw17668 = false, saw17666 = false, saw2564 = false;
+        for (size_t i = b0; i < ev.size(); ++i) {
+            uint64_t f1 = 0u, f4 = 0u;
+            if (ev[i].msgType == kMcuMsgOsaActiveQueryResp &&
+                pbFindVarintField(ev[i].bytes.data(), ev[i].bytes.size(), 1u, &f1) && f1 == 1u) saw17672 = true;
+            if (ev[i].msgType == kMcuMsgOsaStateResp &&
+                pbFindVarintField(ev[i].bytes.data(), ev[i].bytes.size(), 4u, &f4) && f4 == 1u) saw17668 = true;
+            if (ev[i].msgType == kMcuMsgOsaDataResp) saw17666 = true;
+            if (ev[i].msgType == kMcuMsgSleepBreathDetailResp) saw2564 = true;
+        }
+        if (!(osvc->isOsaActiveSnapshot() && saw17672 && saw17668 && saw17666 && saw2564)) {
+            std::fprintf(stderr, "[FAIL] HeyOsa self-test mismatch: act=%d 17672=%d 17668=%d 17666=%d 2564=%d\n",
+                         osvc->isOsaActiveSnapshot() ? 1 : 0, saw17672, saw17668, saw17666, saw2564);
+            return 1;
+        }
+        osvc->removeListener(listener, "self-test osa cleanup");
+    }
+
+    // 20. Verify AFE4510S ECG/SpO2 mutual exclusion prevents Nanohub Silent Reset during 60s Checkup
+    {
+        android::sp<DccStubService> asvc = new DccStubService();
+        asvc->onAfeEcgActiveEvent(true);
+        std::vector<uint8_t> spo2Start;
+        pbAppendUInt32(&spo2Start, 1u, 1u, true);
+        if (!sendToSvc(asvc, kMcuMsgSpo2MeasureReq, spo2Start.data(), static_cast<int32_t>(spo2Start.size())) ||
+            !asvc->isSpo2DeferredForAfeSnapshot()) {
+            std::fprintf(stderr, "[FAIL] SpO2 was NOT deferred while AFE4510S ECG active!\n");
+            return 1;
+        }
+        asvc->onAfeEcgActiveEvent(false);
+    }
+
+    // 21. Verify PasswordSync (3347->3348), BmSwitchToMcu (28161->28162, 28163->28164),
+    //     HealthSwitch (16129->16130), and HeySafety (17165)
+    {
+        android::sp<DccStubService> msvc = new DccStubService();
+        msvc->addListener(listener, -1);
+        const size_t b0 = listener->snapshot().size();
+        std::vector<uint8_t> pwReq, swHrSub, swMcu, safRsp;
+        pbAppendUInt32(&pwReq, 1u, 1u, true);
+        pbAppendUInt32(&swHrSub, 1u, 1u, true);
+        pbAppendBytes(&swMcu, 5u, swHrSub);
+        pbAppendUInt32(&safRsp, 1u, 0u, true);
+        if (!sendToSvc(msvc, kMcuMsgPasswordSyncReq, pwReq.data(), static_cast<int32_t>(pwReq.size())) ||
+            !sendToSvc(msvc, kMcuMsgBmSwitchReq, nullptr, 0) ||
+            !sendToSvc(msvc, kMcuMsgBmSwitchSuccessReq, nullptr, 0) ||
+            !sendToSvc(msvc, kMcuMsgHealthSwitchSet, swMcu.data(), static_cast<int32_t>(swMcu.size())) ||
+            !sendToSvc(msvc, kMcuMsgSafetyPrepareRsp, safRsp.data(), static_cast<int32_t>(safRsp.size()))) {
+            return 1;
+        }
+        msvc->waitForPendingDispatches(500);
+        auto ev = listener->snapshot();
+        bool saw3348 = false, saw28162 = false, saw28164 = false, saw16130 = false;
+        for (size_t i = b0; i < ev.size(); ++i) {
+            uint64_t f1 = 99u;
+            if (ev[i].msgType == kMcuMsgPasswordSyncResp &&
+                pbFindVarintField(ev[i].bytes.data(), ev[i].bytes.size(), 1u, &f1) && f1 == 0u) saw3348 = true;
+            if (ev[i].msgType == kMcuMsgBmSwitchResp &&
+                pbFindVarintField(ev[i].bytes.data(), ev[i].bytes.size(), 1u, &f1) && f1 == 1u) saw28162 = true;
+            if (ev[i].msgType == kMcuMsgBmSwitchSuccessResp) saw28164 = true;
+            if (ev[i].msgType == kMcuMsgHealthSwitchAck) saw16130 = true;
+        }
+        if (!(saw3348 && saw28162 && saw28164 && saw16130)) {
+            std::fprintf(stderr, "[FAIL] X3 MCU misc self-test mismatch: 3348=%d 28162=%d 28164=%d 16130=%d\n",
+                         saw3348, saw28162, saw28164, saw16130);
+            return 1;
+        }
+        msvc->removeListener(listener, "self-test misc cleanup");
+    }
+
+    // 22. Verify HealthState v2 persistence round-trip (SkinTemp baseline/records + OSA active state)
+    {
+        const std::string v2Path = "/tmp/oww251_health_v2_selftest.dat";
+        unlink(v2Path.c_str());
+        android::sp<DccStubService> s1 = new DccStubService();
+        s1->enableHealthPersistence(v2Path);
+        s1->onHardwareSensorSample(kSensorTypeSamsungSkinTemp, 34.60f, 3, 0u, false);
+        if (!sendToSvc(s1, kMcuMsgOsaActiveQueryReq, nullptr, 0)) return 1;
+        if (!s1->saveHealthStateNow()) {
+            std::fprintf(stderr, "[FAIL] v2 saveHealthStateNow() failed\n");
+            unlink(v2Path.c_str());
+            return 1;
+        }
+        android::sp<DccStubService> s2 = new DccStubService();
+        if (!s2->enableHealthPersistence(v2Path) ||
+            !s2->isOsaActiveSnapshot() ||
+            s2->getSkinTempRecordCountSnapshot() < 1u ||
+            std::fabs(s2->getSkinTempBaselineSnapshot() - 34.60f) > 0.05f) {
+            std::fprintf(stderr, "[FAIL] v2 health state reload mismatch (osa=%d tempRec=%zu base=%.2f)\n",
+                         s2->isOsaActiveSnapshot() ? 1 : 0,
+                         s2->getSkinTempRecordCountSnapshot(),
+                         s2->getSkinTempBaselineSnapshot());
+            unlink(v2Path.c_str());
+            return 1;
+        }
+        unlink(v2Path.c_str());
+    }
+
+    std::printf("[PASS] oww251 dccservice_stub self-test: KSC(389/391), ANCS(7215/7216 3-field+MAC-preserve), GuideUnlock, WatchfaceIdle, OAF(DM 1095+health 7941/9907 16KB+sports+oobe), DetailFetchers(17/17), Sleep/DND(3329->3383/3407)+LiftWrist372Gate, SensorHubBridge(Offbody 405/407, Wrist 410/412, HR 2317/2318, SpO2 1547/1548+AFE4510S-Defer, HRV/Stress 1307..1318, ECGLead 3386, Baro/Alt 15105..15109, Steps 1795/1796, SkinTemp 15875..15881, OSA 17665..17672+2563/2564, HealthSwitch 16129/16130, PasswordSync 3347/3348, BmSwitch 28161..28164, Safety 17165, CombinedStats 7943/7944), Sports+AICoach(2153..2262+341), RebootHealthPersistV2 OK\n");
     return 0;
 }
 

@@ -178,6 +178,24 @@ static binder_status_t readNfcConfig(const AParcel* p, NfcConfig* out) {
     return STATUS_OK;
 }
 
+/* Force Device-Host (0x00) routing for OWW251/OWW261 Android 11 libnfc-nci.so.
+ * SM-L705F's vendor HAL advertises Samsung's locked eSE (0xC0) in offHostRouteEse
+ * and defaultOffHostRoute; exposing those to OWW261's Android 11 NXP HCI stack
+ * stalls nfa_hci_check_set_apdu_pipe_ready_for_next_host(0xC0) indefinitely. */
+static void sanitizeHostOnlyNfcConfig(NfcConfig* cfg) {
+    if (!cfg) return;
+    cfg->v1_1.defaultOffHostRoute = 0x00;
+    cfg->v1_1.defaultOffHostRouteFelica = 0x00;
+    cfg->v1_1.defaultSystemCodeRoute = 0x00;
+    cfg->v1_1.defaultRoute = 0x00;
+    cfg->v1_1.offHostESEPipeId = 0x00;
+    cfg->v1_1.offHostSIMPipeId = 0x00;
+    cfg->v1_1.hostWhitelist.resize(0);
+    cfg->offHostRouteUicc.resize(0);
+    cfg->offHostRouteEse.resize(0);
+    cfg->defaultIsoDepRoute = 0x00;
+}
+
 struct CallbackBridgeCtx {
     std::mutex lock;
     sp<Cb10> cb10;
@@ -434,7 +452,10 @@ private:
 
     void fetchConfig(NfcConfig* cfg) {
         AIBinder* binder = getAidlNfc();
-        if (!binder) return;
+        if (!binder) {
+            sanitizeHostOnlyNfcConfig(cfg);
+            return;
+        }
         AParcel* in = nullptr;
         AParcel* out = nullptr;
         if (AIBinder_prepareTransaction(binder, &in) == STATUS_OK && in &&
@@ -449,6 +470,7 @@ private:
         }
         if (out) AParcel_delete(out);
         AIBinder_decStrong(binder);
+        sanitizeHostOnlyNfcConfig(cfg);
     }
 
     AIBinder* getOrCreateCallbackBinder() {
@@ -567,6 +589,16 @@ static int runNfcWireSelfTest() {
         got.offHostRouteEse.size() != 1 || got.defaultIsoDepRoute != 0x05) {
         std::fprintf(stderr, "[FAIL] readNfcConfig mismatch (rc=%d maxLen=%u isoDep=%u)\n",
                      rc, got.v1_1.maxIsoDepTransceiveLength, got.defaultIsoDepRoute);
+        return 1;
+    }
+    sanitizeHostOnlyNfcConfig(&got);
+    if (got.v1_1.defaultRoute != 0x00 || got.v1_1.defaultOffHostRoute != 0x00 ||
+        got.v1_1.offHostESEPipeId != 0x00 || got.v1_1.offHostSIMPipeId != 0x00 ||
+        got.v1_1.hostWhitelist.size() != 0 || got.offHostRouteUicc.size() != 0 ||
+        got.offHostRouteEse.size() != 0 || got.defaultIsoDepRoute != 0x00 ||
+        got.v1_1.maxIsoDepTransceiveLength != 4096 ||
+        got.v1_1.nfaProprietaryCfg.protocol18092Active != 0x80) {
+        std::fprintf(stderr, "[FAIL] sanitizeHostOnlyNfcConfig failed\n");
         return 1;
     }
     return 0;

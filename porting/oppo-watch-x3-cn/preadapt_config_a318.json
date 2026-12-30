@@ -14,7 +14,7 @@
     "soc": "Exynos W1000 (s5e5535)",
     "gpu": "ARM Mali-G68 MP2",
     "board_api_level": "202504",
-    "display": "480x480 @ 340dpi circular (Exynos DRM/KMS)",
+    "display": "480x480 @ 320dpi circular (Exynos DRM/KMS)",
     "erofs_compress": "lz4hc,9"
   },
   "partitions": {
@@ -495,6 +495,14 @@
           "selinux": "u:object_r:system_file:s0"
         },
         {
+          "path": "system/etc/permissions/android.software.secure_lock_screen.xml",
+          "source": "@X2_SHARED_DIR@/overlay_files/android.software.secure_lock_screen.xml",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
           "path": "system/bin/gw_oww251_diag.sh",
           "source": "@X2_SHARED_DIR@/overlay_files/gw_oww251_diag.sh",
           "mode": "0755",
@@ -735,6 +743,30 @@
           "selinux": "u:object_r:system_file:s0"
         },
         {
+          "path": "system/etc/tools/WatchPhotoPicker.apk",
+          "source": "@BUILD_BRIDGES_DIR@/tools/WatchPhotoPicker.apk",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/tools/WatchKeyRemap.apk",
+          "source": "@BUILD_BRIDGES_DIR@/tools/WatchKeyRemap.apk",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/tools/WatchMinimalMode.apk",
+          "source": "@BUILD_BRIDGES_DIR@/tools/WatchMinimalMode.apk",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
           "path": "system/bin/grab_hw_touch_logs.sh",
           "source": "@X2_SHARED_DIR@/scripts/grab_hw_touch_logs.sh",
           "mode": "0755",
@@ -892,8 +924,8 @@
             "ro.config.media_vol_default": "11",
             "ro.gw_port.donor": "oppo-watch-x3-cn-oww261-11-a.318",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
-            "ro.gw_port.version": "oww261-a318-stage2-v0.4.2",
-            "ro.gw_port.patch": "v0.4.2",
+            "ro.gw_port.version": "oww261-a318-stage2-v0.4.3",
+            "ro.gw_port.patch": "v0.4.3",
             "sys.build.display.full_id": "OWW261_11_A.318_261019",
             "ro.build.fingerprint": "OPPO/OWW261/OWW261:11/RKQ1.220916.001.11_A.318.261019124757/01:user/release-keys",
             "ro.bootimage.build.fingerprint": "OPPO/OWW261/OWW261:11/RKQ1.220916.001.11_A.318.261019124757/01:user/release-keys",
@@ -974,7 +1006,7 @@
             "ro.build.display.full_id": "OWW261_11_A.318_261019",
             "sys.build.display.id": "OWW261_11_A.318",
             "net.bt.name": "OPPO Watch X3",
-            "ro.sf.lcd_density": "340",
+            "ro.sf.lcd_density": "320",
             "ro.hardware.egl": "mali",
             "ro.hwui.use_vulkan": "false",
             "debug.sf.enable_hwc_vds": "0",
@@ -1009,8 +1041,8 @@
             "persist.sys.usb.config": "adb",
             "ro.gw_port.donor": "oppo-watch-x3-cn-oww261-11-a.318",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
-            "ro.gw_port.version": "oww261-a318-stage2-v0.4.2",
-            "ro.gw_port.patch": "v0.4.2",
+            "ro.gw_port.version": "oww261-a318-stage2-v0.4.3",
+            "ro.gw_port.patch": "v0.4.3",
             "sys.build.display.full_id": "OWW261_11_A.318_261019",
             "ro.build.fingerprint": "OPPO/OWW261/OWW261:11/RKQ1.220916.001.11_A.318.261019124757/01:user/release-keys",
             "ro.bootimage.build.fingerprint": "OPPO/OWW261/OWW261:11/RKQ1.220916.001.11_A.318.261019124757/01:user/release-keys",
@@ -1049,6 +1081,14 @@
           "uid": 0,
           "gid": 0,
           "selinux": "u:object_r:file_contexts_file:s0"
+        },
+        {
+          "path": "lib/libqti_performance.so",
+          "source": "@BUILD_BRIDGES_DIR@/lib/libqti_performance.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
         }
       ],
       "prop_patches": {
@@ -1060,7 +1100,7 @@
           "set_keys": {
             "ro.product.system_ext.device": "projectx2ul",
             "ro.adb.secure": "0",
-            "ro.gw_port.version": "oww261-a318-stage2-v0.4.2"
+            "ro.gw_port.version": "oww261-a318-stage2-v0.4.3"
           }
         }
       }
@@ -1085,7 +1125,7 @@
             "persist.bluetooth.a2dp_offload.disabled": "true",
             "persist.bluetooth.bluetooth_audio_hal.disabled": "true",
             "sys.use_memfd": "true",
-            "ro.gw_port.version": "oww261-a318-stage2-v0.4.2"
+            "ro.gw_port.version": "oww261-a318-stage2-v0.4.3"
           }
         }
       }
