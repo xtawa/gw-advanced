@@ -95,4 +95,6 @@ if ! match_dir "$DIR"; then
 fi
 
 echo "[*] Installing OPPO Watch X3 (OWW261 A.318) DSU bundle from: $DIR"
-exec /system/bin/sh "$DIR/dsu_install_on_watch.sh" "$DIR"
+/system/bin/sh "$DIR/dsu_install_on_watch.sh" --dir "$DIR" --userdata-gib 4 --wipe-existing
+echo ""
+echo "[DONE] 安装成功！请放无线充（电量 >= 50%）后重启手表。"
