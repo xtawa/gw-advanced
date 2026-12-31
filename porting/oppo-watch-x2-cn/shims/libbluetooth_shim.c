@@ -2078,20 +2078,28 @@ static int gw_oaf_pending_q_push(gw_oaf_pending_queue_t* q, uint8_t channel, uin
         memcpy(copy, payload, payload_len);
     }
     if (q->count >= GW_OAF_PENDING_Q_CAP) {
-        unsigned same_ch_count = 0u;
-        unsigned evict_idx = 0u;
-        int found_same_ch = 0;
+        unsigned ch_counts[4] = {0u, 0u, 0u, 0u};
+        unsigned ch_first[4] = {0u, 0u, 0u, 0u};
+        int ch_seen[4] = {0, 0, 0, 0};
         for (unsigned i = 0u; i < q->count && i < GW_OAF_PENDING_Q_CAP; ++i) {
-            if (q->items[i].in_use && q->items[i].channel == channel) {
-                if (!found_same_ch) {
-                    evict_idx = i;
-                    found_same_ch = 1;
+            uint8_t c = q->items[i].channel;
+            if (q->items[i].in_use && c < 4u) {
+                if (!ch_seen[c]) {
+                    ch_first[c] = i;
+                    ch_seen[c] = 1;
                 }
-                same_ch_count++;
+                ch_counts[c]++;
             }
         }
-        if (!found_same_ch || same_ch_count < 4u) {
-            evict_idx = 0u;
+        unsigned best_count = 0u;
+        unsigned evict_idx = 0u;
+        for (unsigned c = 0u; c < 4u; ++c) {
+            if (!ch_seen[c]) continue;
+            if (ch_counts[c] > best_count ||
+                (ch_counts[c] == best_count && c == (unsigned)channel)) {
+                best_count = ch_counts[c];
+                evict_idx = ch_first[c];
+            }
         }
         free(q->items[evict_idx].payload);
         if (evict_idx + 1u < GW_OAF_PENDING_Q_CAP) {
@@ -4947,7 +4955,10 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
         spawn_oaf_channel_open_worker(opened_mask);
     }
     if (gwor_valid) {
-        (void)send_oaf_inbound_to_dcc(gwor_chan, gwor_cmd, gwor_len > 0u ? gwor_buf : NULL, gwor_len);
+        if (send_oaf_inbound_to_dcc(gwor_chan, gwor_cmd, gwor_len > 0u ? gwor_buf : NULL, gwor_len) != 0) {
+            ALOGE("BLE->DCC GWOR delivery failed (conn_id=%d, ch=%u, cmd=%u, len=%zu, swallowed=%d)",
+                  conn_id, (unsigned)gwor_chan, (unsigned)gwor_cmd, gwor_len, swallow_aa15);
+        }
     }
 
     if (swallow_bb15 || swallow_aa15) {
@@ -6033,7 +6044,10 @@ static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
                                                                 &hcmd, &hpl, &hplen) &&
                             is_mcu_health_sync_cid(hcmd) &&
                             hplen <= GW_OAF_INBOUND_REQ_MAX_PAYLOAD) {
-                            send_oaf_inbound_to_dcc(GW_OAF_BRIDGE_CHAN_HEALTH, hcmd, hpl, hplen);
+                            if (send_oaf_inbound_to_dcc(GW_OAF_BRIDGE_CHAN_HEALTH, hcmd, hpl, hplen) != 0) {
+                                ALOGE("RFCOMM->DCC GWOR health sync drop (sess=%u, cid=%u, len=%zu)",
+                                      (unsigned)health_sess, (unsigned)hcmd, hplen);
+                            }
                             swallowed = 1;
                         }
                     }
@@ -6053,9 +6067,12 @@ static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
                                 out_len = perm_len;
                                 handled_dm = 1;
                                 if (perm_plen > 0u && perm_plen <= GW_OAF_INBOUND_REQ_MAX_PAYLOAD && perm_pl) {
-                                    send_oaf_inbound_to_dcc(GW_OAF_BRIDGE_CHAN_DM,
-                                                            (uint8_t)GW_OAF_DM_CMD_PERM_NOTIFY_MCU,
-                                                            perm_pl, perm_plen);
+                                    if (send_oaf_inbound_to_dcc(GW_OAF_BRIDGE_CHAN_DM,
+                                                                (uint8_t)GW_OAF_DM_CMD_PERM_NOTIFY_MCU,
+                                                                perm_pl, perm_plen) != 0) {
+                                        ALOGW("RFCOMM->DCC DM perm 106 persist notify failed (sess=%u, len=%zu)",
+                                              (unsigned)dm_sess, perm_plen);
+                                    }
                                 }
                                 ALOGI("Rewrote RFCOMM wear:devicemanager perm cmd 106 -> 100 (sess=%u, pb=%zu B)",
                                       (unsigned)dm_sess, perm_plen);
@@ -6067,9 +6084,12 @@ static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
                                                                         &dcmd, &dpl, &dplen) &&
                                     dcmd == (uint8_t)GW_OAF_DM_CMD_PERM_NOTIFY_AP &&
                                     dplen > 0u && dplen <= GW_OAF_INBOUND_REQ_MAX_PAYLOAD && dpl) {
-                                    send_oaf_inbound_to_dcc(GW_OAF_BRIDGE_CHAN_DM,
-                                                            (uint8_t)GW_OAF_DM_CMD_PERM_NOTIFY_AP,
-                                                            dpl, dplen);
+                                    if (send_oaf_inbound_to_dcc(GW_OAF_BRIDGE_CHAN_DM,
+                                                                (uint8_t)GW_OAF_DM_CMD_PERM_NOTIFY_AP,
+                                                                dpl, dplen) != 0) {
+                                        ALOGW("RFCOMM->DCC DM perm 100 persist notify failed (sess=%u, len=%zu)",
+                                              (unsigned)dm_sess, dplen);
+                                    }
                                 }
                             }
                         }

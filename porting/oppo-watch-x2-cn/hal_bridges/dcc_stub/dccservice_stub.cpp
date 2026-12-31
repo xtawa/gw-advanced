@@ -3742,7 +3742,7 @@ public:
             if (connected) {
                 const std::string primaryMac = isRfcomm ? normBt : normBle;
                 const bool allowPopulate = isRfcomm ||
-                    (readAndroidSetting("global", "phone_linkage_capacity") != "2");
+                    (readAndroidSetting("secure", "phone_linkage_capacity") != "2");
                 if (allowPopulate && !primaryMac.empty()) {
                     const std::string curPrimary =
                         normalizeMacUpper(readAndroidSetting("secure", "multiple_link_primary_address"));
@@ -10801,14 +10801,14 @@ int runSelfTest() {
                              static_cast<unsigned>(cid), plLen);
                 return 1;
             }
-            // P0-4: cid 53 must report real restingHr and NEVER fabricate walkHr(f4) or sleepHr(f5)
+            // P0-4: cid 53 must report real restingHr(f3) and NEVER fabricate walkHr(f2) or sleepHr(f4)
             if (cid == 53u) {
                 std::vector<uint8_t> hrRec;
-                uint64_t fRest = 0u, fWalk = 999u, fSleep = 999u;
+                uint64_t fWalk = 999u, fRest = 0u, fSleep = 999u;
                 if (!pbFindBytesField(rxPkt + 8u, plLen, 4u, &hrRec) ||
                     !pbFindVarintField(hrRec.data(), hrRec.size(), 3u, &fRest) || fRest == 0u ||
-                    (pbFindVarintField(hrRec.data(), hrRec.size(), 4u, &fWalk) && fWalk != 0u) ||
-                    (pbFindVarintField(hrRec.data(), hrRec.size(), 5u, &fSleep) && fSleep != 0u)) {
+                    (pbFindVarintField(hrRec.data(), hrRec.size(), 2u, &fWalk) && fWalk != 0u) ||
+                    (pbFindVarintField(hrRec.data(), hrRec.size(), 4u, &fSleep) && fSleep != 0u)) {
                     close(rxFd);
                     std::fprintf(stderr, "[FAIL] v049 cid 53 fabricated walkHr/sleepHr or missing restingHr!\n");
                     return 1;
@@ -10856,11 +10856,11 @@ int runSelfTest() {
         for (size_t i = bInc; i < evInc.size(); ++i) {
             if (evInc[i].msgType == 2330) {
                 std::vector<uint8_t> hrRec;
-                uint64_t fRest = 0u, fWalk = 999u, fSleep = 999u;
+                uint64_t fWalk = 999u, fRest = 0u, fSleep = 999u;
                 if (pbFindBytesField(evInc[i].bytes.data(), evInc[i].bytes.size(), 4u, &hrRec) &&
                     pbFindVarintField(hrRec.data(), hrRec.size(), 3u, &fRest) && fRest > 0u &&
-                    (!pbFindVarintField(hrRec.data(), hrRec.size(), 4u, &fWalk) || fWalk == 0u) &&
-                    (!pbFindVarintField(hrRec.data(), hrRec.size(), 5u, &fSleep) || fSleep == 0u)) {
+                    (!pbFindVarintField(hrRec.data(), hrRec.size(), 2u, &fWalk) || fWalk == 0u) &&
+                    (!pbFindVarintField(hrRec.data(), hrRec.size(), 4u, &fSleep) || fSleep == 0u)) {
                     saw2330Ok = true;
                 }
             } else if (evInc[i].msgType == 1836) {

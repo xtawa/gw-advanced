@@ -6715,7 +6715,8 @@ int main(void) {{
                                         &pop_cmd, &pop_buf, &pop_len) == 0);
     assert(q.count == 0u);
 
-    // P1-13: Same-channel eviction preserves DM control frames under a heavy HEALTH burst!
+    // P1-13: Most-populated-channel eviction preserves DM control frames under a heavy HEALTH burst
+    //        AND when pushing a 4th DM frame into a queue holding 3 DM + 13 HEALTH!
     uint8_t dm_byte = 0x5Au;
     assert(gw_oaf_pending_q_push(&q, GW_OAF_BRIDGE_CHAN_DM, 142u, &dm_byte, 1u, 5000LL) == 1);
     for (uint8_t i = 0; i < 24u; ++i) {{
@@ -6725,6 +6726,22 @@ int main(void) {{
     assert(gw_oaf_pending_q_pop_channel(&q, GW_OAF_BRIDGE_CHAN_DM, 6000LL, &pop_cmd, &pop_buf, &pop_len) == 1);
     assert(pop_cmd == 142u && pop_len == 1u && pop_buf != NULL && pop_buf[0] == 0x5Au);
     free(pop_buf);
+    gw_oaf_pending_q_clear(&q);
+
+    for (uint8_t d = 0; d < 3u; ++d) {{
+        assert(gw_oaf_pending_q_push(&q, GW_OAF_BRIDGE_CHAN_DM, (uint8_t)(200u + d), &d, 1u, 6100LL + d) == 1);
+    }}
+    for (uint8_t h = 0; h < (uint8_t)(GW_OAF_PENDING_Q_CAP - 3u); ++h) {{
+        assert(gw_oaf_pending_q_push(&q, GW_OAF_BRIDGE_CHAN_HEALTH, (uint8_t)(30u + h), &h, 1u, 6200LL + h) == 1);
+    }}
+    uint8_t dm4 = 3u;
+    assert(gw_oaf_pending_q_push(&q, GW_OAF_BRIDGE_CHAN_DM, 203u, &dm4, 1u, 6300LL) == 1);
+    // All 4 DM items (200, 201, 202, 203) must survive; oldest HEALTH was evicted instead!
+    for (uint8_t d = 0; d < 4u; ++d) {{
+        assert(gw_oaf_pending_q_pop_channel(&q, GW_OAF_BRIDGE_CHAN_DM, 6400LL, &pop_cmd, &pop_buf, &pop_len) == 1);
+        assert(pop_cmd == (uint8_t)(200u + d) && pop_len == 1u && pop_buf != NULL && pop_buf[0] == d);
+        free(pop_buf);
+    }}
     gw_oaf_pending_q_clear(&q);
 
     // P0-2: reset_bb15_shadow_locked clears g_oaf_pending_q + g_oaf_pending_open_mask when !g_rfcomm_ancs_active
@@ -6791,6 +6808,11 @@ def test_x3_v049_dcc_gwor_health_sync_perm_and_oaf_link(tmp_path: Path) -> None:
         "GW_V049_HOST_TESTABLE_OAF_SYNC",
     ):
         assert sym in dcc_src, f"dccservice_stub.cpp missing Phase 5/6 symbol: {sym}"
+
+    # Verify onOafLinkStateEvent guards iOS BLE RPA via Settings.Secure phone_linkage_capacity
+    oaf_ev_idx = dcc_src.index("void onOafLinkStateEvent(")
+    oaf_ev_end = dcc_src.index("void onAncsStateEvent(", oaf_ev_idx)
+    assert 'readAndroidSetting("secure", "phone_linkage_capacity")' in dcc_src[oaf_ev_idx:oaf_ev_end]
 
     # Verify syncLiveOafState no longer fabricates ancs_connect=1 or 7216 when !hasSeenAncsEvent
     sync_idx = dcc_src.index("auto syncLiveOafState =")
