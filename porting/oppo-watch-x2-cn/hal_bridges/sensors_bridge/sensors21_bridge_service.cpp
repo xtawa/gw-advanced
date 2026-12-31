@@ -47,11 +47,16 @@
 #include <log/log.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -664,7 +669,8 @@ static void convertAidlEventToHidl(const AidlSensorEvent& src, V2_1::Event* dst)
      * OWW251 libsensorservice::convertToSensorEvent copies all 16 floats for TYPE_LIGHT, so
      * setting u.data[5] = -1.0f and u.data[9] = 0.0f feeds real calibrated lux straight through. */
     if (src.sensorType == static_cast<int32_t>(V2_1::SensorType::LIGHT)) {
-        const float lux = dst->u.scalar;
+        const float rawLux = dst->u.scalar;
+        const float lux = (std::isfinite(rawLux) && rawLux >= 0.0f) ? rawLux : 0.0f;
         dst->u.data[0] = lux;
         dst->u.data[5] = -1.0f;
         dst->u.data[9] = 0.0f;
@@ -777,7 +783,9 @@ static constexpr const char* kSensorsDisplayOffGuardPath = "/dev/.oww251_display
 // 120s bio safety cap gives full headroom for 60s Health Checkup (finger-placement wait + 60s ECG/PWV)
 // while still auto-reclaiming leaked listeners if an app dies without unregistering.
 static constexpr int64_t kVirtualBioSensorMaxDurationNs = 120LL * 1000000000LL;
-static constexpr int64_t kVirtualCompassMaxDurationNs = 300LL * 1000000000LL;    // 5 min max continuous Compass
+// 0 = no screen-on hard timeout for Compass (legitimate continuous use stays alive while screen is ON;
+// screen-off immediately suspends hardware and screen-on auto-resumes while SensorService stays subscribed).
+static constexpr int64_t kVirtualCompassMaxDurationNs = 0LL;
 
 static bool isSensorsDisplayOffGuardActive() {
     int fd = open(kSensorsDisplayOffGuardPath, O_RDONLY | O_CLOEXEC);
@@ -808,10 +816,332 @@ static bool shouldAutoShutoffVirtualSensor(bool displayOff, int64_t activeDurati
 }
 // END GW_V044_HOST_TESTABLE_SENSOR_FILTER
 
+// BEGIN GW_V045_HOST_TESTABLE_SENSOR_LIFECYCLE
+static constexpr int64_t kVirtualBioNoDataStallNs = 15LL * 1000000000LL;         // 15s zero-event CHUB stall guard
+static constexpr int64_t kVirtualBioBriefScreenOffResumeNs = 10LL * 1000000000LL;// auto-resume bio on <=10s blank
+static constexpr int64_t kVirtualWatchdogMinWaitNs = 50LL * 1000000LL;           // 50ms floor
+static constexpr int64_t kVirtualWatchdogMaxWaitNs = 5LL * 1000000000LL;         // 5s ceiling while bio HW active
+
+enum class VirtualSuspendReason : uint8_t {
+    None = 0,
+    DisplayOff = 1,
+    MaxDuration = 2,
+    NoDataStall = 3,
+};
+
+struct VirtualSensorLifecycle {
+    // Client subscriptions owned strictly by SensorService::activate() calls (never cleared by watchdog!).
+    bool ecgSub = false;
+    bool ppgG0Sub = false;
+    bool ppgIr0Sub = false;
+    bool ppgR0Sub = false;
+    bool orientSub = false;
+
+    // Hardware suspend state managed by display transitions and bio safety/stall watchdogs.
+    VirtualSuspendReason ecgSuspend = VirtualSuspendReason::None;
+    VirtualSuspendReason ppgSuspend = VirtualSuspendReason::None;
+    VirtualSuspendReason orientSuspend = VirtualSuspendReason::None;
+
+    int64_t ecgStartNs = 0;
+    int64_t ecgLastEventNs = 0;
+    int64_t ecgSuspendSinceNs = 0;
+
+    int64_t ppgStartNs = 0;
+    int64_t ppgLastEventNs = 0;
+    int64_t ppgSuspendSinceNs = 0;
+
+    int64_t orientStartNs = 0;
+    int64_t orientSuspendSinceNs = 0;
+
+    bool ppgSub() const { return ppgG0Sub || ppgIr0Sub || ppgR0Sub; }
+    bool ecgHwWanted() const { return ecgSub && ecgSuspend == VirtualSuspendReason::None; }
+    bool ppgHwWanted() const { return ppgSub() && ppgSuspend == VirtualSuspendReason::None; }
+    bool orientHwWanted() const { return orientSub && orientSuspend == VirtualSuspendReason::None; }
+
+    void setEcgSubscribed(bool enabled, int64_t nowNs, bool displayOff) {
+        ecgSub = enabled;
+        if (enabled) {
+            if (displayOff) {
+                ecgSuspend = VirtualSuspendReason::DisplayOff;
+                ecgSuspendSinceNs = nowNs;
+                ecgStartNs = 0;
+                ecgLastEventNs = 0;
+            } else {
+                ecgSuspend = VirtualSuspendReason::None;
+                ecgSuspendSinceNs = 0;
+                ecgStartNs = nowNs;
+                ecgLastEventNs = nowNs;
+            }
+        } else {
+            ecgSuspend = VirtualSuspendReason::None;
+            ecgStartNs = 0;
+            ecgLastEventNs = 0;
+            ecgSuspendSinceNs = 0;
+        }
+    }
+
+    void setPpgChannelSubscribed(int32_t handle, bool enabled, int64_t nowNs, bool displayOff) {
+        const bool wasSub = ppgSub();
+        if (handle == kVirtualOppoPpgG0Handle) ppgG0Sub = enabled;
+        else if (handle == kVirtualOppoPpgIr0Handle) ppgIr0Sub = enabled;
+        else if (handle == kVirtualOppoPpgR0Handle) ppgR0Sub = enabled;
+        const bool nowSub = ppgSub();
+        if (nowSub) {
+            if (enabled && (!wasSub || ppgSuspend != VirtualSuspendReason::None)) {
+                if (displayOff) {
+                    ppgSuspend = VirtualSuspendReason::DisplayOff;
+                    ppgSuspendSinceNs = nowNs;
+                    ppgStartNs = 0;
+                    ppgLastEventNs = 0;
+                } else {
+                    ppgSuspend = VirtualSuspendReason::None;
+                    ppgSuspendSinceNs = 0;
+                    ppgStartNs = nowNs;
+                    ppgLastEventNs = nowNs;
+                }
+            }
+        } else {
+            ppgSuspend = VirtualSuspendReason::None;
+            ppgStartNs = 0;
+            ppgLastEventNs = 0;
+            ppgSuspendSinceNs = 0;
+        }
+    }
+
+    void setOrientSubscribed(bool enabled, int64_t nowNs, bool displayOff) {
+        orientSub = enabled;
+        if (enabled) {
+            if (displayOff) {
+                orientSuspend = VirtualSuspendReason::DisplayOff;
+                orientSuspendSinceNs = nowNs;
+                orientStartNs = 0;
+            } else {
+                orientSuspend = VirtualSuspendReason::None;
+                orientSuspendSinceNs = 0;
+                orientStartNs = nowNs;
+            }
+        } else {
+            orientSuspend = VirtualSuspendReason::None;
+            orientStartNs = 0;
+            orientSuspendSinceNs = 0;
+        }
+    }
+
+    void noteEcgEvent(int64_t nowNs) {
+        if (ecgHwWanted()) {
+            ecgLastEventNs = nowNs;
+        }
+        // While ECG owns AFE4510S, embedded PPG rides inside 128B ECG packets.
+        if (ppgHwWanted()) {
+            ppgLastEventNs = nowNs;
+        }
+    }
+
+    void notePpgEvent(int64_t nowNs) {
+        if (ppgHwWanted()) {
+            ppgLastEventNs = nowNs;
+        }
+    }
+
+    void evaluate(int64_t nowNs, bool displayOff) {
+        if (displayOff) {
+            if (ecgSub && ecgSuspend == VirtualSuspendReason::None) {
+                ecgSuspend = VirtualSuspendReason::DisplayOff;
+                ecgSuspendSinceNs = nowNs;
+            } else if (ecgSub && ecgSuspend == VirtualSuspendReason::DisplayOff &&
+                       ecgSuspendSinceNs > 0 && (nowNs - ecgSuspendSinceNs) > kVirtualBioBriefScreenOffResumeNs) {
+                ecgSuspend = VirtualSuspendReason::MaxDuration;
+            }
+            if (ppgSub() && ppgSuspend == VirtualSuspendReason::None) {
+                ppgSuspend = VirtualSuspendReason::DisplayOff;
+                ppgSuspendSinceNs = nowNs;
+            } else if (ppgSub() && ppgSuspend == VirtualSuspendReason::DisplayOff &&
+                       ppgSuspendSinceNs > 0 && (nowNs - ppgSuspendSinceNs) > kVirtualBioBriefScreenOffResumeNs) {
+                ppgSuspend = VirtualSuspendReason::MaxDuration;
+            }
+            if (orientSub && orientSuspend == VirtualSuspendReason::None) {
+                orientSuspend = VirtualSuspendReason::DisplayOff;
+                orientSuspendSinceNs = nowNs;
+            }
+            return;
+        }
+
+        // Display ON: auto-resume Compass whenever still subscribed by SensorService (no hard 5-min kill).
+        if (orientSub && orientSuspend == VirtualSuspendReason::DisplayOff) {
+            orientSuspend = VirtualSuspendReason::None;
+            orientSuspendSinceNs = 0;
+            orientStartNs = nowNs;
+        }
+
+        // Display ON: auto-resume ECG/PPG only after a brief screen blank (<=10s); otherwise wait for re-subscribe.
+        if (ecgSub) {
+            if (ecgSuspend == VirtualSuspendReason::DisplayOff) {
+                if (ecgSuspendSinceNs > 0 && (nowNs - ecgSuspendSinceNs) <= kVirtualBioBriefScreenOffResumeNs) {
+                    ecgSuspend = VirtualSuspendReason::None;
+                    ecgSuspendSinceNs = 0;
+                    ecgStartNs = nowNs;
+                    ecgLastEventNs = nowNs;
+                } else {
+                    ecgSuspend = VirtualSuspendReason::MaxDuration;
+                }
+            } else if (ecgSuspend == VirtualSuspendReason::None) {
+                if (ecgStartNs > 0 &&
+                    shouldAutoShutoffVirtualSensor(false, nowNs - ecgStartNs, kVirtualBioSensorMaxDurationNs)) {
+                    ecgSuspend = VirtualSuspendReason::MaxDuration;
+                    ecgSuspendSinceNs = nowNs;
+                } else if (ecgLastEventNs > 0 && (nowNs - ecgLastEventNs) >= kVirtualBioNoDataStallNs) {
+                    ecgSuspend = VirtualSuspendReason::NoDataStall;
+                    ecgSuspendSinceNs = nowNs;
+                }
+            }
+        }
+
+        if (ppgSub()) {
+            if (ppgSuspend == VirtualSuspendReason::DisplayOff) {
+                if (ppgSuspendSinceNs > 0 && (nowNs - ppgSuspendSinceNs) <= kVirtualBioBriefScreenOffResumeNs) {
+                    ppgSuspend = VirtualSuspendReason::None;
+                    ppgSuspendSinceNs = 0;
+                    ppgStartNs = nowNs;
+                    ppgLastEventNs = nowNs;
+                } else {
+                    ppgSuspend = VirtualSuspendReason::MaxDuration;
+                }
+            } else if (ppgSuspend == VirtualSuspendReason::None) {
+                if (ppgStartNs > 0 &&
+                    shouldAutoShutoffVirtualSensor(false, nowNs - ppgStartNs, kVirtualBioSensorMaxDurationNs)) {
+                    ppgSuspend = VirtualSuspendReason::MaxDuration;
+                    ppgSuspendSinceNs = nowNs;
+                } else if (ppgLastEventNs > 0 && (nowNs - ppgLastEventNs) >= kVirtualBioNoDataStallNs) {
+                    ppgSuspend = VirtualSuspendReason::NoDataStall;
+                    ppgSuspendSinceNs = nowNs;
+                }
+            }
+        }
+    }
+
+    // Returns 0 (infinite wait -> zero idle wakeups) when no bio sensor hardware is active,
+    // or exact clamped wait duration until the earliest bio deadline/no-data stall check.
+    int64_t nextWatchdogTimeoutNs(int64_t nowNs, bool displayOff) const {
+        if (displayOff) return 0;
+        int64_t earliestRemNs = -1;
+        auto consider = [&](int64_t deadlineNs) {
+            if (deadlineNs <= 0) return;
+            const int64_t rem = (deadlineNs > nowNs) ? (deadlineNs - nowNs) : kVirtualWatchdogMinWaitNs;
+            if (earliestRemNs < 0 || rem < earliestRemNs) earliestRemNs = rem;
+        };
+        if (ecgHwWanted()) {
+            if (ecgStartNs > 0) consider(ecgStartNs + kVirtualBioSensorMaxDurationNs);
+            if (ecgLastEventNs > 0) consider(ecgLastEventNs + kVirtualBioNoDataStallNs);
+        }
+        if (ppgHwWanted()) {
+            if (ppgStartNs > 0) consider(ppgStartNs + kVirtualBioSensorMaxDurationNs);
+            if (ppgLastEventNs > 0) consider(ppgLastEventNs + kVirtualBioNoDataStallNs);
+        }
+        if (earliestRemNs < 0) return 0;
+        if (earliestRemNs < kVirtualWatchdogMinWaitNs) return kVirtualWatchdogMinWaitNs;
+        if (earliestRemNs > kVirtualWatchdogMaxWaitNs) return kVirtualWatchdogMaxWaitNs;
+        return earliestRemNs;
+    }
+};
+// END GW_V045_HOST_TESTABLE_SENSOR_LIFECYCLE
+
 static int64_t sensorsSteadyNs() {
+    struct timespec ts {};
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
+        return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
+    }
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+
+// Event-driven inotify watcher on /dev/.oww251_display_off (drops /dev dir watch once attached ->
+// zero spurious wakeups from unrelated /dev nodes, instant suspend on screen-off & resume on screen-on).
+class SensorsDisplayOffWatcher {
+public:
+    explicit SensorsDisplayOffWatcher(const char* path = kSensorsDisplayOffGuardPath)
+        : mPath(path ? path : kSensorsDisplayOffGuardPath) {
+        const size_t slash = mPath.rfind('/');
+        if (slash != std::string::npos) {
+            mDir = (slash == 0u) ? "/" : mPath.substr(0u, slash);
+            mBase = mPath.substr(slash + 1u);
+        } else {
+            mDir = ".";
+            mBase = mPath;
+        }
+        mInotifyFd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (mInotifyFd >= 0) {
+            ensureWatch();
+        }
+    }
+    ~SensorsDisplayOffWatcher() {
+        if (mInotifyFd >= 0) close(mInotifyFd);
+    }
+    SensorsDisplayOffWatcher(const SensorsDisplayOffWatcher&) = delete;
+    SensorsDisplayOffWatcher& operator=(const SensorsDisplayOffWatcher&) = delete;
+
+    int fd() const { return mInotifyFd; }
+
+    void ensureWatch() {
+        if (mInotifyFd < 0) return;
+        if (mFileWd < 0) {
+            mFileWd = inotify_add_watch(
+                mInotifyFd, mPath.c_str(),
+                IN_CLOSE_WRITE | IN_MODIFY | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF);
+            if (mFileWd >= 0 && mDirWd >= 0) {
+                (void)inotify_rm_watch(mInotifyFd, mDirWd);
+                mDirWd = -1;
+            }
+        }
+        if (mFileWd < 0 && mDirWd < 0) {
+            mDirWd = inotify_add_watch(
+                mInotifyFd, mDir.c_str(), IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE);
+        }
+    }
+
+    bool drainAndRefresh() {
+        if (mInotifyFd < 0) return false;
+        alignas(struct inotify_event) char buf[1024];
+        bool relevant = false;
+        bool needRewatch = false;
+        for (;;) {
+            ssize_t n = read(mInotifyFd, buf, sizeof(buf));
+            if (n <= 0) break;
+            size_t off = 0u;
+            while (off + sizeof(struct inotify_event) <= static_cast<size_t>(n)) {
+                const auto* ev = reinterpret_cast<const struct inotify_event*>(buf + off);
+                if (ev->wd == mFileWd) {
+                    relevant = true;
+                    if (ev->mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED)) {
+                        if (mFileWd >= 0 && !(ev->mask & IN_IGNORED)) {
+                            (void)inotify_rm_watch(mInotifyFd, mFileWd);
+                        }
+                        mFileWd = -1;
+                        needRewatch = true;
+                    }
+                } else if (ev->wd == mDirWd) {
+                    if (ev->len > 0u && std::strcmp(ev->name, mBase.c_str()) == 0) {
+                        relevant = true;
+                        needRewatch = true;
+                    } else if (ev->mask & IN_IGNORED) {
+                        mDirWd = -1;
+                        needRewatch = true;
+                    }
+                }
+                off += sizeof(struct inotify_event) + ev->len;
+            }
+        }
+        if (needRewatch || mFileWd < 0) ensureWatch();
+        return relevant;
+    }
+
+private:
+    std::string mPath;
+    std::string mDir;
+    std::string mBase;
+    int mInotifyFd = -1;
+    int mDirWd = -1;
+    int mFileWd = -1;
+};
 
 static V2_1::SensorInfo makeVirtualOppoEcgSensorInfo() {
     V2_1::SensorInfo info{};
@@ -1648,260 +1978,134 @@ public:
         return res;
     }
 
-    Return<V1_0::Result> activate(int32_t sensorHandle, bool enabled) override {
-        struct PendingToggle {
-            int32_t handle;
-            bool enable;
-            bool* hwFlag;
-            uint32_t postDelayUs;
-        };
+    struct PendingToggle {
+        int32_t handle;
+        bool enable;
+        bool* hwFlag;
+        uint32_t postDelayUs;
+    };
+
+    struct HardwarePlan {
         std::vector<PendingToggle> toggles;
-        bool handledVirtualOrShared = false;
         bool notifyAfeOnBefore = false;
         bool notifyAfeOffAfter = false;
         bool notifyLeadOff = false;
-        {
-            std::lock_guard<std::mutex> lk(mEcgLock);
-            auto wantEcgNow = [&]() -> bool {
-                return mVirtualEcgActive.load(std::memory_order_acquire) ||
-                       mVendorEcgDirectActive.load(std::memory_order_acquire);
-            };
-            auto wantHrRawNow = [&]() -> bool {
-                return mVirtualPpgG0Active.load(std::memory_order_acquire) ||
-                       mVirtualPpgIr0Active.load(std::memory_order_acquire) ||
-                       mVirtualPpgR0Active.load(std::memory_order_acquire) ||
-                       mVendorHrRawDirectActive.load(std::memory_order_acquire);
-            };
-            const int64_t nowNs = sensorsSteadyNs();
-            if (isVirtualOppoPpgHandle(sensorHandle)) {
-                handledVirtualOrShared = true;
-                const bool wasAnyPpg = mVirtualPpgG0Active.load(std::memory_order_acquire) ||
-                                       mVirtualPpgIr0Active.load(std::memory_order_acquire) ||
-                                       mVirtualPpgR0Active.load(std::memory_order_acquire);
-                if (sensorHandle == kVirtualOppoPpgG0Handle) {
-                    mVirtualPpgG0Active.store(enabled, std::memory_order_release);
-                } else if (sensorHandle == kVirtualOppoPpgIr0Handle) {
-                    mVirtualPpgIr0Active.store(enabled, std::memory_order_release);
-                } else if (sensorHandle == kVirtualOppoPpgR0Handle) {
-                    mVirtualPpgR0Active.store(enabled, std::memory_order_release);
+        bool wakeEventPumpForWatchdog = false;
+    };
+
+    void syncVirtualAtomicsLocked() {
+        mVirtualEcgActive.store(mVirtualLifecycle.ecgHwWanted(), std::memory_order_release);
+        const bool ppgAllowed = (mVirtualLifecycle.ppgSuspend == VirtualSuspendReason::None);
+        mVirtualPpgG0Active.store(mVirtualLifecycle.ppgG0Sub && ppgAllowed, std::memory_order_release);
+        mVirtualPpgIr0Active.store(mVirtualLifecycle.ppgIr0Sub && ppgAllowed, std::memory_order_release);
+        mVirtualPpgR0Active.store(mVirtualLifecycle.ppgR0Sub && ppgAllowed, std::memory_order_release);
+        mVirtualOrientationActive.store(mVirtualLifecycle.orientHwWanted(), std::memory_order_release);
+    }
+
+    HardwarePlan buildHardwarePlanLocked() {
+        HardwarePlan plan;
+        syncVirtualAtomicsLocked();
+
+        const bool wantEcg = mVirtualLifecycle.ecgHwWanted() ||
+                             mVendorEcgDirectActive.load(std::memory_order_acquire);
+        const bool wantHrRaw = !wantEcg && (mVirtualLifecycle.ppgHwWanted() ||
+                                            mVendorHrRawDirectActive.load(std::memory_order_acquire));
+        const bool wantHr = !wantEcg && mVendorHrDirectActive.load(std::memory_order_acquire);
+        const bool orientWanted = mVirtualLifecycle.orientHwWanted();
+        const bool useRotVec = (mVendorRotVecHandle >= 0);
+        const bool wantRotVec = useRotVec &&
+                                (orientWanted || mVendorRotVecDirectActive.load(std::memory_order_acquire));
+        const bool wantMag = (mVendorMagHandle >= 0) &&
+                             (orientWanted || mVendorMagDirectActive.load(std::memory_order_acquire));
+        const bool wantAccel = (mVendorAccelHandle >= 0) &&
+                               ((!useRotVec && orientWanted) ||
+                                mVendorAccelDirectActive.load(std::memory_order_acquire));
+
+        if (!mVirtualLifecycle.ppgHwWanted()) {
+            mEcgStreamState.resetPpgStream();
+        }
+        if (!orientWanted) {
+            mOrientationFlushPending = false;
+            mHasLastAccel = false;
+            mHasLastMag = false;
+        }
+
+        // Phase 1: ECG AFE4510S mutual exclusion (teardown conflicting optical channels BEFORE ECG ON,
+        // or teardown ECG BEFORE restoring HR / hr_raw).
+        if (mVendorEcgHandle >= 0 && wantEcg != mVendorEcgHwOn) {
+            mEcgHalfValid = false;
+            mEcgStreamState.reset();
+            if (wantEcg) {
+                plan.notifyAfeOnBefore = true;
+                if (mVendorHrHandle >= 0 && mVendorHrHwOn) {
+                    mVendorHrHwOn = false;
+                    plan.toggles.push_back({mVendorHrHandle, false, &mVendorHrHwOn, 40000u});
                 }
-                const bool ecgOwnsAfe = wantEcgNow();
-                const bool wantPpg = mVirtualPpgG0Active.load(std::memory_order_acquire) ||
-                                     mVirtualPpgIr0Active.load(std::memory_order_acquire) ||
-                                     mVirtualPpgR0Active.load(std::memory_order_acquire);
-                if (wantPpg && !wasAnyPpg) {
-                    mVirtualPpgStartNs = nowNs;
-                } else if (!wantPpg) {
-                    mVirtualPpgStartNs = 0;
-                    mEcgStreamState.resetPpgStream();
+                if (mVendorHrRawHandle >= 0 && mVendorHrRawHwOn) {
+                    mVendorHrRawHwOn = false;
+                    plan.toggles.push_back({mVendorHrRawHandle, false, &mVendorHrRawHwOn, 40000u});
                 }
-                ALOGI("Virtual OPPO PPG raw (handle=0x%x) activate(%d) -> vendorHrRaw=%d want=%d ecgOwnsAfe=%d",
-                      sensorHandle, enabled ? 1 : 0, mVendorHrRawHandle, wantPpg ? 1 : 0, ecgOwnsAfe ? 1 : 0);
-                if (mVendorHrRawHandle < 0) {
-                    return V1_0::Result::OK;
-                }
-                // AFE4510S mutual exclusion: while ECG (handle 17) owns AFE4510S, NEVER enable
-                // vendor com.samsung.sensor.hr_raw (handle 18) concurrently; virtual PPG receives
-                // synchronized real PPG ADC words embedded in 128B ECG packets (pkt[64..87]).
-                const bool wantVendor = !ecgOwnsAfe && wantHrRawNow();
-                if (wantVendor != mVendorHrRawHwOn) {
-                    mVendorHrRawHwOn = wantVendor;
-                    toggles.push_back({mVendorHrRawHandle, wantVendor, &mVendorHrRawHwOn, 0u});
-                }
-            } else if (mVendorHrRawHandle >= 0 && sensorHandle == mVendorHrRawHandle) {
-                handledVirtualOrShared = true;
-                mVendorHrRawDirectActive.store(enabled, std::memory_order_release);
-                const bool wantVendor = !wantEcgNow() && wantHrRawNow();
-                if (wantVendor != mVendorHrRawHwOn) {
-                    mVendorHrRawHwOn = wantVendor;
-                    toggles.push_back({mVendorHrRawHandle, wantVendor, &mVendorHrRawHwOn, 0u});
-                }
-            } else if (mVendorHrHandle >= 0 && sensorHandle == mVendorHrHandle) {
-                handledVirtualOrShared = true;
-                mVendorHrDirectActive.store(enabled, std::memory_order_release);
-                const bool wantVendor = !wantEcgNow() && enabled;
-                if (wantVendor != mVendorHrHwOn) {
-                    mVendorHrHwOn = wantVendor;
-                    toggles.push_back({mVendorHrHandle, wantVendor, &mVendorHrHwOn, 0u});
-                }
-            } else if (sensorHandle == kVirtualOppoEcgHandle) {
-                handledVirtualOrShared = true;
-                if (mVendorEcgHandle < 0) return V1_0::Result::BAD_VALUE;
-                if (enabled && !mVirtualEcgActive.load(std::memory_order_acquire)) {
-                    mVirtualEcgStartNs = nowNs;
-                } else if (!enabled) {
-                    mVirtualEcgStartNs = 0;
-                }
-                mVirtualEcgActive.store(enabled, std::memory_order_release);
-                mEcgHalfValid = false;
-                mEcgStreamState.reset();
-                if (!enabled) {
-                    mEcgLoggedPackets = 0;
-                    mEcgLoggedLeadOnPackets = 0;
-                    notifyLeadOff = true;
-                }
-                const bool wantVendor = wantEcgNow();
-                ALOGI("Virtual OPPO ECG (0x110b4) activate(%d) -> vendor AFE4510 handle=%d want=%d hrRawWasOn=%d hrWasOn=%d",
-                      enabled ? 1 : 0, mVendorEcgHandle, wantVendor ? 1 : 0, mVendorHrRawHwOn ? 1 : 0, mVendorHrHwOn ? 1 : 0);
-                if (wantVendor != mVendorEcgHwOn) {
-                    if (wantVendor) {
-                        notifyAfeOnBefore = true;
-                        // Tear down BOTH HEART_RATE (21) and hr_raw (18) BEFORE enabling ECG (17)
-                        // so AFE4510S never triggers CHUB '[ECG]E Mode:3' Silent Reset!
-                        if (mVendorHrHandle >= 0 && mVendorHrHwOn) {
-                            mVendorHrHwOn = false;
-                            toggles.push_back({mVendorHrHandle, false, &mVendorHrHwOn, 40000u});
-                        }
-                        if (mVendorHrRawHandle >= 0 && mVendorHrRawHwOn) {
-                            mVendorHrRawHwOn = false;
-                            toggles.push_back({mVendorHrRawHandle, false, &mVendorHrRawHwOn, 40000u});
-                        }
-                        mVendorEcgHwOn = true;
-                        toggles.push_back({mVendorEcgHandle, true, &mVendorEcgHwOn, 0u});
-                    } else {
-                        mVendorEcgHwOn = false;
-                        toggles.push_back({mVendorEcgHandle, false, &mVendorEcgHwOn, 40000u});
-                        notifyAfeOffAfter = true;
-                        if (mVendorHrRawHandle >= 0 && wantHrRawNow() && !mVendorHrRawHwOn) {
-                            mVendorHrRawHwOn = true;
-                            toggles.push_back({mVendorHrRawHandle, true, &mVendorHrRawHwOn, 0u});
-                        }
-                        if (mVendorHrHandle >= 0 && mVendorHrDirectActive.load(std::memory_order_acquire) && !mVendorHrHwOn) {
-                            mVendorHrHwOn = true;
-                            toggles.push_back({mVendorHrHandle, true, &mVendorHrHwOn, 0u});
-                        }
-                    }
-                }
-            } else if (mVendorEcgHandle >= 0 && sensorHandle == mVendorEcgHandle) {
-                handledVirtualOrShared = true;
-                mVendorEcgDirectActive.store(enabled, std::memory_order_release);
-                const bool wantVendor = wantEcgNow();
-                if (wantVendor != mVendorEcgHwOn) {
-                    if (wantVendor) {
-                        notifyAfeOnBefore = true;
-                        if (mVendorHrHandle >= 0 && mVendorHrHwOn) {
-                            mVendorHrHwOn = false;
-                            toggles.push_back({mVendorHrHandle, false, &mVendorHrHwOn, 40000u});
-                        }
-                        if (mVendorHrRawHandle >= 0 && mVendorHrRawHwOn) {
-                            mVendorHrRawHwOn = false;
-                            toggles.push_back({mVendorHrRawHandle, false, &mVendorHrRawHwOn, 40000u});
-                        }
-                        mVendorEcgHwOn = true;
-                        toggles.push_back({mVendorEcgHandle, true, &mVendorEcgHwOn, 0u});
-                    } else {
-                        mVendorEcgHwOn = false;
-                        toggles.push_back({mVendorEcgHandle, false, &mVendorEcgHwOn, 40000u});
-                        notifyAfeOffAfter = true;
-                        if (mVendorHrRawHandle >= 0 && wantHrRawNow() && !mVendorHrRawHwOn) {
-                            mVendorHrRawHwOn = true;
-                            toggles.push_back({mVendorHrRawHandle, true, &mVendorHrRawHwOn, 0u});
-                        }
-                        if (mVendorHrHandle >= 0 && mVendorHrDirectActive.load(std::memory_order_acquire) && !mVendorHrHwOn) {
-                            mVendorHrHwOn = true;
-                            toggles.push_back({mVendorHrHandle, true, &mVendorHrHwOn, 0u});
-                        }
-                    }
-                }
-            } else if (sensorHandle == kVirtualOppoOrientationHandle) {
-                handledVirtualOrShared = true;
-                const bool useRotVec = (mVendorRotVecHandle >= 0);
-                const bool useAccelMag = (!useRotVec && mVendorAccelHandle >= 0 && mVendorMagHandle >= 0);
-                if (!useRotVec && !useAccelMag) {
-                    return V1_0::Result::BAD_VALUE;
-                }
-                if (enabled && !mVirtualOrientationActive.load(std::memory_order_acquire)) {
-                    mVirtualOrientStartNs = nowNs;
-                } else if (!enabled) {
-                    mVirtualOrientStartNs = 0;
-                }
-                mVirtualOrientationActive.store(enabled, std::memory_order_release);
-                if (!enabled) {
-                    mOrientationFlushPending = false;
-                    mHasLastAccel = false;
-                    mHasLastMag = false;
-                }
-                ALOGI("Virtual OPPO ORIENTATION (type=3) activate(%d) -> rotVec=%d mag=%d accel=%d",
-                      enabled ? 1 : 0, mVendorRotVecHandle, mVendorMagHandle, mVendorAccelHandle);
-                if (useRotVec) {
-                    const bool wantRotVec = enabled || mVendorRotVecDirectActive.load(std::memory_order_acquire);
-                    if (wantRotVec != mVendorRotVecHwOn) {
-                        mVendorRotVecHwOn = wantRotVec;
-                        toggles.push_back({mVendorRotVecHandle, wantRotVec, &mVendorRotVecHwOn, 0u});
-                    }
-                    if (mVendorMagHandle >= 0) {
-                        const bool wantMag = enabled || mVendorMagDirectActive.load(std::memory_order_acquire);
-                        if (wantMag != mVendorMagHwOn) {
-                            mVendorMagHwOn = wantMag;
-                            toggles.push_back({mVendorMagHandle, wantMag, &mVendorMagHwOn, 0u});
-                        }
-                    }
-                } else {
-                    const bool wantAccel = enabled || mVendorAccelDirectActive.load(std::memory_order_acquire);
-                    if (wantAccel != mVendorAccelHwOn) {
-                        mVendorAccelHwOn = wantAccel;
-                        toggles.push_back({mVendorAccelHandle, wantAccel, &mVendorAccelHwOn, 0u});
-                    }
-                    const bool wantMag = enabled || mVendorMagDirectActive.load(std::memory_order_acquire);
-                    if (wantMag != mVendorMagHwOn) {
-                        mVendorMagHwOn = wantMag;
-                        toggles.push_back({mVendorMagHandle, wantMag, &mVendorMagHwOn, 0u});
-                    }
-                }
-            } else if (mVendorRotVecHandle >= 0 && sensorHandle == mVendorRotVecHandle) {
-                handledVirtualOrShared = true;
-                mVendorRotVecDirectActive.store(enabled, std::memory_order_release);
-                const bool wantVendor = mVirtualOrientationActive.load(std::memory_order_acquire) ||
-                                        mVendorRotVecDirectActive.load(std::memory_order_acquire);
-                if (wantVendor != mVendorRotVecHwOn) {
-                    mVendorRotVecHwOn = wantVendor;
-                    toggles.push_back({mVendorRotVecHandle, wantVendor, &mVendorRotVecHwOn, 0u});
-                }
-            } else if (mVendorMagHandle >= 0 && sensorHandle == mVendorMagHandle) {
-                handledVirtualOrShared = true;
-                mVendorMagDirectActive.store(enabled, std::memory_order_release);
-                const bool wantVendor = mVirtualOrientationActive.load(std::memory_order_acquire) ||
-                                        mVendorMagDirectActive.load(std::memory_order_acquire);
-                if (wantVendor != mVendorMagHwOn) {
-                    mVendorMagHwOn = wantVendor;
-                    toggles.push_back({mVendorMagHandle, wantVendor, &mVendorMagHwOn, 0u});
-                }
-            } else if (mVendorAccelHandle >= 0 && sensorHandle == mVendorAccelHandle) {
-                handledVirtualOrShared = true;
-                mVendorAccelDirectActive.store(enabled, std::memory_order_release);
-                const bool orientNeedsAccel = (mVendorRotVecHandle < 0) &&
-                                              mVirtualOrientationActive.load(std::memory_order_acquire);
-                const bool wantVendor = orientNeedsAccel ||
-                                        mVendorAccelDirectActive.load(std::memory_order_acquire);
-                if (wantVendor != mVendorAccelHwOn) {
-                    mVendorAccelHwOn = wantVendor;
-                    toggles.push_back({mVendorAccelHandle, wantVendor, &mVendorAccelHwOn, 0u});
-                }
+                mVendorEcgHwOn = true;
+                plan.toggles.push_back({mVendorEcgHandle, true, &mVendorEcgHwOn, 0u});
+            } else {
+                mEcgLoggedPackets = 0;
+                mEcgLoggedLeadOnPackets = 0;
+                plan.notifyLeadOff = true;
+                mVendorEcgHwOn = false;
+                plan.toggles.push_back({mVendorEcgHandle, false, &mVendorEcgHwOn, 40000u});
+                plan.notifyAfeOffAfter = true;
             }
         }
-        if (notifyLeadOff) {
+
+        // Phase 2: Reconcile HR / hr_raw / Orientation backing sensors.
+        if (mVendorHrRawHandle >= 0 && wantHrRaw != mVendorHrRawHwOn) {
+            mVendorHrRawHwOn = wantHrRaw;
+            plan.toggles.push_back({mVendorHrRawHandle, wantHrRaw, &mVendorHrRawHwOn, 0u});
+        }
+        if (mVendorHrHandle >= 0 && wantHr != mVendorHrHwOn) {
+            mVendorHrHwOn = wantHr;
+            plan.toggles.push_back({mVendorHrHandle, wantHr, &mVendorHrHwOn, 0u});
+        }
+        if (mVendorRotVecHandle >= 0 && wantRotVec != mVendorRotVecHwOn) {
+            mVendorRotVecHwOn = wantRotVec;
+            plan.toggles.push_back({mVendorRotVecHandle, wantRotVec, &mVendorRotVecHwOn, 0u});
+        }
+        if (mVendorMagHandle >= 0 && wantMag != mVendorMagHwOn) {
+            mVendorMagHwOn = wantMag;
+            plan.toggles.push_back({mVendorMagHandle, wantMag, &mVendorMagHwOn, 0u});
+        }
+        if (mVendorAccelHandle >= 0 && wantAccel != mVendorAccelHwOn) {
+            mVendorAccelHwOn = wantAccel;
+            plan.toggles.push_back({mVendorAccelHandle, wantAccel, &mVendorAccelHwOn, 0u});
+        }
+
+        plan.wakeEventPumpForWatchdog =
+            mVirtualLifecycle.ecgHwWanted() || mVirtualLifecycle.ppgHwWanted();
+        return plan;
+    }
+
+    V1_0::Result executeHardwarePlan(const HardwarePlan& plan) {
+        if (plan.notifyLeadOff) {
             notifyDccEcgLeadState(false);
         }
-        if (notifyAfeOnBefore) {
+        if (plan.notifyAfeOnBefore) {
             // Inform dccservice_stub BEFORE enabling AFE4510S ECG so it immediately disables
             // any active SemSensor SPO2ManualSensor(35)/HRV(57)/Stress(32) on CHUB.
             notifyDccAfeEcgActive(true);
             usleep(35000);
         }
-        if (handledVirtualOrShared && toggles.empty()) {
-            if (notifyAfeOffAfter) notifyDccAfeEcgActive(false);
+        if (plan.toggles.empty()) {
+            if (plan.notifyAfeOffAfter) notifyDccAfeEcgActive(false);
+            if (plan.wakeEventPumpForWatchdog) wakeEventPump();
             return V1_0::Result::OK;
         }
         ScopedAIBinder b = getBackend();
         if (!b) {
-            if (notifyAfeOnBefore || notifyAfeOffAfter) notifyDccAfeEcgActive(false);
+            if (plan.notifyAfeOnBefore || plan.notifyAfeOffAfter) notifyDccAfeEcgActive(false);
             return V1_0::Result::INVALID_OPERATION;
         }
-        if (!handledVirtualOrShared) {
-            return transactActivate(b.get(), sensorHandle, enabled);
-        }
         V1_0::Result finalRes = V1_0::Result::OK;
-        for (const auto& t : toggles) {
+        for (const auto& t : plan.toggles) {
             V1_0::Result r = transactActivate(b.get(), t.handle, t.enable);
             if (r != V1_0::Result::OK) {
                 std::lock_guard<std::mutex> lk(mEcgLock);
@@ -1911,9 +2115,9 @@ public:
                 usleep(t.postDelayUs);
             }
         }
-        if (notifyAfeOffAfter) {
+        if (plan.notifyAfeOffAfter) {
             notifyDccAfeEcgActive(false);
-        } else if (notifyAfeOnBefore) {
+        } else if (plan.notifyAfeOnBefore) {
             bool ecgOnNow = false;
             {
                 std::lock_guard<std::mutex> lk(mEcgLock);
@@ -1921,7 +2125,91 @@ public:
             }
             if (!ecgOnNow) notifyDccAfeEcgActive(false);
         }
+        if (plan.wakeEventPumpForWatchdog) {
+            wakeEventPump();
+        }
         return finalRes;
+    }
+
+    void wakeEventPump() {
+        std::lock_guard<std::mutex> lk(mEventFlagLock);
+        if (mAidlEventFlag) {
+            mAidlEventFlag->wake(kEventQueueReadAndProcess);
+        }
+    }
+
+    Return<V1_0::Result> activate(int32_t sensorHandle, bool enabled) override {
+        HardwarePlan plan;
+        bool handledVirtualOrShared = false;
+        {
+            std::lock_guard<std::mutex> lk(mEcgLock);
+            const int64_t nowNs = sensorsSteadyNs();
+            const bool dispOff = isSensorsDisplayOffGuardActive();
+            if (isVirtualOppoPpgHandle(sensorHandle)) {
+                handledVirtualOrShared = true;
+                mVirtualLifecycle.setPpgChannelSubscribed(sensorHandle, enabled, nowNs, dispOff);
+                ALOGI("Virtual OPPO PPG raw (handle=0x%x) activate(%d) -> vendorHrRaw=%d hwWanted=%d dispOff=%d",
+                      sensorHandle, enabled ? 1 : 0, mVendorHrRawHandle,
+                      mVirtualLifecycle.ppgHwWanted() ? 1 : 0, dispOff ? 1 : 0);
+                if (mVendorHrRawHandle < 0) {
+                    syncVirtualAtomicsLocked();
+                    return V1_0::Result::OK;
+                }
+                plan = buildHardwarePlanLocked();
+            } else if (mVendorHrRawHandle >= 0 && sensorHandle == mVendorHrRawHandle) {
+                handledVirtualOrShared = true;
+                mVendorHrRawDirectActive.store(enabled, std::memory_order_release);
+                plan = buildHardwarePlanLocked();
+            } else if (mVendorHrHandle >= 0 && sensorHandle == mVendorHrHandle) {
+                handledVirtualOrShared = true;
+                mVendorHrDirectActive.store(enabled, std::memory_order_release);
+                plan = buildHardwarePlanLocked();
+            } else if (sensorHandle == kVirtualOppoEcgHandle) {
+                handledVirtualOrShared = true;
+                if (mVendorEcgHandle < 0) return V1_0::Result::BAD_VALUE;
+                mVirtualLifecycle.setEcgSubscribed(enabled, nowNs, dispOff);
+                ALOGI("Virtual OPPO ECG (0x110b4) activate(%d) -> vendor AFE4510 handle=%d hwWanted=%d dispOff=%d",
+                      enabled ? 1 : 0, mVendorEcgHandle,
+                      mVirtualLifecycle.ecgHwWanted() ? 1 : 0, dispOff ? 1 : 0);
+                plan = buildHardwarePlanLocked();
+            } else if (mVendorEcgHandle >= 0 && sensorHandle == mVendorEcgHandle) {
+                handledVirtualOrShared = true;
+                mVendorEcgDirectActive.store(enabled, std::memory_order_release);
+                plan = buildHardwarePlanLocked();
+            } else if (sensorHandle == kVirtualOppoOrientationHandle) {
+                handledVirtualOrShared = true;
+                const bool useRotVec = (mVendorRotVecHandle >= 0);
+                const bool useAccelMag = (!useRotVec && mVendorAccelHandle >= 0 && mVendorMagHandle >= 0);
+                if (!useRotVec && !useAccelMag) {
+                    return V1_0::Result::BAD_VALUE;
+                }
+                mVirtualLifecycle.setOrientSubscribed(enabled, nowNs, dispOff);
+                ALOGI("Virtual OPPO ORIENTATION (type=3) activate(%d) -> hwWanted=%d rotVec=%d mag=%d accel=%d dispOff=%d",
+                      enabled ? 1 : 0, mVirtualLifecycle.orientHwWanted() ? 1 : 0,
+                      mVendorRotVecHandle, mVendorMagHandle, mVendorAccelHandle, dispOff ? 1 : 0);
+                plan = buildHardwarePlanLocked();
+            } else if (mVendorRotVecHandle >= 0 && sensorHandle == mVendorRotVecHandle) {
+                handledVirtualOrShared = true;
+                mVendorRotVecDirectActive.store(enabled, std::memory_order_release);
+                plan = buildHardwarePlanLocked();
+            } else if (mVendorMagHandle >= 0 && sensorHandle == mVendorMagHandle) {
+                handledVirtualOrShared = true;
+                mVendorMagDirectActive.store(enabled, std::memory_order_release);
+                plan = buildHardwarePlanLocked();
+            } else if (mVendorAccelHandle >= 0 && sensorHandle == mVendorAccelHandle) {
+                handledVirtualOrShared = true;
+                mVendorAccelDirectActive.store(enabled, std::memory_order_release);
+                plan = buildHardwarePlanLocked();
+            } else if (mVendorLightHandle >= 0 && sensorHandle == mVendorLightHandle) {
+                mVendorLightDirectActive.store(enabled, std::memory_order_release);
+            }
+        }
+        if (!handledVirtualOrShared) {
+            ScopedAIBinder b = getBackend();
+            if (!b) return V1_0::Result::INVALID_OPERATION;
+            return transactActivate(b.get(), sensorHandle, enabled);
+        }
+        return executeHardwarePlan(plan);
     }
 
     Return<V1_0::Result> initialize(
@@ -2150,6 +2438,8 @@ private:
                 int32_t foundHrRawHandle = -1;
                 int32_t foundHrHandle = -1;
                 bool foundHrWakeup = true;
+                int32_t foundLightHandle = -1;
+                bool foundLightWakeup = true;
                 int32_t foundRotVecHandle = -1;
                 bool foundRotVecWakeup = true;
                 int32_t foundMagHandle = -1;
@@ -2174,6 +2464,11 @@ private:
                         if (foundHrHandle < 0 || (foundHrWakeup && !isWakeup)) {
                             foundHrHandle = info.sensorHandle;
                             foundHrWakeup = isWakeup;
+                        }
+                    } else if (t == static_cast<int32_t>(V2_1::SensorType::LIGHT)) {
+                        if (foundLightHandle < 0 || (foundLightWakeup && !isWakeup)) {
+                            foundLightHandle = info.sensorHandle;
+                            foundLightWakeup = isWakeup;
                         }
                     } else if (t == static_cast<int32_t>(V2_1::SensorType::ORIENTATION)) {
                         hasOrientation = true;
@@ -2210,6 +2505,7 @@ private:
                     if (foundEcgHandle >= 0) mVendorEcgHandle = foundEcgHandle;
                     if (foundHrRawHandle >= 0) mVendorHrRawHandle = foundHrRawHandle;
                     if (foundHrHandle >= 0) mVendorHrHandle = foundHrHandle;
+                    if (foundLightHandle >= 0) mVendorLightHandle = foundLightHandle;
                     if (foundRotVecHandle >= 0) mVendorRotVecHandle = foundRotVecHandle;
                     if (foundMagHandle >= 0) mVendorMagHandle = foundMagHandle;
                     if (foundAccelHandle >= 0) mVendorAccelHandle = foundAccelHandle;
@@ -2242,8 +2538,8 @@ private:
                         kVirtualOppoPpgR0Handle, kOppoPpgRawR0SensorType,
                         "OPPO Virtual PPG Raw R0 (Bridge)", "com.oplus.sensor.ppg_raw_r0"));
                 }
-                ALOGI("getSensorsList: bridged %zu sensors from SM-L705F multihal (vendorHrRaw=%d vendorHr=%d rotVec=%d mag=%d)",
-                      out->size(), foundHrRawHandle, foundHrHandle, foundRotVecHandle, foundMagHandle);
+                ALOGI("getSensorsList: bridged %zu sensors from SM-L705F multihal (vendorHrRaw=%d vendorHr=%d light=%d rotVec=%d mag=%d)",
+                      out->size(), foundHrRawHandle, foundHrHandle, foundLightHandle, foundRotVecHandle, foundMagHandle);
             } else {
                 ALOGW("getSensorsList AIDL error: %s", status ? AStatus_getDescription(status) : "null");
             }
@@ -2254,12 +2550,24 @@ private:
 
     void stopPumpsLocked() {
         mStopPumps.store(true);
-        if (mAidlEventFlag) mAidlEventFlag->wake(kEventQueueReadAndProcess);
+        if (mDisplayStopFd >= 0) {
+            const uint64_t one = 1u;
+            (void)write(mDisplayStopFd, &one, sizeof(one));
+        }
+        if (mDisplayWatchThread.joinable()) mDisplayWatchThread.join();
+        if (mDisplayStopFd >= 0) {
+            close(mDisplayStopFd);
+            mDisplayStopFd = -1;
+        }
+        wakeEventPump();
         if (mHidlWakeLockFlag) mHidlWakeLockFlag->wake(kWakeLockDataWritten);
         if (mEventPumpThread.joinable()) mEventPumpThread.join();
         if (mWakeLockPumpThread.joinable()) mWakeLockPumpThread.join();
 
-        if (mAidlEventFlag) { EventFlag::deleteEventFlag(&mAidlEventFlag); mAidlEventFlag = nullptr; }
+        {
+            std::lock_guard<std::mutex> lk(mEventFlagLock);
+            if (mAidlEventFlag) { EventFlag::deleteEventFlag(&mAidlEventFlag); mAidlEventFlag = nullptr; }
+        }
         if (mAidlWakeLockFlag) { EventFlag::deleteEventFlag(&mAidlWakeLockFlag); mAidlWakeLockFlag = nullptr; }
         if (mHidlEventFlag) { EventFlag::deleteEventFlag(&mHidlEventFlag); mHidlEventFlag = nullptr; }
         if (mHidlWakeLockFlag) { EventFlag::deleteEventFlag(&mHidlWakeLockFlag); mHidlWakeLockFlag = nullptr; }
@@ -2371,8 +2679,14 @@ private:
             stopPumpsLocked();
             return V1_0::Result::NO_MEMORY;
         }
-        if (EventFlag::createEventFlag(mAidlEventQueue->getEventFlagWord(), &mAidlEventFlag) != android::OK ||
-            EventFlag::createEventFlag(mAidlWakeLockQueue->getEventFlagWord(), &mAidlWakeLockFlag) != android::OK) {
+        {
+            std::lock_guard<std::mutex> lk(mEventFlagLock);
+            if (EventFlag::createEventFlag(mAidlEventQueue->getEventFlagWord(), &mAidlEventFlag) != android::OK) {
+                stopPumpsLocked();
+                return V1_0::Result::NO_MEMORY;
+            }
+        }
+        if (EventFlag::createEventFlag(mAidlWakeLockQueue->getEventFlagWord(), &mAidlWakeLockFlag) != android::OK) {
             stopPumpsLocked();
             return V1_0::Result::NO_MEMORY;
         }
@@ -2405,10 +2719,13 @@ private:
             return res;
         }
 
-        // Launch FMQ event & wake-lock pump threads
+        // Launch FMQ event, wake-lock, and event-driven display-off watcher threads
         mStopPumps.store(false);
+        mLastObservedDisplayOff = isSensorsDisplayOffGuardActive();
+        mDisplayStopFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         mEventPumpThread = std::thread(&Sensors21Bridge::eventPumpLoop, this);
         mWakeLockPumpThread = std::thread(&Sensors21Bridge::wakeLockPumpLoop, this);
+        mDisplayWatchThread = std::thread(&Sensors21Bridge::displayWatchLoop, this);
         ALOGI("Sensors 2.1 -> AIDL V3 FMQ bridge initialized (quantum=%zu, depth=1024)",
               sizeof(AidlSensorEvent));
         return V1_0::Result::OK;
@@ -2655,6 +2972,104 @@ private:
         if (r0On) emitPpg(kVirtualOppoPpgR0Handle, kOppoPpgRawR0SensorType, srcVals[2]);
     }
 
+    int64_t computeNextWatchdogWaitNs() {
+        const int64_t nowNs = sensorsSteadyNs();
+        const bool dispOff = isSensorsDisplayOffGuardActive();
+        std::lock_guard<std::mutex> lk(mEcgLock);
+        return mVirtualLifecycle.nextWatchdogTimeoutNs(nowNs, dispOff);
+    }
+
+    void reconcileVirtualSensors() {
+        const int64_t nowNs = sensorsSteadyNs();
+        const bool dispOff = isSensorsDisplayOffGuardActive();
+        const bool screenJustWoke = (mLastObservedDisplayOff && !dispOff);
+        mLastObservedDisplayOff = dispOff;
+
+        HardwarePlan plan;
+        bool needLightReprime = false;
+        int32_t lightHandle = -1;
+        {
+            std::lock_guard<std::mutex> lk(mEcgLock);
+            const bool prevEcgHw = mVirtualLifecycle.ecgHwWanted();
+            const bool prevPpgHw = mVirtualLifecycle.ppgHwWanted();
+            const bool prevOrientHw = mVirtualLifecycle.orientHwWanted();
+
+            mVirtualLifecycle.evaluate(nowNs, dispOff);
+
+            const bool nowEcgHw = mVirtualLifecycle.ecgHwWanted();
+            const bool nowPpgHw = mVirtualLifecycle.ppgHwWanted();
+            const bool nowOrientHw = mVirtualLifecycle.orientHwWanted();
+            if (prevEcgHw != nowEcgHw) {
+                ALOGI("VirtualLifecycle: ECG hw %d -> %d (sub=%d suspend=%u dispOff=%d)",
+                      prevEcgHw ? 1 : 0, nowEcgHw ? 1 : 0, mVirtualLifecycle.ecgSub ? 1 : 0,
+                      static_cast<unsigned>(mVirtualLifecycle.ecgSuspend), dispOff ? 1 : 0);
+            }
+            if (prevPpgHw != nowPpgHw) {
+                ALOGI("VirtualLifecycle: PPG hw %d -> %d (sub=%d suspend=%u dispOff=%d)",
+                      prevPpgHw ? 1 : 0, nowPpgHw ? 1 : 0, mVirtualLifecycle.ppgSub() ? 1 : 0,
+                      static_cast<unsigned>(mVirtualLifecycle.ppgSuspend), dispOff ? 1 : 0);
+            }
+            if (prevOrientHw != nowOrientHw) {
+                ALOGI("VirtualLifecycle: ORIENTATION hw %d -> %d (sub=%d suspend=%u dispOff=%d)",
+                      prevOrientHw ? 1 : 0, nowOrientHw ? 1 : 0, mVirtualLifecycle.orientSub ? 1 : 0,
+                      static_cast<unsigned>(mVirtualLifecycle.orientSuspend), dispOff ? 1 : 0);
+            }
+
+            plan = buildHardwarePlanLocked();
+            // Called from eventPumpLoop right before computing the next wait timeout: avoid self-wake.
+            plan.wakeEventPumpForWatchdog = false;
+
+            if (screenJustWoke && mVendorLightHandle >= 0 &&
+                mVendorLightDirectActive.load(std::memory_order_acquire)) {
+                needLightReprime = true;
+                lightHandle = mVendorLightHandle;
+            }
+        }
+
+        if (!plan.toggles.empty() || plan.notifyLeadOff || plan.notifyAfeOnBefore || plan.notifyAfeOffAfter) {
+            (void)executeHardwarePlan(plan);
+        }
+
+        // On screen-on, re-prime ON_CHANGE STK31E15 Light sensor if AutomaticBrightnessController
+        // kept its subscription open across screen-off so ambientLux updates immediately on wake.
+        if (needLightReprime && lightHandle >= 0) {
+            ScopedAIBinder b = getBackend();
+            if (b) {
+                (void)transactActivate(b.get(), lightHandle, false);
+                (void)transactActivate(b.get(), lightHandle, true);
+            }
+        }
+    }
+
+    void displayWatchLoop() {
+        SensorsDisplayOffWatcher watcher;
+        while (!mStopPumps.load()) {
+            watcher.ensureWatch();
+            struct pollfd pfds[2];
+            nfds_t nfds = 0;
+            const int stopSlot = (mDisplayStopFd >= 0) ? static_cast<int>(nfds++) : -1;
+            if (stopSlot >= 0) pfds[stopSlot] = pollfd{mDisplayStopFd, POLLIN, 0};
+            const int watchSlot = (watcher.fd() >= 0) ? static_cast<int>(nfds++) : -1;
+            if (watchSlot >= 0) pfds[watchSlot] = pollfd{watcher.fd(), POLLIN, 0};
+            if (nfds == 0) break;
+
+            const int prc = poll(pfds, nfds, -1);
+            if (prc < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (mStopPumps.load()) break;
+            if (stopSlot >= 0 && (pfds[stopSlot].revents & (POLLIN | POLLERR | POLLHUP))) {
+                break;
+            }
+            if (watchSlot >= 0 && (pfds[watchSlot].revents & POLLIN)) {
+                if (watcher.drainAndRefresh()) {
+                    wakeEventPump();
+                }
+            }
+        }
+    }
+
     void eventPumpLoop() {
         constexpr size_t kBatch = 64;
         AidlSensorEvent aidlBuf[kBatch];
@@ -2665,8 +3080,16 @@ private:
 
         while (!mStopPumps.load()) {
             uint32_t efState = 0;
-            mAidlEventFlag->wait(kEventQueueReadAndProcess, &efState, 0 /*infinite; woken by stopPumpsLocked*/, true);
+            // Finite deadline wait ONLY while a bio virtual sensor (ECG/PPG) hardware channel is active;
+            // infinite wait (0) when idle/overnight so zero spurious wakeups occur while displayWatchLoop
+            // wakes us instantly on screen-off / screen-on transitions.
+            const int64_t waitNs = computeNextWatchdogWaitNs();
+            (void)mAidlEventFlag->wait(kEventQueueReadAndProcess, &efState, waitNs, true);
             if (mStopPumps.load()) break;
+
+            // Always reconcile display-off suspend, screen-on auto-resume, and bio timeout/no-data-stall
+            // BEFORE checking FMQ avail so zero-event stalls and screen transitions act immediately.
+            reconcileVirtualSensors();
 
             size_t avail = mAidlEventQueue->availableToRead();
             while (avail > 0 && !mStopPumps.load()) {
@@ -2688,52 +3111,23 @@ private:
                 const bool directHrRawOn = mVendorHrRawDirectActive.load(std::memory_order_acquire);
                 bool virtualOrientOn = mVirtualOrientationActive.load(std::memory_order_acquire);
 
-                // Event-driven leaked-listener guard (zero polling threads, zero wakeups when idle):
-                // If HeyEcg, HeyResearch, or HeyCompass leaves a virtual high-power sensor open across
-                // screen-off or past its hard safety duration, shut down the underlying vendor channel cleanly.
-                if (virtualEcgOn || virtualPpgOn || virtualOrientOn) {
-                    const int64_t nowNs = sensorsSteadyNs();
-                    if ((nowNs - mLastVirtualWatchdogCheckNs) >= 1000000000LL) {
-                        mLastVirtualWatchdogCheckNs = nowNs;
-                        const bool dispOff = isSensorsDisplayOffGuardActive();
-                        bool killEcg = false, killPpg = false, killOrient = false;
-                        {
-                            std::lock_guard<std::mutex> lk(mEcgLock);
-                            if (virtualEcgOn && mVirtualEcgStartNs > 0 &&
-                                shouldAutoShutoffVirtualSensor(dispOff, nowNs - mVirtualEcgStartNs, kVirtualBioSensorMaxDurationNs)) {
-                                killEcg = true;
-                            }
-                            if (virtualPpgOn && mVirtualPpgStartNs > 0 &&
-                                shouldAutoShutoffVirtualSensor(dispOff, nowNs - mVirtualPpgStartNs, kVirtualBioSensorMaxDurationNs)) {
-                                killPpg = true;
-                            }
-                            if (virtualOrientOn && mVirtualOrientStartNs > 0 &&
-                                shouldAutoShutoffVirtualSensor(dispOff, nowNs - mVirtualOrientStartNs, kVirtualCompassMaxDurationNs)) {
-                                killOrient = true;
-                            }
-                        }
-                        if (killEcg) {
-                            ALOGW("Watchdog: auto-disabling leaked Virtual OPPO ECG (0x110b4) (displayOff=%d)", dispOff ? 1 : 0);
-                            (void)activate(kVirtualOppoEcgHandle, false);
-                            virtualEcgOn = false;
-                        }
-                        if (killPpg) {
-                            ALOGW("Watchdog: auto-disabling leaked Virtual OPPO PPG Raw (displayOff=%d)", dispOff ? 1 : 0);
-                            (void)activate(kVirtualOppoPpgG0Handle, false);
-                            (void)activate(kVirtualOppoPpgIr0Handle, false);
-                            (void)activate(kVirtualOppoPpgR0Handle, false);
-                            virtualPpgOn = false;
-                        }
-                        if (killOrient) {
-                            ALOGW("Watchdog: auto-disabling leaked Virtual ORIENTATION (displayOff=%d)", dispOff ? 1 : 0);
-                            (void)activate(kVirtualOppoOrientationHandle, false);
-                            virtualOrientOn = false;
-                        }
-                    }
+                const int64_t batchNowNs = sensorsSteadyNs();
+                if ((virtualEcgOn || virtualPpgOn || virtualOrientOn) &&
+                    (batchNowNs - mLastVirtualWatchdogCheckNs) >= 1000000000LL) {
+                    mLastVirtualWatchdogCheckNs = batchNowNs;
+                    reconcileVirtualSensors();
+                    virtualEcgOn = mVirtualEcgActive.load(std::memory_order_acquire);
+                    virtualPpgOn = mVirtualPpgG0Active.load(std::memory_order_acquire) ||
+                                   mVirtualPpgIr0Active.load(std::memory_order_acquire) ||
+                                   mVirtualPpgR0Active.load(std::memory_order_acquire);
+                    virtualOrientOn = mVirtualOrientationActive.load(std::memory_order_acquire);
                 }
+
                 const bool directRotVecOn = mVendorRotVecDirectActive.load(std::memory_order_acquire);
                 const bool directMagOn = mVendorMagDirectActive.load(std::memory_order_acquire);
                 const bool directAccelOn = mVendorAccelDirectActive.load(std::memory_order_acquire);
+                bool sawVendorEcg = false;
+                bool sawVendorHrRaw = false;
 
                 for (size_t i = 0; i < toRead; ++i) {
                     const auto& aev = aidlBuf[i];
@@ -2772,6 +3166,7 @@ private:
                     }
 
                     if (vendorEcgH >= 0 && aev.sensorHandle == vendorEcgH) {
+                        sawVendorEcg = true;
                         if (virtualEcgOn) {
                             handleVendorEcgEvent(aev, &hidl21Out);
                         }
@@ -2781,6 +3176,7 @@ private:
                             hidl21Out.push_back(ev);
                         }
                     } else if (vendorHrRawH >= 0 && aev.sensorHandle == vendorHrRawH) {
+                        sawVendorHrRaw = true;
                         if (virtualPpgOn) {
                             handleVendorHrRawEvent(aev, &hidl21Out);
                         }
@@ -2821,6 +3217,12 @@ private:
                         convertAidlEventToHidl(aev, &ev);
                         hidl21Out.push_back(ev);
                     }
+                }
+
+                if (sawVendorEcg || sawVendorHrRaw) {
+                    std::lock_guard<std::mutex> lk(mEcgLock);
+                    if (sawVendorEcg) mVirtualLifecycle.noteEcgEvent(batchNowNs);
+                    if (sawVendorHrRaw) mVirtualLifecycle.notePpgEvent(batchNowNs);
                 }
 
                 if (hidl21Out.empty()) {
@@ -2883,6 +3285,7 @@ private:
 
     std::mutex mBackendLock;
     std::mutex mInitLock;
+    std::mutex mEventFlagLock;
     AIBinder* mAidlBinder = nullptr;
     AIBinder* mAidlCbBinder = nullptr;
     std::shared_ptr<CallbackContext> mCbCtx;
@@ -2899,12 +3302,16 @@ private:
     EventFlag* mHidlWakeLockFlag = nullptr;
 
     std::atomic<bool> mStopPumps{false};
+    int mDisplayStopFd = -1;
+    bool mLastObservedDisplayOff = false;
     std::thread mEventPumpThread;
     std::thread mWakeLockPumpThread;
+    std::thread mDisplayWatchThread;
 
     // Virtual OPPO ECG (0x110b4) <- SM-L705F AFE4510S ECG (69669), PPG Raw (0x110a9/ab/ae),
     // and Virtual ORIENTATION (type=3 for HeyCompass) <- ROTATION_VECTOR (11) + MAGNETIC_FIELD (2)
     std::mutex mEcgLock;
+    VirtualSensorLifecycle mVirtualLifecycle{};
     int32_t mVendorEcgHandle = -1;
     bool mVendorEcgHwOn = false;
     std::atomic<bool> mVirtualEcgActive{false};
@@ -2914,9 +3321,8 @@ private:
     int32_t mVendorHrHandle = -1;
     bool mVendorHrHwOn = false;
     std::atomic<bool> mVendorHrDirectActive{false};
-    int64_t mVirtualEcgStartNs = 0;
-    int64_t mVirtualPpgStartNs = 0;
-    int64_t mVirtualOrientStartNs = 0;
+    int32_t mVendorLightHandle = -1;
+    std::atomic<bool> mVendorLightDirectActive{false};
     int64_t mLastVirtualWatchdogCheckNs = 0;
     std::atomic<bool> mVirtualPpgG0Active{false};
     std::atomic<bool> mVirtualPpgIr0Active{false};

@@ -64,9 +64,11 @@
 #include <fcntl.h>
 #include <log/log.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/socket.h>
+#include <sys/timerfd.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -462,6 +464,9 @@ struct BgSensorScheduleInput {
     uint32_t onWristState = 0u;
     bool displayOff = false;
     bool nightOrSleep = false;
+    bool sleepModeActive = false;
+    int64_t msUntilNightBoundary = -1;
+    int64_t retryBackoffUntilMs = 0;
     bool hasSkinTempSensor = false;
     bool hasHrSensor = false;
     bool hasSkinTempSample = false;
@@ -490,13 +495,24 @@ static BgSensorScheduleOutput evaluateBgSensorSchedule(const BgSensorScheduleInp
     if (!in.hasOffbody || in.onWristState != 1u) {
         return out;
     }
-    const bool spo2BgWanted = in.bgSpo2Enabled || (in.bgOsaEnabled && in.nightOrSleep);
-    const bool stressAllowedNow = in.bgStressEnabled && !(in.displayOff && in.nightOrSleep);
+    // Prefer real Sleep Mode (even daytime naps); fallback 22:00..08:00 OSA window requires display OFF
+    // so actively reading notifications at 22:15 never triggers sleep SpO2 prematurely.
+    const bool effectiveSleep = in.sleepModeActive || (in.nightOrSleep && in.displayOff);
+    const bool spo2BgWanted = in.bgSpo2Enabled || (in.bgOsaEnabled && effectiveSleep);
+    const bool osaWaitingForWindow = in.bgOsaEnabled && !effectiveSleep;
+    const bool stressAllowedNow = in.bgStressEnabled && !(in.displayOff && (in.sleepModeActive || in.nightOrSleep));
     const bool anyEnabled = (in.hasSkinTempSensor && in.bgTempEnabled) ||
                             (in.hasHrSensor && in.bgHrEnabled) ||
-                            in.bgStressEnabled || spo2BgWanted;
+                            in.bgStressEnabled || spo2BgWanted || osaWaitingForWindow;
     if (!anyEnabled) {
         return out;  // Zero periodic wakeups when all opt-in background switches are OFF (default).
+    }
+
+    // Pure event-driven wait while foreground/ECG/workout or another background probe owns the sensors
+    // (completion already wakes sensorHubWorkerLoop via wakeSensorLooper -> eliminates 5s busy polling).
+    if (in.fgBusy || in.anyBgProbeActive) {
+        out.nextWaitMs = -1;
+        return out;
     }
 
     const int64_t bootRem = (in.bootStartMs + kBgBootWarmupDelayMs) - in.nowMs;
@@ -507,13 +523,16 @@ static BgSensorScheduleOutput evaluateBgSensorSchedule(const BgSensorScheduleInp
     const bool dwellReady = (in.onWristSinceMs > 0 && dwellRem <= 0);
 
     const int64_t spo2IntervalMs =
-        (in.bgOsaEnabled && in.nightOrSleep) ? kBgSpo2SleepOsaIntervalMs : kBgSpo2IntervalMs;
+        (in.bgOsaEnabled && effectiveSleep) ? kBgSpo2SleepOsaIntervalMs : kBgSpo2IntervalMs;
     const int64_t optStaggerRem = (in.lastBgOpticalDoneMs > 0)
         ? ((in.lastBgOpticalDoneMs + kBgOpticalStaggerMs) - in.nowMs)
         : 0;
     const bool optStaggerReady = (optStaggerRem <= 0);
+    const int64_t backoffRem = (in.retryBackoffUntilMs > in.nowMs)
+        ? (in.retryBackoffUntilMs - in.nowMs)
+        : 0;
 
-    if (warmedUp && dwellReady && !in.fgBusy && !in.anyBgProbeActive) {
+    if (warmedUp && dwellReady && backoffRem <= 0) {
         const bool tempDue = in.hasSkinTempSensor && in.bgTempEnabled &&
                              ((in.lastBgTempMs == 0 && (!in.hasSkinTempSample ||
                                                         (in.nowMs - in.bootStartMs) >= kBgTempIntervalMs)) ||
@@ -533,15 +552,32 @@ static BgSensorScheduleOutput evaluateBgSensorSchedule(const BgSensorScheduleInp
         } else if (spo2Due) {
             out.startProbe = BgProbeKind::Spo2;
         }
+        if (out.startProbe != BgProbeKind::None) {
+            // Probe starts immediately and is governed by its own probe deadline; no 5s retry poll needed.
+            out.nextWaitMs = -1;
+            return out;
+        }
     }
 
     int64_t earliestDueMs = -1;
     auto considerWait = [&](int64_t rem) {
+        if (rem < 0) return;
         const int64_t clamped = std::max<int64_t>(5000LL, rem);
         if (earliestDueMs < 0 || clamped < earliestDueMs) earliestDueMs = clamped;
     };
-    if (!warmedUp || !dwellReady) {
-        considerWait(std::max<int64_t>(warmedUp ? 0LL : bootRem, dwellReady ? 0LL : dwellRem));
+    if (backoffRem > 0) {
+        considerWait(backoffRem);
+    } else if (!warmedUp || !dwellReady) {
+        const bool anyImmediateCandidate = (in.hasSkinTempSensor && in.bgTempEnabled) ||
+                                           (in.hasHrSensor && in.bgHrEnabled) ||
+                                           stressAllowedNow || spo2BgWanted;
+        if (anyImmediateCandidate) {
+            considerWait(std::max<int64_t>(warmedUp ? 0LL : bootRem, dwellReady ? 0LL : dwellRem));
+        } else if (osaWaitingForWindow && !in.nightOrSleep && in.msUntilNightBoundary > 0) {
+            considerWait(in.msUntilNightBoundary);
+        } else if (in.bgStressEnabled && !stressAllowedNow) {
+            considerWait((in.msUntilNightBoundary > 0) ? in.msUntilNightBoundary : 1800000LL);
+        }
     } else {
         if (in.hasSkinTempSensor && in.bgTempEnabled) {
             const int64_t rem = (in.lastBgTempMs > 0)
@@ -557,20 +593,79 @@ static BgSensorScheduleOutput evaluateBgSensorSchedule(const BgSensorScheduleInp
             const int64_t rem = (in.lastBgStressMs > 0) ? (in.lastBgStressMs + kBgStressIntervalMs - in.nowMs) : 5000LL;
             considerWait(std::max<int64_t>(rem, optStaggerRem));
         } else if (in.bgStressEnabled) {
-            // Stress paused during nighttime screen-off; recheck gently every 30 min.
-            considerWait(1800000LL);
+            // Stress paused during nighttime/sleep screen-off; wake cleanly at morning boundary if known.
+            considerWait((in.msUntilNightBoundary > 0) ? in.msUntilNightBoundary : 1800000LL);
         }
         if (spo2BgWanted) {
             const int64_t rem = (in.lastBgSpo2Ms > 0) ? (in.lastBgSpo2Ms + spo2IntervalMs - in.nowMs) : 5000LL;
             considerWait(std::max<int64_t>(rem, optStaggerRem));
+        } else if (osaWaitingForWindow) {
+            // Daytime OSA-only: sleep directly to the 22:00 night boundary (plus wall-clock jump timerfd)
+            // instead of returning -1 forever; if already past 22:00 with screen ON, wait event-driven for screen-off.
+            if (!in.nightOrSleep && in.msUntilNightBoundary > 0) {
+                considerWait(in.msUntilNightBoundary);
+            }
         }
     }
     if (earliestDueMs > 0) {
-        out.nextWaitMs = std::min<int64_t>(earliestDueMs, 3600000LL);
+        // Allow up to 14h timerfd sleeps (daytime 08:00->22:00 OSA boundary) with zero intermediate wakeups.
+        out.nextWaitMs = std::min<int64_t>(earliestDueMs, 50400000LL);
     }
     return out;
 }
 // END GW_A319_HOST_TESTABLE_BG_SCHEDULER
+
+// BEGIN GW_V045_HOST_TESTABLE_AFE_ARBITER
+// Unified BioActive AFE4510S / CHUB Optical Hardware Arbitration:
+//   Strict mutual exclusion among optical channels: ECG (exclusive) > SpO2 (35) > HRV/Stress (57+32) > HR (21).
+//   - Non-optical channels (SkinTemp IR thermopile, Barometer, Offbody, WristTilt) remain freely concurrent.
+//   - Workout HR yields cleanly during ECG/AFE cooldown, manual pause, AND confirmed off-wrist, and resumes
+//     automatically once ECG finishes / user returns on-wrist.
+struct OpticalAfeInput {
+    bool bridgeAfeEcgActive = false;
+    bool afeCooldownReady = true;
+    bool spo2MeasureActive = false;
+    bool spo2DeferredForAfe = false;
+    bool bgSpo2ProbeActive = false;
+    bool hrvMeasureActive = false;
+    bool bgStressProbeActive = false;
+    bool hrMeasureActive = false;
+    bool hrOneShotPending = false;
+    bool sportActive = false;
+    bool sportPaused = false;
+    bool sportOffWristPaused = false;
+    bool sportPreWarmActive = false;
+    bool bgHrProbeActive = false;
+};
+
+struct OpticalAfeAllocation {
+    bool afeFree = false;
+    bool wantSpo2 = false;
+    bool wantHrv = false;
+    bool wantHr = false;
+};
+
+static OpticalAfeAllocation evaluateOpticalAfeAllocation(const OpticalAfeInput& in) {
+    OpticalAfeAllocation out{};
+    out.afeFree = !in.bridgeAfeEcgActive && in.afeCooldownReady;
+    if (!out.afeFree) {
+        return out;  // ECG owns AFE4510S exclusively (prevents CHUB '[ECG]E Mode:3' Silent Reset).
+    }
+    out.wantSpo2 = (in.spo2MeasureActive && !in.spo2DeferredForAfe) || in.bgSpo2ProbeActive;
+    if (out.wantSpo2) {
+        return out;
+    }
+    // SemSensor HRV(57)+Stress(32) drive PPG natively on CHUB; never run Android HeartRate(21) concurrently.
+    out.wantHrv = in.hrvMeasureActive || in.bgStressProbeActive;
+    if (out.wantHrv) {
+        return out;
+    }
+    const bool sportHrWanted = in.sportActive && !in.sportPaused && !in.sportOffWristPaused;
+    out.wantHr = in.hrMeasureActive || in.hrOneShotPending || sportHrWanted ||
+                 in.sportPreWarmActive || in.bgHrProbeActive;
+    return out;
+}
+// END GW_V045_HOST_TESTABLE_AFE_ARBITER
 
 // ============================================================================
 // Minimal zero-dependency Proto3 wire encoder / decoder
@@ -1293,7 +1388,19 @@ uint32_t deriveStressFromRealHrv(uint32_t rmssdMs, uint32_t sdnnMs) {
     return static_cast<uint32_t>(clamped);
 }
 
+// Uses CLOCK_BOOTTIME (monotonic + includes AP deep-sleep/suspend time) so background health
+// monitoring intervals, dwell timers, and workout safety limits remain accurate across s2idle/suspend.
 int64_t monotonicMs() {
+    struct timespec ts {};
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) {
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+    }
+    return static_cast<int64_t>(ts.tv_sec) * 1000LL + static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
+}
+
+// Uses CLOCK_MONOTONIC (matches Android SystemClock.uptimeMillis()) specifically for
+// IPowerManager::wakeUp() / goToSleep() IPC calls.
+int64_t uptimeMs() {
     struct timespec ts {};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<int64_t>(ts.tv_sec) * 1000LL + static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
@@ -1313,13 +1420,41 @@ int32_t localCalendarDay() {
     return (lt.tm_year + 1900) * 1000 + lt.tm_yday;
 }
 
-bool isNighttimeHour() {
-    const time_t now = std::time(nullptr);
+bool isNighttimeHourForTime(time_t now) {
     struct tm lt {};
     if (localtime_r(&now, &lt) == nullptr) {
         return false;
     }
     return (lt.tm_hour >= 22 || lt.tm_hour < 8);
+}
+
+bool isNighttimeHour() {
+    return isNighttimeHourForTime(std::time(nullptr));
+}
+
+// Computes exact milliseconds until the next 22:00 (night start) or 08:00 (morning end) wall-clock
+// boundary so daytime OSA-only scheduling wakes right at 22:00 and overnight paused Stress wakes at 08:00.
+int64_t msUntilNextSleepWindowBoundaryForTime(time_t now) {
+    struct tm lt {};
+    if (localtime_r(&now, &lt) == nullptr) {
+        return -1;
+    }
+    const int64_t secOfDay = static_cast<int64_t>(lt.tm_hour) * 3600LL +
+                             static_cast<int64_t>(lt.tm_min) * 60LL +
+                             static_cast<int64_t>(lt.tm_sec);
+    int64_t remSec = 0;
+    if (lt.tm_hour >= 8 && lt.tm_hour < 22) {
+        remSec = (22LL * 3600LL) - secOfDay;
+    } else if (lt.tm_hour < 8) {
+        remSec = (8LL * 3600LL) - secOfDay;
+    } else {
+        remSec = (24LL * 3600LL - secOfDay) + (8LL * 3600LL);
+    }
+    return std::max<int64_t>(1000LL, remSec * 1000LL);
+}
+
+int64_t msUntilNextSleepWindowBoundary() {
+    return msUntilNextSleepWindowBoundaryForTime(std::time(nullptr));
 }
 
 struct McuAutoResponse {
@@ -2155,6 +2290,14 @@ public:
             (void)cb->unlinkToDeath(mDeathRecipient);
             ALOGI("Removed MCU listener %p (%s, remaining=%zu)", cb.get(), reason, remaining);
             if (remaining == 0u) {
+                bool stoppedSport = false;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    stoppedSport = endSportSessionLocked(reason ? reason : "no_listeners");
+                }
+                if (stoppedSport) {
+                    wakeSensorLooper();
+                }
                 abortActiveForegroundMeasurements(reason ? reason : "no_listeners", false, false);
             }
         }
@@ -2312,7 +2455,8 @@ public:
                                 scheduleDynamicResponseAsync(msgId, respId, std::move(respBuf), 10u);
                             }
                         }
-                    } else if (!handleSensorHubRequest(msgId, payloadBytes)) {
+                    } else if (!handleSensorHubRequest(msgId, payloadBytes,
+                                                       android::IPCThreadState::self()->getCallingPid())) {
                         if (const McuAutoResponse* resp = lookupResponse(msgId)) {
                             if (msgId == 7215) {
                                 const bool ancsOn = mAncsConnected.load(std::memory_order_acquire);
@@ -2790,8 +2934,69 @@ public:
         }
     }
 
+    static constexpr int64_t kSportMaxTotalDurationMs = 12LL * 3600LL * 1000LL;   // 12h safety cap
+    static constexpr int64_t kSportMaxPausedDurationMs = 2LL * 3600LL * 1000LL;   // 2h abandoned pause cap
+    static constexpr int64_t kSportMaxOffWristDurationMs = 30LL * 60LL * 1000LL;  // 30m abandoned off-wrist cap
+    static constexpr int64_t kSportOwnerCheckIntervalMs = 10000LL;                // 10s owner PID check while active
+
+    bool endSportSessionLocked(const char* reason) {
+        if (!mSportActive && mSportPreWarmDeadlineMs == 0) {
+            return false;
+        }
+        const uint32_t oldType = mSportCurrentType;
+        const pid_t oldPid = mSportOwnerPid;
+        mSportActive = false;
+        mSportPaused = false;
+        mSportOffWristPaused = false;
+        mSportPausedSinceMs = 0;
+        mSportOffWristSinceMs = 0;
+        mSportPreWarmDeadlineMs = 0;
+        mSportOwnerPid = 0;
+        mLastSportOwnerCheckMs = 0;
+        mSensorConfigDirty = true;
+        ALOGW("SensorHubBridge: ended workout session (type=%u ownerPid=%d reason=%s)",
+              oldType, static_cast<int>(oldPid), reason ? reason : "unknown");
+        return true;
+    }
+
+    // Validates an active workout session against client crash (PID exit) and abandoned-session caps.
+    // ownerAliveOverride: -1 = query OS via kill(pid, 0), 0 = dead (unit test), 1 = alive (unit test).
+    bool validateSportSessionLocked(int64_t nowMs, int ownerAliveOverride = -1) {
+        if (!mSportActive) return false;
+        if (mSportOwnerPid > 0) {
+            bool needCheck = (ownerAliveOverride >= 0) ||
+                             (mLastSportOwnerCheckMs == 0) ||
+                             ((nowMs - mLastSportOwnerCheckMs) >= kSportOwnerCheckIntervalMs);
+            if (needCheck) {
+                mLastSportOwnerCheckMs = nowMs;
+                bool alive = true;
+                if (ownerAliveOverride >= 0) {
+                    alive = (ownerAliveOverride != 0);
+                } else {
+                    alive = (kill(mSportOwnerPid, 0) == 0 || errno == EPERM);
+                }
+                if (!alive) {
+                    return endSportSessionLocked("owner_pid_exited");
+                }
+            }
+        }
+        if (mSportOffWristPaused && mSportOffWristSinceMs > 0 &&
+            (nowMs - mSportOffWristSinceMs) >= kSportMaxOffWristDurationMs) {
+            return endSportSessionLocked("off_wrist_timeout");
+        }
+        if (mSportPaused && mSportPausedSinceMs > 0 &&
+            (nowMs - mSportPausedSinceMs) >= kSportMaxPausedDurationMs) {
+            return endSportSessionLocked("paused_timeout");
+        }
+        if (mSportStartMs > 0 && (nowMs - mSportStartMs) >= kSportMaxTotalDurationMs) {
+            return endSportSessionLocked("max_duration_cap");
+        }
+        return false;
+    }
+
     void applyConfirmedOffbodyState(uint32_t newState, int64_t nowMs, uint32_t nowSec, const char* tag) {
         bool changed = false;
+        bool sportHrToggled = false;
         MeasurementTeardownNotifications td;
         {
             std::lock_guard<std::mutex> lk(mSensorLock);
@@ -2818,6 +3023,24 @@ public:
                 td = stopForegroundMeasurementsLocked(nowMs, "confirmed_off_wrist",
                                                       /*keepActiveSportHr=*/false,
                                                       /*emitUiCloseEvents=*/true);
+                // Pause workout HR hardware on confirmed OFF-WRIST while keeping the workout session
+                // recoverable as soon as the user wears the watch again.
+                if (mSportActive && !mSportOffWristPaused) {
+                    mSportOffWristPaused = true;
+                    mSportOffWristSinceMs = nowMs;
+                    mSensorConfigDirty = true;
+                    sportHrToggled = true;
+                    ALOGI("SensorHubBridge: Workout HR paused (confirmed OFF-WRIST); will auto-resume ON-WRIST");
+                }
+            } else if (newState == 1u) {
+                if (mSportActive && mSportOffWristPaused) {
+                    mSportOffWristPaused = false;
+                    mSportOffWristSinceMs = 0;
+                    mLastSportSensorPushMs = nowMs;
+                    mSensorConfigDirty = true;
+                    sportHrToggled = true;
+                    ALOGI("SensorHubBridge: Workout HR auto-resumed (confirmed ON-WRIST)");
+                }
             }
             if (!mHasOffbody || mOnWristState != newState) {
                 mHasOffbody = true;
@@ -2829,7 +3052,7 @@ public:
                 changed = true;
             }
         }
-        if (changed || td.anyStopped) {
+        if (changed || sportHrToggled || td.anyStopped) {
             wakeSensorLooper();
         }
         if (changed) {
@@ -2939,8 +3162,9 @@ public:
                     if (validBpm) {
                         const uint32_t ubpm = static_cast<uint32_t>(bpmInt);
                         // Only recover on-wrist state from HR lock during an explicit foreground user
-                        // HR/Sport session; never let stray optical reflections off a desk/sheet forge ON-WRIST!
-                        if ((mHrMeasureActive || mSportActive) && (!mHasOffbody || mOnWristState != 1u)) {
+                        // HR/Sport session (and never override confirmed off-wrist sport pause).
+                        if ((mHrMeasureActive || (mSportActive && !mSportPaused && !mSportOffWristPaused)) &&
+                            (!mHasOffbody || mOnWristState != 1u)) {
                             mHasOffbody = true;
                             mOnWristState = 1u;
                             mOnWristSinceMs = nowMs;
@@ -2989,7 +3213,7 @@ public:
                                                             mMinHrBpm, mMinHrTs,
                                                             mMaxHrBpm, mMaxHrTs);
                         }
-                        if (mSportActive && !mSportPaused &&
+                        if (mSportActive && !mSportPaused && !mSportOffWristPaused &&
                             (nowMs - mLastSportSensorPushMs >= 1000LL)) {
                             const int64_t dtMs = (mLastSportSensorPushMs > 0)
                                 ? std::min<int64_t>(nowMs - mLastSportSensorPushMs, 10000LL)
@@ -3574,7 +3798,7 @@ public:
 
     // Handles SensorHub/Health/Gesture MCU requests sent via IDeamonService::sendInfo().
     // Returns true if the message was handled by SensorHubBridge.
-    bool handleSensorHubRequest(int32_t msgId, const std::vector<uint8_t>& payload) {
+    bool handleSensorHubRequest(int32_t msgId, const std::vector<uint8_t>& payload, pid_t callerPid = 0) {
         const int64_t nowMs = monotonicMs();
         const uint32_t nowSec = wallClockSec();
 
@@ -4244,10 +4468,17 @@ public:
                 uint64_t sessionId = 0;
                 (void)pbFindVarintField(payload.data(), payload.size(), 2u, &sportType);
                 (void)pbFindVarintField(payload.data(), payload.size(), 7u, &sessionId);
+                const pid_t selfPid = getpid();
+                const pid_t ownerPid = (callerPid > 0 && callerPid != selfPid) ? callerPid : 0;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
                     mSportActive = true;
                     mSportPaused = false;
+                    mSportPausedSinceMs = 0;
+                    mSportOffWristPaused = (mHasOffbody && mOnWristState == 0u);
+                    mSportOffWristSinceMs = mSportOffWristPaused ? nowMs : 0;
+                    mSportOwnerPid = ownerPid;
+                    mLastSportOwnerCheckMs = nowMs;
                     mSportCurrentType = static_cast<uint32_t>(sportType);
                     if (sessionId != 0u) mSportSessionId = sessionId;
                     mSportStartMs = nowMs;
@@ -4256,8 +4487,8 @@ public:
                     mSportPreWarmDeadlineMs = 0;
                     mSensorConfigDirty = true;
                 }
-                ALOGI("SensorHubBridge: SportBeginRequest(2179) sportType=%llu -> StartSportResponse(2182, SUCCESS)",
-                      static_cast<unsigned long long>(sportType));
+                ALOGI("SensorHubBridge: SportBeginRequest(2179) sportType=%llu ownerPid=%d -> StartSportResponse(2182, SUCCESS)",
+                      static_cast<unsigned long long>(sportType), static_cast<int>(ownerPid));
                 wakeSensorLooper();
                 std::vector<uint8_t> resp;
                 pbAppendUInt32(&resp, 1u, 0u /*START_SPORT_SUCCESS*/, true);
@@ -4268,13 +4499,22 @@ public:
             case kMcuMsgSportControlReq: {  // 2181: Sports$SportControl (1=PAUSE, 2=RESUME, 3=SEG)
                 uint64_t actionType = 0;
                 (void)pbFindVarintField(payload.data(), payload.size(), 1u, &actionType);
+                const pid_t selfPid = getpid();
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
+                    if (callerPid > 0 && callerPid != selfPid) {
+                        mSportOwnerPid = callerPid;
+                        mLastSportOwnerCheckMs = nowMs;
+                    }
                     if (actionType == 1u /*SPORT_PAUSE*/) {
                         mSportPaused = true;
+                        mSportPausedSinceMs = nowMs;
                         mSensorConfigDirty = true;
                     } else if (actionType == 2u /*SPORT_RESUME*/) {
                         mSportPaused = false;
+                        mSportPausedSinceMs = 0;
+                        mSportOffWristPaused = (mHasOffbody && mOnWristState == 0u);
+                        mSportOffWristSinceMs = mSportOffWristPaused ? nowMs : 0;
                         mLastSportSensorPushMs = nowMs;
                         mSensorConfigDirty = true;
                     }
@@ -4292,6 +4532,11 @@ public:
                     std::lock_guard<std::mutex> lk(mSensorLock);
                     mSportActive = false;
                     mSportPaused = false;
+                    mSportOffWristPaused = false;
+                    mSportPausedSinceMs = 0;
+                    mSportOffWristSinceMs = 0;
+                    mSportOwnerPid = 0;
+                    mLastSportOwnerCheckMs = 0;
                     mSportPreWarmDeadlineMs = 0;
                     dynCal = static_cast<uint32_t>(std::lround(mSportCaloriesAccum));
                     mSportCaloriesAccum = 0.0;
@@ -5127,7 +5372,7 @@ private:
         // Call IPowerManager::wakeUp(uptimeMillis, WAKE_REASON_GESTURE, "oww251:wrist_tilt", "android") (tx 12).
         android::Parcel req, rep;
         req.writeInterfaceToken(android::String16(kPowerManagerDesc));
-        req.writeInt64(monotonicMs());
+        req.writeInt64(uptimeMs());
         req.writeInt32(kWakeReasonGesture);
         req.writeString16(android::String16("oww251:wrist_tilt"));
         req.writeString16(android::String16("android"));
@@ -5160,7 +5405,7 @@ private:
         // Call IPowerManager::goToSleep(uptimeMillis, GO_TO_SLEEP_REASON_TIMEOUT, 0) (tx 13).
         android::Parcel req, rep;
         req.writeInterfaceToken(android::String16(kPowerManagerDesc));
-        req.writeInt64(monotonicMs());
+        req.writeInt64(uptimeMs());
         req.writeInt32(kGoToSleepReasonTimeout);
         req.writeInt32(0);
         android::status_t st = pwr->transact(kPowerTxGoToSleep, req, &rep, 0);
@@ -5178,6 +5423,33 @@ private:
         } else {
             mWakeEventFd.store(wakeFd, std::memory_order_release);
         }
+
+#ifndef CLOCK_BOOTTIME_ALARM
+        constexpr clockid_t kClockBoottimeAlarm = static_cast<clockid_t>(9);
+#else
+        constexpr clockid_t kClockBoottimeAlarm = CLOCK_BOOTTIME_ALARM;
+#endif
+#ifndef TFD_TIMER_CANCEL_ON_SET
+        constexpr int kTfdCancelOnSet = (1 << 1);
+#else
+        constexpr int kTfdCancelOnSet = TFD_TIMER_CANCEL_ON_SET;
+#endif
+        int bgTimerFd = timerfd_create(kClockBoottimeAlarm, TFD_NONBLOCK | TFD_CLOEXEC);
+        const bool bgTimerUsesAlarm = (bgTimerFd >= 0);
+        if (bgTimerFd < 0) {
+            bgTimerFd = timerfd_create(CLOCK_BOOTTIME, TFD_NONBLOCK | TFD_CLOEXEC);
+        }
+        ALOGI("SensorHubBridge: bg timerfd=%d (clock=%s)",
+              bgTimerFd, bgTimerUsesAlarm ? "CLOCK_BOOTTIME_ALARM" : (bgTimerFd >= 0 ? "CLOCK_BOOTTIME" : "none"));
+
+        const int wallJumpFd = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK | TFD_CLOEXEC);
+        auto armWallJumpWatcher = [&]() {
+            if (wallJumpFd < 0) return;
+            struct itimerspec its {};
+            its.it_value.tv_sec = static_cast<time_t>(0x7fffffff);  // safe on 32-bit ARM32 time_t
+            (void)timerfd_settime(wallJumpFd, TFD_TIMER_ABSTIME | kTfdCancelOnSet, &its, nullptr);
+        };
+        armWallJumpWatcher();
 
         for (;;) {
             // Wait until system_server's SensorService has initialized SM-L705F sensors.
@@ -5435,9 +5707,13 @@ private:
                         mLastBgOpticalDoneMs = nowMs;
                     }
 
-                    // Strict AFE4510S mutual exclusion: never run SemSensor SpO2/HRV while ECG is active or settling.
-                    const bool afeFree = !mBridgeAfeEcgActive &&
+                    // Validate active workout against dead owner PID and abandoned pause/off-wrist caps.
+                    (void)validateSportSessionLocked(nowMs);
+
+                    // Strict AFE4510S mutual exclusion: never run SemSensor SpO2/HRV/HR while ECG is active or settling.
+                    const bool afeCooldownReady =
                         (mLastAfeEcgOffMs == 0 || (nowMs - mLastAfeEcgOffMs) >= kAfeEcgCooldownMs);
+                    const bool afeFree = !mBridgeAfeEcgActive && afeCooldownReady;
                     if (mSpo2MeasureActive && mSpo2DeferredForAfe) {
                         if (afeFree && !mAssessmentLeadWatchActive) {
                             mSpo2DeferredForAfe = false;
@@ -5453,7 +5729,8 @@ private:
                     // requires confirmed sustained ON-WRIST wear >= 60s, single probe at a time,
                     // respects native OPPO Health Settings 16129 + optional persist.gw.bg_health_probes=0 opt-out).
                     if (bgAllowed && mHasOffbody && mOnWristState == 1u) {
-                        const bool nightOrSleep = mSleepModeActive || isNighttimeHour();
+                        const bool nightHour = isNighttimeHour();
+                        const int64_t boundaryMs = msUntilNextSleepWindowBoundary();
                         BgSensorScheduleInput schedIn{};
                         schedIn.nowMs = nowMs;
                         schedIn.bootStartMs = bootStartMs;
@@ -5461,7 +5738,10 @@ private:
                         schedIn.hasOffbody = mHasOffbody;
                         schedIn.onWristState = mOnWristState;
                         schedIn.displayOff = displayOff;
-                        schedIn.nightOrSleep = nightOrSleep;
+                        schedIn.nightOrSleep = mSleepModeActive || nightHour;
+                        schedIn.sleepModeActive = mSleepModeActive;
+                        schedIn.msUntilNightBoundary = boundaryMs;
+                        schedIn.retryBackoffUntilMs = mBgRetryBackoffUntilMs;
                         schedIn.hasSkinTempSensor = (sSkinTemp != nullptr);
                         schedIn.hasHrSensor = (sHeartRate != nullptr);
                         schedIn.hasSkinTempSample = mHasSkinTemp;
@@ -5470,8 +5750,10 @@ private:
                         schedIn.bgStressEnabled = mBgStressEnabled;
                         schedIn.bgSpo2Enabled = mBgSpo2Enabled;
                         schedIn.bgOsaEnabled = mBgOsaEnabled;
+                        // Distinguish running vs paused/off-wrist workout: paused workouts do NOT block background health.
                         schedIn.fgBusy = mHrMeasureActive || mSpo2MeasureActive || mHrvMeasureActive ||
-                                         mSportActive || (nowMs < mSportPreWarmDeadlineMs) ||
+                                         (mSportActive && !mSportPaused && !mSportOffWristPaused) ||
+                                         (nowMs < mSportPreWarmDeadlineMs) ||
                                          mHrOneShotPending || mTempOneShotPending ||
                                          mAssessmentLeadWatchActive || !afeFree;
                         schedIn.anyBgProbeActive = mBgHrProbeActive || mBgTempProbeActive ||
@@ -5502,8 +5784,8 @@ private:
                             case BgProbeKind::Spo2:
                                 mBgSpo2ProbeActive = true;
                                 mBgSpo2ProbeDeadlineMs = nowMs + kBgSpo2ProbeMaxMs;
-                                ALOGI("SensorHubBridge: starting opt-in background SpO2 probe (osa=%d sleep=%d)",
-                                      mBgOsaEnabled ? 1 : 0, nightOrSleep ? 1 : 0);
+                                ALOGI("SensorHubBridge: starting opt-in background SpO2 probe (osa=%d sleep=%d night=%d)",
+                                      mBgOsaEnabled ? 1 : 0, mSleepModeActive ? 1 : 0, nightHour ? 1 : 0);
                                 break;
                             case BgProbeKind::None:
                             default:
@@ -5531,14 +5813,26 @@ private:
                     wantWristTilt = isLiftWristAllowedLocked();
                     // Never keep wrist_down (69655, LibType 58) active while display is already OFF.
                     wantWristDown = wantWristTilt && !displayOff;
-                    // Strict single-optical-sensor mutual exclusion: ECG > SpO2 > HRV/Stress > HR.
-                    wantSpo2 = afeFree && ((mSpo2MeasureActive && !mSpo2DeferredForAfe) || mBgSpo2ProbeActive);
-                    wantHrv = afeFree && !wantSpo2 && (mHrvMeasureActive || mBgStressProbeActive);
-                    wantHr = !wantSpo2 &&
-                             (mHrMeasureActive || mHrOneShotPending || mHrvMeasureActive ||
-                              (mSportActive && !mSportPaused) || (nowMs < mSportPreWarmDeadlineMs) ||
-                              mBgHrProbeActive) &&
-                             (afeFree || mHrMeasureActive || (mSportActive && !mSportPaused));
+                    // Unified single-optical-sensor arbitration: ECG > SpO2 > HRV/Stress > HR (off-wrist workout HR paused).
+                    OpticalAfeInput afeIn{};
+                    afeIn.bridgeAfeEcgActive = mBridgeAfeEcgActive;
+                    afeIn.afeCooldownReady = afeCooldownReady;
+                    afeIn.spo2MeasureActive = mSpo2MeasureActive;
+                    afeIn.spo2DeferredForAfe = mSpo2DeferredForAfe;
+                    afeIn.bgSpo2ProbeActive = mBgSpo2ProbeActive;
+                    afeIn.hrvMeasureActive = mHrvMeasureActive;
+                    afeIn.bgStressProbeActive = mBgStressProbeActive;
+                    afeIn.hrMeasureActive = mHrMeasureActive;
+                    afeIn.hrOneShotPending = mHrOneShotPending;
+                    afeIn.sportActive = mSportActive;
+                    afeIn.sportPaused = mSportPaused;
+                    afeIn.sportOffWristPaused = mSportOffWristPaused;
+                    afeIn.sportPreWarmActive = (nowMs < mSportPreWarmDeadlineMs);
+                    afeIn.bgHrProbeActive = mBgHrProbeActive;
+                    const OpticalAfeAllocation afeAlloc = evaluateOpticalAfeAllocation(afeIn);
+                    wantSpo2 = afeAlloc.wantSpo2;
+                    wantHrv = afeAlloc.wantHrv;
+                    wantHr = afeAlloc.wantHr;
                     wantBaro = (nowMs < mBaroDeadlineMs);
                     wantTemp = ((nowMs < mTempDeadlineMs) && mTempOneShotPending) || mBgTempProbeActive;
                     wantAssessmentLead = mAssessmentLeadWatchActive;
@@ -5634,7 +5928,9 @@ private:
                     break;
                 }
 
-                // Phase 2: Enable requested sensors (mutually exclusive optical paths).
+                // Phase 2: Enable requested sensors (mutually exclusive optical paths) with backoff on bg failure.
+                bool bgEnableFailed = false;
+                bool bgEnableSucceeded = false;
                 if (sOffbody && wantOffbody && !enOffbody) {
                     android::status_t rc = queue->enableSensor(sOffbody);
                     enOffbody = (rc == android::OK);
@@ -5657,6 +5953,16 @@ private:
                     android::status_t rc = queue->enableSensor(sHeartRate);
                     enHr = (rc == android::OK);
                     ALOGI("SensorHubBridge: HeartRate hardware -> %s (rc=%d)", enHr ? "ON" : "OFF", rc);
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    if (mBgHrProbeActive) {
+                        if (enHr) {
+                            bgEnableSucceeded = true;
+                        } else {
+                            mBgHrProbeActive = false;
+                            mBgHrProbeDeadlineMs = 0;
+                            bgEnableFailed = true;
+                        }
+                    }
                 }
                 if (sBaro && wantBaro && !enBaro) {
                     android::status_t rc = queue->enableSensor(sBaro);
@@ -5670,10 +5976,30 @@ private:
                     android::status_t rc = queue->enableSensor(sSkinTemp);
                     enTemp = (rc == android::OK);
                     ALOGI("SensorHubBridge: SkinTemp hardware -> %s (rc=%d)", enTemp ? "ON" : "OFF", rc);
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    if (mBgTempProbeActive) {
+                        if (enTemp) {
+                            bgEnableSucceeded = true;
+                        } else {
+                            mBgTempProbeActive = false;
+                            mBgTempProbeDeadlineMs = 0;
+                            bgEnableFailed = true;
+                        }
+                    }
                 }
                 if (wantSpo2 && !enSpo2) {
                     enSpo2 = mSemClient.enable(kSemTypeSpo2Manual, kSemClientIdDcc, false);
                     ALOGI("SensorHubBridge: Samsung SPO2ManualSensor(35) -> %s", enSpo2 ? "ON" : "OFF");
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    if (mBgSpo2ProbeActive) {
+                        if (enSpo2) {
+                            bgEnableSucceeded = true;
+                        } else {
+                            mBgSpo2ProbeActive = false;
+                            mBgSpo2ProbeDeadlineMs = 0;
+                            bgEnableFailed = true;
+                        }
+                    }
                 }
                 if (wantHrv && !enSemHrv && !enSemStress) {
                     enSemHrv = mSemClient.enable(kSemTypeHrVariability, kSemClientIdDcc, false);
@@ -5684,14 +6010,58 @@ private:
                                                     kStressManualCfg, sizeof(kStressManualCfg));
                     ALOGI("SensorHubBridge: Samsung HRV(57)=%d Stress(32)=%d -> ON",
                           enSemHrv ? 1 : 0, enSemStress ? 1 : 0);
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    if (mBgStressProbeActive) {
+                        if (enSemHrv || enSemStress) {
+                            bgEnableSucceeded = true;
+                        } else {
+                            mBgStressProbeActive = false;
+                            mBgStressProbeDeadlineMs = 0;
+                            bgEnableFailed = true;
+                        }
+                    }
+                }
+                if (bgEnableFailed || bgEnableSucceeded) {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    if (bgEnableSucceeded) {
+                        mBgEnableFailStreak = 0u;
+                        mBgRetryBackoffUntilMs = 0;
+                    } else if (bgEnableFailed) {
+                        mBgEnableFailStreak = std::min<uint32_t>(mBgEnableFailStreak + 1u, 4u);
+                        const int64_t backoffMs = std::min<int64_t>(
+                            300000LL, 30000LL << (mBgEnableFailStreak - 1u));
+                        mBgRetryBackoffUntilMs = monotonicMs() + backoffMs;
+                        nextBgWaitMs = backoffMs;
+                        ALOGW("SensorHubBridge: bg probe enable failed (streak=%u); backing off %lld ms",
+                              mBgEnableFailStreak, static_cast<long long>(backoffMs));
+                    }
                 }
                 enAssessmentLead = wantAssessmentLead;
+
+                bool sportNeedsLivenessCheck = false;
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    sportNeedsLivenessCheck = mSportActive;
+                }
+
+                // Arm CLOCK_BOOTTIME_ALARM/CLOCK_BOOTTIME timerfd for opt-in background health schedule
+                // (survives AP deep sleep accurately; disarmed when nextBgWaitMs <= 0 for zero idle wakeups).
+                if (bgTimerFd >= 0) {
+                    struct itimerspec its {};
+                    if (nextBgWaitMs > 0) {
+                        its.it_value.tv_sec = static_cast<time_t>(nextBgWaitMs / 1000LL);
+                        its.it_value.tv_nsec = static_cast<long>((nextBgWaitMs % 1000LL) * 1000000LL);
+                    }
+                    (void)timerfd_settime(bgTimerFd, 0, &its, nullptr);
+                }
 
                 // Zero idle wakeups when standby/overnight; exact sleep when a timer is active.
                 const bool anyTimed = enHr || enBaro || enTemp || enSpo2 || enSemHrv || enSemStress || enAssessmentLead;
                 int pollTimeoutMs = (wakeFd >= 0) ? -1 : 5000;
                 if (anyTimed) {
                     pollTimeoutMs = 1000;
+                } else if (sportNeedsLivenessCheck) {
+                    pollTimeoutMs = static_cast<int>(kSportOwnerCheckIntervalMs);
                 }
                 if (offbodyDebounceRemMs > 0 &&
                     (pollTimeoutMs < 0 || offbodyDebounceRemMs < pollTimeoutMs)) {
@@ -5701,18 +6071,22 @@ private:
                     (pollTimeoutMs < 0 || kAfeEcgCooldownMs < pollTimeoutMs)) {
                     pollTimeoutMs = static_cast<int>(kAfeEcgCooldownMs);
                 }
-                if (nextBgWaitMs > 0 &&
+                if (bgTimerFd < 0 && nextBgWaitMs > 0 &&
                     (pollTimeoutMs < 0 || nextBgWaitMs < pollTimeoutMs)) {
-                    pollTimeoutMs = static_cast<int>(nextBgWaitMs);
+                    pollTimeoutMs = static_cast<int>(std::min<int64_t>(nextBgWaitMs, 3600000LL));
                 }
 
-                struct pollfd pfds[3];
+                struct pollfd pfds[5];
                 nfds_t nfds = 0;
                 pfds[nfds++] = pollfd{qfd, POLLIN, 0};
                 const int wakeSlot = (wakeFd >= 0) ? static_cast<int>(nfds++) : -1;
                 if (wakeSlot >= 0) pfds[wakeSlot] = pollfd{wakeFd, POLLIN, 0};
                 const int dispSlot = (dispIfd >= 0) ? static_cast<int>(nfds++) : -1;
                 if (dispSlot >= 0) pfds[dispSlot] = pollfd{dispIfd, POLLIN, 0};
+                const int bgTimerSlot = (bgTimerFd >= 0) ? static_cast<int>(nfds++) : -1;
+                if (bgTimerSlot >= 0) pfds[bgTimerSlot] = pollfd{bgTimerFd, POLLIN, 0};
+                const int wallJumpSlot = (wallJumpFd >= 0) ? static_cast<int>(nfds++) : -1;
+                if (wallJumpSlot >= 0) pfds[wallJumpSlot] = pollfd{wallJumpFd, POLLIN, 0};
 
                 int prc = poll(pfds, nfds, pollTimeoutMs);
                 if (prc < 0) {
@@ -5726,6 +6100,16 @@ private:
                 }
                 if (dispSlot >= 0 && (pfds[dispSlot].revents & POLLIN)) {
                     (void)dispWatch.drainAndRefresh();
+                }
+                if (bgTimerSlot >= 0 && (pfds[bgTimerSlot].revents & POLLIN)) {
+                    uint64_t expirations = 0;
+                    while (read(bgTimerFd, &expirations, sizeof(expirations)) > 0) {}
+                }
+                if (wallJumpSlot >= 0 && (pfds[wallJumpSlot].revents & (POLLIN | POLLERR))) {
+                    uint64_t dummy = 0;
+                    (void)read(wallJumpFd, &dummy, sizeof(dummy));
+                    armWallJumpWatcher();
+                    ALOGI("SensorHubBridge: detected wall-clock/timezone change; recalculating sleep window boundaries");
                 }
                 if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
                     ALOGW("SensorHubBridge: SensorEventQueue fd hangup/err (0x%x); reconnecting",
@@ -5981,6 +6365,8 @@ private:
     int64_t mBgSpo2ProbeDeadlineMs = 0;
     int64_t mLastBgSpo2Ms = 0;
     int64_t mLastBgOpticalDoneMs = 0;
+    uint32_t mBgEnableFailStreak = 0u;
+    int64_t mBgRetryBackoffUntilMs = 0;
 
     uint32_t mSemSpo2Logged = 0u;
     uint32_t mSemHrvLogged = 0u;
@@ -6035,6 +6421,11 @@ private:
     // Active Sports & AI SportCoach state
     bool mSportActive = false;
     bool mSportPaused = false;
+    bool mSportOffWristPaused = false;
+    int64_t mSportPausedSinceMs = 0;
+    int64_t mSportOffWristSinceMs = 0;
+    pid_t mSportOwnerPid = 0;
+    int64_t mLastSportOwnerCheckMs = 0;
     uint32_t mSportCurrentType = 0u;
     uint64_t mSportSessionId = 0u;
     int64_t mSportStartMs = 0;
@@ -6329,8 +6720,30 @@ public:
         std::lock_guard<std::mutex> lk(mSensorLock);
         return mHrMeasureActive || mHrOneShotPending || mSpo2MeasureActive || mHrvMeasureActive ||
                mAssessmentLeadWatchActive || mTempOneShotPending || (nowMs < mBaroDeadlineMs) ||
-               (nowMs < mSportPreWarmDeadlineMs) || (mSportActive && !mSportPaused) ||
+               (nowMs < mSportPreWarmDeadlineMs) ||
+               (mSportActive && !mSportPaused && !mSportOffWristPaused) ||
                mBgHrProbeActive || mBgTempProbeActive || mBgStressProbeActive || mBgSpo2ProbeActive;
+    }
+
+    bool isSportActiveSnapshot() {
+        std::lock_guard<std::mutex> lk(mSensorLock);
+        return mSportActive;
+    }
+
+    bool isSportOffWristPausedSnapshot() {
+        std::lock_guard<std::mutex> lk(mSensorLock);
+        return mSportOffWristPaused;
+    }
+
+    void setSportOwnerPidForTest(pid_t pid) {
+        std::lock_guard<std::mutex> lk(mSensorLock);
+        mSportOwnerPid = pid;
+        mLastSportOwnerCheckMs = 0;
+    }
+
+    bool reconcileSportLivenessForTest(int64_t nowMs, int ownerAliveOverride) {
+        std::lock_guard<std::mutex> lk(mSensorLock);
+        return validateSportSessionLocked(nowMs, ownerAliveOverride);
     }
 
     int64_t getHrMeasureDeadlineSnapshot() {
@@ -7863,7 +8276,137 @@ int runSelfTest() {
         unlink(guardFile.c_str());
     }
 
-    std::printf("[PASS] oww251 dccservice_stub self-test: KSC(389/391), ANCS(7215/7216 3-field+MAC-preserve), GuideUnlock, WatchfaceIdle, OAF(DM 1095+health 7941/9907 16KB+sports+oobe), DetailFetchers(17/17), Sleep/DND(3329->3383/3407)+LiftWrist372Gate, SensorHubBridge(Offbody 405/407, Wrist 410/412, HR 2317/2318, SpO2 1547/1548+AFE4510S-Defer, HRV/Stress 1307..1318, ECGLead 3386, Baro/Alt 15105..15109, Steps 1795/1796, SkinTemp 15875..15881, OSA 17665..17672+2563/2564, HealthSwitch 16129/16130, PasswordSync 3347/3348, BmSwitch 28161..28164, Safety 17165, CombinedStats 7943/7944), Sports+AICoach(2153..2262+341), RebootHealthPersistV3+LowPowerOptIn+v044Teardown OK\n");
+    // 25. Verify v0.4.5 workout off-wrist pause/resume, abnormal client exit cleanup,
+    //     unified optical AFE arbitration, daytime OSA boundary scheduling, and event-driven fgBusy.
+    {
+        android::sp<DccStubService> wsvc = new DccStubService();
+        wsvc->addListener(listener, -1);
+        wsvc->onHardwareSensorSample(kSensorTypeLowLatencyOffbody, 1.0f, 3, 0u, false);
+
+        // 25a. Start workout -> HR wanted; take watch OFF-WRIST -> HR paused while workout stays alive;
+        //      put watch back ON-WRIST -> HR auto-resumes!
+        std::vector<uint8_t> beginReq;
+        pbAppendUInt32(&beginReq, 2u, 1u /*running*/, true);
+        pbAppendUInt64(&beginReq, 7u, 998877u, true);
+        if (!sendToSvc(wsvc, kMcuMsgSportBeginReq, beginReq.data(), static_cast<int32_t>(beginReq.size())) ||
+            !wsvc->isSportActiveSnapshot() || !wsvc->hasAnyActiveHardwareSensorWantedSnapshot()) {
+            std::fprintf(stderr, "[FAIL] v045 workout begin failed to activate HR\n");
+            return 1;
+        }
+        wsvc->onHardwareSensorSample(kSensorTypeLowLatencyOffbody, 0.0f, 3, 0u, false);
+        if (!wsvc->isSportActiveSnapshot() || !wsvc->isSportOffWristPausedSnapshot() ||
+            wsvc->hasAnyActiveHardwareSensorWantedSnapshot()) {
+            std::fprintf(stderr, "[FAIL] v045 off-wrist during workout did not pause workout HR!\n");
+            return 1;
+        }
+        wsvc->onHardwareSensorSample(kSensorTypeLowLatencyOffbody, 1.0f, 3, 0u, false);
+        if (!wsvc->isSportActiveSnapshot() || wsvc->isSportOffWristPausedSnapshot() ||
+            !wsvc->hasAnyActiveHardwareSensorWantedSnapshot()) {
+            std::fprintf(stderr, "[FAIL] v045 on-wrist return did not auto-resume workout HR!\n");
+            return 1;
+        }
+
+        // 25b. Dead owner PID ends workout immediately and releases HR hardware.
+        wsvc->setSportOwnerPidForTest(12345);
+        if (wsvc->reconcileSportLivenessForTest(monotonicMs(), 1 /*alive*/) || !wsvc->isSportActiveSnapshot()) {
+            std::fprintf(stderr, "[FAIL] v045 live workout owner falsely terminated\n");
+            return 1;
+        }
+        if (!wsvc->reconcileSportLivenessForTest(monotonicMs() + 20000LL, 0 /*dead*/) ||
+            wsvc->isSportActiveSnapshot() || wsvc->hasAnyActiveHardwareSensorWantedSnapshot()) {
+            std::fprintf(stderr, "[FAIL] v045 dead workout owner PID failed to stop workout HR!\n");
+            return 1;
+        }
+
+        // 25c. Last MCU listener death (binderDied) also cleans up active workout session.
+        if (!sendToSvc(wsvc, kMcuMsgSportBeginReq, beginReq.data(), static_cast<int32_t>(beginReq.size())) ||
+            !wsvc->isSportActiveSnapshot()) {
+            std::fprintf(stderr, "[FAIL] v045 workout restart failed\n");
+            return 1;
+        }
+        wsvc->removeListener(listener, "binderDied");
+        if (wsvc->isSportActiveSnapshot() || wsvc->hasAnyActiveHardwareSensorWantedSnapshot()) {
+            std::fprintf(stderr, "[FAIL] v045 binderDied left zombie workout active!\n");
+            return 1;
+        }
+
+        // 25d. Unified optical AFE arbitration: ECG > SpO2 > HRV/Stress > HR (never HR+HRV concurrent!).
+        OpticalAfeInput a{};
+        a.hrvMeasureActive = true;
+        a.hrMeasureActive = true;
+        a.sportActive = true;
+        auto allocHrv = evaluateOpticalAfeAllocation(a);
+        if (!allocHrv.wantHrv || allocHrv.wantHr || allocHrv.wantSpo2) {
+            std::fprintf(stderr, "[FAIL] v045 HRV+HR optical contention not prevented!\n");
+            return 1;
+        }
+        a.bridgeAfeEcgActive = true;
+        auto allocEcg = evaluateOpticalAfeAllocation(a);
+        if (allocEcg.wantHr || allocEcg.wantHrv || allocEcg.wantSpo2) {
+            std::fprintf(stderr, "[FAIL] v045 ECG AFE lock violated by HR/HRV/SpO2!\n");
+            return 1;
+        }
+        a.bridgeAfeEcgActive = false;
+        a.hrvMeasureActive = false;
+        a.hrMeasureActive = false;
+        a.sportOffWristPaused = true;
+        auto allocOffSport = evaluateOpticalAfeAllocation(a);
+        if (allocOffSport.wantHr) {
+            std::fprintf(stderr, "[FAIL] v045 off-wrist paused workout still wanted HR!\n");
+            return 1;
+        }
+
+        // 25e. Cross-midnight / daytime sleep-window boundary math & OSA-only scheduling.
+        struct tm tDay {};
+        tDay.tm_year = 126; tDay.tm_mon = 5; tDay.tm_mday = 15; tDay.tm_hour = 14; tDay.tm_min = 0; tDay.tm_sec = 0; tDay.tm_isdst = -1;
+        const time_t epochDay = mktime(&tDay);
+        const int64_t to22 = msUntilNextSleepWindowBoundaryForTime(epochDay);
+        if (to22 != 8LL * 3600LL * 1000LL) {
+            std::fprintf(stderr, "[FAIL] v045 daytime 14:00->22:00 boundary wrong: %lld\n", static_cast<long long>(to22));
+            return 1;
+        }
+        struct tm tLate {};
+        tLate.tm_year = 126; tLate.tm_mon = 5; tLate.tm_mday = 15; tLate.tm_hour = 23; tLate.tm_min = 30; tLate.tm_sec = 0; tLate.tm_isdst = -1;
+        const int64_t to08 = msUntilNextSleepWindowBoundaryForTime(mktime(&tLate));
+        if (to08 != (8LL * 3600LL + 1800LL) * 1000LL) {
+            std::fprintf(stderr, "[FAIL] v045 cross-midnight 23:30->08:00 boundary wrong: %lld\n", static_cast<long long>(to08));
+            return 1;
+        }
+        BgSensorScheduleInput osaDay{};
+        osaDay.bootStartMs = 1000;
+        osaDay.nowMs = 500000;
+        osaDay.hasOffbody = true;
+        osaDay.onWristState = 1u;
+        osaDay.onWristSinceMs = 100000;
+        osaDay.bgOsaEnabled = true;
+        osaDay.nightOrSleep = false;
+        osaDay.sleepModeActive = false;
+        osaDay.msUntilNightBoundary = to22;
+        auto osaOut = evaluateBgSensorSchedule(osaDay);
+        if (osaOut.startProbe != BgProbeKind::None || osaOut.nextWaitMs != to22) {
+            std::fprintf(stderr, "[FAIL] v045 daytime OSA-only missed 22:00 boundary wait (got %lld)\n",
+                         static_cast<long long>(osaOut.nextWaitMs));
+            return 1;
+        }
+        // Daytime nap via real Sleep Mode immediately triggers OSA SpO2!
+        osaDay.sleepModeActive = true;
+        auto osaNap = evaluateBgSensorSchedule(osaDay);
+        if (osaNap.startProbe != BgProbeKind::Spo2) {
+            std::fprintf(stderr, "[FAIL] v045 real sleepModeActive did not start OSA probe!\n");
+            return 1;
+        }
+        // fgBusy returns nextWaitMs == -1 (zero 5s spin).
+        osaDay.fgBusy = true;
+        auto osaBusy = evaluateBgSensorSchedule(osaDay);
+        if (osaBusy.startProbe != BgProbeKind::None || osaBusy.nextWaitMs != -1) {
+            std::fprintf(stderr, "[FAIL] v045 fgBusy spun instead of event-driven -1 (got %lld)\n",
+                         static_cast<long long>(osaBusy.nextWaitMs));
+            return 1;
+        }
+        wsvc->waitForPendingDispatches(500);
+    }
+
+    std::printf("[PASS] oww251 dccservice_stub self-test: KSC(389/391), ANCS(7215/7216 3-field+MAC-preserve), GuideUnlock, WatchfaceIdle, OAF(DM 1095+health 7941/9907 16KB+sports+oobe), DetailFetchers(17/17), Sleep/DND(3329->3383/3407)+LiftWrist372Gate, SensorHubBridge(Offbody 405/407, Wrist 410/412, HR 2317/2318, SpO2 1547/1548+AFE4510S-Defer, HRV/Stress 1307..1318, ECGLead 3386, Baro/Alt 15105..15109, Steps 1795/1796, SkinTemp 15875..15881, OSA 17665..17672+2563/2564, HealthSwitch 16129/16130, PasswordSync 3347/3348, BmSwitch 28161..28164, Safety 17165, CombinedStats 7943/7944), Sports+AICoach(2153..2262+341), RebootHealthPersistV3+LowPowerOptIn+v044Teardown+v045AnomalyLifecycle OK\n");
     return 0;
 }
 

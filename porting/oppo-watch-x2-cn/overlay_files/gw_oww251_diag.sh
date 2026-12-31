@@ -186,6 +186,7 @@ snapshot() {
         echo "--- DRM / Backlight / Power / NFC / APEX / Input / WiFi & BT ---"
         ls -la /dev/dri /sys/class/drm /sys/class/backlight/panel /apex /system/lib/modules 2>&1 || true
         echo "backlight_brightness=$(cat /sys/class/backlight/panel/brightness 2>&1 || true) battery_lcd=$(cat /sys/class/power_supply/battery/lcd 2>&1 || true) siop_level=$(cat /sys/class/power_supply/battery/siop_level 2>&1 || true) policy4_max=$(cat /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq 2>&1 || true) nfc_pvdd=$(cat /sys/class/nfc_sec/pvdd 2>&1 || true)"
+        echo "sim_state=$(getprop gsm.sim.state 2>/dev/null) op_alpha=$(getprop gsm.operator.alpha 2>/dev/null) rild=$(getprop init.svc.ril-daemon 2>/dev/null) cbd=$(getprop init.svc.cpboot-daemon 2>/dev/null) baseband_ws=$(grep -iE 'cpif|mif|umts|ril|modem' /sys/kernel/debug/wakeup_sources /d/wakeup_sources 2>/dev/null | head -n 5 | tr '\n' ';' || true)"
         lsmod 2>&1 | grep -iE "rfkill|cfg80211|scsc" || true
         grep -E "^(Name|Address) = " /data/misc/bluedroid/bt_config.conf 2>/dev/null || true
 
@@ -457,12 +458,19 @@ disable_rtos_powersaver() {
 ensure_bt_doze_keepalive() {
     [ -f "$BT_KEEPALIVE_DONE_FLAG" ] && return 0
     [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
-    # Keep ONLY core BT/OAF transport packages whitelisted so HeartBeat stays alive
-    # without blocking Deep Doze overnight.
+    # Keep ONLY core BT/OAF/notification transport packages whitelisted so HeartBeat and
+    # notifications stay timely without blocking Deep Doze overnight.
     for pkg in com.heytap.accessory com.heytap.wearable.devicemanager com.android.bluetooth; do
         /system/bin/cmd deviceidle whitelist "+${pkg}" >/dev/null 2>&1 || true
         /system/bin/cmd appops set "$pkg" RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true
         /system/bin/cmd appops set "$pkg" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
+    done
+    for opt_pkg in com.heytap.wearable.notification com.oplus.wearable.notification com.heytap.wearable.ancs; do
+        if /system/bin/cmd package path "$opt_pkg" 2>/dev/null | grep -q "^package:"; then
+            /system/bin/cmd deviceidle whitelist "+${opt_pkg}" >/dev/null 2>&1 || true
+            /system/bin/cmd appops set "$opt_pkg" RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true
+            /system/bin/cmd appops set "$opt_pkg" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
+        fi
     done
     # Remove over-broad legacy whitelists (zero-wipe upgrade cleanup) so Health/Launcher/SystemUI/
     # companion tools enter Deep Doze cleanly overnight instead of holding idle wakeup alarms.

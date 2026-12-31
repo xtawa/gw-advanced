@@ -351,7 +351,7 @@ def generate_bridge(
             "(allow gw_oww251_bridge property_socket (sock_file (write)))",
             "(allow gw_oww251_bridge init (unix_stream_socket (connectto)))",
             "(allow gw_oww251_bridge self (capability (net_raw)))",
-            "(allow gw_oww251_bridge self (capability2 (block_suspend)))",
+            "(allow gw_oww251_bridge self (capability2 (block_suspend wake_alarm)))",
             "(allow gw_oww251_bridge self (netlink_generic_socket (create bind getattr setopt read write)))",
         ]
     )
@@ -420,12 +420,18 @@ def generate_bridge(
         lines.append("(allow system_suspend sysfs_wakeup (file (read open getattr)))")
     lines.append("(allow gw_oww251_bridge self (netlink_kobject_uevent_socket (create bind getattr setopt read)))")
     for sysfs_t in ("sysfs_battery", "sysfs_batteryinfo", "sysfs_power", "sysfs_sec_tsp",
+                    "sysfs_devices_system_cpu",
                     "sysfs_sensors", "sysfs_sensor_writable", "sysfs_ski_display_writable",
                     "sysfs_vibrator", "sysfs_vib", "sysfs_leds", "sysfs_nfc_writable"):
         if sysfs_t in all_known_types:
             lines.append(f"(allow gw_oww251_bridge {sysfs_t} (dir (search read open getattr)))")
             lines.append(f"(allow gw_oww251_bridge {sysfs_t} (file (read write open getattr)))")
             lines.append(f"(allow gw_oww251_bridge {sysfs_t} (lnk_file (read getattr)))")
+    # Minimal Enforcing cpuset access for composer_drm_bridge screen-off LITTLE core capping & restore.
+    for cg_t in ("cgroup", "cgroup_v2"):
+        if cg_t in all_known_types:
+            lines.append(f"(allow gw_oww251_bridge {cg_t} (dir (search read open getattr)))")
+            lines.append(f"(allow gw_oww251_bridge {cg_t} (file (read write open getattr)))")
     for fd_dom in ("platform_app", "priv_app", "system_app", "untrusted_app", "untrusted_app_29",
                    "untrusted_app_27", "untrusted_app_25", "permissioncontroller_app", "radio"):
         if fd_dom in all_known_types:

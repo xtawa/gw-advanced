@@ -49,7 +49,11 @@
 #include <unistd.h>
 
 #define LOG_TAG "gw_bt_shim"
+#ifndef ANDROID_LOG_WARN
+#define ANDROID_LOG_WARN 5
+#endif
 #define ALOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define ALOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 #define ALOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 #define AOSP_BT_IFACE_WORDS 36u
@@ -344,6 +348,82 @@ static btsock_listen_fn g_orig_btsock_listen = NULL;
 static btsock_connect_fn g_orig_btsock_connect = NULL;
 static int g_btsock_ready = 0;
 
+/* BEGIN GW_V045_HOST_TESTABLE_BT_LINK_HEALTH */
+#define GW_BT_LINK_STALE_TX_COUNT_MIN   3u
+#define GW_BT_LINK_STALE_TX_TIMEOUT_MS  45000LL
+#define GW_BT_LINK_MAX_CONSEC_TX_ERRS   2u
+
+typedef struct {
+    int64_t  last_rx_ms;
+    int64_t  first_unanswered_tx_ms;
+    uint32_t unanswered_tx_count;
+    uint32_t consecutive_tx_errors;
+} gw_bt_link_health_t;
+
+static inline void gw_bt_link_health_reset(gw_bt_link_health_t* h, int64_t now_ms) {
+    if (!h) return;
+    h->last_rx_ms = now_ms;
+    h->first_unanswered_tx_ms = 0;
+    h->unanswered_tx_count = 0u;
+    h->consecutive_tx_errors = 0u;
+}
+
+static inline void gw_bt_link_on_rx(gw_bt_link_health_t* h, int64_t now_ms) {
+    if (!h) return;
+    h->last_rx_ms = now_ms;
+    h->first_unanswered_tx_ms = 0;
+    h->unanswered_tx_count = 0u;
+    h->consecutive_tx_errors = 0u;
+}
+
+/* Returns 1 if the link is already confirmed stale/dead and should be torn down for reconnect. */
+static inline int gw_bt_link_is_stale(const gw_bt_link_health_t* h, int64_t now_ms) {
+    if (!h) return 0;
+    if (h->consecutive_tx_errors >= GW_BT_LINK_MAX_CONSEC_TX_ERRS) {
+        return 1;
+    }
+    if (h->unanswered_tx_count >= GW_BT_LINK_STALE_TX_COUNT_MIN &&
+        h->first_unanswered_tx_ms > 0 &&
+        (now_ms - h->first_unanswered_tx_ms) >= GW_BT_LINK_STALE_TX_TIMEOUT_MS) {
+        return 1;
+    }
+    return 0;
+}
+
+static inline int gw_bt_link_on_tx(gw_bt_link_health_t* h, int64_t now_ms, int tx_ok) {
+    if (!h) return 0;
+    if (!tx_ok) {
+        h->consecutive_tx_errors++;
+    } else {
+        h->consecutive_tx_errors = 0u;
+        if (h->first_unanswered_tx_ms == 0) {
+            h->first_unanswered_tx_ms = now_ms;
+        }
+        if (h->unanswered_tx_count < 0xffffffffu) {
+            h->unanswered_tx_count++;
+        }
+    }
+    return gw_bt_link_is_stale(h, now_ms);
+}
+
+/* Returns -1 (infinite poll -> zero overnight wakeups!) when idle or < 3 unanswered TX frames;
+ * returns finite remaining timeout ONLY when active outbound OAF traffic goes unanswered. */
+static inline int gw_bt_link_poll_timeout_ms(const gw_bt_link_health_t* h, int64_t now_ms) {
+    if (!h || h->unanswered_tx_count < GW_BT_LINK_STALE_TX_COUNT_MIN ||
+        h->first_unanswered_tx_ms <= 0) {
+        return -1;
+    }
+    int64_t elapsed = now_ms - h->first_unanswered_tx_ms;
+    if (elapsed >= GW_BT_LINK_STALE_TX_TIMEOUT_MS) {
+        return 1000;
+    }
+    int64_t rem = GW_BT_LINK_STALE_TX_TIMEOUT_MS - elapsed;
+    if (rem < 1000LL) rem = 1000LL;
+    if (rem > GW_BT_LINK_STALE_TX_TIMEOUT_MS) rem = GW_BT_LINK_STALE_TX_TIMEOUT_MS;
+    return (int)rem;
+}
+/* END GW_V045_HOST_TESTABLE_BT_LINK_HEALTH */
+
 typedef struct {
     int lock_inited;
     int in_use;
@@ -359,6 +439,7 @@ typedef struct {
     uint16_t sports_session_id;
     uint16_t oobe_session_id;
     uint32_t dm_wm_seq;
+    gw_bt_link_health_t link_health;
     pthread_mutex_t tx_lock;
 } gw_rfcomm_oaf_proxy_t;
 
@@ -397,6 +478,8 @@ static int g_a319_adv_in_flight = 0;
 static uint32_t g_a319_adv_gen = 0;
 static int g_a319_adv_workers = 0;
 static int g_a319_adv_low_power = 0;
+static uint32_t g_ble_ind_fail_streak = 0u;
+static int g_ble_ind_fail_conn_id = -1;
 static struct {
     int in_use;
     int conn_id;
@@ -462,7 +545,8 @@ static int64_t g_aa15_handoff_grace_until_ms = 0;
 
 static int64_t gw_monotonic_ms_now(void) {
     struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0 &&
+        clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
         return 0;
     }
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
@@ -2661,6 +2745,10 @@ static void shim_gatts_connection_cb(int conn_id, int server_if, int connected, 
         orig_cb = (bt_gatts_connection_cb_fn)(uintptr_t)g_orig_gatts_cb[BT_GATTS_CB_SLOT_CONNECTION];
     }
     if (connected) {
+        if (g_ble_ind_fail_conn_id == conn_id) {
+            g_ble_ind_fail_streak = 0u;
+            g_ble_ind_fail_conn_id = -1;
+        }
         if (server_if == g_aa15_server_if) {
             aa15_live_conn_set_locked(conn_id, 1, bda);
             g_a319_adv_gen++;
@@ -2677,6 +2765,10 @@ static void shim_gatts_connection_cb(int conn_id, int server_if, int connected, 
     } else {
         int was_bb15 = conn_uses_bb15_locked(conn_id);
         int was_handed_off = conn_handed_off_locked(conn_id);
+        if (g_ble_ind_fail_conn_id == conn_id) {
+            g_ble_ind_fail_streak = 0u;
+            g_ble_ind_fail_conn_id = -1;
+        }
         if (server_if == g_aa15_server_if) {
             aa15_live_conn_set_locked(conn_id, 0, NULL);
             if (aa15_live_conn_count_locked() == 0u && g_bt_state_on &&
@@ -3326,6 +3418,15 @@ static int send_ble_oaf_single_frame(uint8_t channel, int target_conn_id,
     pthread_mutex_unlock(&g_shim_lock);
 
     int rc = 1;
+    int stale_ble_teardown = 0;
+    int stale_notify_ancs_off = 0;
+    int stale_restart_adv = 0;
+    bt_gatts_disconnect_fn stale_disc_fn = NULL;
+    int stale_server_if = -1;
+    int stale_has_bda = 0;
+    uint8_t stale_bda[6];
+    memset(stale_bda, 0, sizeof(stale_bda));
+
     if (can_send) {
         cpp_operator_new_fn op_new = (cpp_operator_new_fn)dlsym(RTLD_DEFAULT, "_Znwj");
         if (!op_new && aosp_handle) {
@@ -3371,17 +3472,94 @@ static int send_ble_oaf_single_frame(uint8_t channel, int target_conn_id,
                       (unsigned)tx_hdl, (unsigned)cmd_id, frag_idx + 1u, frag_cnt);
                 pthread_mutex_lock(&g_shim_lock);
                 gatts_ind_q_remove_last_locked(target_conn_id, 1);
+                if (g_ble_ind_fail_conn_id == target_conn_id) {
+                    g_ble_ind_fail_streak++;
+                } else {
+                    g_ble_ind_fail_conn_id = target_conn_id;
+                    g_ble_ind_fail_streak = 1u;
+                }
+                if (g_ble_ind_fail_streak >= 3u) {
+                    g_ble_ind_fail_streak = 0u;
+                    g_ble_ind_fail_conn_id = -1;
+                    stale_ble_teardown = 1;
+                    stale_server_if = g_aa15_server_if;
+                    stale_disc_fn = g_orig_gatts_disconnect;
+                    stale_has_bda = aa15_live_conn_get_bda_locked(target_conn_id, stale_bda);
+                    aa15_live_conn_set_locked(target_conn_id, 0, NULL);
+                    conn_set_bb15_locked(target_conn_id, 0, 1);
+                    conn_set_handed_off_locked(target_conn_id, 0);
+                    gatts_ind_q_purge_conn_locked(target_conn_id);
+                    if (g_aa15_dm_conn_id == target_conn_id) {
+                        g_aa15_dm_session_id = 0;
+                        g_aa15_dm_conn_id = -1;
+                    }
+                    if (g_aa15_health_conn_id == target_conn_id) {
+                        g_aa15_health_session_id = 0;
+                        g_aa15_health_conn_id = -1;
+                    }
+                    if (g_aa15_sports_conn_id == target_conn_id) {
+                        g_aa15_sports_session_id = 0;
+                        g_aa15_sports_conn_id = -1;
+                    }
+                    if (g_aa15_oobe_conn_id == target_conn_id) {
+                        g_aa15_oobe_session_id = 0;
+                        g_aa15_oobe_conn_id = -1;
+                    }
+                    if (g_aa15_handoff_grace_conn_id == target_conn_id) {
+                        g_aa15_handoff_grace_conn_id = -1;
+                        g_aa15_handoff_grace_until_ms = 0;
+                    }
+                    if (g_aa15_ancs_conn_id == target_conn_id || aa15_live_conn_count_locked() == 0u) {
+                        g_aa15_ancs_conn_id = -1;
+                        if (!g_rfcomm_ancs_active) {
+                            stale_notify_ancs_off = 1;
+                        }
+                    }
+                    if (g_dm_session_conn_id == target_conn_id) {
+                        g_dm_session_id = 0;
+                        g_dm_session_conn_id = -1;
+                        g_dm_wm_resp_seq = 0;
+                    }
+                    clear_bb15_oaf_state_locked(target_conn_id);
+                    g_bb15_conn_gen++;
+                    if (aa15_live_conn_count_locked() == 0u && g_bt_state_on &&
+                        g_bb15_shadow_ready && g_has_bdaddr) {
+                        stale_restart_adv = 1;
+                    }
+                }
                 pthread_mutex_unlock(&g_shim_lock);
-            } else if (frag_idx == 0u || frag_idx + 1u == frag_cnt) {
-                ALOGI("Sent MCU->OAF %s reply on %s (conn_id=%d, sess=%u, cmd=%u, payload=%zu, frame=%zu, frag=%u/%u)",
-                      oaf_bridge_channel_name(channel),
-                      target_is_bb15 ? "0000bb15" : "0000aa15",
-                      target_conn_id, (unsigned)target_sess, (unsigned)cmd_id,
-                      total_payload_len, frame_len, frag_idx + 1u, frag_cnt);
+            } else {
+                pthread_mutex_lock(&g_shim_lock);
+                if (g_ble_ind_fail_conn_id == target_conn_id) {
+                    g_ble_ind_fail_streak = 0u;
+                    g_ble_ind_fail_conn_id = -1;
+                }
+                pthread_mutex_unlock(&g_shim_lock);
+                if (frag_idx == 0u || frag_idx + 1u == frag_cnt) {
+                    ALOGI("Sent MCU->OAF %s reply on %s (conn_id=%d, sess=%u, cmd=%u, payload=%zu, frame=%zu, frag=%u/%u)",
+                          oaf_bridge_channel_name(channel),
+                          target_is_bb15 ? "0000bb15" : "0000aa15",
+                          target_conn_id, (unsigned)target_sess, (unsigned)cmd_id,
+                          total_payload_len, frame_len, frag_idx + 1u, frag_cnt);
+                }
             }
         }
     }
     pthread_mutex_unlock(&g_gatts_ind_call_lock);
+
+    if (stale_ble_teardown) {
+        ALOGW("BLE OAF stale link recovery: tearing down zombie conn_id=%d (has_bda=%d, ancs_off=%d, restart_adv=%d)",
+              target_conn_id, stale_has_bda, stale_notify_ancs_off, stale_restart_adv);
+        if (stale_disc_fn && stale_server_if >= 0 && stale_has_bda) {
+            stale_disc_fn(stale_server_if, stale_bda, target_conn_id);
+        }
+        if (stale_notify_ancs_off) {
+            notify_dcc_ancs_state(0);
+        }
+        if (stale_restart_adv) {
+            schedule_a319_bb15_adv_start("stale_ble_tx", 250, 0u);
+        }
+    }
     return rc;
 }
 
@@ -3411,9 +3589,15 @@ static int send_oaf_dm_bridged_frame(uint8_t channel, uint8_t cmd_id,
             return 1;
         }
         int wrc = -1;
+        int rf_stale = 0;
+        int64_t tx_now_ms = gw_monotonic_ms_now();
         pthread_mutex_lock(&rf_proxy->tx_lock);
         if (rf_proxy->alive && rf_proxy->bt_fd >= 0) {
             wrc = rfcomm_write_all(rf_proxy->bt_fd, frame, frame_len);
+            rf_stale = gw_bt_link_on_tx(&rf_proxy->link_health, tx_now_ms, wrc == 0);
+            if (rf_stale && rf_proxy->bt_fd >= 0) {
+                shutdown(rf_proxy->bt_fd, SHUT_RDWR);
+            }
         }
         pthread_mutex_unlock(&rf_proxy->tx_lock);
         free(frame);
@@ -3423,9 +3607,9 @@ static int send_oaf_dm_bridged_frame(uint8_t channel, uint8_t cmd_id,
                   (unsigned)cmd_id, payload_len, frame_len);
             return 0;
         }
-        ALOGE("MCU->OAF RFCOMM write failed (ch=%s, sess=%u, cmd=%u, len=%zu); checking BLE fallback",
+        ALOGE("MCU->OAF RFCOMM write failed (ch=%s, sess=%u, cmd=%u, len=%zu, stale=%d); checking BLE fallback",
               oaf_bridge_channel_name(channel), (unsigned)rf_sess,
-              (unsigned)cmd_id, payload_len);
+              (unsigned)cmd_id, payload_len, rf_stale);
     }
 
     /* 2. Fall back to BLE GATT 0000aa15 / 0000bb15 (iOS & Android BLE OAF). */
@@ -5026,12 +5210,40 @@ static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
         pfds[1].events = POLLIN;
         pfds[1].revents = 0;
 
-        int prc = poll(pfds, 2u, -1);
+        int64_t poll_now_ms = gw_monotonic_ms_now();
+        pthread_mutex_lock(&p->tx_lock);
+        int poll_to = gw_bt_link_poll_timeout_ms(&p->link_health, poll_now_ms);
+        int already_stale = gw_bt_link_is_stale(&p->link_health, poll_now_ms);
+        uint32_t stale_tx_cnt = p->link_health.unanswered_tx_count;
+        uint32_t stale_tx_errs = p->link_health.consecutive_tx_errors;
+        pthread_mutex_unlock(&p->tx_lock);
+        if (already_stale) {
+            ALOGW("RFCOMM OAF proxy stale link detected (bb15=%d, unanswered_tx=%u, tx_errs=%u); tearing down for reconnect",
+                  p->is_bb15, (unsigned)stale_tx_cnt, (unsigned)stale_tx_errs);
+            break;
+        }
+
+        int prc = poll(pfds, 2u, poll_to);
         if (prc < 0) {
             if (errno == EINTR) {
                 continue;
             }
             break;
+        }
+        if (prc == 0) {
+            int64_t to_now_ms = gw_monotonic_ms_now();
+            pthread_mutex_lock(&p->tx_lock);
+            int timed_out = gw_bt_link_is_stale(&p->link_health, to_now_ms);
+            uint32_t to_tx_cnt = p->link_health.unanswered_tx_count;
+            int64_t to_elapsed = (p->link_health.first_unanswered_tx_ms > 0)
+                ? (to_now_ms - p->link_health.first_unanswered_tx_ms) : 0;
+            pthread_mutex_unlock(&p->tx_lock);
+            if (timed_out) {
+                ALOGW("RFCOMM OAF proxy heartbeat timeout (bb15=%d, unanswered_tx=%u, elapsed=%lld ms); tearing down zombie link",
+                      p->is_bb15, (unsigned)to_tx_cnt, (long long)to_elapsed);
+                break;
+            }
+            continue;
         }
 
         /* 1. Peer phone -> watch app (RX) */
@@ -5050,6 +5262,11 @@ static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
                     break;
                 }
             } else {
+                int64_t rx_now_ms = gw_monotonic_ms_now();
+                pthread_mutex_lock(&p->tx_lock);
+                gw_bt_link_on_rx(&p->link_health, rx_now_ms);
+                pthread_mutex_unlock(&p->tx_lock);
+
                 rx_len += (size_t)n;
                 while (rx_len >= 4u) {
                     uint16_t flen = read_be16(rx_buf);
@@ -5110,8 +5327,10 @@ static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
         if ((pfds[1].revents & POLLIN) != 0) {
             if (tx_len >= GW_RFCOMM_STREAM_BUF_CAP) {
                 int wrc = 0;
+                int64_t tx_now_ms = gw_monotonic_ms_now();
                 pthread_mutex_lock(&p->tx_lock);
                 wrc = (p->alive && p->bt_fd >= 0) ? rfcomm_write_all(p->bt_fd, tx_buf, tx_len) : -1;
+                (void)gw_bt_link_on_tx(&p->link_health, tx_now_ms, wrc == 0);
                 pthread_mutex_unlock(&p->tx_lock);
                 if (wrc != 0) {
                     break;
@@ -5132,8 +5351,10 @@ static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
                     uint16_t lcrc = read_be16(tx_buf + 2u);
                     if (flen < 2u || oaf_crc16_arc(tx_buf, 2u) != lcrc) {
                         int wrc = 0;
+                        int64_t tx_now_ms = gw_monotonic_ms_now();
                         pthread_mutex_lock(&p->tx_lock);
                         wrc = (p->alive && p->bt_fd >= 0) ? rfcomm_write_all(p->bt_fd, tx_buf, tx_len) : -1;
+                        (void)gw_bt_link_on_tx(&p->link_health, tx_now_ms, wrc == 0);
                         pthread_mutex_unlock(&p->tx_lock);
                         if (wrc != 0) {
                             goto done_buffers;
@@ -5155,10 +5376,12 @@ static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
                     }
 
                     int wrc = 0;
+                    int64_t tx_now_ms = gw_monotonic_ms_now();
                     pthread_mutex_lock(&p->tx_lock);
                     wrc = (p->alive && p->bt_fd >= 0)
                         ? rfcomm_write_all(p->bt_fd, tx_buf, total_frame)
                         : -1;
+                    (void)gw_bt_link_on_tx(&p->link_health, tx_now_ms, wrc == 0);
                     pthread_mutex_unlock(&p->tx_lock);
                     if (wrc != 0) {
                         goto done_buffers;
@@ -5185,6 +5408,7 @@ done_buffers:
 
 cleanup: {
     int notify_ancs_off = 0;
+    int need_restart_adv = 0;
     pthread_mutex_lock(&g_shim_lock);
     p->alive = 0;
     p->dm_session_id = 0u;
@@ -5196,6 +5420,10 @@ cleanup: {
         if (g_aa15_ancs_conn_id < 0) {
             notify_ancs_off = 1;
         }
+    }
+    if (notify_ancs_off && g_bt_state_on && g_bb15_shadow_ready && g_has_bdaddr &&
+        aa15_live_conn_count_locked() == 0u) {
+        need_restart_adv = 1;
     }
     pthread_mutex_unlock(&g_shim_lock);
 
@@ -5221,7 +5449,11 @@ cleanup: {
     if (notify_ancs_off) {
         notify_dcc_ancs_state(0);
     }
-    ALOGI("RFCOMM OAF stream proxy closed (bb15=%d, ancs_off=%d)", p->is_bb15, notify_ancs_off);
+    if (need_restart_adv) {
+        schedule_a319_bb15_adv_start("rfcomm_disconnect", 250, 0u);
+    }
+    ALOGI("RFCOMM OAF stream proxy closed (bb15=%d, ancs_off=%d, restart_adv=%d)",
+          p->is_bb15, notify_ancs_off, need_restart_adv);
     return NULL;
 }
 }
@@ -5229,6 +5461,7 @@ cleanup: {
 static int spawn_oaf_rfcomm_stream_proxy(int bt_fd, int app_fd, int is_bb15,
                                          int has_connect_sig, const uint8_t* peer_bda) {
     gw_rfcomm_oaf_proxy_t* slot = NULL;
+    int64_t now_ms = gw_monotonic_ms_now();
     pthread_mutex_lock(&g_shim_lock);
     for (unsigned i = 0; i < GW_MAX_RFCOMM_PROXIES; ++i) {
         gw_rfcomm_oaf_proxy_t* cand = &g_rfcomm_proxy_pool[i];
@@ -5250,6 +5483,7 @@ static int spawn_oaf_rfcomm_stream_proxy(int bt_fd, int app_fd, int is_bb15,
             slot->sports_session_id = 0u;
             slot->oobe_session_id = 0u;
             slot->dm_wm_seq = 0u;
+            gw_bt_link_health_reset(&slot->link_health, now_ms);
             if (peer_bda) {
                 memcpy(slot->bt_bda, peer_bda, 6u);
                 slot->has_bt_bda = 1;

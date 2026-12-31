@@ -25,8 +25,10 @@
 #include <cstdlib>
 #include <linux/netlink.h>
 #include <poll.h>
+#include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/system_properties.h>
+#include <time.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -159,23 +161,54 @@ struct HealthUpdateSchedule {
     static constexpr int kFallbackMs = 60000;
     static constexpr int kScreenOffFallbackMs = 300000;
     static constexpr int kMinimumMs = 250;
+    static constexpr uint32_t kSilentStallThreshold = 2u;
     int64_t last;
     int64_t pending = -1;
     bool ueventLive = true;
+    bool ueventSilentDegraded = false;
     bool charging = false;
+    uint32_t missedUeventChanges = 0u;
     explicit HealthUpdateSchedule(int64_t now) : last(now) {}
     void setMode(bool hasUevent, bool isCharging) {
-        ueventLive = hasUevent;
+        if (!hasUevent) {
+            ueventLive = false;
+        } else if (!ueventLive) {
+            ueventLive = true;
+        }
         charging = isCharging;
     }
     int activeFallbackMs(bool screenOff = false) const {
-        if (!ueventLive) return kPollOnlyFallbackMs;
+        if (!ueventLive || ueventSilentDegraded) return kPollOnlyFallbackMs;
         if (charging) return kFallbackMs;
         return screenOff ? kScreenOffFallbackMs : kFallbackMs;
     }
     void event(int64_t now) {
+        // Real kernel uevent arrived: clear any silent-stall degradation immediately.
+        missedUeventChanges = 0u;
+        ueventSilentDegraded = false;
         // Never postpone an already-scheduled update during a burst.
         if (pending < 0) pending = std::max(now, last + kMinimumMs);
+    }
+    // Immediate 0ms refresh (e.g. display wake 1->0 or charger plug/unplug transition).
+    void forceImmediate(int64_t now) {
+        pending = now;
+    }
+    // Returns true when fallback polling observes repeated charging/level changes with zero uevents
+    // (indicating a silent netlink drop/driver stall -> attempt reopen & switch to 15s fallback).
+    bool noteFallbackObservedChange(bool chargingOrLevelChanged, bool sawUeventSinceLast) {
+        if (sawUeventSinceLast) {
+            missedUeventChanges = 0u;
+            ueventSilentDegraded = false;
+            return false;
+        }
+        if (ueventLive && chargingOrLevelChanged) {
+            ++missedUeventChanges;
+            if (missedUeventChanges >= kSilentStallThreshold && !ueventSilentDegraded) {
+                ueventSilentDegraded = true;
+                return true;
+            }
+        }
+        return false;
     }
     int timeoutMs(int64_t now, bool screenOff = false) const {
         int64_t next = last + activeFallbackMs(screenOff);
@@ -294,6 +327,10 @@ static bool readIdentifiedCurrent(CurrentProfileStatus profile, bool average, in
 }
 
 static int64_t steadyMs() {
+    struct timespec ts {};
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
+        return static_cast<int64_t>(ts.tv_sec) * 1000LL + static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
+    }
     return std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -314,8 +351,10 @@ static int openPowerSupplyUevents() {
     return fd;
 }
 
-static bool drainPowerSupplyUevents(int fd) {
+static bool drainPowerSupplyUevents(int fd, bool* overflowOut = nullptr, bool* plugChangeOut = nullptr) {
     bool changed = false;
+    if (overflowOut) *overflowOut = false;
+    if (plugChangeOut) *plugChangeOut = false;
     // Bound work per wake; always recheck fallback deadline.
     for (int i = 0; i < 16; ++i) {
         char data[4096];
@@ -323,10 +362,33 @@ static bool drainPowerSupplyUevents(int fd) {
         socklen_t size = sizeof(src);
         ssize_t n = recvfrom(fd, data, sizeof(data), MSG_TRUNC,
                              reinterpret_cast<sockaddr*>(&src), &size);
-        if (n < 0) break;
+        if (n < 0) {
+            if (errno == ENOBUFS) {
+                if (overflowOut) *overflowOut = true;
+                changed = true;
+                continue;
+            }
+            break;
+        }
         if (n > 0 && n <= static_cast<ssize_t>(sizeof(data)) && size == sizeof(src) &&
             src.nl_family == AF_NETLINK && src.nl_pid == 0 &&
-            isPowerSupplyUevent(data, static_cast<size_t>(n))) changed = true;
+            isPowerSupplyUevent(data, static_cast<size_t>(n))) {
+            changed = true;
+            if (plugChangeOut) {
+                for (size_t off = 0; off < static_cast<size_t>(n);) {
+                    const size_t flen = std::strlen(data + off);
+                    if (std::strncmp(data + off, "POWER_SUPPLY_ONLINE=", 20) == 0 ||
+                        std::strncmp(data + off, "POWER_SUPPLY_NAME=wpc", 21) == 0 ||
+                        std::strncmp(data + off, "POWER_SUPPLY_NAME=wireless", 26) == 0 ||
+                        std::strncmp(data + off, "POWER_SUPPLY_NAME=usb", 21) == 0 ||
+                        std::strncmp(data + off, "POWER_SUPPLY_NAME=ac", 20) == 0) {
+                        *plugChangeOut = true;
+                        break;
+                    }
+                    off += flen + 1;
+                }
+            }
+        }
     }
     return changed;
 }
@@ -425,13 +487,14 @@ public:
         return Result::SUCCESS;
     }
 
-    bool updateIfChanged(int64_t nowMs, bool screenOff) {
+    bool updateIfChanged(int64_t nowMs, bool screenOff, bool force = false,
+                         bool* coreChangeOut = nullptr) {
         const HealthInfo info = readHealthInfoFromSysfs();
         const auto& leg = info.legacy.legacy;
         const bool isCharging = leg.chargerAcOnline || leg.chargerUsbOnline ||
                                 leg.chargerWirelessOnline ||
                                 leg.batteryStatus == BatteryStatus::CHARGING;
-        dispatchHealthInfo(info, nowMs, false /* force */, screenOff);
+        dispatchHealthInfo(info, nowMs, force, screenOff, coreChangeOut);
         return isCharging;
     }
 
@@ -530,19 +593,30 @@ private:
         return s;
     }
 
-    void dispatchHealthInfo(const HealthInfo& info, int64_t nowMs, bool force, bool screenOff = false) {
+    void dispatchHealthInfo(const HealthInfo& info, int64_t nowMs, bool force,
+                            bool screenOff = false, bool* coreChangeOut = nullptr) {
         const HealthSnapshotSummary cur = summarizeHealthInfo(info);
         std::vector<sp<IHealthInfoCallback>> cbs;
+        bool coreChanged = false;
         {
             std::lock_guard<std::mutex> lock(mLock);
+            if (mLastPublished.valid) {
+                coreChanged = (mLastPublished.chargerAcOnline != cur.chargerAcOnline) ||
+                              (mLastPublished.chargerUsbOnline != cur.chargerUsbOnline) ||
+                              (mLastPublished.chargerWirelessOnline != cur.chargerWirelessOnline) ||
+                              (mLastPublished.batteryStatus != cur.batteryStatus) ||
+                              (mLastPublished.batteryLevel != cur.batteryLevel);
+            }
             const int64_t elapsedMs = (mLastPublishedMs > 0) ? (nowMs - mLastPublishedMs) : INT64_MAX;
             if (!force && !healthTelemetryMateriallyChanged(mLastPublished, cur, elapsedMs, screenOff)) {
+                if (coreChangeOut) *coreChangeOut = coreChanged;
                 return;
             }
             mLastPublished = cur;
             mLastPublishedMs = nowMs;
             cbs = mCallbacks;
         }
+        if (coreChangeOut) *coreChangeOut = coreChanged;
         for (const auto& cb : cbs) {
             if (!cb) continue;
             sp<android::hardware::health::V2_1::IHealthInfoCallback> cb21 =
@@ -563,14 +637,98 @@ private:
     int64_t mLastPublishedMs = 0;
 };
 
+static constexpr const char* kHealthDisplayOffGuardPath = "/dev/.oww251_display_off";
+
 static bool readDisplayOffFlag() {
-    int fd = open("/dev/.oww251_display_off", O_RDONLY | O_CLOEXEC);
+    int fd = open(kHealthDisplayOffGuardPath, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     char ch = '0';
     const ssize_t n = read(fd, &ch, 1);
     close(fd);
     return n == 1 && ch == '1';
 }
+
+// Direct inotify file watch on /dev/.oww251_display_off so screen-on wakes health poller in 0ms
+// (avoiding up to 5 min display-on charging/level lag) with zero spurious wakeups from /dev.
+class HealthDisplayOffWatcher {
+public:
+    explicit HealthDisplayOffWatcher(const char* path = kHealthDisplayOffGuardPath)
+        : mPath(path ? path : kHealthDisplayOffGuardPath) {
+        const size_t slash = mPath.rfind('/');
+        if (slash != std::string::npos) {
+            mDir = (slash == 0u) ? "/" : mPath.substr(0u, slash);
+            mBase = mPath.substr(slash + 1u);
+        } else {
+            mDir = ".";
+            mBase = mPath;
+        }
+        mInotifyFd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (mInotifyFd >= 0) ensureWatch();
+    }
+    ~HealthDisplayOffWatcher() {
+        if (mInotifyFd >= 0) close(mInotifyFd);
+    }
+    int fd() const { return mInotifyFd; }
+    void ensureWatch() {
+        if (mInotifyFd < 0) return;
+        if (mFileWd < 0) {
+            mFileWd = inotify_add_watch(
+                mInotifyFd, mPath.c_str(),
+                IN_CLOSE_WRITE | IN_MODIFY | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF);
+            if (mFileWd >= 0 && mDirWd >= 0) {
+                (void)inotify_rm_watch(mInotifyFd, mDirWd);
+                mDirWd = -1;
+            }
+        }
+        if (mFileWd < 0 && mDirWd < 0) {
+            mDirWd = inotify_add_watch(
+                mInotifyFd, mDir.c_str(), IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE);
+        }
+    }
+    bool drainAndRefresh() {
+        if (mInotifyFd < 0) return false;
+        alignas(struct inotify_event) char buf[1024];
+        bool relevant = false;
+        bool needRewatch = false;
+        for (;;) {
+            ssize_t n = read(mInotifyFd, buf, sizeof(buf));
+            if (n <= 0) break;
+            size_t off = 0u;
+            while (off + sizeof(struct inotify_event) <= static_cast<size_t>(n)) {
+                const auto* ev = reinterpret_cast<const struct inotify_event*>(buf + off);
+                if (ev->wd == mFileWd) {
+                    relevant = true;
+                    if (ev->mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED)) {
+                        if (mFileWd >= 0 && !(ev->mask & IN_IGNORED)) {
+                            (void)inotify_rm_watch(mInotifyFd, mFileWd);
+                        }
+                        mFileWd = -1;
+                        needRewatch = true;
+                    }
+                } else if (ev->wd == mDirWd) {
+                    if (ev->len > 0u && std::strcmp(ev->name, mBase.c_str()) == 0) {
+                        relevant = true;
+                        needRewatch = true;
+                    } else if (ev->mask & IN_IGNORED) {
+                        mDirWd = -1;
+                        needRewatch = true;
+                    }
+                }
+                off += sizeof(struct inotify_event) + ev->len;
+            }
+        }
+        if (needRewatch || mFileWd < 0) ensureWatch();
+        return relevant;
+    }
+
+private:
+    std::string mPath;
+    std::string mDir;
+    std::string mBase;
+    int mInotifyFd = -1;
+    int mDirWd = -1;
+    int mFileWd = -1;
+};
 
 }  // namespace
 
@@ -583,9 +741,19 @@ int main(int argc, char** argv) {
         if (sched.timeoutMs(1000, false) != 60000 || sched.timeoutMs(1000, true) != 300000) return 1;
         sched.setMode(/*hasUevent=*/true, /*isCharging=*/true);
         if (sched.timeoutMs(1000, true) != 60000) return 1;
+        sched.forceImmediate(2000);
+        if (sched.timeoutMs(2000, false) != 0) return 1;
+        sched.updated(2000);
+        sched.setMode(/*hasUevent=*/true, /*isCharging=*/false);
+        if (sched.noteFallbackObservedChange(true, false)) return 1;
+        if (!sched.noteFallbackObservedChange(true, false)) return 1;
+        if (sched.timeoutMs(2000, true) != 15000) return 1;
+        sched.event(3000);
+        sched.updated(3250);
+        if (sched.timeoutMs(3250, true) != 300000) return 1;
         sp<HealthBridge> svc = new HealthBridge();
         auto info = readHealthInfoFromSysfs();
-        std::printf("[PASS] oww251 health@2.1 bridge instantiated (%p), fallback_level=%d%% (uevent-300s-dedup+cached-profile OK)\n",
+        std::printf("[PASS] oww251 health@2.1 bridge instantiated (%p), fallback_level=%d%% (uevent-300s-dedup+wake-refresh+stall-guard OK)\n",
                     svc.get(), info.legacy.legacy.batteryLevel);
         return 0;
     }
@@ -598,33 +766,75 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Event-triggered update of read-only telemetry, with burst coalescing,
-    // material-change deduplication, and 15s poll-only / 60s active / 300s screen-off fallback.
+    // Event-triggered update of read-only telemetry with burst coalescing, material-change
+    // deduplication, instant screen-on / charger plug refresh, and uevent silent-stall recovery.
     std::thread poller([service]() {
         int fd = openPowerSupplyUevents();
-        if (fd >= 0) ALOGI("power_supply notifications: uevent+poll");
-        else ALOGI("power_supply notifications: poll-only errno=%d", errno);
+        if (fd >= 0) ALOGI("power_supply notifications: uevent+poll+display-watch");
+        else ALOGI("power_supply notifications: poll-only+display-watch errno=%d", errno);
+        HealthDisplayOffWatcher dispWatch;
         HealthUpdateSchedule schedule(steadyMs());
-        bool isCharging = service->updateIfChanged(steadyMs(), readDisplayOffFlag());
+        bool lastScreenOff = readDisplayOffFlag();
+        bool isCharging = service->updateIfChanged(steadyMs(), lastScreenOff, true /* force */);
         schedule.setMode(fd >= 0, isCharging);
+        bool sawUeventSinceLastUpdate = false;
         while (true) {
+            dispWatch.ensureWatch();
+            const int dispFd = dispWatch.fd();
             const bool screenOff = readDisplayOffFlag();
-            struct pollfd pfd{fd, POLLIN, 0};
-            int ret = poll(fd >= 0 ? &pfd : nullptr, fd >= 0 ? 1 : 0,
+            struct pollfd pfds[2];
+            nfds_t nfds = 0;
+            const int ueventSlot = (fd >= 0) ? static_cast<int>(nfds++) : -1;
+            if (ueventSlot >= 0) pfds[ueventSlot] = pollfd{fd, POLLIN, 0};
+            const int dispSlot = (dispFd >= 0) ? static_cast<int>(nfds++) : -1;
+            if (dispSlot >= 0) pfds[dispSlot] = pollfd{dispFd, POLLIN, 0};
+
+            int ret = poll(nfds > 0 ? pfds : nullptr, nfds,
                            schedule.timeoutMs(steadyMs(), screenOff));
-            if (fd >= 0 && ((ret < 0 && errno != EINTR) ||
-                (ret > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))))) {
-                ALOGW("power_supply uevents unavailable; using 15s periodic fallback");
-                close(fd);
-                fd = -1;
-                schedule.setMode(false, isCharging);
-            } else if (ret > 0 && (pfd.revents & POLLIN) && drainPowerSupplyUevents(fd)) {
-                schedule.event(steadyMs());
-            }
             const int64_t nowMs = steadyMs();
+            bool forceRefresh = false;
+
+            if (ueventSlot >= 0 && ((ret < 0 && errno != EINTR) ||
+                (ret > 0 && (pfds[ueventSlot].revents & (POLLERR | POLLHUP | POLLNVAL))))) {
+                ALOGW("power_supply uevents unavailable; attempting reopen / 15s fallback");
+                close(fd);
+                fd = openPowerSupplyUevents();
+                schedule.setMode(fd >= 0, isCharging);
+            } else if (ueventSlot >= 0 && ret > 0 && (pfds[ueventSlot].revents & POLLIN)) {
+                bool overflow = false;
+                bool plugEvent = false;
+                if (drainPowerSupplyUevents(fd, &overflow, &plugEvent)) {
+                    sawUeventSinceLastUpdate = true;
+                    if (plugEvent || overflow) {
+                        schedule.forceImmediate(nowMs);
+                        forceRefresh = true;
+                    } else {
+                        schedule.event(nowMs);
+                    }
+                }
+            }
+
+            if (dispSlot >= 0 && ret > 0 && (pfds[dispSlot].revents & POLLIN)) {
+                (void)dispWatch.drainAndRefresh();
+            }
+
             const bool curScreenOff = readDisplayOffFlag();
+            if (lastScreenOff && !curScreenOff) {
+                // Screen just turned ON: immediately refresh battery & charging UI with 0ms lag.
+                schedule.forceImmediate(nowMs);
+                forceRefresh = true;
+            }
+            lastScreenOff = curScreenOff;
+
             if (schedule.timeoutMs(nowMs, curScreenOff) == 0) {
-                isCharging = service->updateIfChanged(nowMs, curScreenOff);
+                bool coreChanged = false;
+                isCharging = service->updateIfChanged(nowMs, curScreenOff, forceRefresh, &coreChanged);
+                if (schedule.noteFallbackObservedChange(coreChanged, sawUeventSinceLastUpdate)) {
+                    ALOGW("power_supply uevents silently stalled (2+ missed changes); reopening netlink & using 15s fallback");
+                    if (fd >= 0) close(fd);
+                    fd = openPowerSupplyUevents();
+                }
+                sawUeventSinceLastUpdate = false;
                 schedule.setMode(fd >= 0, isCharging);
                 schedule.updated(nowMs);
             }

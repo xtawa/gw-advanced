@@ -245,6 +245,343 @@ private:
 };
 // END GW_A319_HOST_TESTABLE_VSYNC
 
+// BEGIN GW_V045_HOST_TESTABLE_CPU_PROFILE
+struct CpuProfilePaths {
+    std::string policy4ScalingMax = "/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq";
+    std::string policy4CpuinfoMax = "/sys/devices/system/cpu/cpufreq/policy4/cpuinfo_max_freq";
+    std::string policy4CpuinfoMin = "/sys/devices/system/cpu/cpufreq/policy4/cpuinfo_min_freq";
+    std::string policy0RelatedCpus = "/sys/devices/system/cpu/cpufreq/policy0/related_cpus";
+    std::string cpuPresent = "/sys/devices/system/cpu/present";
+    std::string topAppCpus = "/dev/cpuset/top-app/cpus";
+    std::string foregroundCpus = "/dev/cpuset/foreground/cpus";
+    std::string baselineCache = "/dev/.oww251_cpu_baseline";
+};
+
+struct CpuProfileBaseline {
+    std::string policy4ActiveMax;
+    std::string policy4IdleMin;
+    std::string topAppCpus;
+    std::string foregroundCpus;
+    std::string screenOffCpus;
+    bool valid() const {
+        return !policy4ActiveMax.empty() && !policy4IdleMin.empty() &&
+               !topAppCpus.empty() && !foregroundCpus.empty() && !screenOffCpus.empty();
+    }
+};
+
+struct CpuProfileApplyResult {
+    bool ok = false;
+    bool skippedNoOp = false;
+    std::string failedPath;
+    std::string wantedVal;
+    std::string readbackVal;
+    int errNo = 0;
+};
+
+class CpuPowerProfileController {
+public:
+    static constexpr long long kDefaultInteractivePolicy4CapKhz = 1200000LL;
+
+    explicit CpuPowerProfileController(CpuProfilePaths paths = CpuProfilePaths{})
+        : mPaths(std::move(paths)) {}
+
+    static bool readToken(const std::string& path, std::string* out) {
+        std::ifstream ifs(path);
+        if (!ifs) return false;
+        std::string line;
+        if (!std::getline(ifs, line)) return false;
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+            line.pop_back();
+        }
+        size_t first = 0;
+        while (first < line.size() && (line[first] == ' ' || line[first] == '\t')) ++first;
+        if (first >= line.size()) return false;
+        *out = line.substr(first);
+        return true;
+    }
+
+    static bool parsePositiveLL(const std::string& s, long long* out) {
+        if (s.empty()) return false;
+        errno = 0;
+        char* end = nullptr;
+        const long long v = std::strtoll(s.c_str(), &end, 10);
+        if (errno != 0 || end == s.c_str() || *end != '\0' || v <= 0) return false;
+        *out = v;
+        return true;
+    }
+
+    // Converts space-separated cpufreq related_cpus (e.g. "0 1 2 3") to cpuset mask ("0-3").
+    static std::string formatCpuListToMask(const std::string& raw) {
+        std::vector<int> cpus;
+        const char* p = raw.c_str();
+        while (*p) {
+            while (*p == ' ' || *p == '\t' || *p == ',' || *p == '\n' || *p == '\r') ++p;
+            if (!*p) break;
+            char* end = nullptr;
+            long v = std::strtol(p, &end, 10);
+            if (end == p) break;
+            if (*end == '-') {
+                char* end2 = nullptr;
+                long v2 = std::strtol(end + 1, &end2, 10);
+                if (end2 > end + 1 && v2 >= v && v >= 0 && v2 < 128) {
+                    for (long c = v; c <= v2; ++c) cpus.push_back(static_cast<int>(c));
+                }
+                p = end2;
+            } else {
+                if (v >= 0 && v < 128) cpus.push_back(static_cast<int>(v));
+                p = end;
+            }
+        }
+        if (cpus.empty()) return std::string();
+        std::sort(cpus.begin(), cpus.end());
+        cpus.erase(std::unique(cpus.begin(), cpus.end()), cpus.end());
+        std::string out;
+        size_t i = 0;
+        while (i < cpus.size()) {
+            size_t j = i;
+            while (j + 1 < cpus.size() && cpus[j + 1] == cpus[j] + 1) ++j;
+            if (!out.empty()) out.push_back(',');
+            out += std::to_string(cpus[i]);
+            if (j > i) {
+                out.push_back('-');
+                out += std::to_string(cpus[j]);
+            }
+            i = j + 1;
+        }
+        return out;
+    }
+
+    static bool isKernelVirtualPath(const std::string& path) {
+        return path.rfind("/sys/", 0) == 0 || path.rfind("/dev/cpuset/", 0) == 0 || path.rfind("/proc/", 0) == 0;
+    }
+
+    static bool writeAndVerify(const std::string& path, const std::string& val,
+                               std::string* readbackOut, int* errOut) {
+        if (readbackOut) readbackOut->clear();
+        if (errOut) *errOut = 0;
+        int flags = O_WRONLY | O_CLOEXEC;
+        if (!isKernelVirtualPath(path)) {
+            flags |= O_TRUNC;
+        }
+        const int fd = open(path.c_str(), flags);
+        if (fd < 0) {
+            if (errOut) *errOut = errno;
+            return false;
+        }
+        const std::string payload = val + "\n";
+        size_t off = 0;
+        while (off < payload.size()) {
+            const ssize_t n = write(fd, payload.data() + off, payload.size() - off);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                const int savedErr = errno;
+                close(fd);
+                if (errOut) *errOut = savedErr;
+                return false;
+            }
+            off += static_cast<size_t>(n);
+        }
+        if (close(fd) != 0) {
+            if (errOut) *errOut = errno;
+            return false;
+        }
+        std::string rb;
+        if (!readToken(path, &rb)) {
+            if (errOut) *errOut = EIO;
+            return false;
+        }
+        if (readbackOut) *readbackOut = rb;
+        // Compare normalized frequency or CPU mask so formatting differences never false-fail,
+        // while real kernel clamping or permission rejection is caught deterministically.
+        long long wantNum = 0, gotNum = 0;
+        if (parsePositiveLL(val, &wantNum) && parsePositiveLL(rb, &gotNum)) {
+            if (wantNum != gotNum) {
+                if (errOut) *errOut = ERANGE;
+                return false;
+            }
+            return true;
+        }
+        const std::string wantMask = formatCpuListToMask(val);
+        const std::string gotMask = formatCpuListToMask(rb);
+        if (!wantMask.empty() && !gotMask.empty()) {
+            if (wantMask != gotMask) {
+                if (errOut) *errOut = ERANGE;
+                return false;
+            }
+            return true;
+        }
+        if (rb != val) {
+            if (errOut) *errOut = ERANGE;
+            return false;
+        }
+        return true;
+    }
+
+    bool loadPersistedBaseline() {
+        std::ifstream ifs(mPaths.baselineCache);
+        if (!ifs) return false;
+        CpuProfileBaseline b{};
+        std::string line;
+        while (std::getline(ifs, line)) {
+            while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+            const size_t eq = line.find('=');
+            if (eq == std::string::npos || eq == 0) continue;
+            const std::string k = line.substr(0, eq);
+            const std::string v = line.substr(eq + 1);
+            if (k == "policy4_active_max") b.policy4ActiveMax = v;
+            else if (k == "policy4_idle_min") b.policy4IdleMin = v;
+            else if (k == "top_app_cpus") b.topAppCpus = v;
+            else if (k == "foreground_cpus") b.foregroundCpus = v;
+            else if (k == "screen_off_cpus") b.screenOffCpus = v;
+        }
+        long long actKhz = 0, minKhz = 0;
+        if (!b.valid() || !parsePositiveLL(b.policy4ActiveMax, &actKhz) ||
+            !parsePositiveLL(b.policy4IdleMin, &minKhz) || actKhz <= minKhz) {
+            return false;
+        }
+        mBaseline = std::move(b);
+        return true;
+    }
+
+    void persistBaseline() const {
+        if (mPaths.baselineCache.empty() || !mBaseline.valid()) return;
+        const std::string tmpPath = mPaths.baselineCache + ".tmp";
+        {
+            std::ofstream ofs(tmpPath, std::ios::out | std::ios::trunc);
+            if (!ofs) return;
+            ofs << "policy4_active_max=" << mBaseline.policy4ActiveMax << "\n"
+                << "policy4_idle_min=" << mBaseline.policy4IdleMin << "\n"
+                << "top_app_cpus=" << mBaseline.topAppCpus << "\n"
+                << "foreground_cpus=" << mBaseline.foregroundCpus << "\n"
+                << "screen_off_cpus=" << mBaseline.screenOffCpus << "\n";
+            ofs.flush();
+            if (!ofs.good()) return;
+        }
+        (void)rename(tmpPath.c_str(), mPaths.baselineCache.c_str());
+    }
+
+    void ensureBaselineInitialized() {
+        if (mBaseline.valid()) return;
+        if (loadPersistedBaseline()) return;
+
+        std::string idleMinStr;
+        if (!readToken(mPaths.policy4CpuinfoMin, &idleMinStr)) {
+            idleMinStr = "400000";
+        }
+        long long idleMinKhz = 400000LL;
+        (void)parsePositiveLL(idleMinStr, &idleMinKhz);
+
+        std::string hwMaxStr;
+        long long hwMaxKhz = kDefaultInteractivePolicy4CapKhz;
+        if (readToken(mPaths.policy4CpuinfoMax, &hwMaxStr)) {
+            (void)parsePositiveLL(hwMaxStr, &hwMaxKhz);
+        }
+
+        // Never latch an already-clamped scaling_max_freq (<= cpuinfo_min_freq) as the active baseline
+        // if Composer restarted while screen was OFF before the baseline cache file existed.
+        std::string curMaxStr;
+        long long curMaxKhz = 0;
+        std::string chosenActiveMax;
+        if (readToken(mPaths.policy4ScalingMax, &curMaxStr) &&
+            parsePositiveLL(curMaxStr, &curMaxKhz) && curMaxKhz > idleMinKhz) {
+            chosenActiveMax = std::to_string(curMaxKhz);
+        } else {
+            const long long safeCap = (hwMaxKhz > idleMinKhz)
+                ? std::min<long long>(hwMaxKhz, kDefaultInteractivePolicy4CapKhz)
+                : kDefaultInteractivePolicy4CapKhz;
+            chosenActiveMax = std::to_string(safeCap);
+        }
+
+        std::string relatedRaw;
+        std::string screenOffMask;
+        if (readToken(mPaths.policy0RelatedCpus, &relatedRaw)) {
+            screenOffMask = formatCpuListToMask(relatedRaw);
+        }
+        if (screenOffMask.empty()) {
+            screenOffMask = "0-3";
+        }
+
+        std::string presentMask;
+        std::string presentRaw;
+        if (readToken(mPaths.cpuPresent, &presentRaw)) {
+            presentMask = formatCpuListToMask(presentRaw);
+        }
+
+        auto readOrigCpuset = [&](const std::string& path) -> std::string {
+            std::string tok;
+            if (readToken(path, &tok)) {
+                const std::string norm = formatCpuListToMask(tok);
+                const std::string chosen = norm.empty() ? tok : norm;
+                // If Composer restarted while clamped to LITTLE cores before baseline persisted,
+                // recover the full present CPU range instead of latching the clamped mask.
+                if (chosen == screenOffMask && !presentMask.empty() && presentMask != screenOffMask) {
+                    return presentMask;
+                }
+                return chosen;
+            }
+            return !presentMask.empty() ? presentMask : screenOffMask;
+        };
+
+        mBaseline.policy4ActiveMax = chosenActiveMax;
+        mBaseline.policy4IdleMin = std::to_string(idleMinKhz);
+        mBaseline.screenOffCpus = screenOffMask;
+        mBaseline.topAppCpus = readOrigCpuset(mPaths.topAppCpus);
+        mBaseline.foregroundCpus = readOrigCpuset(mPaths.foregroundCpus);
+        persistBaseline();
+    }
+
+    CpuProfileApplyResult apply(bool displayOn) {
+        CpuProfileApplyResult res{};
+        const int want = displayOn ? 1 : 0;
+        if (mLastAppliedDisplayOn == want) {
+            res.ok = true;
+            res.skippedNoOp = true;
+            return res;
+        }
+        ensureBaselineInitialized();
+
+        auto applyStep = [&](const std::string& path, const std::string& val) -> bool {
+            std::string rb;
+            int err = 0;
+            if (!writeAndVerify(path, val, &rb, &err)) {
+                res.ok = false;
+                res.failedPath = path;
+                res.wantedVal = val;
+                res.readbackVal = rb;
+                res.errNo = err;
+                return false;
+            }
+            return true;
+        };
+
+        if (displayOn) {
+            // Restore dynamically saved interactive cluster headroom & original cpusets BEFORE first frame.
+            if (!applyStep(mPaths.policy4ScalingMax, mBaseline.policy4ActiveMax)) return res;
+            if (!applyStep(mPaths.topAppCpus, mBaseline.topAppCpus)) return res;
+            if (!applyStep(mPaths.foregroundCpus, mBaseline.foregroundCpus)) return res;
+        } else {
+            // Screen OFF: confine top-app/foreground to LITTLE cores and clamp big core to cpuinfo_min_freq.
+            if (!applyStep(mPaths.topAppCpus, mBaseline.screenOffCpus)) return res;
+            if (!applyStep(mPaths.foregroundCpus, mBaseline.screenOffCpus)) return res;
+            if (!applyStep(mPaths.policy4ScalingMax, mBaseline.policy4IdleMin)) return res;
+        }
+
+        // ONLY update cached state after ALL sysfs writes + readbacks succeed!
+        mLastAppliedDisplayOn = want;
+        res.ok = true;
+        return res;
+    }
+
+    int lastAppliedDisplayOn() const { return mLastAppliedDisplayOn; }
+    const CpuProfileBaseline& baseline() const { return mBaseline; }
+
+private:
+    CpuProfilePaths mPaths;
+    CpuProfileBaseline mBaseline;
+    int mLastAppliedDisplayOn = -1;
+};
+// END GW_V045_HOST_TESTABLE_CPU_PROFILE
+
 static constexpr Display kPrimaryDisplay = 1;
 static constexpr Config kPrimaryConfig = 1;
 static constexpr uint32_t kDefaultWidth = 480;
@@ -655,57 +992,14 @@ public:
         mPowerHalLastInteractive = want;
     }
 
-    static bool readSysfsToken(const char* path, std::string* out) {
-        std::ifstream ifs(path);
-        if (!ifs) return false;
-        std::string tok;
-        if (!(ifs >> tok) || tok.empty()) return false;
-        *out = tok;
-        return true;
-    }
-
-    static void writeSysfsToken(const char* path, const std::string& val) {
-        std::ofstream ofs(path);
-        if (ofs) ofs << val;
-    }
-
     void applyScreenOffCpuProfileLocked(bool displayOn) {
         if (mSelfTestMock) return;
-        const int want = displayOn ? 1 : 0;
-        if (mLastCpuPowerProfileDisplayOn == want) return;
-
-        static constexpr const char* kPolicy4MaxPath =
-            "/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq";
-        static constexpr const char* kPolicy4MinInfoPath =
-            "/sys/devices/system/cpu/cpufreq/policy4/cpuinfo_min_freq";
-        static constexpr const char* kTopAppCpusPath = "/dev/cpuset/top-app/cpus";
-        static constexpr const char* kForegroundCpusPath = "/dev/cpuset/foreground/cpus";
-
-        if (mPolicy4ActiveMaxFreq.empty()) {
-            if (!readSysfsToken(kPolicy4MaxPath, &mPolicy4ActiveMaxFreq)) {
-                mPolicy4ActiveMaxFreq = "1200000";
-            }
+        const CpuProfileApplyResult res = mCpuProfile.apply(displayOn);
+        if (!res.ok) {
+            ALOGW("CPU power profile (displayOn=%d) write failed: path=%s want=%s readback=%s errno=%d (%s)",
+                  displayOn ? 1 : 0, res.failedPath.c_str(), res.wantedVal.c_str(),
+                  res.readbackVal.c_str(), res.errNo, strerror(res.errNo));
         }
-        if (mPolicy4IdleMinFreq.empty()) {
-            if (!readSysfsToken(kPolicy4MinInfoPath, &mPolicy4IdleMinFreq)) {
-                mPolicy4IdleMinFreq = "400000";
-            }
-        }
-
-        if (displayOn) {
-            /* Restore full interactive cluster headroom BEFORE first frame renders. */
-            writeSysfsToken(kPolicy4MaxPath, mPolicy4ActiveMaxFreq);
-            writeSysfsToken(kTopAppCpusPath, "0-4");
-            writeSysfsToken(kForegroundCpusPath, "0-4");
-        } else {
-            /* Screen OFF: keep overnight background wakeups on Cortex-A55 LITTLE cores (0-3)
-             * and clamp Cortex-A78 (policy4) to its minimum frequency without touching any
-             * kernel thermal/PMIC/battery safety controls. */
-            writeSysfsToken(kTopAppCpusPath, "0-3");
-            writeSysfsToken(kForegroundCpusPath, "0-3");
-            writeSysfsToken(kPolicy4MaxPath, mPolicy4IdleMinFreq);
-        }
-        mLastCpuPowerProfileDisplayOn = want;
     }
 
     void writeDisplayStateSideEffects(bool displayOn) {
@@ -1258,9 +1552,7 @@ private:
     PrimeFbCache mPrevPrime;
     AIBinder* mPowerHalBinder = nullptr;
     int mPowerHalLastInteractive = -1;
-    int mLastCpuPowerProfileDisplayOn = -1;
-    std::string mPolicy4ActiveMaxFreq;
-    std::string mPolicy4IdleMinFreq;
+    CpuPowerProfileController mCpuProfile;
 };
 
 /* Safe FMQ allocator: tries Android ashmem_create_region() first, then falls back

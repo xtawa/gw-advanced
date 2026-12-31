@@ -3109,13 +3109,13 @@ def test_x3_oww261_a318_port_invariants_and_host_bt_units(tmp_path: Path) -> Non
         assert sk["ro.oppo.salemode.state"] == "3"
         assert sk["ro.adb.secure"] == "0"
         assert sk["ro.gw_port.donor"] == "oppo-watch-x3-cn-oww261-11-a.318"
-        assert sk["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.4"
-        assert sk["ro.gw_port.patch"] == "v0.4.4"
+        assert sk["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.5"
+        assert sk["ro.gw_port.patch"] == "v0.4.5"
 
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.sf.lcd_density"] == "320"
-    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.4"
-    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.4"
+    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.5"
+    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.5"
 
     # No leaked X2 identity strings in donor metadata or prop_patches
     for part in cfg["partitions"].values():
@@ -3180,12 +3180,13 @@ def test_x3_oww261_a318_port_invariants_and_host_bt_units(tmp_path: Path) -> Non
     assert "preadapt_config_a318.json" in build_sh
     assert "gw_oww261_port_a318.rc" in build_sh
     assert "DONOR=oppo-watch-x3-cn-oww261-11-a.318" in build_sh
-    assert "VERSION=oww261-a318-stage2-v0.4.4" in build_sh
+    assert "VERSION=oww261-a318-stage2-v0.4.5" in build_sh
     assert "WatchPhotoPicker.apk" in build_sh
     assert "WatchKeyRemap.apk" in build_sh
     assert "WatchMinimalMode.apk" in build_sh
     assert "reserve_libs" in build_sh
     install_sh = install_sh_path.read_text(encoding="utf-8")
+    assert "/sdcard/oww261_a318_stage2_v0.4.5" in install_sh
     assert "/sdcard/oww261_a318_stage2_v0.4.4" in install_sh
     assert "/sdcard/oww261_a318_stage2_v0.4.3" in install_sh
     assert "dsu_install_on_watch.sh" in install_sh
@@ -3755,8 +3756,8 @@ def test_x3_oww261_a318_v044_overnight_power_and_sensor_gating(tmp_path: Path) -
         "uint8_t NFA_EeClearDefaultTechRouting(uint16_t, uint16_t) { return 0; }\n"
         "uint8_t NFA_EeSetDefaultProtoRouting(uint16_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t) { return 0; }\n"
         "uint8_t NFA_EeClearDefaultProtoRouting(uint16_t, uint8_t) { return 0; }\n"
-        "uint8_t NFA_EnablePolling(uint16_t) { if (gConnCb) { tNFA_CONN_EVT_DATA d{0}; gConnCb(0, &d); } return 0; }\n"
-        "uint8_t NFA_DisablePolling() { if (gConnCb) { tNFA_CONN_EVT_DATA d{0}; gConnCb(1, &d); } return 0; }\n"
+        "uint8_t NFA_EnablePolling(uint16_t) { gLog.push_back(\"ENABLE_POLL\"); if (gConnCb) { tNFA_CONN_EVT_DATA d{0}; gConnCb(0, &d); } return 0; }\n"
+        "uint8_t NFA_DisablePolling() { gLog.push_back(\"DISABLE_POLL\"); if (gConnCb) { tNFA_CONN_EVT_DATA d{0}; gConnCb(1, &d); } return 0; }\n"
         "uint8_t NFA_EnableListening() { return 0; } uint8_t NFA_DisableListening() { return 0; }\n"
         "uint8_t NFA_StartRfDiscovery() { gLog.push_back(\"START_DISC\"); if (gConnCb) { tNFA_CONN_EVT_DATA d{0}; gConnCb(30, &d); } return 0; }\n"
         "uint8_t NFA_StopRfDiscovery() { gLog.push_back(\"STOP_DISC\"); if (gConnCb) { tNFA_CONN_EVT_DATA d{0}; gConnCb(31, &d); } return 0; }\n"
@@ -3787,15 +3788,29 @@ def test_x3_oww261_a318_v044_overnight_power_and_sensor_gating(tmp_path: Path) -
         "    auto& mgr = gReg[\"com/android/nfc/dhimpl/NativeNfcManager\"];\n"
         "    using InitFn = jboolean (*)(JNIEnv*, jobject);\n"
         "    using EnDiscFn = void (*)(JNIEnv*, jobject, jint, jboolean, jboolean, jboolean, jboolean, jboolean);\n"
+        "    using DisDiscFn = void (*)(JNIEnv*, jobject);\n"
         "    using ScrFn = void (*)(JNIEnv*, jobject, jint);\n"
         "    assert(reinterpret_cast<InitFn>(mgr[\"doInitialize()Z\"])(&gE, nullptr) == JNI_TRUE);\n"
+        "    // Case A (v0.4.5): HCE / Card Emulation enabled (enableHostRouting=1, enableReaderMode=0):\n"
+        "    // Screen OFF must disable active 13.56MHz polling while keeping passive listen-only discovery active!\n"
         "    reinterpret_cast<EnDiscFn>(mgr[\"doEnableDiscovery(IZZZZZ)V\"])(&gE, nullptr, 0x0F, 0, 0, 1, 0, 0);\n"
         "    gLog.clear();\n"
-        "    // Screen OFF_LOCKED (0x02) must STOP RF discovery BEFORE setting power sub-state 3!\n"
+        "    reinterpret_cast<ScrFn>(mgr[\"doSetScreenState(I)V\"])(&gE, nullptr, 0x02);\n"
+        "    assert(gLog.size() == 4u && gLog[0] == \"STOP_DISC\" && gLog[1] == \"DISABLE_POLL\" &&\n"
+        "           gLog[2] == \"START_DISC\" && gLog[3] == \"PWR_3\");\n"
+        "    gLog.clear();\n"
+        "    // Screen ON_UNLOCKED (0x08) restores active polling cleanly!\n"
+        "    reinterpret_cast<ScrFn>(mgr[\"doSetScreenState(I)V\"])(&gE, nullptr, 0x08);\n"
+        "    assert(gLog.size() == 4u && gLog[0] == \"PWR_0\" && gLog[1] == \"STOP_DISC\" &&\n"
+        "           gLog[2] == \"ENABLE_POLL\" && gLog[3] == \"START_DISC\");\n"
+        "    // Case B: Reader-only mode (enableReaderMode=1, enableHostRouting=0):\n"
+        "    // Screen OFF stops full RF discovery BEFORE setting power sub-state 3!\n"
+        "    reinterpret_cast<DisDiscFn>(mgr[\"disableDiscovery()V\"])(&gE, nullptr);\n"
+        "    reinterpret_cast<EnDiscFn>(mgr[\"doEnableDiscovery(IZZZZZ)V\"])(&gE, nullptr, 0x0F, 0, 1, 0, 0, 0);\n"
+        "    gLog.clear();\n"
         "    reinterpret_cast<ScrFn>(mgr[\"doSetScreenState(I)V\"])(&gE, nullptr, 0x02);\n"
         "    assert(gLog.size() == 2u && gLog[0] == \"STOP_DISC\" && gLog[1] == \"PWR_3\");\n"
         "    gLog.clear();\n"
-        "    // Screen ON_UNLOCKED (0x08) must set power sub-state 0 BEFORE restarting RF discovery!\n"
         "    reinterpret_cast<ScrFn>(mgr[\"doSetScreenState(I)V\"])(&gE, nullptr, 0x08);\n"
         "    assert(gLog.size() == 2u && gLog[0] == \"PWR_0\" && gLog[1] == \"START_DISC\");\n"
         "    std::printf(\"[PASS] v0.4.4 NFC screen-off RF discovery pause/resume OK\\n\");\n"
@@ -4071,8 +4086,9 @@ def test_x3_oww261_a318_v044_overnight_power_and_sensor_gating(tmp_path: Path) -
         encoding="utf-8",
     )
     (inc / "binder" / "IPCThreadState.h").write_text(
-        "#pragma once\nnamespace android {\nclass IPCThreadState {\npublic:\n"
+        "#pragma once\n#include <sys/types.h>\nnamespace android {\nclass IPCThreadState {\npublic:\n"
         "    static IPCThreadState* self() { static IPCThreadState s; return &s; }\n"
+        "    pid_t getCallingPid() const { return 0; }\n"
         "    void joinThreadPool(bool = true) {}\n};\n}\n",
         encoding="utf-8",
     )
@@ -4139,8 +4155,7 @@ def test_x3_oww261_a318_v044_overnight_power_and_sensor_gating(tmp_path: Path) -
     assert "(allow hal_sensors_default sysfs_ski_display_readable (dir (search read open getattr)))" in se_py
 
     nfc_conf = (OVERLAY_DIR / "libnfc-nci.conf").read_text(encoding="utf-8")
-    assert "SCREEN_OFF_POWER_STATE=0" in nfc_conf
-    assert "SCREEN_OFF_POWER_STATE=1" not in nfc_conf
+    assert "SCREEN_OFF_POWER_STATE=1" in nfc_conf
 
     comp_src = (BRIDGES_DIR / "composer_drm_bridge" / "composer_drm_bridge.cpp").read_text(encoding="utf-8")
     assert "applyScreenOffCpuProfileLocked(displayOn);" in comp_src
@@ -4198,3 +4213,387 @@ def test_x3_oww261_a318_v044_overnight_power_and_sensor_gating(tmp_path: Path) -
     assert subprocess.run(["sh", "-n", str(grab_path)], capture_output=True, text=True).returncode == 0
     for diag_cmd in ("dumpsys deviceidle", "dumpsys batterystats --charged", "dumpsys alarm", "dumpsys sensorservice", "wakeup_sources"):
         assert diag_cmd in grab_txt
+
+
+def test_x3_oww261_a318_v045_anomaly_and_stability_fixes(tmp_path: Path) -> None:
+    """Verify v0.4.5 P0/P1 fixes via real host C++17/C11 anomaly tests (no-event stall, workout off-wrist, Composer restart, cross-midnight/sleep timer, BT zombie reconnect, SELinux, zero-wipe patcher)."""
+    import os
+    import shutil
+    import subprocess
+
+    gxx = shutil.which("g++")
+    gcc = shutil.which("gcc")
+    assert gxx is not None and gcc is not None
+
+    # 1. sensors21_bridge_service: VirtualSensorLifecycle (no-event stall, Compass >5min + wake resume, bio brief/long blank, finite/idle watchdog wait)
+    sens_src = (BRIDGES_DIR / "sensors_bridge" / "sensors21_bridge_service.cpp").read_text(encoding="utf-8")
+    sf_start = sens_src.index("// BEGIN GW_V044_HOST_TESTABLE_SENSOR_FILTER")
+    sf_end = sens_src.index("// END GW_V044_HOST_TESTABLE_SENSOR_FILTER", sf_start) + len("// END GW_V044_HOST_TESTABLE_SENSOR_FILTER")
+    lc_start = sens_src.index("// BEGIN GW_V045_HOST_TESTABLE_SENSOR_LIFECYCLE")
+    lc_end = sens_src.index("// END GW_V045_HOST_TESTABLE_SENSOR_LIFECYCLE", lc_start) + len("// END GW_V045_HOST_TESTABLE_SENSOR_LIFECYCLE")
+    sens_lc_harness = tmp_path / "test_v045_sensor_lifecycle.cpp"
+    sens_lc_harness.write_text(
+        "#include <algorithm>\n#include <cassert>\n#include <cstdint>\n#include <cstdio>\n"
+        "#include <cstring>\n#include <fcntl.h>\n#include <string>\n#include <unistd.h>\n\n"
+        "constexpr int32_t kSamsungEcgSensorType = 69669;\n"
+        "constexpr int32_t kVirtualOppoEcgHandle = 0x4f570001;\n"
+        "constexpr int32_t kVirtualOppoPpgG0Handle = 0x4f570002;\n"
+        "constexpr int32_t kVirtualOppoPpgIr0Handle = 0x4f570003;\n"
+        "constexpr int32_t kVirtualOppoPpgR0Handle = 0x4f570004;\n\n"
+        + sens_src[sf_start:sf_end] + "\n\n"
+        + sens_src[lc_start:lc_end] + "\n\n"
+        "int main() {\n"
+        "    constexpr int64_t kSec = 1000000000LL;\n"
+        "    VirtualSensorLifecycle lc;\n"
+        "    // Idle: zero wakeups (infinite timeout == 0)\n"
+        "    assert(lc.nextWatchdogTimeoutNs(10 * kSec, false) == 0);\n\n"
+        "    // 1a. Zero-event bio stall: active ECG with zero incoming events MUST arm finite watchdog\n"
+        "    //     and shut down HW at >= 15s while keeping SensorService subscription flag synced!\n"
+        "    lc.setEcgSubscribed(true, 10 * kSec, false);\n"
+        "    assert(lc.ecgSub && lc.ecgHwWanted());\n"
+        "    int64_t wait1 = lc.nextWatchdogTimeoutNs(10 * kSec, false);\n"
+        "    assert(wait1 >= kVirtualWatchdogMinWaitNs && wait1 <= kVirtualWatchdogMaxWaitNs);\n"
+        "    lc.evaluate(24 * kSec, false);\n"
+        "    assert(lc.ecgHwWanted());\n"
+        "    lc.evaluate(25 * kSec, false);  // 15s with ZERO sensor events!\n"
+        "    assert(lc.ecgSub && !lc.ecgHwWanted() && lc.ecgSuspend == VirtualSuspendReason::NoDataStall);\n"
+        "    assert(lc.nextWatchdogTimeoutNs(25 * kSec, false) == 0);  // idle again -> zero wakeups\n"
+        "    // Client re-subscribe clears stall cleanly\n"
+        "    lc.setEcgSubscribed(true, 26 * kSec, false);\n"
+        "    assert(lc.ecgHwWanted());\n"
+        "    lc.noteEcgEvent(36 * kSec);\n"
+        "    lc.evaluate(40 * kSec, false);\n"
+        "    assert(lc.ecgHwWanted());\n"
+        "    // Hard safety cap still fires at > 120s even with continuous events\n"
+        "    lc.noteEcgEvent(145 * kSec);\n"
+        "    lc.evaluate(147 * kSec, false);\n"
+        "    assert(lc.ecgSub && !lc.ecgHwWanted() && lc.ecgSuspend == VirtualSuspendReason::MaxDuration);\n"
+        "    lc.setEcgSubscribed(false, 148 * kSec, false);\n\n"
+        "    // 1b. Compass (ORIENTATION): NO forced 5-min kill while screen is ON; suspends on screen OFF\n"
+        "    //     and automatically resumes on screen ON without SensorService desync!\n"
+        "    assert(kVirtualCompassMaxDurationNs == 0LL);\n"
+        "    lc.setOrientSubscribed(true, 200 * kSec, false);\n"
+        "    lc.evaluate(900 * kSec, false);  // 11+ minutes screen ON\n"
+        "    assert(lc.orientSub && lc.orientHwWanted());\n"
+        "    assert(lc.nextWatchdogTimeoutNs(900 * kSec, false) == 0);  // no periodic polling needed\n"
+        "    lc.evaluate(910 * kSec, true);   // screen OFF\n"
+        "    assert(lc.orientSub && !lc.orientHwWanted() && lc.orientSuspend == VirtualSuspendReason::DisplayOff);\n"
+        "    lc.evaluate(1200 * kSec, false); // screen ON 5 min later -> auto-resumes!\n"
+        "    assert(lc.orientSub && lc.orientHwWanted() && lc.orientSuspend == VirtualSuspendReason::None);\n"
+        "    lc.setOrientSubscribed(false, 1210 * kSec, false);\n\n"
+        "    // 1c. ECG/PPG brief screen blank (<= 10s) auto-resumes; long screen OFF (> 10s) stays suspended\n"
+        "    lc.setPpgChannelSubscribed(kVirtualOppoPpgG0Handle, true, 1300 * kSec, false);\n"
+        "    assert(lc.ppgHwWanted());\n"
+        "    lc.evaluate(1302 * kSec, true);  // brief screen off\n"
+        "    assert(lc.ppgSub() && !lc.ppgHwWanted());\n"
+        "    lc.evaluate(1308 * kSec, false); // wake 6s later -> auto-resume\n"
+        "    assert(lc.ppgHwWanted());\n"
+        "    lc.evaluate(1310 * kSec, true);  // long screen off\n"
+        "    lc.evaluate(1325 * kSec, false); // wake 15s later -> stays suspended until re-subscribe\n"
+        "    assert(lc.ppgSub() && !lc.ppgHwWanted() && lc.ppgSuspend == VirtualSuspendReason::MaxDuration);\n"
+        "    std::printf(\"[PASS] v0.4.5 VirtualSensorLifecycle anomaly tests OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    sens_lc_exe = tmp_path / "test_v045_sensor_lifecycle"
+    rc = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror", str(sens_lc_harness), "-o", str(sens_lc_exe)], capture_output=True, text=True)
+    assert rc.returncode == 0, f"v0.4.5 sensor lifecycle test compile failed:\n{rc.stderr}"
+    run = subprocess.run([str(sens_lc_exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.5 VirtualSensorLifecycle anomaly tests OK" in run.stdout
+    for marker in (
+        "CLOCK_BOOTTIME",
+        "SensorsDisplayOffWatcher",
+        "std::isfinite(rawLux)",
+        "mVendorLightDirectActive",
+        "computeNextWatchdogWaitNs()",
+        "displayWatchLoop()",
+    ):
+        assert marker in sens_src, f"Missing {marker} in sensors21_bridge_service.cpp"
+
+    # 2. dccservice_stub: OpticalAfeArbiter + cross-midnight/sleep/fgBusy/backoff bg scheduler + CLOCK_BOOTTIME/ALARM
+    dcc_src = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    bg_start = dcc_src.index("static constexpr const char* kDisplayOffGuardPath")
+    afe_end = dcc_src.index("// END GW_V045_HOST_TESTABLE_AFE_ARBITER", bg_start) + len("// END GW_V045_HOST_TESTABLE_AFE_ARBITER")
+    dcc_v45_harness = tmp_path / "test_v045_dcc_anomalies.cpp"
+    dcc_v45_harness.write_text(
+        "#include <algorithm>\n#include <atomic>\n#include <cassert>\n#include <cstdint>\n#include <cstdio>\n"
+        "#include <cstdlib>\n#include <cstring>\n#include <dlfcn.h>\n#include <fcntl.h>\n#include <fstream>\n"
+        "#include <poll.h>\n#include <string>\n#include <sys/inotify.h>\n#include <unistd.h>\n\n"
+        + dcc_src[bg_start:afe_end] + "\n\n"
+        "int main() {\n"
+        "    // 2a. OpticalAfeArbiter: strict mutual exclusion ECG > SpO2 > HRV > HR + workout off-wrist/pause yield\n"
+        "    OpticalAfeInput in{};\n"
+        "    in.sportActive = true; in.hrvMeasureActive = true; in.spo2MeasureActive = true; in.bridgeAfeEcgActive = true;\n"
+        "    auto a1 = evaluateOpticalAfeAllocation(in);\n"
+        "    assert(!a1.afeFree && !a1.wantSpo2 && !a1.wantHrv && !a1.wantHr);\n"
+        "    in.bridgeAfeEcgActive = false;\n"
+        "    auto a2 = evaluateOpticalAfeAllocation(in);\n"
+        "    assert(a2.afeFree && a2.wantSpo2 && !a2.wantHrv && !a2.wantHr);\n"
+        "    in.spo2MeasureActive = false;\n"
+        "    auto a3 = evaluateOpticalAfeAllocation(in);\n"
+        "    assert(a3.afeFree && !a3.wantSpo2 && a3.wantHrv && !a3.wantHr);  // HRV MUST NOT co-enable HR!\n"
+        "    in.hrvMeasureActive = false;\n"
+        "    auto a4 = evaluateOpticalAfeAllocation(in);\n"
+        "    assert(a4.wantHr);  // Active on-wrist workout HR runs\n"
+        "    in.sportOffWristPaused = true;\n"
+        "    assert(!evaluateOpticalAfeAllocation(in).wantHr);  // Watch removed during workout -> HR paused!\n"
+        "    in.sportOffWristPaused = false;\n"
+        "    assert(evaluateOpticalAfeAllocation(in).wantHr);   // Watch re-worn -> HR resumes!\n"
+        "    in.sportPaused = true;\n"
+        "    assert(!evaluateOpticalAfeAllocation(in).wantHr);  // Manual workout pause -> HR paused!\n\n"
+        "    // 2b. Event-driven fgBusy (zero 5s spin) + daytime OSA-only boundary + daytime nap + backoff\n"
+        "    BgSensorScheduleInput s{};\n"
+        "    s.bootStartMs = 1000; s.nowMs = 600000;\n"
+        "    s.hasOffbody = true; s.onWristState = 1u; s.onWristSinceMs = 100000;\n"
+        "    s.hasHrSensor = true; s.bgHrEnabled = true; s.fgBusy = true;\n"
+        "    auto oBusy = evaluateBgSensorSchedule(s);\n"
+        "    assert(oBusy.startProbe == BgProbeKind::None && oBusy.nextWaitMs == -1);  // zero 5s busy polling!\n\n"
+        "    // Daytime OSA-only: schedules exact wait to 22:00 boundary instead of infinite -1\n"
+        "    BgSensorScheduleInput osa{};\n"
+        "    osa.bootStartMs = 1000; osa.nowMs = 600000;\n"
+        "    osa.hasOffbody = true; osa.onWristState = 1u; osa.onWristSinceMs = 100000;\n"
+        "    osa.bgOsaEnabled = true; osa.displayOff = true; osa.nightOrSleep = false;\n"
+        "    osa.msUntilNightBoundary = 6LL * 3600LL * 1000LL;\n"
+        "    auto oDayOsa = evaluateBgSensorSchedule(osa);\n"
+        "    assert(oDayOsa.startProbe == BgProbeKind::None && oDayOsa.nextWaitMs == 6LL * 3600LL * 1000LL);\n"
+        "    // Evening active use (22:30, screen ON, not in sleep mode): waits event-driven, no premature OSA SpO2\n"
+        "    osa.nightOrSleep = true; osa.displayOff = false; osa.sleepModeActive = false;\n"
+        "    auto oEveActive = evaluateBgSensorSchedule(osa);\n"
+        "    assert(oEveActive.startProbe == BgProbeKind::None && oEveActive.nextWaitMs == -1);\n"
+        "    // Daytime nap with real sleepModeActive=true (even when nightOrSleep=false): triggers OSA SpO2!\n"
+        "    osa.nightOrSleep = false; osa.sleepModeActive = true; osa.displayOff = true;\n"
+        "    auto oNap = evaluateBgSensorSchedule(osa);\n"
+        "    assert(oNap.startProbe == BgProbeKind::Spo2 && oNap.nextWaitMs == -1);\n"
+        "    // Backoff on probe failure holds off cleanly until retryBackoffUntilMs\n"
+        "    osa.retryBackoffUntilMs = osa.nowMs + 60000LL;\n"
+        "    auto oBackoff = evaluateBgSensorSchedule(osa);\n"
+        "    assert(oBackoff.startProbe == BgProbeKind::None && oBackoff.nextWaitMs == 60000LL);\n"
+        "    std::printf(\"[PASS] v0.4.5 DCC AFE arbiter + cross-midnight/sleep/backoff scheduler OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    dcc_v45_exe = tmp_path / "test_v045_dcc_anomalies"
+    rc = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror", str(dcc_v45_harness), "-ldl", "-o", str(dcc_v45_exe)], capture_output=True, text=True)
+    assert rc.returncode == 0, f"v0.4.5 dcc anomaly test compile failed:\n{rc.stderr}"
+    run = subprocess.run([str(dcc_v45_exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.5 DCC AFE arbiter + cross-midnight/sleep/backoff scheduler OK" in run.stdout
+    for marker in (
+        "CLOCK_BOOTTIME",
+        "CLOCK_BOOTTIME_ALARM",
+        "TFD_TIMER_CANCEL_ON_SET",
+        "0x7fffffff",
+        "uptimeMs()",
+        "mSportOwnerPid",
+        "mSportOffWristPaused",
+        "endSportSessionLocked",
+        "validateSportSessionLocked",
+        "msUntilNextSleepWindowBoundaryForTime",
+        "25. Verify v0.4.5",
+    ):
+        assert marker in dcc_src, f"Missing {marker} in dccservice_stub.cpp"
+
+    # 3. composer_drm_bridge: CpuPowerProfileController (write failure check, dynamic cpuset, Composer restart during screen-off with & without cache)
+    comp_src = (BRIDGES_DIR / "composer_drm_bridge" / "composer_drm_bridge.cpp").read_text(encoding="utf-8")
+    cp_start = comp_src.index("// BEGIN GW_V045_HOST_TESTABLE_CPU_PROFILE")
+    cp_end = comp_src.index("// END GW_V045_HOST_TESTABLE_CPU_PROFILE", cp_start) + len("// END GW_V045_HOST_TESTABLE_CPU_PROFILE")
+    comp_harness = tmp_path / "test_v045_cpu_profile.cpp"
+    comp_harness.write_text(
+        "#include <algorithm>\n#include <cassert>\n#include <cerrno>\n#include <cstdio>\n"
+        "#include <cstdlib>\n#include <fcntl.h>\n#include <fstream>\n#include <string>\n"
+        "#include <sys/stat.h>\n#include <unistd.h>\n#include <vector>\n\n"
+        + comp_src[cp_start:cp_end] + "\n\n"
+        "static void writeFile(const std::string& p, const std::string& s) {\n"
+        "    std::ofstream o(p, std::ios::out | std::ios::trunc);\n"
+        "    o << s << \"\\n\";\n"
+        "}\n"
+        "static std::string readFile(const std::string& p) {\n"
+        "    std::string out;\n"
+        "    assert(CpuPowerProfileController::readToken(p, &out));\n"
+        "    return out;\n"
+        "}\n"
+        "int main(int argc, char** argv) {\n"
+        "    assert(argc == 2);\n"
+        "    const std::string dir = argv[1];\n"
+        "    CpuProfilePaths p;\n"
+        "    p.policy4ScalingMax = dir + \"/scaling_max_freq\";\n"
+        "    p.policy4CpuinfoMax = dir + \"/cpuinfo_max_freq\";\n"
+        "    p.policy4CpuinfoMin = dir + \"/cpuinfo_min_freq\";\n"
+        "    p.policy0RelatedCpus = dir + \"/related_cpus\";\n"
+        "    p.cpuPresent = dir + \"/present\";\n"
+        "    p.topAppCpus = dir + \"/top_app_cpus\";\n"
+        "    p.foregroundCpus = dir + \"/fg_cpus\";\n"
+        "    p.baselineCache = dir + \"/baseline_cache\";\n"
+        "    // Use non-hardcoded original cpusets (0-7 & 0-5) to prove 0-4 is NOT hardcoded!\n"
+        "    writeFile(p.policy4ScalingMax, \"1200000\");\n"
+        "    writeFile(p.policy4CpuinfoMax, \"1600000\");\n"
+        "    writeFile(p.policy4CpuinfoMin, \"400000\");\n"
+        "    writeFile(p.policy0RelatedCpus, \"0 1 2 3\");\n"
+        "    writeFile(p.cpuPresent, \"0-7\");\n"
+        "    writeFile(p.topAppCpus, \"0-7\");\n"
+        "    writeFile(p.foregroundCpus, \"0-5\");\n\n"
+        "    // 3a. Write failure (chmod 0444) MUST fail with error and MUST NOT update lastAppliedDisplayOn!\n"
+        "    assert(chmod(p.policy4ScalingMax.c_str(), 0444) == 0);\n"
+        "    CpuPowerProfileController c1(p);\n"
+        "    auto rFail = c1.apply(false);\n"
+        "    assert(!rFail.ok && rFail.failedPath == p.policy4ScalingMax && rFail.errNo != 0);\n"
+        "    assert(c1.lastAppliedDisplayOn() == -1);\n"
+        "    assert(chmod(p.policy4ScalingMax.c_str(), 0644) == 0);\n\n"
+        "    // 3b. Normal screen-off clamp + readback verification succeeds\n"
+        "    auto rOff = c1.apply(false);\n"
+        "    assert(rOff.ok && !rOff.skippedNoOp && c1.lastAppliedDisplayOn() == 0);\n"
+        "    assert(readFile(p.policy4ScalingMax) == \"400000\");\n"
+        "    assert(readFile(p.topAppCpus) == \"0-3\" && readFile(p.foregroundCpus) == \"0-3\");\n\n"
+        "    // 3c. Composer restart WHILE screen is OFF (with persisted baseline cache): restores 1200000, 0-7, 0-5!\n"
+        "    CpuPowerProfileController cRestartWithCache(p);\n"
+        "    auto rOn1 = cRestartWithCache.apply(true);\n"
+        "    assert(rOn1.ok && cRestartWithCache.lastAppliedDisplayOn() == 1);\n"
+        "    assert(readFile(p.policy4ScalingMax) == \"1200000\");\n"
+        "    assert(readFile(p.topAppCpus) == \"0-7\" && readFile(p.foregroundCpus) == \"0-5\");\n\n"
+        "    // 3d. Composer restart WHILE screen is OFF WITHOUT baseline cache (cache unlinked):\n"
+        "    //     MUST NOT latch 400000 or 0-3 as normal active baseline!\n"
+        "    assert(cRestartWithCache.apply(false).ok);\n"
+        "    unlink(p.baselineCache.c_str());\n"
+        "    CpuPowerProfileController cRestartNoCache(p);\n"
+        "    auto rOn2 = cRestartNoCache.apply(true);\n"
+        "    assert(rOn2.ok);\n"
+        "    assert(readFile(p.policy4ScalingMax) == \"1200000\");\n"
+        "    assert(readFile(p.topAppCpus) == \"0-7\" && readFile(p.foregroundCpus) == \"0-7\");\n"
+        "    std::printf(\"[PASS] v0.4.5 CpuPowerProfileController restart & verify tests OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    comp_exe = tmp_path / "test_v045_cpu_profile"
+    comp_sim_dir = tmp_path / "cpu_sim"
+    comp_sim_dir.mkdir()
+    rc = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(comp_harness), "-o", str(comp_exe)], capture_output=True, text=True)
+    assert rc.returncode == 0, f"v0.4.5 cpu profile test compile failed:\n{rc.stderr}"
+    run = subprocess.run([str(comp_exe), str(comp_sim_dir)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.5 CpuPowerProfileController restart & verify tests OK" in run.stdout
+    assert '"0-4"' not in comp_src, "composer_drm_bridge.cpp must not hardcode cpuset 0-4"
+
+    # 4. health21_bridge_service: immediate wake/plug refresh + silent uevent stall degradation & recovery
+    health_src = (BRIDGES_DIR / "health_bridge" / "health21_bridge_service.cpp").read_text(encoding="utf-8")
+    h_start = health_src.index("// BEGIN GW_A319_HOST_TESTABLE_TELEMETRY")
+    h_end = health_src.index("// END GW_A319_HOST_TESTABLE_TELEMETRY", h_start) + len("// END GW_A319_HOST_TESTABLE_TELEMETRY")
+    h_v45_harness = tmp_path / "test_v045_health_stall.cpp"
+    h_v45_harness.write_text(
+        "#include <algorithm>\n#include <cassert>\n#include <cerrno>\n#include <climits>\n"
+        "#include <cstdint>\n#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#include <string>\n\n"
+        + health_src[h_start:h_end] + "\n\n"
+        "int main() {\n"
+        "    HealthUpdateSchedule s(10000);\n"
+        "    s.setMode(true, false);\n"
+        "    assert(s.timeoutMs(10000, true) == 300000);\n"
+        "    // Screen-on / charger plug forces immediate 0ms refresh\n"
+        "    s.forceImmediate(12000);\n"
+        "    assert(s.timeoutMs(12000, false) == 0);\n"
+        "    s.updated(12000);\n"
+        "    // 2 missed uevent charging/level transitions trigger silent-stall degradation to 15s fallback\n"
+        "    assert(!s.noteFallbackObservedChange(true, false));\n"
+        "    assert(s.noteFallbackObservedChange(true, false));\n"
+        "    assert(s.ueventSilentDegraded && s.timeoutMs(12000, true) == 15000);\n"
+        "    // Real uevent clears degradation immediately\n"
+        "    s.event(15000);\n"
+        "    assert(!s.ueventSilentDegraded);\n"
+        "    s.updated(15000);\n"
+        "    assert(s.timeoutMs(15000, true) == 300000);\n"
+        "    std::printf(\"[PASS] v0.4.5 HealthUpdateSchedule wake & uevent stall recovery OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    h_v45_exe = tmp_path / "test_v045_health_stall"
+    rc = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror", str(h_v45_harness), "-o", str(h_v45_exe)], capture_output=True, text=True)
+    assert rc.returncode == 0, f"v0.4.5 health stall test compile failed:\n{rc.stderr}"
+    run = subprocess.run([str(h_v45_exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.5 HealthUpdateSchedule wake & uevent stall recovery OK" in run.stdout
+    for marker in ("CLOCK_BOOTTIME", "HealthDisplayOffWatcher", "ENOBUFS"):
+        assert marker in health_src, f"Missing {marker} in health21_bridge_service.cpp"
+
+    # 5. libbluetooth_shim.c: gw_bt_link_health_t (idle zero wakeups + active zombie link teardown + RX reset + TX error teardown)
+    bt_src = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
+    bt_start = bt_src.index("/* BEGIN GW_V045_HOST_TESTABLE_BT_LINK_HEALTH */")
+    bt_end = bt_src.index("/* END GW_V045_HOST_TESTABLE_BT_LINK_HEALTH */", bt_start) + len("/* END GW_V045_HOST_TESTABLE_BT_LINK_HEALTH */")
+    bt_v45_harness = tmp_path / "test_v045_bt_link_health.c"
+    bt_v45_harness.write_text(
+        "#include <assert.h>\n#include <stdint.h>\n#include <stdio.h>\n\n"
+        + bt_src[bt_start:bt_end] + "\n\n"
+        "int main(void) {\n"
+        "    gw_bt_link_health_t h;\n"
+        "    gw_bt_link_health_reset(&h, 1000);\n"
+        "    // Quiet overnight idle for 8 hours: infinite poll (-1) and never falsely stale\n"
+        "    assert(gw_bt_link_poll_timeout_ms(&h, 1000 + 8LL * 3600LL * 1000LL) == -1);\n"
+        "    assert(!gw_bt_link_is_stale(&h, 1000 + 8LL * 3600LL * 1000LL));\n"
+        "    // 1..2 unanswered TX frames stay infinite; 3rd arms finite deadline\n"
+        "    assert(!gw_bt_link_on_tx(&h, 10000, 1));\n"
+        "    assert(gw_bt_link_poll_timeout_ms(&h, 10000) == -1);\n"
+        "    assert(!gw_bt_link_on_tx(&h, 15000, 1));\n"
+        "    assert(gw_bt_link_poll_timeout_ms(&h, 15000) == -1);\n"
+        "    assert(!gw_bt_link_on_tx(&h, 20000, 1));\n"
+        "    assert(gw_bt_link_poll_timeout_ms(&h, 20000) == 35000);\n"
+        "    // Receiving RX resets unanswered TX state immediately\n"
+        "    gw_bt_link_on_rx(&h, 25000);\n"
+        "    assert(gw_bt_link_poll_timeout_ms(&h, 25000) == -1 && !gw_bt_link_is_stale(&h, 90000));\n"
+        "    // Half-open zombie link: >=3 unanswered TX past 45s triggers teardown & reconnect\n"
+        "    assert(!gw_bt_link_on_tx(&h, 100000, 1));\n"
+        "    assert(!gw_bt_link_on_tx(&h, 110000, 1));\n"
+        "    assert(!gw_bt_link_on_tx(&h, 120000, 1));\n"
+        "    assert(!gw_bt_link_is_stale(&h, 144999));\n"
+        "    assert(gw_bt_link_is_stale(&h, 145000));\n"
+        "    // 2 consecutive TX socket errors immediately mark link dead\n"
+        "    gw_bt_link_health_reset(&h, 200000);\n"
+        "    assert(!gw_bt_link_on_tx(&h, 201000, 0));\n"
+        "    assert(gw_bt_link_on_tx(&h, 202000, 0));\n"
+        "    printf(\"[PASS] v0.4.5 BT link health & zombie reconnect OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    bt_v45_exe = tmp_path / "test_v045_bt_link_health"
+    rc = subprocess.run([gcc, "-std=c11", "-Wall", "-Wextra", "-Werror", str(bt_v45_harness), "-o", str(bt_v45_exe)], capture_output=True, text=True)
+    assert rc.returncode == 0, f"v0.4.5 bt link health test compile failed:\n{rc.stderr}"
+    run = subprocess.run([str(bt_v45_exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.5 BT link health & zombie reconnect OK" in run.stdout
+    for marker in (
+        "CLOCK_BOOTTIME",
+        "g_ble_ind_fail_streak",
+        "shutdown(rf_proxy->bt_fd, SHUT_RDWR)",
+        'schedule_a319_bb15_adv_start("stale_ble_tx"',
+        'schedule_a319_bb15_adv_start("rfcomm_disconnect"',
+    ):
+        assert marker in bt_src, f"Missing {marker} in libbluetooth_shim.c"
+
+    # 6. SELinux minimal permissions + zero-wipe v0.4.4->v0.4.5 incremental patcher + baseband/Doze invariants
+    se_py = SELINUX_SCRIPT.read_text(encoding="utf-8")
+    for se_rule in (
+        "(allow gw_oww251_bridge self (capability2 (block_suspend wake_alarm)))",
+        '"sysfs_devices_system_cpu"',
+        'for cg_t in ("cgroup", "cgroup_v2"):',
+        "(allow gw_oww251_bridge {cg_t} (file (read write open getattr)))",
+    ):
+        assert se_rule in se_py, f"Missing SELinux rule {se_rule} in generate_202504_bridge.py"
+
+    patch_v45 = REPO_ROOT / "porting" / "oppo-watch-x3-cn" / "apply_patch_a318_v045.sh"
+    assert patch_v45.is_file() and os.access(patch_v45, os.X_OK), "apply_patch_a318_v045.sh must exist and be executable"
+    assert subprocess.run(["sh", "-n", str(patch_v45)], capture_output=True, text=True).returncode == 0
+    p_txt = patch_v45.read_text(encoding="utf-8")
+    for req in (
+        "#!/system/bin/sh",
+        'Currently booted inside DSU',
+        'V044_SYS_SHA="6ff47e7668a59c7db10fceb43b4bea849464c5edeff90344da48715d7abb1729"',
+        "system_a318_v044_to_v045.bdp",
+        "gsi_tool create-partition",
+        "--install-dir /data/gsi/dsu/",
+        "--partition-name system",
+        "VERSION=oww261-a318-stage2-v0.4.5",
+    ):
+        assert req in p_txt, f"Missing {req} in apply_patch_a318_v045.sh"
+    assert p_txt.index("CUR_SHA=") < p_txt.index("gsi_tool wipe"), "apply_patch_a318_v045.sh must validate CUR_SHA before gsi_tool wipe"
+
+    diag_txt = (OVERLAY_DIR / "gw_oww251_diag.sh").read_text(encoding="utf-8")
+    assert "com.heytap.wearable.notification" in diag_txt
+    assert "com.heytap.wearable.ancs" in diag_txt
+    assert "baseband_ws=" in diag_txt

@@ -1,0 +1,343 @@
+#!/system/bin/sh
+# =============================================================================
+# One-Tap Zero-Argument ZERO-WIPE Incremental Patcher:
+#   OPPO Watch X3 (OWW261 A.318 v0.4.4) -> v0.4.5
+#
+# Executes strictly on stock Samsung One UI Watch (never inside DSU).
+# Preserves userdata_gsi (pairing, apps, settings, watchfaces) by default when
+# an existing DSU is detected, replacing ONLY system_gsi via
+# `gsi_tool create-partition --install-dir /data/gsi/dsu/ --partition-name system`.
+# Existing v0.4.3 / v0.4.4 / v0.4.5 system_ext.img & product.img are accepted
+# seamlessly. Pass `--wipe` ONLY if you intentionally want a clean userdata wipe.
+#
+# New in OWW261 A.318 v0.4.5:
+#   - Unified sensor lifecycle & deadline-bounded FMQ watchdog (15s no-data stall
+#     detection, zero idle wakeups, no 5-min Compass kill while screen is ON,
+#     automatic screen-on recovery, TYPE_LIGHT re-prime + NaN guard)
+#   - Workout off-wrist HR pause + on-wrist auto-resume, paused-state background
+#     release, dead owner PID / binderDied cleanup, strict OpticalAfeArbiter
+#   - CLOCK_BOOTTIME + CLOCK_BOOTTIME_ALARM + wall-clock jump handling, real
+#     sleepModeActive scheduling + 22:00/08:00 boundary wait, zero fgBusy spin
+#   - Readback-verified CPU/cpuset profile with persisted baseline across
+#     Composer restarts + minimal SELinux sysfs_devices_system_cpu/cgroup/wake_alarm
+#   - Screen-off passive HCE/Card Emulation NFC listen mode (active poll paused),
+#     instant health charging/screen-on refresh, and BT stale-link recovery
+#
+# Usage on watch (no arguments needed; run from stock Samsung One UI Watch):
+#   sh /sdcard/oww261_a318_patch_v045/apply_patch_a318_v045.sh
+# Optional clean wipe:
+#   sh /sdcard/oww261_a318_patch_v045/apply_patch_a318_v045.sh --wipe
+# =============================================================================
+set -eu
+
+export PATH=/system/bin:/vendor/bin:/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:/sbin:/usr/bin:/bin
+unset LD_LIBRARY_PATH
+
+FORCE_WIPE=0
+for arg in "$@"; do
+    case "$arg" in
+        --wipe) FORCE_WIPE=1 ;;
+        -h|--help)
+            echo "Usage: sh $0 [--wipe]"
+            echo "  Default: preserves existing DSU userdata_gsi (only replaces system_gsi)."
+            echo "  --wipe : wipes existing DSU + userdata_gsi and runs fresh install.sh."
+            exit 0
+            ;;
+        *)
+            echo "[ERROR] Unknown argument: $arg (use --wipe for a clean wipe)" >&2
+            exit 2
+            ;;
+    esac
+done
+
+SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+SELF_ABS="${SELF_DIR}/$(basename "$0")"
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "[INFO] Requesting root via su..."
+    if [ "$FORCE_WIPE" -eq 1 ]; then
+        exec su -c "/system/bin/sh '${SELF_ABS}' --wipe"
+    else
+        exec su -c "/system/bin/sh '${SELF_ABS}'"
+    fi
+fi
+
+# Never run inside an active DSU; user must run from stock SM-L705F One UI Watch.
+GSI_STAT="$(gsi_tool status 2>&1 || true)"
+echo "[INFO] Current gsi_tool status: ${GSI_STAT}"
+if echo "$GSI_STAT" | grep -qi "running"; then
+    echo "[ERROR] Currently booted inside DSU! Please reboot back to stock Samsung One UI Watch first." >&2
+    exit 1
+fi
+
+PATCH_44_45="${SELF_DIR}/system_a318_v044_to_v045.bdp"
+APPLIER_SRC="${SELF_DIR}/blkdelta_apply"
+APPLIER_TMP="/data/local/tmp/oww_blkdelta_apply"
+
+V044_SYS_SHA="6ff47e7668a59c7db10fceb43b4bea849464c5edeff90344da48715d7abb1729"
+V043_SEXT_SHA="bf693e97400011d63d6acf79769f67d0c2f4797d317e74920dd5b6a4e4d134bb"
+V044_SEXT_SHA="78c37474b0eabd08384b06f9d6f45899b89472011e59ff5b9bc6f882307d3c74"
+V043_PROD_SHA="cb21efa657777d3d174488bfec51f821f844cc78180c67d7cbcbc22e424b3178"
+V044_PROD_SHA="531b0211b1d42ddb2bcb387f5eab7391c0494a7124907e8a45c845aff7eaa3be"
+
+# Release-stamped v0.4.5 target metadata (populated automatically by v045_release.env
+# shipped alongside system_a318_v044_to_v045.bdp, or stamped inline at release time).
+V045_SYS_SHA=""
+V045_SEXT_SHA=""
+V045_PROD_SHA=""
+V045_SYS_BYTES=""
+V045_SEXT_BYTES=""
+V045_PROD_BYTES=""
+
+if [ -f "${SELF_DIR}/v045_release.env" ]; then
+    # shellcheck source=/dev/null
+    . "${SELF_DIR}/v045_release.env"
+fi
+
+is_sha256() {
+    echo "$1" | grep -qE '^[0-9a-f]{64}$'
+}
+
+if ! is_sha256 "$V045_SYS_SHA"; then
+    echo "[ERROR] Missing valid V045_SYS_SHA in script or ${SELF_DIR}/v045_release.env!" >&2
+    echo "        Build the v0.4.5 DSU image first and package v045_release.env + system_a318_v044_to_v045.bdp." >&2
+    exit 1
+fi
+
+if [ ! -f "$PATCH_44_45" ] || [ ! -f "$APPLIER_SRC" ]; then
+    echo "[ERROR] Missing delta file (${PATCH_44_45}) or blkdelta_apply in ${SELF_DIR}" >&2
+    exit 1
+fi
+
+# 1. Auto-discover existing X3 A.318 DSU directory on watch (also supports X2->X3 patched folders)
+TARGET_DIR=""
+for cand in \
+    /sdcard/oww261_a318_stage2_v0.4.5 \
+    /sdcard/Download/oww261_a318_stage2_v0.4.5 \
+    /storage/emulated/0/oww261_a318_stage2_v0.4.5 \
+    /sdcard/oww261_a318_stage2_v0.4.4 \
+    /sdcard/Download/oww261_a318_stage2_v0.4.4 \
+    /storage/emulated/0/oww261_a318_stage2_v0.4.4 \
+    /sdcard/oww261_a318_stage2_v0.4.3 \
+    /sdcard/Download/oww261_a318_stage2_v0.4.3 \
+    /storage/emulated/0/oww261_a318_stage2_v0.4.3 \
+    /sdcard/oww251_a319_stage2_v0.4.2 \
+    /sdcard/Download/oww251_a319_stage2_v0.4.2 \
+    /sdcard/oww251_a319_stage2_v0.3.1 \
+    /sdcard/Download/oww251_a319_stage2_v0.3.1 \
+    /storage/emulated/0/oww251_a319_stage2_v0.3.1; do
+    if [ -f "${cand}/system.img" ] && [ -f "${cand}/system_ext.img" ] && \
+       [ -f "${cand}/product.img" ] && [ -f "${cand}/dsu_install_on_watch.sh" ]; then
+        TARGET_DIR="$cand"
+        break
+    fi
+done
+
+if [ -z "$TARGET_DIR" ]; then
+    for cand in /sdcard/* /sdcard/Download/* /sdcard/*/*; do
+        if [ -f "${cand}/system.img" ] && [ -f "${cand}/dsu_install_on_watch.sh" ] && \
+           [ -f "${cand}/MANIFEST.env" ] && \
+           grep -qE 'oww261-a318-stage2-v0\.4\.[345]' "${cand}/MANIFEST.env" 2>/dev/null; then
+            TARGET_DIR="$cand"
+            break
+        fi
+    done
+fi
+
+if [ -z "$TARGET_DIR" ]; then
+    echo "[ERROR] Cannot find existing oww261_a318_stage2 (v0.4.4) folder on /sdcard!" >&2
+    echo "        Please keep your extracted X3 v0.4.4 folder on /sdcard." >&2
+    exit 1
+fi
+
+HAS_EXISTING_DSU=0
+if echo "$GSI_STAT" | grep -qiE "installed|enabled|disabled"; then
+    HAS_EXISTING_DSU=1
+fi
+KEEP_USERDATA=0
+if [ "$HAS_EXISTING_DSU" -eq 1 ] && [ "$FORCE_WIPE" -eq 0 ]; then
+    KEEP_USERDATA=1
+fi
+
+echo "========================================================================"
+echo " OPPO Watch X3 (OWW261 A.318) Patcher: v0.4.4 -> v0.4.5"
+echo " Target folder: ${TARGET_DIR}"
+if [ "$KEEP_USERDATA" -eq 1 ]; then
+    echo " Install mode : ZERO-WIPE (keeps userdata_gsi: pairing/apps/settings intact!)"
+elif [ "$FORCE_WIPE" -eq 1 ]; then
+    echo " Install mode : CLEAN WIPE (--wipe requested; recreating userdata_gsi)"
+else
+    echo " Install mode : FRESH INSTALL (no existing DSU detected)"
+fi
+echo "========================================================================"
+
+# 2. Validate current images BEFORE modifying anything (or wiping DSU)
+echo "[INFO] Detecting current system.img version (SHA-256)..."
+CUR_SHA="$(sha256sum "${TARGET_DIR}/system.img" | awk '{print $1}')"
+echo "[INFO] Current system.img SHA-256: ${CUR_SHA}"
+
+NEED_SYS_PATCH=0
+if [ "$CUR_SHA" = "$V045_SYS_SHA" ]; then
+    echo "[PASS] system.img is already at X3 A.318 v0.4.5; skipping delta apply."
+elif [ "$CUR_SHA" = "$V044_SYS_SHA" ]; then
+    NEED_SYS_PATCH=1
+else
+    echo "[ERROR] Unsupported system.img SHA-256: ${CUR_SHA}" >&2
+    echo "        This patch supports X3 A.318 v0.4.4 (${V044_SYS_SHA})." >&2
+    echo "        Upgrade to X3 v0.4.4 first (apply_patch_a318_v044.sh) or use the full v0.4.5 bundle." >&2
+    echo "[INFO] Existing DSU installation & userdata were NOT modified." >&2
+    exit 1
+fi
+
+SEXT_SHA="$(sha256sum "${TARGET_DIR}/system_ext.img" | awk '{print $1}')"
+if [ "$SEXT_SHA" != "$V043_SEXT_SHA" ] && [ "$SEXT_SHA" != "$V044_SEXT_SHA" ] && \
+   { [ -z "$V045_SEXT_SHA" ] || [ "$SEXT_SHA" != "$V045_SEXT_SHA" ]; }; then
+    echo "[ERROR] Unsupported system_ext.img SHA-256: ${SEXT_SHA}" >&2
+    echo "[INFO] Existing DSU installation & userdata were NOT modified." >&2
+    exit 1
+fi
+
+PROD_SHA="$(sha256sum "${TARGET_DIR}/product.img" | awk '{print $1}')"
+if [ "$PROD_SHA" != "$V043_PROD_SHA" ] && [ "$PROD_SHA" != "$V044_PROD_SHA" ] && \
+   { [ -z "$V045_PROD_SHA" ] || [ "$PROD_SHA" != "$V045_PROD_SHA" ]; }; then
+    echo "[ERROR] Unsupported product.img SHA-256: ${PROD_SHA}" >&2
+    echo "[INFO] Existing DSU installation & userdata were NOT modified." >&2
+    exit 1
+fi
+
+# Stage helpers
+for helper in reboot_to_dsu.sh skip_oobe.sh grab_hw_touch_logs.sh; do
+    if [ -f "${SELF_DIR}/${helper}" ]; then
+        cp -f "${SELF_DIR}/${helper}" "${TARGET_DIR}/${helper}" 2>/dev/null || true
+        cp -f "${SELF_DIR}/${helper}" "/sdcard/${helper}" 2>/dev/null || true
+    fi
+done
+
+gsi_tool cancel 2>/dev/null || true
+if [ "$FORCE_WIPE" -eq 1 ]; then
+    echo "[INFO] --wipe specified: clearing prior DSU + userdata_gsi..."
+    gsi_tool wipe 2>/dev/null || true
+fi
+
+ORIG_ENFORCE="$(getenforce 2>/dev/null || echo Unknown)"
+cleanup() {
+    rm -f "$APPLIER_TMP" 2>/dev/null || true
+    if [ "$ORIG_ENFORCE" = "Enforcing" ]; then
+        setenforce 1 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT INT TERM
+
+if [ "$NEED_SYS_PATCH" -eq 1 ]; then
+    AVAIL_KB="$(df -Pk "$TARGET_DIR" 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)"
+    case "${AVAIL_KB:-}" in
+        ''|*[!0-9]*) AVAIL_KB=0 ;;
+    esac
+    if [ "$AVAIL_KB" -gt 0 ] && [ "$AVAIL_KB" -lt 1950000 ]; then
+        echo "[ERROR] Not enough free space in ${TARGET_DIR}: $((AVAIL_KB / 1024)) MiB free, need >= 1905 MiB." >&2
+        echo "        Your existing DSU & userdata_gsi were NOT touched." >&2
+        exit 1
+    fi
+
+    cp "$APPLIER_SRC" "$APPLIER_TMP"
+    chmod 0755 "$APPLIER_TMP"
+
+    echo "[INFO] Applying fast delta (X3 A.318 v0.4.4 -> v0.4.5)..."
+    "$APPLIER_TMP" "${TARGET_DIR}/system.img" "$PATCH_44_45" "${TARGET_DIR}/system.img"
+    rm -f "$APPLIER_TMP" 2>/dev/null || true
+
+    NEW_SHA="$(sha256sum "${TARGET_DIR}/system.img" | awk '{print $1}')"
+    if [ "$NEW_SHA" != "$V045_SYS_SHA" ]; then
+        echo "[ERROR] Patched system.img SHA-256 mismatch: ${NEW_SHA} != ${V045_SYS_SHA}" >&2
+        exit 1
+    fi
+fi
+
+SYS_BYTES="$(stat -c%s "${TARGET_DIR}/system.img" | tr -d '[:space:]')"
+SEXT_BYTES="$(stat -c%s "${TARGET_DIR}/system_ext.img" | tr -d '[:space:]')"
+PROD_BYTES="$(stat -c%s "${TARGET_DIR}/product.img" | tr -d '[:space:]')"
+[ -n "$V045_SYS_BYTES" ] || V045_SYS_BYTES="$SYS_BYTES"
+[ -n "$V045_SEXT_BYTES" ] || V045_SEXT_BYTES="$SEXT_BYTES"
+[ -n "$V045_PROD_BYTES" ] || V045_PROD_BYTES="$PROD_BYTES"
+
+# 3. Update SHA256SUMS.txt, MANIFEST.env, and install.sh in target folder
+cat > "${TARGET_DIR}/SHA256SUMS.txt" <<EOF
+${V045_SYS_SHA}  system.img
+${SEXT_SHA}  system_ext.img
+${PROD_SHA}  product.img
+EOF
+
+cat > "${TARGET_DIR}/MANIFEST.env" <<EOF
+DONOR=oppo-watch-x3-cn-oww261-11-a.318
+TARGET=sm-l705f-l705fxxs3bzf4
+VERSION=oww261-a318-stage2-v0.4.5
+MILESTONE=STAGE2_COLOROS17_OWW261_A318_V045_LIFECYCLE_CLOCK_CPU_SELINUX_NFC_BT
+STATUS=STAGE2_OWW261_A318_V045_INCREMENTAL_PATCHED
+FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-fec2-rsa4096
+SYSTEM_BYTES=${V045_SYS_BYTES}
+SYSTEM_EXT_BYTES=${V045_SEXT_BYTES}
+PRODUCT_BYTES=${V045_PROD_BYTES}
+EOF
+
+if [ -f "${SELF_DIR}/install.sh" ]; then
+    cp -f "${SELF_DIR}/install.sh" "${TARGET_DIR}/install.sh"
+fi
+
+echo ""
+echo "[PASS] system.img verified at OPPO Watch X3 A.318 v0.4.5!"
+
+# 4. Install into DSU: ZERO-WIPE in-place system_gsi replacement when existing DSU is present
+if [ "$KEEP_USERDATA" -eq 1 ]; then
+    echo "[INFO] Performing ZERO-WIPE in-place update of system_gsi (${SYS_BYTES} bytes)..."
+    echo "[INFO] userdata_gsi, system_ext_gsi, and product_gsi will NOT be erased!"
+
+    CUR_CTX="$(cat /proc/self/attr/current 2>/dev/null | tr -d '\0' || id -Z 2>/dev/null || echo unknown)"
+    CUR_DOM="$(echo "$CUR_CTX" | sed -n 's/^[^:]*:[^:]*:\([^:]*\):.*/\1/p')"
+    [ -n "$CUR_DOM" ] || CUR_DOM="su"
+
+    if [ "$ORIG_ENFORCE" = "Enforcing" ]; then
+        setenforce 0 2>/dev/null || true
+    fi
+    NOW_ENFORCE="$(getenforce 2>/dev/null || echo Unknown)"
+    if [ "$NOW_ENFORCE" = "Enforcing" ]; then
+        RULES="allow gsid $CUR_DOM fd use; allow gsid $CUR_DOM fifo_file { read getattr ioctl }; allow gsid fuse file { read getattr ioctl }; allow gsid media_rw_data_file file { read getattr ioctl }; allow gsid shell_data_file file { read getattr ioctl }; allow gsid sdcardfs file { read getattr ioctl }; allow gsid vfat file { read getattr ioctl }; allow gsid tmpfs file { read getattr ioctl }; allow $CUR_DOM gsid binder { call transfer }; allow gsid $CUR_DOM binder { call transfer }"
+        for tool in /data/adb/ksud /data/adb/ksu/bin/ksud /data/adb/apd /data/adb/ap/bin/magiskpolicy /system/bin/ksud /vendor/bin/ksud; do
+            if [ -x "$tool" ]; then
+                case "$(basename "$tool")" in
+                    ksud|apd) "$tool" sepolicy patch "$RULES" && break || true ;;
+                    magiskpolicy) "$tool" --live "$RULES" && break || true ;;
+                esac
+            fi
+        done
+    fi
+
+    if ! gsi_tool create-partition \
+            --install-dir /data/gsi/dsu/ \
+            --partition-name system \
+            --size "$SYS_BYTES" < "${TARGET_DIR}/system.img"; then
+        echo "" >&2
+        echo "[ERROR] Zero-wipe system_gsi replacement failed (likely insufficient free /data space)!" >&2
+        echo "[SAFE]  Your userdata_gsi was NOT wiped! system.img on /sdcard is already patched to v0.4.5." >&2
+        echo "[HINT]  Option A (keep all data): free ~1.9 GiB on /sdcard and re-run this script." >&2
+        echo "[HINT]  Option B (clean wipe)   : run 'sh ${SELF_ABS} --wipe'." >&2
+        exit 1
+    fi
+
+    echo "[INFO] Confirming single-boot (one-shot) safety mode..."
+    gsi_tool enable --single-boot 2>/dev/null || true
+    echo ""
+    echo "========================================================================"
+    echo "[SUCCESS] ZERO-WIPE update to OPPO Watch X3 A.318 v0.4.5 complete!"
+    echo "          userdata_gsi (pairing, apps, watchfaces, settings) PRESERVED!"
+    echo "Final gsi_tool status:"
+    gsi_tool status || true
+    echo ""
+    echo "NEXT STEPS:"
+    echo "  1. Keep watch on charger (>= 50% battery) and run: reboot"
+    echo "  2. If anything goes wrong, hold Home+Back (~10s) to return to stock."
+    echo "========================================================================"
+    exit 0
+fi
+
+echo "[INFO] Running full X3 DSU install via ${TARGET_DIR}/install.sh ..."
+/system/bin/sh "${TARGET_DIR}/install.sh"
