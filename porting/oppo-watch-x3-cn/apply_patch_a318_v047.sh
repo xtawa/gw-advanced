@@ -200,17 +200,21 @@ if [ "$FORCE_WIPE" -eq 0 ] && [ "$HAS_EXISTING_DSU" -ne 1 ]; then
     exit 1
 fi
 
+PATCH_43_47="${SELF_DIR}/system_a318_v043_to_v047.bdp"
+PATCH_44_47="${SELF_DIR}/system_a318_v044_to_v047.bdp"
 PATCH_46_47="${SELF_DIR}/system_a318_v046_to_v047.bdp"
 APPLIER_SRC="${SELF_DIR}/blkdelta_apply"
 APPLIER_TMP="${TMP_ROOT}/oww_blkdelta_apply"
 
+V043_SYS_SHA="4c20d09003ea57b7dd7f825e777cf3fb95fc259a2a5bd165da298f4a03f10c1c"
+V044_SYS_SHA="6ff47e7668a59c7db10fceb43b4bea849464c5edeff90344da48715d7abb1729"
 V043_SEXT_SHA="bf693e97400011d63d6acf79769f67d0c2f4797d317e74920dd5b6a4e4d134bb"
 V044_SEXT_SHA="78c37474b0eabd08384b06f9d6f45899b89472011e59ff5b9bc6f882307d3c74"
 V043_PROD_SHA="cb21efa657777d3d174488bfec51f821f844cc78180c67d7cbcbc22e424b3178"
 V044_PROD_SHA="531b0211b1d42ddb2bcb387f5eab7391c0494a7124907e8a45c845aff7eaa3be"
 
-# Release-stamped v0.4.6 -> v0.4.7 metadata (populated automatically by v047_release.env
-# shipped alongside system_a318_v046_to_v047.bdp, or stamped inline at release time).
+# Release-stamped v0.4.3 / v0.4.4 / v0.4.6 -> v0.4.7 metadata (populated automatically by
+# v047_release.env shipped alongside the .bdp delta(s), or stamped inline at release time).
 V046_SYS_SHA=""
 V046_SEXT_SHA=""
 V046_PROD_SHA=""
@@ -230,20 +234,34 @@ is_sha256() {
     echo "$1" | grep -qE '^[0-9a-f]{64}$'
 }
 
-if ! is_sha256 "$V046_SYS_SHA" || ! is_sha256 "$V047_SYS_SHA"; then
-    echo "[ERROR] Missing valid V046_SYS_SHA or V047_SYS_SHA in script or ${SELF_DIR}/v047_release.env!" >&2
-    echo "        Build the v0.4.7 DSU image first and package v047_release.env + system_a318_v046_to_v047.bdp." >&2
+HAS_ANY_BASE=0
+if is_sha256 "$V046_SYS_SHA" && [ -f "$PATCH_46_47" ]; then
+    HAS_ANY_BASE=1
+fi
+if is_sha256 "$V044_SYS_SHA" && [ -f "$PATCH_44_47" ]; then
+    HAS_ANY_BASE=1
+fi
+if is_sha256 "$V043_SYS_SHA" && [ -f "$PATCH_43_47" ]; then
+    HAS_ANY_BASE=1
+fi
+
+if ! is_sha256 "$V047_SYS_SHA" || [ "$HAS_ANY_BASE" -ne 1 ]; then
+    echo "[ERROR] Missing valid V047_SYS_SHA or matching base SHA + .bdp delta in ${SELF_DIR}!" >&2
+    echo "        Build the v0.4.7 DSU image first and package v047_release.env + .bdp delta(s)." >&2
     exit 1
 fi
 
-if [ ! -f "$PATCH_46_47" ] || [ ! -f "$APPLIER_SRC" ]; then
-    echo "[ERROR] Missing delta file (${PATCH_46_47}) or blkdelta_apply in ${SELF_DIR}" >&2
+if [ ! -f "$APPLIER_SRC" ]; then
+    echo "[ERROR] Missing blkdelta_apply in ${SELF_DIR}" >&2
     exit 1
 fi
 
 # 1. Auto-discover matching X3 A.318 DSU directory by verifying system.img SHA-256 across ALL
 #    candidate folders (never blindly stopping at the first stale directory!).
 EXACT_SRC_DIR=""
+EXACT_SRC_SHA=""
+EXACT_SRC_PATCH=""
+EXACT_SRC_LABEL=""
 ALREADY_DST_DIR=""
 SEEN_DIRS=""
 MISMATCH_REPORT=""
@@ -266,8 +284,27 @@ ${_canon}"
     _sha="$(sha256sum "${_canon}/system.img" | awk '{print $1}')"
     if [ "$_sha" = "$V047_SYS_SHA" ]; then
         [ -n "$ALREADY_DST_DIR" ] || ALREADY_DST_DIR="$_canon"
-    elif [ "$_sha" = "$V046_SYS_SHA" ]; then
-        [ -n "$EXACT_SRC_DIR" ] || EXACT_SRC_DIR="$_canon"
+    elif is_sha256 "$V046_SYS_SHA" && [ -f "$PATCH_46_47" ] && [ "$_sha" = "$V046_SYS_SHA" ]; then
+        if [ -z "$EXACT_SRC_DIR" ]; then
+            EXACT_SRC_DIR="$_canon"
+            EXACT_SRC_SHA="$V046_SYS_SHA"
+            EXACT_SRC_PATCH="$PATCH_46_47"
+            EXACT_SRC_LABEL="v0.4.6"
+        fi
+    elif is_sha256 "$V044_SYS_SHA" && [ -f "$PATCH_44_47" ] && [ "$_sha" = "$V044_SYS_SHA" ]; then
+        if [ -z "$EXACT_SRC_DIR" ]; then
+            EXACT_SRC_DIR="$_canon"
+            EXACT_SRC_SHA="$V044_SYS_SHA"
+            EXACT_SRC_PATCH="$PATCH_44_47"
+            EXACT_SRC_LABEL="v0.4.4"
+        fi
+    elif is_sha256 "$V043_SYS_SHA" && [ -f "$PATCH_43_47" ] && [ "$_sha" = "$V043_SYS_SHA" ]; then
+        if [ -z "$EXACT_SRC_DIR" ]; then
+            EXACT_SRC_DIR="$_canon"
+            EXACT_SRC_SHA="$V043_SYS_SHA"
+            EXACT_SRC_PATCH="$PATCH_43_47"
+            EXACT_SRC_LABEL="v0.4.3"
+        fi
     else
         MISMATCH_REPORT="${MISMATCH_REPORT}
   - ${_canon} (system.img sha256=${_sha})"
@@ -305,15 +342,16 @@ NEED_SYS_PATCH=0
 if [ -n "$ALREADY_DST_DIR" ]; then
     TARGET_DIR="$ALREADY_DST_DIR"
     CUR_SHA="$V047_SYS_SHA"
+    EXACT_SRC_LABEL="v0.4.7"
     NEED_SYS_PATCH=0
 elif [ -n "$EXACT_SRC_DIR" ]; then
     TARGET_DIR="$EXACT_SRC_DIR"
-    CUR_SHA="$V046_SYS_SHA"
+    CUR_SHA="$EXACT_SRC_SHA"
     NEED_SYS_PATCH=1
 fi
 
 if [ -z "$TARGET_DIR" ]; then
-    echo "[ERROR] Cannot find any folder with matching X3 A.318 v0.4.6 (${V046_SYS_SHA}) or v0.4.7 (${V047_SYS_SHA}) system.img on ${SDCARD_ROOT}!" >&2
+    echo "[ERROR] Cannot find any folder with matching X3 A.318 base or v0.4.7 (${V047_SYS_SHA}) system.img on ${SDCARD_ROOT}!" >&2
     if [ -n "$MISMATCH_REPORT" ]; then
         echo "[INFO] Scanned non-matching DSU directories:${MISMATCH_REPORT}" >&2
     fi
@@ -327,7 +365,7 @@ if [ "$FORCE_WIPE" -eq 0 ]; then
 fi
 
 echo "========================================================================"
-echo " OPPO Watch X3 (OWW261 A.318) Patcher: v0.4.6 -> v0.4.7"
+echo " OPPO Watch X3 (OWW261 A.318) Patcher: ${EXACT_SRC_LABEL} -> v0.4.7"
 echo " Target folder: ${TARGET_DIR}"
 if [ "$KEEP_USERDATA" -eq 1 ]; then
     echo " Install mode : ZERO-WIPE (keeps userdata_gsi: pairing/apps/settings intact!)"
@@ -397,8 +435,8 @@ if [ "$NEED_SYS_PATCH" -eq 1 ]; then
     cp "$APPLIER_SRC" "$APPLIER_TMP"
     chmod 0755 "$APPLIER_TMP"
 
-    echo "[INFO] Applying fast delta (X3 A.318 v0.4.6 -> v0.4.7)..."
-    "$APPLIER_TMP" "${TARGET_DIR}/system.img" "$PATCH_46_47" "${TARGET_DIR}/system.img"
+    echo "[INFO] Applying fast delta (X3 A.318 ${EXACT_SRC_LABEL} -> v0.4.7)..."
+    "$APPLIER_TMP" "${TARGET_DIR}/system.img" "$EXACT_SRC_PATCH" "${TARGET_DIR}/system.img"
     rm -f "$APPLIER_TMP" 2>/dev/null || true
 
     NEW_SHA="$(sha256sum "${TARGET_DIR}/system.img" | awk '{print $1}')"

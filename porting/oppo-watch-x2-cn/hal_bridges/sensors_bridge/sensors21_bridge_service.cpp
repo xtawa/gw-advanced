@@ -4693,8 +4693,9 @@ static bool runSelfTest() {
             return false;
         }
         // DCC AFE BUSY (SpO2 still ON) MUST abort immediately without enabling ECG!
+        // Keep d.hr = true so Phase 2 leaves HR active for the subsequent preempt-abort check.
         bool ecgTouched = false;
-        d.hr = false;
+        d.hr = true;
         d.ecg = true;
         rec.updateDesired(h, d);
         int32_t busyRc = rec.reconcile(
