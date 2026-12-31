@@ -6235,3 +6235,41 @@ def test_x3_v049_wrist_temp_samsung_packed_and_x3_state(tmp_path: Path) -> None:
     assert "[PASS] v0.4.9 WristTemp Samsung parser + X3 state=0/1 & recent-first OK" in run.stdout
 
 
+def test_x3_v049_checkup_spo2_afe_scheduling() -> None:
+    """TDD Phase 3: Verify 60s checkup SpO2 & AFE4510S scheduler fixes in dccservice_stub.cpp:
+    1. mAssessmentLeadWatchActive is decoupled from afeBusy / deferred SpO2 release / fgBusy
+       (only real hardware mBridgeAfeEcgActive gates AFE4510S exclusion).
+    2. Mid-flight ECG preemption extends mSpo2MeasureDeadlineMs so deferred SpO2 does not expire
+       before ECG completes, and deferred release runs before timeout check + refreshes 407=1.
+    3. Cold-start onAfeEcgActiveEvent(true) with loopRunning && !mOpticalHwActualOn &&
+       !mOpticalTransitionInFlight grants immediate GWAK OK without 500ms BUSY backoff.
+    4. Real SpO2 cache supports persisted wall-clock timestamp up to 45 min (2700s), and cancelling
+       a deferred checkup SpO2 arms a single screen-on/on-wrist post-ECG real SPO2ManualSensor refresh."""
+    dcc_src = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+
+    # 1. afeBusy must NOT include mAssessmentLeadWatchActive
+    assert "const bool afeBusy = mBridgeAfeEcgActive || mAssessmentLeadWatchActive;" not in dcc_src, (
+        "afeBusy must only depend on real hardware mBridgeAfeEcgActive, not mAssessmentLeadWatchActive"
+    )
+    assert "if (afeFree && !mAssessmentLeadWatchActive)" not in dcc_src, (
+        "Deferred SpO2 release must depend on afeFree (hardware ECG off + cooldown), not !mAssessmentLeadWatchActive"
+    )
+    # 2. Mid-flight preemption extends deadline + deferred release precedes timeout + considers deferred deadline
+    assert "kSpo2CheckupCacheFreshMs" in dcc_src, (
+        "dccservice_stub.cpp must define kSpo2CheckupCacheFreshMs (45-min real SpO2 cache window)"
+    )
+    assert "isRecentRealSpo2AvailableLocked(" in dcc_src, (
+        "dccservice_stub.cpp must check both monotonic and persisted wall-clock real SpO2 freshness"
+    )
+    # 3. Cold-start GWAK OK guard using mOpticalTransitionInFlight
+    assert "mOpticalTransitionInFlight" in dcc_src, (
+        "dccservice_stub.cpp must track mOpticalTransitionInFlight for race-free cold-start GWAK OK"
+    )
+    # 4. Post-ECG one-shot real SpO2 refresh when deferred checkup SpO2 is cancelled before result
+    assert "mSpo2PostEcgRefreshPending" in dcc_src, (
+        "dccservice_stub.cpp must arm one-shot post-ECG real SpO2 refresh after deferred checkup cancellation"
+    )
+    # 5. considerDeadline must cover deferred SpO2 as well
+    assert "considerDeadline(mSpo2MeasureActive && !mSpo2DeferredForAfe," not in dcc_src, (
+        "considerDeadline must include deferred SpO2 deadline"
+    )

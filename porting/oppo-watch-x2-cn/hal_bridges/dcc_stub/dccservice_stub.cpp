@@ -289,6 +289,8 @@ static constexpr int64_t kHrFreshOffbodyGraceMs = 5000;     // Grace window even
 static constexpr int64_t kHrOneShotTimeoutMs = 12000;       // Brief on-demand HR cap (never armed by read-only stats)
 static constexpr int64_t kSportPreWarmMaxMs = 20000;        // Non-extendable cap on sport prep screen if user backs out
 static constexpr int64_t kSpo2MeasureMaxDurationMs = 45000; // Non-extendable safety cap + honest timeout for SpO2 manual measure
+static constexpr int64_t kSpo2CheckupCacheFreshMs = 2700000; // 45-min real SpO2 cache (monotonic or persisted) during active ECG
+static constexpr int64_t kSpo2PostEcgRefreshWindowMs = 150000; // Max wait for ECG end to run 1 post-checkup real SpO2 refresh
 static constexpr int64_t kSpo2OpticalWarmupMs = 5000;       // Red/IR PPG AGC settle before surfacing LOWSQ/MOTION warning
 static constexpr int64_t kSpo2ReminderMinIntervalMs = 2500; // Throttle genuine MOTION/LOWSQ reminders
 static constexpr int64_t kHrvMeasureMaxDurationMs = 65000;  // Non-extendable safety cap for HRV/Stress & 60s checkup
@@ -3267,6 +3269,11 @@ public:
             }
             out.anyStopped = true;
         }
+        if (mSpo2PostEcgRefreshPending) {
+            mSpo2PostEcgRefreshPending = false;
+            mSpo2PostEcgRefreshDeadlineMs = 0;
+            out.anyStopped = true;
+        }
         if (mHrvMeasureActive) {
             mHrvMeasureActive = false;
             mHrvMeasureDeadlineMs = 0;
@@ -4465,13 +4472,14 @@ public:
                         mHrOneShotDeadlineMs = 0;
                         mTempOneShotPending = false;
                         mTempDeadlineMs = 0;
-                        const bool afeBusy = mBridgeAfeEcgActive || mAssessmentLeadWatchActive;
+                        mSpo2PostEcgRefreshPending = false;
+                        mSpo2PostEcgRefreshDeadlineMs = 0;
+                        const bool afeBusy = mBridgeAfeEcgActive;
                         if (afeBusy) {
                             // Never enable Samsung SPO2ManualSensor(35) concurrently with AFE4510S ECG/PWV!
                             // Doing so triggers CHUB '[ECG]E Mode:3' register storm -> Nanohub Silent Reset (RC:4).
-                            if (mLatestSpo2Pct >= 70u && mLatestSpo2Pct <= 100u &&
-                                mLatestSpo2MonoMs > 0 && (nowMs - mLatestSpo2MonoMs) < 900000LL) {
-                                // Return recent real Samsung SpO2 (<15 min old) cleanly without contending with ECG.
+                            if (isRecentRealSpo2AvailableLocked(nowMs, nowSec)) {
+                                // Return recent real Samsung SpO2 (<=45 min old, monotonic or persisted) without contending with ECG.
                                 emitFreshRealSpo2 = true;
                                 freshSpo2Pct = mLatestSpo2Pct;
                                 freshAltM = mHasBaro ? mCurAlt.altitudeM : 0;
@@ -4506,6 +4514,11 @@ public:
                         mSensorConfigDirty = true;
                         wake = true;
                     } else {
+                        if (mSpo2MeasureActive && mSpo2DeferredForAfe && !mSpo2GotResult &&
+                            !displayOff && mHasOffbody && mOnWristState == 1u) {
+                            mSpo2PostEcgRefreshPending = true;
+                            mSpo2PostEcgRefreshDeadlineMs = nowMs + kSpo2PostEcgRefreshWindowMs;
+                        }
                         mSpo2MeasureActive = false;
                         mSpo2DeferredForAfe = false;
                         mSpo2MeasureDeadlineMs = 0;
@@ -5413,11 +5426,21 @@ public:
                     mBgSpo2ProbeActive = false;
                     if (mSpo2MeasureActive) {
                         mSpo2DeferredForAfe = true;
+                        const int64_t minDefDeadline = nowMs + kSpo2MeasureMaxDurationMs + 75000LL;
+                        if (mSpo2MeasureDeadlineMs < minDefDeadline) {
+                            mSpo2MeasureDeadlineMs = minDefDeadline;
+                        }
                     }
                 } else {
                     mLastAfeEcgOffMs = nowMs;
                 }
                 mSensorConfigDirty = true;
+            }
+            // Fast-path cold-start grant: if the worker loop is live, zero optical sensors are
+            // actually ON, and no optical transition is in flight, AFE4510S is already guaranteed idle.
+            if (active && mSensorLoopRunning && mBridgeAfeEcgActive && mAfeRequestGen == reqGen &&
+                !mOpticalHwActualOn && !mOpticalTransitionInFlight) {
+                mAfeReconciledGen = reqGen;
             }
         }
         if (changed || (active && loopRunning)) {
@@ -6206,6 +6229,7 @@ private:
                 bool wantHrv = false;
                 bool wantAssessmentLead = false;
                 bool reprimeOffbody = false;
+                bool emitDeferredSpo2OnWrist = false;
                 bool emitSpo2Timeout = false;
                 int32_t spo2TimeoutAlt = 0;
                 bool emitHrvTimeout = false;
@@ -6261,6 +6285,26 @@ private:
                         ALOGI("SensorHubBridge: SkinTemp one-shot window expired without sample; retry eligible in %llds",
                               static_cast<long long>(kTempRetryCooldownMs / 1000LL));
                     }
+
+                    // Strict AFE4510S mutual exclusion: never run SemSensor SpO2/HRV/HR while hardware ECG is active or settling.
+                    // Check deferred SpO2 release BEFORE expiry so a deferred request whose ECG just ended resumes cleanly!
+                    const bool afeCooldownReady =
+                        (mLastAfeEcgOffMs == 0 || (nowMs - mLastAfeEcgOffMs) >= kAfeEcgCooldownMs);
+                    const bool afeFree = !mBridgeAfeEcgActive && afeCooldownReady;
+                    if (mSpo2MeasureActive && mSpo2DeferredForAfe) {
+                        if (afeFree) {
+                            mSpo2DeferredForAfe = false;
+                            mReprimeOffbodyPending = true;
+                            mSpo2UiRefreshed = false;
+                            mSpo2MeasureStartMs = nowMs;
+                            mSpo2MeasureDeadlineMs = nowMs + kSpo2MeasureMaxDurationMs;
+                            emitDeferredSpo2OnWrist = (uiWristStatusLocked() == 1u);
+                            ALOGI("SensorHubBridge: AFE4510S ECG idle; releasing deferred SpO2 measure");
+                        } else if (!mBridgeAfeEcgActive) {
+                            waitAfeCooldown = true;
+                        }
+                    }
+
                     if (mSpo2MeasureActive && mSpo2MeasureDeadlineMs > 0 && nowMs >= mSpo2MeasureDeadlineMs) {
                         mSpo2MeasureActive = false;
                         mSpo2DeferredForAfe = false;
@@ -6288,6 +6332,11 @@ private:
                         mAssessmentLeadWatchActive = false;
                         mAssessmentLeadWatchDeadlineMs = 0;
                         ALOGI("SensorHubBridge: 60s Assessment ECG lead-on watch timeout; stopped");
+                    }
+                    if (mSpo2PostEcgRefreshPending && mSpo2PostEcgRefreshDeadlineMs > 0 &&
+                        nowMs >= mSpo2PostEcgRefreshDeadlineMs) {
+                        mSpo2PostEcgRefreshPending = false;
+                        mSpo2PostEcgRefreshDeadlineMs = 0;
                     }
                     if (mSportPreWarmDeadlineMs > 0 && nowMs >= mSportPreWarmDeadlineMs) {
                         mSportPreWarmDeadlineMs = 0;
@@ -6320,20 +6369,27 @@ private:
                     // Validate active workout against dead owner PID and abandoned pause/off-wrist caps.
                     (void)validateSportSessionLocked(nowMs);
 
-                    // Strict AFE4510S mutual exclusion: never run SemSensor SpO2/HRV/HR while ECG is active or settling.
-                    const bool afeCooldownReady =
-                        (mLastAfeEcgOffMs == 0 || (nowMs - mLastAfeEcgOffMs) >= kAfeEcgCooldownMs);
-                    const bool afeFree = !mBridgeAfeEcgActive && afeCooldownReady;
-                    if (mSpo2MeasureActive && mSpo2DeferredForAfe) {
-                        if (afeFree && !mAssessmentLeadWatchActive) {
-                            mSpo2DeferredForAfe = false;
-                            mReprimeOffbodyPending = true;
-                            mSpo2UiRefreshed = false;
-                            mSpo2MeasureStartMs = nowMs;
-                            mSpo2MeasureDeadlineMs = nowMs + kSpo2MeasureMaxDurationMs;
-                            ALOGI("SensorHubBridge: AFE4510S ECG idle; releasing deferred SpO2 measure");
-                        } else if (!mBridgeAfeEcgActive && !mAssessmentLeadWatchActive) {
-                            waitAfeCooldown = true;
+                    // If a 60s Checkup SpO2 request was deferred by hardware ECG and cancelled before
+                    // completing, run one screen-on/on-wrist real SPO2ManualSensor capture as soon as
+                    // ECG finishes + AFE4510S cools down, refreshing the real SpO2 cache without contention.
+                    if (mSpo2PostEcgRefreshPending) {
+                        if (!displayOff && mHasOffbody && mOnWristState == 1u) {
+                            const bool otherFgOptical =
+                                mSpo2MeasureActive || mHrMeasureActive || mHrvMeasureActive ||
+                                (mSportActive && !mSportPaused && !mSportOffWristPaused) ||
+                                mBgSpo2ProbeActive || mBgHrProbeActive || mBgStressProbeActive;
+                            if (afeFree && !otherFgOptical) {
+                                mSpo2PostEcgRefreshPending = false;
+                                mSpo2PostEcgRefreshDeadlineMs = 0;
+                                mBgSpo2ProbeActive = true;
+                                mBgSpo2ProbeDeadlineMs = nowMs + kBgSpo2ProbeMaxMs;
+                                ALOGI("SensorHubBridge: AFE4510S ECG idle; starting post-checkup one-shot real SpO2 refresh");
+                            } else if (!mBridgeAfeEcgActive && !afeCooldownReady) {
+                                waitAfeCooldown = true;
+                            }
+                        } else {
+                            mSpo2PostEcgRefreshPending = false;
+                            mSpo2PostEcgRefreshDeadlineMs = 0;
                         }
                     }
 
@@ -6367,7 +6423,7 @@ private:
                                          (mSportActive && !mSportPaused && !mSportOffWristPaused) ||
                                          (nowMs < mSportPreWarmDeadlineMs) ||
                                          mHrOneShotPending || mTempOneShotPending ||
-                                         mAssessmentLeadWatchActive || !afeFree;
+                                         mSpo2PostEcgRefreshPending || !afeFree;
                         schedIn.anyBgProbeActive = mBgHrProbeActive || mBgTempProbeActive ||
                                                    mBgStressProbeActive || mBgSpo2ProbeActive;
                         schedIn.lastBgHrMs = mLastBgHrMs;
@@ -6469,7 +6525,8 @@ private:
                     considerDeadline(mHrOneShotPending, mHrOneShotDeadlineMs);
                     considerDeadline(wantBaro, mBaroDeadlineMs);
                     considerDeadline(mTempOneShotPending, mTempDeadlineMs);
-                    considerDeadline(mSpo2MeasureActive && !mSpo2DeferredForAfe, mSpo2MeasureDeadlineMs);
+                    considerDeadline(mSpo2MeasureActive, mSpo2MeasureDeadlineMs);
+                    considerDeadline(mSpo2PostEcgRefreshPending, mSpo2PostEcgRefreshDeadlineMs);
                     considerDeadline(mHrvMeasureActive, mHrvMeasureDeadlineMs);
                     considerDeadline(mAssessmentLeadWatchActive, mAssessmentLeadWatchDeadlineMs);
                     considerDeadline(nowMs < mSportPreWarmDeadlineMs, mSportPreWarmDeadlineMs);
@@ -6477,10 +6534,15 @@ private:
                     considerDeadline(mBgTempProbeActive, mBgTempProbeDeadlineMs);
                     considerDeadline(mBgStressProbeActive, mBgStressProbeDeadlineMs);
                     considerDeadline(mBgSpo2ProbeActive, mBgSpo2ProbeDeadlineMs);
+                    mOpticalTransitionInFlight = wantSpo2 || wantHrv || wantHr || mOpticalHwActualOn;
                 }
 
                 dispatchMeasurementTeardown(screenOffTd, nowSec);
 
+                if (emitDeferredSpo2OnWrist) {
+                    scheduleDynamicResponseAsync(kMcuMsgOwStatusReq, kMcuMsgOwStatusResp,
+                                                 encodeSimpleStatusProto(1u), 0);
+                }
                 if (emitSpo2Timeout) {
                     scheduleDynamicResponseAsync(
                         kMcuMsgSpo2MeasureReq, kMcuMsgSpo2MeasureResp,
@@ -6698,6 +6760,7 @@ private:
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
                     mOpticalHwActualOn = semCtrl.anyActualOn() || stHr.actual;
+                    mOpticalTransitionInFlight = false;
                 }
                 enAssessmentLead = wantAssessmentLead;
                 (void)enAssessmentLead;
@@ -6834,6 +6897,7 @@ private:
                 std::lock_guard<std::mutex> lk(mSensorLock);
                 mSensorLoopRunning = false;
                 mOpticalHwActualOn = semCtrl.anyActualOn();
+                mOpticalTransitionInFlight = false;
             }
             std::this_thread::sleep_for(std::chrono::seconds(2));
         }
@@ -7103,9 +7167,25 @@ private:
             (!mHasOffbody || mSpo2UiRefreshed)) return 1u;
         return mOnWristState;
     }
+    bool isRecentRealSpo2AvailableLocked(int64_t nowMs, uint32_t nowSec) const {
+        if (mLatestSpo2Pct < 70u || mLatestSpo2Pct > 100u) return false;
+        if (mLatestSpo2MonoMs > 0 && nowMs >= mLatestSpo2MonoMs &&
+            (nowMs - mLatestSpo2MonoMs) < kSpo2CheckupCacheFreshMs) {
+            return true;
+        }
+        const uint32_t maxAgeSec = static_cast<uint32_t>(kSpo2CheckupCacheFreshMs / 1000LL);
+        if (mLatestSpo2Ts > 1000000000u && nowSec >= mLatestSpo2Ts &&
+            (nowSec - mLatestSpo2Ts) < maxAgeSec) {
+            return true;
+        }
+        return false;
+    }
+
     int64_t mSpo2MeasureStartMs = 0;
     int64_t mSpo2MeasureDeadlineMs = 0;
     int64_t mLastSpo2ProgressMs = 0;
+    bool mSpo2PostEcgRefreshPending = false;
+    int64_t mSpo2PostEcgRefreshDeadlineMs = 0;
     uint32_t mLatestSpo2Pct = 0u;
     uint32_t mLatestSpo2Ts = 0u;
     int64_t mLatestSpo2MonoMs = 0;
@@ -7133,6 +7213,7 @@ private:
     uint64_t mAfeRequestGen = 0u;
     uint64_t mAfeReconciledGen = 0u;
     bool mOpticalHwActualOn = false;
+    bool mOpticalTransitionInFlight = false;
     bool mSensorLoopRunning = false;
 
     // Low-duty-cycle 24h background health monitoring switches & active probe state.
@@ -7474,6 +7555,16 @@ public:
         return mSpo2DeferredForAfe;
     }
 
+    bool isSpo2PostEcgRefreshPendingSnapshot() {
+        std::lock_guard<std::mutex> lk(mSensorLock);
+        return mSpo2PostEcgRefreshPending;
+    }
+
+    int64_t getSpo2MeasureDeadlineMsSnapshot() {
+        std::lock_guard<std::mutex> lk(mSensorLock);
+        return mSpo2MeasureDeadlineMs;
+    }
+
     bool isOsaActiveSnapshot() {
         std::lock_guard<std::mutex> lk(mSensorLock);
         return mOsaActive;
@@ -7514,8 +7605,8 @@ public:
         const int64_t nowMs = monotonicMs();
         std::lock_guard<std::mutex> lk(mSensorLock);
         return mHrMeasureActive || mHrOneShotPending || mSpo2MeasureActive || mHrvMeasureActive ||
-               mAssessmentLeadWatchActive || mTempOneShotPending || (nowMs < mBaroDeadlineMs) ||
-               (nowMs < mSportPreWarmDeadlineMs) ||
+               mAssessmentLeadWatchActive || mTempOneShotPending || mSpo2PostEcgRefreshPending ||
+               (nowMs < mBaroDeadlineMs) || (nowMs < mSportPreWarmDeadlineMs) ||
                (mSportActive && !mSportPaused && !mSportOffWristPaused) ||
                mBgHrProbeActive || mBgTempProbeActive || mBgStressProbeActive || mBgSpo2ProbeActive;
     }
@@ -8829,18 +8920,93 @@ int runSelfTest() {
         osvc->removeListener(listener, "self-test osa cleanup");
     }
 
-    // 20. Verify AFE4510S ECG/SpO2 mutual exclusion prevents Nanohub Silent Reset during 60s Checkup
+    // 20. Verify AFE4510S ECG/SpO2 mutual exclusion & 60s Checkup SpO2 scheduling
     {
         android::sp<DccStubService> asvc = new DccStubService();
-        asvc->onAfeEcgActiveEvent(true);
-        std::vector<uint8_t> spo2Start;
+        asvc->addListener(listener, -1);
+        asvc->onHardwareSensorSample(kSensorTypeLowLatencyOffbody, 1.0f, 3, 0u, false);
+        // 20a. 1553 lead watch alone (without real hardware ECG active) must NOT deadlock 1547 SpO2!
+        std::vector<uint8_t> pwvOn, spo2Start, spo2Stop;
+        pbAppendUInt32(&pwvOn, 1u, 1u, true);
         pbAppendUInt32(&spo2Start, 1u, 1u, true);
-        if (!sendToSvc(asvc, kMcuMsgSpo2MeasureReq, spo2Start.data(), static_cast<int32_t>(spo2Start.size())) ||
-            !asvc->isSpo2DeferredForAfeSnapshot()) {
-            std::fprintf(stderr, "[FAIL] SpO2 was NOT deferred while AFE4510S ECG active!\n");
+        pbAppendUInt32(&spo2Stop, 1u, 0u, true);
+        if (!sendToSvc(asvc, kMcuMsgAssessmentPwvReq, pwvOn.data(), static_cast<int32_t>(pwvOn.size())) ||
+            !sendToSvc(asvc, kMcuMsgSpo2MeasureReq, spo2Start.data(), static_cast<int32_t>(spo2Start.size())) ||
+            asvc->isSpo2DeferredForAfeSnapshot()) {
+            std::fprintf(stderr, "[FAIL] 1553 alone falsely deadlocked 1547 SpO2!\n");
             return 1;
         }
+        // 20b. Mid-flight real hardware ECG ON must defer active SpO2 AND extend its deadline (+75s)!
+        const int64_t dlBefore = asvc->getSpo2MeasureDeadlineMsSnapshot();
+        asvc->onAfeEcgActiveEvent(true);
+        const int64_t dlAfter = asvc->getSpo2MeasureDeadlineMsSnapshot();
+        if (!asvc->isSpo2DeferredForAfeSnapshot() || dlAfter < dlBefore + 60000LL) {
+            std::fprintf(stderr, "[FAIL] Mid-flight ECG did not defer/extend SpO2 deadline (def=%d before=%lld after=%lld)!\n",
+                         asvc->isSpo2DeferredForAfeSnapshot() ? 1 : 0,
+                         static_cast<long long>(dlBefore), static_cast<long long>(dlAfter));
+            return 1;
+        }
+        // 20c. Cancelling deferred checkup 1547 while on-wrist must arm 1 post-ECG real SpO2 refresh!
+        if (!sendToSvc(asvc, kMcuMsgSpo2MeasureReq, spo2Stop.data(), static_cast<int32_t>(spo2Stop.size())) ||
+            !asvc->isSpo2PostEcgRefreshPendingSnapshot()) {
+            std::fprintf(stderr, "[FAIL] Cancelling deferred checkup SpO2 did not arm post-ECG real refresh!\n");
+            return 1;
+        }
+        // 20d. Cold-start hardware ECG ON with loopRunning && !opticalActualOn must grant immediate GWAK OK!
+        android::sp<DccStubService> csvc = new DccStubService();
+        const std::string spo2CachePath = "/tmp/oww251_spo2_cache_selftest.dat";
+        unlink(spo2CachePath.c_str());
+        csvc->enableHealthPersistence(spo2CachePath);
+        if (!sendToSvc(csvc, kMcuMsgSpo2MeasureReq, spo2Start.data(), static_cast<int32_t>(spo2Start.size()))) {
+            return 1;
+        }
+        uint8_t realSpo2Pkt[28] = {};
+        realSpo2Pkt[4] = 0u;   // NormalEvent
+        realSpo2Pkt[5] = 0u;   // Accuracy.NORMAL
+        realSpo2Pkt[25] = 2u;  // flag=2 (COMPLETE)
+        realSpo2Pkt[26] = 98u; // final SpO2 = 98%
+        realSpo2Pkt[27] = 72u; // HR = 72 BPM
+        csvc->onSemSensorData(kSemTypeSpo2Manual, realSpo2Pkt, sizeof(realSpo2Pkt), 0);
+        csvc->saveHealthStateNow(3u);
+
+        // Reload into a fresh DccStubService (mLatestSpo2MonoMs==0, only persisted wall-clock mLatestSpo2Ts!)
+        android::sp<DccStubService> rsvc = new DccStubService();
+        if (!rsvc->enableHealthPersistence(spo2CachePath)) {
+            unlink(spo2CachePath.c_str());
+            return 1;
+        }
+        unlink(spo2CachePath.c_str());
+        rsvc->setOpticalHwStateForTest(/*loopRunning=*/true, /*opticalActualOn=*/false);
+        if (rsvc->onAfeEcgActiveEvent(true) != kDccAfeAckOk) {
+            std::fprintf(stderr, "[FAIL] Cold-start ECG ON returned BUSY despite idle optical hardware!\n");
+            return 1;
+        }
+        // 20e. Persisted real SpO2 sample (within 45 min wall-clock) must serve cleanly during active ECG!
+        const size_t bSpo2 = listener->snapshot().size();
+        rsvc->addListener(listener, -1);
+        if (!sendToSvc(rsvc, kMcuMsgSpo2MeasureReq, spo2Start.data(), static_cast<int32_t>(spo2Start.size())) ||
+            rsvc->isSpo2DeferredForAfeSnapshot()) {
+            std::fprintf(stderr, "[FAIL] Fresh real SpO2 cache was not served during active ECG!\n");
+            return 1;
+        }
+        rsvc->waitForPendingDispatches(500);
+        auto evS = listener->snapshot();
+        bool sawCached98 = false;
+        for (size_t i = bSpo2; i < evS.size(); ++i) {
+            uint64_t pct = 0;
+            if (evS[i].msgType == kMcuMsgSpo2MeasureResp &&
+                pbFindVarintField(evS[i].bytes.data(), evS[i].bytes.size(), 2u, &pct) && pct == 98u) {
+                sawCached98 = true;
+            }
+        }
+        if (!sawCached98) {
+            std::fprintf(stderr, "[FAIL] Fresh real SpO2 cache did not emit 1548 with 98%%!\n");
+            return 1;
+        }
+        rsvc->onAfeEcgActiveEvent(false);
+        rsvc->removeListener(listener, "self-test afe rsvc cleanup");
         asvc->onAfeEcgActiveEvent(false);
+        asvc->removeListener(listener, "self-test afe asvc cleanup");
     }
 
     // 21. Verify PasswordSync (3347->3348), BmSwitchToMcu (28161->28162, 28163->28164),
