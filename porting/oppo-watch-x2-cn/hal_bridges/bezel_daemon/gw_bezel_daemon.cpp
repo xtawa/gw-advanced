@@ -2889,7 +2889,11 @@ static int runSelfTest() {
             close(pfd[0]); close(pfd[1]);
             return 1;
         }
-        (void)read(pfd[0], evs, sizeof(evs));  // drain the dial swipe
+        if (read(pfd[0], evs, sizeof(evs)) <= 0) {
+            std::fprintf(stderr, "[FAIL] Behavior C: failed to drain dial swipe\n");
+            close(pfd[0]); close(pfd[1]);
+            return 1;
+        }
         for (int direction : {1, -1}) {
             ctrl.setFocusWindow("com.heytap.wearable.launcher/LauncherHoneycombView");
             if (ctrl.focusKind() != FocusWindowKind::APP_GRID) return 1;
