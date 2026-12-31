@@ -4146,7 +4146,12 @@ def test_x3_oww261_a318_v044_overnight_power_and_sensor_gating(tmp_path: Path) -
         c_end = dcc_src.index("return true;", c_idx)
         c_blk = dcc_src[c_idx:c_end]
         assert "mHrOneShotPending = true" not in c_blk
-        assert "mTempOneShotPending = true" not in c_blk
+        if readonly_case == "case kMcuMsgCombinedStatsReq:":
+            # X3 HeyTemperature relies on 7943 (temperature_=1) for stats; passive I2C MLX90632 probe
+            # must stay strictly gated by reqTemp, screen-ON, sustained on-wrist wear, and 30m success cooldown.
+            assert "reqTemp != 0u" in c_blk and "!displayOff" in c_blk and "sustainedWrist" in c_blk and "successCooldownOk" in c_blk
+        else:
+            assert "mTempOneShotPending = true" not in c_blk
 
     assert "readCurrentProfileUncached" in health_src
     assert "isInternalSamsungBioRawSensor" in sens_src
@@ -6118,4 +6123,115 @@ def test_x3_v049_pwv_embedded_ppg_samsung_v1_layout(tmp_path: Path) -> None:
     assert r.returncode == 0, f"compile failed:\n{r.stderr}"
     run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
     assert "[PASS] v0.4.9 PWV Samsung v1 G0/IR0 layout + uniform 250Hz interp + bounded stale OK" in run.stdout
+
+
+def test_x3_v049_wrist_temp_samsung_packed_and_x3_state(tmp_path: Path) -> None:
+    """TDD Phase 2: Verify Samsung SkinTempSensor packed HIDL event parsing (data[0]==1.0f ->
+    obj_temp at data[3]/data[7]/data[11], data[0]==2.0f -> data[2], header/trailer 0/3/4 ignored),
+    dynamic fallback sensor type handling, X3 TemperatureContentView.b state semantics (1=No data,
+    0=normal data with most-recent-first temps), 7944 always populating field 6, >=75s capture window
+    (matching Samsung SkinTempHandler FREQUENCY=60s), and 30-min lockout only on success."""
+    import shutil
+    import subprocess
+
+    gxx = shutil.which("g++")
+    assert gxx is not None, "g++ is required for host unit tests"
+
+    dcc_src = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    # 1. Pure Samsung SkinTempSensor parser must exist and handle data[0]==1.0f/2.0f/0/3/4 + scalar fallback
+    assert "extractSamsungSkinTempSamples(" in dcc_src, (
+        "dccservice_stub.cpp must implement extractSamsungSkinTempSamples() for Samsung SkinTempSensor"
+    )
+    # 2. Acquisition window must cover Samsung SkinTempHandler FREQUENCY=60s (>= 75000 ms)
+    m_dur = re.search(r"kTempSampleDurationMs\s*=\s*(\d+)", dcc_src)
+    assert m_dur and int(m_dur.group(1)) >= 75000, (
+        f"kTempSampleDurationMs must be >= 75000 ms to cover Samsung 60s cadence (got {m_dur and m_dur.group(1)})"
+    )
+    m_bg = re.search(r"kBgTempProbeMaxMs\s*=\s*(\d+)", dcc_src)
+    assert m_bg and int(m_bg.group(1)) >= 75000, (
+        f"kBgTempProbeMaxMs must be >= 75000 ms to cover Samsung 60s cadence (got {m_bg and m_bg.group(1)})"
+    )
+    # 3. Dynamic sensor type must be used instead of hardcoding 69686 when name-fallback matches
+    assert "mSkinTempSensorType" in dcc_src, (
+        "dccservice_stub.cpp must track discovered mSkinTempSensorType for fallback sensor matching"
+    )
+    # 4. Success-only 30-min rate limit (failure uses short retry cooldown, not 30-min lockout)
+    assert "mLastTempProbeSuccessMs" in dcc_src and "mLastTempProbeFailMs" in dcc_src, (
+        "dccservice_stub.cpp must separate mLastTempProbeSuccessMs (30m) from mLastTempProbeFailMs (short retry)"
+    )
+
+    # 5. Live host C++17 test of extractSamsungSkinTempSamples + encodeTemperatureStatsProto
+    parser_start = dcc_src.index("// BEGIN GW_V049_HOST_TESTABLE_SKINTEMP")
+    parser_end = dcc_src.index("// END GW_V049_HOST_TESTABLE_SKINTEMP", parser_start) + len("// END GW_V049_HOST_TESTABLE_SKINTEMP")
+    pb_start = dcc_src.index("void pbAppendVarint(")
+    pb_end = dcc_src.index("bool pbFindVarintField(", pb_start)
+    # Include pbFindVarintField + pbFindBytesField for verification
+    pb_find_end = dcc_src.index("// ============================================================================", pb_end)
+    enc_start = dcc_src.index("std::vector<uint8_t> encodeTemperatureStatsProto(")
+    enc_end = dcc_src.index("\n}\n", enc_start) + 3
+
+    harness = tmp_path / "test_v049_skintemp.cpp"
+    harness.write_text(
+        "#include <cassert>\n"
+        "#include <cmath>\n"
+        "#include <cstdint>\n"
+        "#include <cstdio>\n"
+        "#include <cstring>\n"
+        "#include <vector>\n\n"
+        + dcc_src[pb_start:pb_find_end] + "\n\n"
+        + dcc_src[parser_start:parser_end] + "\n\n"
+        + dcc_src[enc_start:enc_end] + "\n\n"
+        "int main() {\n"
+        "    // A. Samsung SkinTempSensor header(0.0f) and trailer(4.0f) -> 0 samples\n"
+        "    float hdr[16] = {0.0f, 1.0f, 0.0f, 0.0f, 2.0f};\n"
+        "    SkinTempParsedBatch b = extractSamsungSkinTempSamples(hdr);\n"
+        "    assert(b.count == 0);\n"
+        "    float trl[16] = {4.0f};\n"
+        "    assert(extractSamsungSkinTempSamples(trl).count == 0);\n\n"
+        "    // B. Samsung SkinTempSensor normal batch(1.0f): up to 3 records at k=1,5,9 (idx, amb, obj, acc)\n"
+        "    float norm[16] = {};\n"
+        "    norm[0] = 1.0f;\n"
+        "    norm[1] = 0.0f; norm[2] = 26.50f; norm[3] = 34.15f; norm[4] = 0.0f;\n"
+        "    norm[5] = 1.0f; norm[6] = 26.40f; norm[7] = 34.65f; norm[8] = 1.0f;\n"
+        "    norm[9] = 2.0f; norm[10] = 0.0f;  norm[11] = 0.0f;  norm[12] = 0.0f;  // empty 3rd slot\n"
+        "    b = extractSamsungSkinTempSamples(norm);\n"
+        "    assert(b.count == 2);\n"
+        "    assert(std::fabs(b.objTempC[0] - 34.15f) < 0.01f);\n"
+        "    assert(std::fabs(b.objTempC[1] - 34.65f) < 0.01f);\n\n"
+        "    // C. Samsung SkinTempSensor debug event(2.0f): data[1]=amb, data[2]=obj, data[3]=acc\n"
+        "    float dbg[16] = {};\n"
+        "    dbg[0] = 2.0f; dbg[1] = 25.0f; dbg[2] = 35.10f; dbg[3] = 0.0f;\n"
+        "    b = extractSamsungSkinTempSamples(dbg);\n"
+        "    assert(b.count == 1 && std::fabs(b.objTempC[0] - 35.10f) < 0.01f);\n\n"
+        "    // D. Direct scalar Celsius fallback (data[0] in [20, 45])\n"
+        "    float sc[16] = {33.80f};\n"
+        "    b = extractSamsungSkinTempSamples(sc);\n"
+        "    assert(b.count == 1 && std::fabs(b.objTempC[0] - 33.80f) < 0.01f);\n\n"
+        "    // E. X3 McuTemperatureStatsRecord state semantics:\n"
+        "    //    Empty history -> remainingDays=0, state=1 ('No data', NEVER state=0 crash or blank!)\n"
+        "    auto emptyP = encodeTemperatureStatsProto(1700000000u, {});\n"
+        "    uint64_t f1 = 99, f2 = 99, f3 = 99;\n"
+        "    assert(pbFindVarintField(emptyP.data(), emptyP.size(), 1u, &f1) && f1 == 0u);\n"
+        "    assert(pbFindVarintField(emptyP.data(), emptyP.size(), 2u, &f2) && f2 == 1u);\n"
+        "    assert(pbFindVarintField(emptyP.data(), emptyP.size(), 3u, &f3) && f3 >= 100u);\n\n"
+        "    //    Populated history -> remainingDays=0, state=0 (normal data!), temps ordered most-recent-first\n"
+        "    auto dataP = encodeTemperatureStatsProto(1700000000u, {10, -25, 45});\n"
+        "    f2 = 99;\n"
+        "    assert(pbFindVarintField(dataP.data(), dataP.size(), 2u, &f2) && f2 == 0u);\n"
+        "    std::vector<uint8_t> packed;\n"
+        "    assert(pbFindBytesField(dataP.data(), dataP.size(), 5u, &packed) && !packed.empty());\n"
+        "    // First varint in packed field 5 must be 45 (most recent), NOT 10 (oldest)!\n"
+        "    assert(packed[0] == 45u);\n"
+        "    std::printf(\"[PASS] v0.4.9 WristTemp Samsung parser + X3 state=0/1 & recent-first OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "test_v049_skintemp"
+    r = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror",
+                        str(harness), "-o", str(exe)], capture_output=True, text=True)
+    assert r.returncode == 0, f"compile failed:\n{r.stderr}"
+    run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.9 WristTemp Samsung parser + X3 state=0/1 & recent-first OK" in run.stdout
+
 

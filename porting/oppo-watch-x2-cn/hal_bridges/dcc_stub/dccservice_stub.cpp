@@ -295,9 +295,10 @@ static constexpr int64_t kHrvMeasureMaxDurationMs = 65000;  // Non-extendable sa
 static constexpr int64_t kAssessmentLeadWatchMaxMs = 95000; // 60s Checkup ECG+PWV window (finger wait + 60s run; auto-cancels on screen-off/off-wrist)
 static constexpr int64_t kBaroSampleDurationMs = 4000;      // Brief on-demand barometer window (auto-stops on first reply)
 static constexpr int64_t kBaroCacheFreshMs = 60000;         // Serve cached barometer reading within 60s with zero HW activation
-static constexpr int64_t kTempSampleDurationMs = 6000;      // Brief MLX90632 skin temp window (auto-stops on first sample)
-static constexpr int64_t kTempOnDemandDwellMs = 10000;      // Require >=10s confirmed on-wrist before UI temp probe
-static constexpr int64_t kTempOnDemandMinIntervalMs = 1800000; // Rate-limit UI-triggered MLX90632 probe to once per 30 min
+static constexpr int64_t kTempSampleDurationMs = 75000;     // Covers SM-L705F SkinTempHandler FREQUENCY=60s (auto-stops on first sample)
+static constexpr int64_t kTempOnDemandDwellMs = 3000;       // Require >=3s confirmed on-wrist (rejects 0ms brief hand touch)
+static constexpr int64_t kTempOnDemandMinIntervalMs = 1800000; // Rate-limit MLX90632 probe to once per 30 min AFTER a real sample succeeds
+static constexpr int64_t kTempRetryCooldownMs = 60000;      // Retry eligible after 60s if a SkinTemp probe times out without a sample
 static constexpr int64_t kOffbodyZeroDebounceMs = 1800;     // Inline zero-thread debounce for transient CHUB Offbody=0 glitches
 static constexpr int64_t kGestureDebounceMs = 1200;
 static constexpr int64_t kStepPushMinIntervalMs = 3000;
@@ -314,7 +315,7 @@ static constexpr int64_t kBgOnWristDwellMs = 60000;         // Require 60s conti
 static constexpr int64_t kBgHrIntervalMs = 1800000;         // 30 min opt-in periodic HR (disables immediately on valid BPM)
 static constexpr int64_t kBgHrProbeMaxMs = 15000;
 static constexpr int64_t kBgTempIntervalMs = 3600000;       // 60 min opt-in periodic MLX90632 wrist skin temperature
-static constexpr int64_t kBgTempProbeMaxMs = 10000;
+static constexpr int64_t kBgTempProbeMaxMs = 75000;         // Covers SM-L705F SkinTempHandler FREQUENCY=60s (auto-stops on first sample)
 static constexpr int64_t kBgStressIntervalMs = 3600000;     // 60 min opt-in periodic HRV/Stress (paused during nighttime screen-off)
 static constexpr int64_t kBgStressProbeMaxMs = 30000;
 static constexpr int64_t kBgSpo2IntervalMs = 3600000;       // 60 min opt-in periodic SpO2 (30 min during Sleep Mode + OSA)
@@ -1246,22 +1247,78 @@ struct SkinTempRecordItem {
     uint32_t behaviors = 0u;
 };
 
-// Temperature$McuTemperatureStatsRecord (msgId 15878)
-// Verified from X3 HeyTemperature TemperatureContentView.b():
-//   remainingDays == 0 && (state == 1 || state == 2) renders TemperatureDetailView curve + baseline!
-//   state == 0 renders empty/unmeasured (honest when no real MLX90632 readings exist yet).
+// BEGIN GW_V049_HOST_TESTABLE_SKINTEMP
+struct SkinTempParsedBatch {
+    float objTempC[3] = {0.0f, 0.0f, 0.0f};
+    float ambTempC[3] = {0.0f, 0.0f, 0.0f};
+    int32_t accuracy[3] = {0, 0, 0};
+    uint8_t count = 0u;
+};
+
+// Decodes SM-L705F SkinTempSensor (69686, com.samsung.sensor.skin_temp) HIDL event data[16]:
+//   Verified from sensors.default.so SkinTempSensor::parseSensorServiceEvent + SkinTempHandler.java:
+//   data[0] == 0.0f -> header (mode, flush, debug, count) -> 0 samples
+//   data[0] == 1.0f -> normal batch: up to 3 tuples at k = 1, 5, 9: (idx, amb_temp, obj_temp, accuracy)
+//   data[0] == 2.0f -> debug single: data[1]=amb_temp, data[2]=obj_temp, data[3]=accuracy
+//   data[0] == 3.0f / 4.0f -> debug ext / flush trailer -> 0 samples
+//   data[0] in [20.0f, 45.0f] -> direct scalar Celsius fallback (legacy / unit tests)
+SkinTempParsedBatch extractSamsungSkinTempSamples(const float data[16]) {
+    SkinTempParsedBatch out{};
+    if (!data) return out;
+    const float tag = data[0];
+    if (std::isfinite(tag) && std::fabs(tag - 1.0f) < 0.01f) {
+        for (int slot = 0; slot < 3; ++slot) {
+            const int k = 1 + slot * 4;
+            const float amb = data[k + 1];
+            const float obj = data[k + 2];
+            const float acc = data[k + 3];
+            if (std::isfinite(obj) && obj >= 20.0f && obj <= 45.0f) {
+                out.objTempC[out.count] = obj;
+                out.ambTempC[out.count] = std::isfinite(amb) ? amb : 0.0f;
+                out.accuracy[out.count] = std::isfinite(acc) ? static_cast<int32_t>(std::lround(acc)) : 0;
+                ++out.count;
+            }
+        }
+        return out;
+    }
+    if (std::isfinite(tag) && std::fabs(tag - 2.0f) < 0.01f) {
+        const float amb = data[1];
+        const float obj = data[2];
+        const float acc = data[3];
+        if (std::isfinite(obj) && obj >= 20.0f && obj <= 45.0f) {
+            out.objTempC[0] = obj;
+            out.ambTempC[0] = std::isfinite(amb) ? amb : 0.0f;
+            out.accuracy[0] = std::isfinite(acc) ? static_cast<int32_t>(std::lround(acc)) : 0;
+            out.count = 1u;
+        }
+        return out;
+    }
+    if (std::isfinite(tag) && tag >= 20.0f && tag <= 45.0f) {
+        out.objTempC[0] = tag;
+        out.count = 1u;
+    }
+    return out;
+}
+// END GW_V049_HOST_TESTABLE_SKINTEMP
+
+// Temperature$McuTemperatureStatsRecord (msgId 15878 & 7944 field 6)
+// Verified from X3 A.318 HeyTemperature TemperatureContentView.b() + TemperatureDetailView.java:218:
+//   state == 0 -> normal data (view_stub_temperature_result; requires non-empty temperatures + yAxisRange >= 100)
+//   state == 1 -> "No data" (view_stub_temperature_abnormal; honest empty when no real MLX90632 readings exist)
+//   temperatures (field 5, packed int32) is MOST-RECENT-FIRST (TemperatureDetailView reverses via add(0, ...))!
 // 1=remainingDays, 2=state, 3=yAxisRange (hundredths C, e.g. 200 = +-2.0C), 4=timestamp, 5=repeated int32 temps (delta*100)
 std::vector<uint8_t> encodeTemperatureStatsProto(uint32_t timestampSec,
                                                  const std::vector<int32_t>& deltaHundredths) {
     std::vector<uint8_t> out;
-    const uint32_t state = deltaHundredths.empty()
-        ? 0u
-        : ((deltaHundredths.back() >= 50 || deltaHundredths.back() <= -100) ? 2u : 1u);
+    const uint32_t state = deltaHundredths.empty() ? 1u : 0u;
     pbAppendUInt32(&out, 1u, 0u, true);      // remainingDays = 0 (baseline ready)
-    pbAppendUInt32(&out, 2u, state, true);   // state: 1=normal, 2=deviation alert, 0=no data yet
-    pbAppendUInt32(&out, 3u, 200u, true);    // yAxisRange = 200 (+-2.00 C)
+    pbAppendUInt32(&out, 2u, state, true);   // X3 state: 0=normal data, 1=no data
+    pbAppendUInt32(&out, 3u, 200u, true);    // yAxisRange = 200 (+-2.00 C, >= 100 avoids NaN/div0)
     pbAppendUInt32(&out, 4u, timestampSec, true);
-    pbAppendPackedInt32(&out, 5u, deltaHundredths);
+    if (!deltaHundredths.empty()) {
+        std::vector<int32_t> recentFirst(deltaHundredths.rbegin(), deltaHundredths.rend());
+        pbAppendPackedInt32(&out, 5u, recentFirst);
+    }
     return out;
 }
 
@@ -3800,76 +3857,7 @@ public:
                 break;
             }
             case kSensorTypeSamsungSkinTemp: {
-                // MLX90632 skin temperature sensor reports degrees Celsius in data[0].
-                if (!(v0 >= 20.0f && v0 <= 45.0f)) {
-                    break;
-                }
-                bool pushTemp = false;
-                bool logSample = false;
-                float baselineUsed = kWristSkinBaselineC;
-                int32_t deltaH = 0;
-                std::vector<uint8_t> tempProto;
-                {
-                    std::lock_guard<std::mutex> lk(mSensorLock);
-                    if (!mHasSkinTempBaseline) {
-                        // Anchor rolling wrist baseline strictly to first real measured skin temp (clamped physiological range)
-                        // or kWristSkinBaselineC if ambient/cold outlier; smoothly EMA-adapt on subsequent real samples.
-                        mSkinTempBaselineC = std::max(30.0f, std::min(37.5f, v0));
-                        mHasSkinTempBaseline = true;
-                    } else if (v0 >= 28.0f && v0 <= 41.0f) {
-                        mSkinTempBaselineC = mSkinTempBaselineC * 0.95f + v0 * 0.05f;
-                    }
-                    baselineUsed = mSkinTempBaselineC;
-                    deltaH = std::max<int32_t>(
-                        -150, std::min<int32_t>(150, static_cast<int32_t>(std::lround((v0 - baselineUsed) * 100.0))));
-                    mHasSkinTemp = true;
-                    mLatestSkinTempC = v0;
-                    mLatestSkinTempTs = nowSec;
-                    if (mSkinTempHistory.size() >= 14u) {
-                        mSkinTempHistory.erase(mSkinTempHistory.begin());
-                    }
-                    mSkinTempHistory.push_back(deltaH);
-                    // Record daily/periodic TemperatureStatsRecord for 15875->15876 (TemperatureStatsDetailFetcher).
-                    if (nowSec > 1000000000u) {
-                        if (!mSkinTempRecords.empty() &&
-                            nowSec < mSkinTempRecords.back().tsSec + 1800u) {
-                            mSkinTempRecords.back().typicalDeltaHundredths = deltaH;
-                            mSkinTempRecords.back().tsSec = nowSec;
-                        } else {
-                            if (mSkinTempRecords.size() >= kMaxSkinTempRecords) {
-                                mSkinTempRecords.pop_front();
-                            }
-                            mSkinTempRecords.push_back(SkinTempRecordItem{
-                                nowSec, deltaH, 100u, 5u, mCurTempSymptoms, mCurTempBehaviors});
-                        }
-                    }
-                    if (mSkinTempLogged < 5u) {
-                        ++mSkinTempLogged;
-                        logSample = true;
-                    }
-                    if (mTempOneShotPending || mBgTempProbeActive) {
-                        mTempOneShotPending = false;
-                        mTempDeadlineMs = 0;
-                        mBgTempProbeActive = false;
-                        mBgTempProbeDeadlineMs = 0;
-                        mLastBgTempMs = nowMs;
-                        mSensorConfigDirty = true;
-                        pushTemp = true;
-                        tempProto = encodeTemperatureStatsProto(mLatestSkinTempTs, mSkinTempHistory);
-                    }
-                    if (mHealthPersistenceEnabled) {
-                        saveHealthStateLocked(nowMs);
-                    }
-                }
-                if (logSample) {
-                    ALOGI("SensorHubBridge: real MLX90632 SkinTemp=%.2f C (baseline=%.2f C delta=%+.2f C)",
-                          v0, baselineUsed, static_cast<double>(deltaH) / 100.0);
-                }
-                if (pushTemp) {
-                    wakeSensorLooper();
-                    scheduleDynamicResponseAsync(kMcuMsgTempStatsReq, kMcuMsgTempStatsResp,
-                                                 std::move(tempProto), 0);
-                }
+                ingestSkinTempCelsius(v0, /*allowSave=*/true, /*deferPush=*/false);
                 break;
             }
             case kSensorTypeLight: {
@@ -3881,6 +3869,91 @@ public:
             }
             default:
                 break;
+        }
+    }
+
+    void ingestSkinTempCelsius(float tempC, bool allowSave = true, bool deferPush = false) {
+        if (!(std::isfinite(tempC) && tempC >= 20.0f && tempC <= 45.0f)) {
+            return;
+        }
+        const int64_t nowMs = monotonicMs();
+        const uint32_t nowSec = wallClockSec();
+        bool pushTemp = false;
+        bool logSample = false;
+        float baselineUsed = kWristSkinBaselineC;
+        int32_t deltaH = 0;
+        std::vector<uint8_t> tempProto;
+        {
+            std::lock_guard<std::mutex> lk(mSensorLock);
+            if (!mHasSkinTempBaseline) {
+                // Anchor rolling wrist baseline strictly to first real measured skin temp (clamped physiological range)
+                // or kWristSkinBaselineC if ambient/cold outlier; smoothly EMA-adapt on subsequent real samples.
+                mSkinTempBaselineC = std::max(30.0f, std::min(37.5f, tempC));
+                mHasSkinTempBaseline = true;
+            } else if (tempC >= 28.0f && tempC <= 41.0f) {
+                mSkinTempBaselineC = mSkinTempBaselineC * 0.95f + tempC * 0.05f;
+            }
+            baselineUsed = mSkinTempBaselineC;
+            deltaH = std::max<int32_t>(
+                -150, std::min<int32_t>(150, static_cast<int32_t>(std::lround((tempC - baselineUsed) * 100.0))));
+            mHasSkinTemp = true;
+            mLatestSkinTempC = tempC;
+            mLatestSkinTempTs = nowSec;
+            mLastTempProbeSuccessMs = nowMs;
+            mLastTempProbeFailMs = 0;
+            if (mSkinTempHistory.size() >= 14u) {
+                mSkinTempHistory.erase(mSkinTempHistory.begin());
+            }
+            mSkinTempHistory.push_back(deltaH);
+            // Record daily/periodic TemperatureStatsRecord for 15875->15876 (TemperatureStatsDetailFetcher).
+            if (nowSec > 1000000000u) {
+                if (!mSkinTempRecords.empty() &&
+                    nowSec < mSkinTempRecords.back().tsSec + 1800u) {
+                    mSkinTempRecords.back().typicalDeltaHundredths = deltaH;
+                    mSkinTempRecords.back().tsSec = nowSec;
+                } else {
+                    if (mSkinTempRecords.size() >= kMaxSkinTempRecords) {
+                        mSkinTempRecords.pop_front();
+                    }
+                    mSkinTempRecords.push_back(SkinTempRecordItem{
+                        nowSec, deltaH, 100u, 5u, mCurTempSymptoms, mCurTempBehaviors});
+                }
+            }
+            if (mSkinTempLogged < 5u) {
+                ++mSkinTempLogged;
+                logSample = true;
+            }
+            if (!deferPush && (mTempOneShotPending || mBgTempProbeActive)) {
+                mTempOneShotPending = false;
+                mTempDeadlineMs = 0;
+                mBgTempProbeActive = false;
+                mBgTempProbeDeadlineMs = 0;
+                mLastBgTempMs = nowMs;
+                mSensorConfigDirty = true;
+                pushTemp = true;
+                tempProto = encodeTemperatureStatsProto(mLatestSkinTempTs, mSkinTempHistory);
+            }
+            if (allowSave && !deferPush && mHealthPersistenceEnabled) {
+                saveHealthStateLocked(nowMs);
+            }
+        }
+        if (logSample) {
+            ALOGI("SensorHubBridge: real MLX90632 SkinTemp=%.2f C (baseline=%.2f C delta=%+.2f C)",
+                  tempC, baselineUsed, static_cast<double>(deltaH) / 100.0);
+        }
+        if (pushTemp) {
+            wakeSensorLooper();
+            scheduleDynamicResponseAsync(kMcuMsgTempStatsReq, kMcuMsgTempStatsResp,
+                                         std::move(tempProto), 0);
+        }
+    }
+
+    // Decodes Samsung SkinTempSensor (69686) packed HIDL events (data[0]==1.0f/2.0f) and ingests valid obj temps.
+    void onHardwareSkinTempEvent(const float data[16], bool allowSave = true) {
+        const SkinTempParsedBatch batch = extractSamsungSkinTempSamples(data);
+        for (uint8_t i = 0; i < batch.count; ++i) {
+            const bool isLast = (i + 1u == batch.count);
+            ingestSkinTempCelsius(batch.objTempC[i], allowSave, /*deferPush=*/!isLast);
         }
     }
 
@@ -4692,9 +4765,9 @@ public:
                 return true;
             }
             case kMcuMsgTempStatsReq: {  // 15877 -> 15878
-                // Only trigger a brief passive MLX90632 one-shot read when display is ON, confirmed
-                // worn on-wrist for >= 10s, no optical/ECG measurement is active, and rate-limited
-                // to once per 30 min so hand touches or background syncs NEVER wake sensors.
+                // Trigger a passive MLX90632 I2C one-shot read when display is ON, confirmed worn
+                // for >= kTempOnDemandDwellMs, ECG is idle, and both success (30m) and failure-retry (60s)
+                // cooldowns allow it. Success timestamp is stamped ONLY when a real sample arrives.
                 std::vector<uint8_t> proto;
                 bool triggerProbe = false;
                 const bool displayOff = isDisplayOffGuardActive();
@@ -4703,12 +4776,12 @@ public:
                     const bool sustainedWrist = mHasOffbody && (mOnWristState == 1u) &&
                                                 (mOnWristSinceMs > 0) &&
                                                 ((nowMs - mOnWristSinceMs) >= kTempOnDemandDwellMs);
-                    const bool rateOk = (mLastTempProbeAttemptMs == 0) ||
-                                        ((nowMs - mLastTempProbeAttemptMs) >= kTempOnDemandMinIntervalMs);
-                    const bool opticalFree = !mHrMeasureActive && !mSpo2MeasureActive &&
-                                             !mHrvMeasureActive && !mBridgeAfeEcgActive;
-                    if (!displayOff && sustainedWrist && rateOk && opticalFree) {
-                        mLastTempProbeAttemptMs = nowMs;
+                    const bool successCooldownOk = (mLastTempProbeSuccessMs == 0) ||
+                                                   ((nowMs - mLastTempProbeSuccessMs) >= kTempOnDemandMinIntervalMs);
+                    const bool failRetryOk = (mLastTempProbeFailMs == 0) ||
+                                             ((nowMs - mLastTempProbeFailMs) >= kTempRetryCooldownMs);
+                    if (!displayOff && sustainedWrist && !mBridgeAfeEcgActive &&
+                        successCooldownOk && failRetryOk) {
                         if (!mTempOneShotPending) {
                             mTempDeadlineMs = nowMs + kTempSampleDurationMs;
                         }
@@ -4727,7 +4800,15 @@ public:
                                              std::move(proto), kDefaultResponseDelayMs);
                 return true;
             }
-            case kMcuMsgCombinedStatsReq: {  // 7943 -> 7944 (A.319 CombinedStatsFetcher: pure passive read, NEVER wakes LEDs!)
+            case kMcuMsgCombinedStatsReq: {  // 7943 -> 7944 (X3 CombinedStatsFetcher)
+                // Field 6 of Common$CombinedStatsDataReq (temperature_=1) is how HeyHealthService /
+                // HeyTemperature fetches wrist temperature stats. ALWAYS populate field 6 in 7944
+                // (state=1 'No data' if unmeasured, state=0 if measured) so DailyTemperatureBean
+                // never stays stuck at (-1, -1) causing a blank HeyTemperature screen!
+                uint64_t reqTemp = 0u;
+                (void)pbFindVarintField(payload.data(), payload.size(), 6u, &reqTemp);
+                const bool displayOff = isDisplayOffGuardActive();
+                bool triggerTempProbe = false;
                 std::vector<uint8_t> dailyProto, hrProto, tempProto, stressProto, spo2Proto;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
@@ -4749,8 +4830,26 @@ public:
                     }
                     if (mHasSkinTemp) {
                         tempProto = encodeTemperatureStatsProto(mLatestSkinTempTs, mSkinTempHistory);
+                    } else {
+                        tempProto = encodeTemperatureStatsProto(nowSec, {});
+                    }
+                    const bool sustainedWrist = mHasOffbody && (mOnWristState == 1u) &&
+                                                (mOnWristSinceMs > 0) &&
+                                                ((nowMs - mOnWristSinceMs) >= kTempOnDemandDwellMs);
+                    const bool successCooldownOk = (mLastTempProbeSuccessMs == 0) ||
+                                                   ((nowMs - mLastTempProbeSuccessMs) >= kTempOnDemandMinIntervalMs);
+                    const bool failRetryOk = (mLastTempProbeFailMs == 0) ||
+                                             ((nowMs - mLastTempProbeFailMs) >= kTempRetryCooldownMs);
+                    if (reqTemp != 0u && mHasSkinTempSensor && !displayOff && sustainedWrist &&
+                        !mBridgeAfeEcgActive && successCooldownOk && failRetryOk &&
+                        !mTempOneShotPending && !mBgTempProbeActive) {
+                        mTempDeadlineMs = nowMs + kTempSampleDurationMs;
+                        mTempOneShotPending = true;
+                        mSensorConfigDirty = true;
+                        triggerTempProbe = true;
                     }
                 }
+                if (triggerTempProbe) wakeSensorLooper();
                 scheduleDynamicResponseAsync(
                     msgId, kMcuMsgCombinedStatsResp,
                     encodeCombinedStatsProto(dailyProto, hrProto, tempProto, stressProto, spo2Proto),
@@ -6015,6 +6114,13 @@ private:
                 }
             }
 
+            const int32_t skinTempType = sSkinTemp ? sSkinTemp->getType() : kSensorTypeSamsungSkinTemp;
+            {
+                std::lock_guard<std::mutex> lk(mSensorLock);
+                mHasSkinTempSensor = (sSkinTemp != nullptr);
+                mSkinTempSensorType = skinTempType;
+            }
+
             ALOGI("SensorHubBridge: bound SM-L705F sensors (total=%zd): offbody=%s(wake=%d) tilt=%s down=%s step=%s hr=%s baro=%s temp=%s(type=%d)",
                   count,
                   sOffbody ? sOffbody->getName().c_str() : "NONE",
@@ -6151,6 +6257,9 @@ private:
                     if (mTempOneShotPending && nowMs >= mTempDeadlineMs) {
                         mTempOneShotPending = false;
                         mTempDeadlineMs = 0;
+                        mLastTempProbeFailMs = nowMs;
+                        ALOGI("SensorHubBridge: SkinTemp one-shot window expired without sample; retry eligible in %llds",
+                              static_cast<long long>(kTempRetryCooldownMs / 1000LL));
                     }
                     if (mSpo2MeasureActive && mSpo2MeasureDeadlineMs > 0 && nowMs >= mSpo2MeasureDeadlineMs) {
                         mSpo2MeasureActive = false;
@@ -6510,6 +6619,12 @@ private:
                 if (sSkinTemp && stTemp.pendingEnable()) {
                     const android::status_t rc = queue->enableSensor(sSkinTemp);
                     stTemp.noteEnableResult(rc == android::OK);
+                    if (stTemp.actual) {
+                        const android::status_t rrc = queue->setEventRate(sSkinTemp, 1000000000LL /* 1s in ns */);
+                        if (rrc != android::OK) {
+                            ALOGW("SensorHubBridge: SkinTemp setEventRate(1s) failed rc=%d", rrc);
+                        }
+                    }
                     ALOGI("SensorHubBridge: SkinTemp hardware -> %s (rc=%d)", stTemp.actual ? "ON" : "OFF", rc);
                     std::lock_guard<std::mutex> lk(mSensorLock);
                     if (mBgTempProbeActive) {
@@ -6684,6 +6799,8 @@ private:
                                                        static_cast<int32_t>(ev.heart_rate.status));
                             } else if (ev.type == kSensorTypePressure) {
                                 onHardwareSensorSample(ev.type, ev.pressure, 3);
+                            } else if (sSkinTemp && ev.type == skinTempType) {
+                                onHardwareSkinTempEvent(ev.data);
                             } else {
                                 onHardwareSensorSample(ev.type, ev.data[0], 3);
                             }
@@ -7069,13 +7186,16 @@ private:
     uint32_t mLatestLightLux = 0u;
 
     bool mHasSkinTemp = false;
+    bool mHasSkinTempSensor = false;
+    int32_t mSkinTempSensorType = kSensorTypeSamsungSkinTemp;
     bool mHasSkinTempBaseline = false;
     float mSkinTempBaselineC = 34.0f;
     float mLatestSkinTempC = 0.0f;
     uint32_t mSkinTempLogged = 0u;
     bool mTempOneShotPending = false;
     int64_t mTempDeadlineMs = 0;
-    int64_t mLastTempProbeAttemptMs = 0;
+    int64_t mLastTempProbeSuccessMs = 0;
+    int64_t mLastTempProbeFailMs = 0;
     uint32_t mLatestSkinTempTs = 0u;
     uint32_t mCurTempSymptoms = 0u;
     uint32_t mCurTempBehaviors = 0u;
@@ -8595,26 +8715,40 @@ int runSelfTest() {
         gsvc->removeListener(listener, "self-test lift/sleep cleanup");
     }
 
-    // 18. Verify Wrist Skin Temperature (15875->15876, 15877->15878 state=1/2 vs 0, 15881 state set)
+    // 18. Verify Wrist Skin Temperature (15875->15876, 15877->15878 X3 state=1 empty vs 0 data,
+    //     7944 field 6 always present so HeyTemperature never opens blank, Samsung packed data[0]==1.0f event, 15881 state set)
     {
         android::sp<DccStubService> tsvc = new DccStubService();
         tsvc->addListener(listener, -1);
         const size_t b0 = listener->snapshot().size();
-        // Before any real MLX90632 reading -> 15878 must report state=0 (honest empty)
-        if (!sendToSvc(tsvc, kMcuMsgTempStatsReq, nullptr, 0)) return 1;
+        // Before any real MLX90632 reading -> 15878 & 7944 field 6 must BOTH report X3 state=1 ("No data")
+        if (!sendToSvc(tsvc, kMcuMsgTempStatsReq, nullptr, 0) ||
+            !sendToSvc(tsvc, kMcuMsgCombinedStatsReq, nullptr, 0)) return 1;
         tsvc->waitForPendingDispatches(500);
         auto ev0 = listener->snapshot();
-        bool sawEmptyState0 = false;
+        bool sawEmptyState1 = false;
+        bool sawCombinedEmptyTempState1 = false;
         for (size_t i = b0; i < ev0.size(); ++i) {
             if (ev0[i].msgType == kMcuMsgTempStatsResp) {
                 uint64_t f2 = 99u;
                 (void)pbFindVarintField(ev0[i].bytes.data(), ev0[i].bytes.size(), 2u, &f2);
-                if (f2 == 0u) sawEmptyState0 = true;
+                if (f2 == 1u) sawEmptyState1 = true;
+            }
+            if (ev0[i].msgType == kMcuMsgCombinedStatsResp) {
+                std::vector<uint8_t> f6;
+                uint64_t st = 99u;
+                if (pbFindBytesField(ev0[i].bytes.data(), ev0[i].bytes.size(), 6u, &f6) &&
+                    pbFindVarintField(f6.data(), f6.size(), 2u, &st) && st == 1u) {
+                    sawCombinedEmptyTempState1 = true;
+                }
             }
         }
-        // Feed real MLX90632 readings (34.20 C baseline, then 34.45 C = +0.25 C) -> state=1 + record in 15876!
-        tsvc->onHardwareSensorSample(kSensorTypeSamsungSkinTemp, 34.20f, 3, 0u, false);
-        tsvc->onHardwareSensorSample(kSensorTypeSamsungSkinTemp, 34.45f, 3, 0u, false);
+        // Feed real Samsung SkinTempSensor packed HIDL batch (data[0]=1.0f, 2 slots: 34.20 C then 34.45 C)
+        float packedBatch[16] = {};
+        packedBatch[0] = 1.0f;
+        packedBatch[1] = 0.0f; packedBatch[2] = 26.50f; packedBatch[3] = 34.20f; packedBatch[4] = 0.0f;
+        packedBatch[5] = 1.0f; packedBatch[6] = 26.45f; packedBatch[7] = 34.45f; packedBatch[8] = 1.0f;
+        tsvc->onHardwareSkinTempEvent(packedBatch, false);
         std::vector<uint8_t> stSet;
         pbAppendUInt32(&stSet, 1u, 3u, true);
         pbAppendUInt32(&stSet, 2u, 5u, true);
@@ -8624,12 +8758,21 @@ int runSelfTest() {
             !sendToSvc(tsvc, kMcuMsgTempDetailReq, nullptr, 0)) return 1;
         tsvc->waitForPendingDispatches(500);
         auto ev1 = listener->snapshot();
-        bool sawState1 = false, sawDetailRec = false;
+        bool sawDataState0 = false, sawRecentFirst = false, sawDetailRec = false;
         for (size_t i = b1; i < ev1.size(); ++i) {
             if (ev1[i].msgType == kMcuMsgTempStatsResp) {
-                uint64_t f2 = 0u;
-                if (pbFindVarintField(ev1[i].bytes.data(), ev1[i].bytes.size(), 2u, &f2) && f2 == 1u) {
-                    sawState1 = true;
+                uint64_t f2 = 99u;
+                std::vector<uint8_t> f5;
+                if (pbFindVarintField(ev1[i].bytes.data(), ev1[i].bytes.size(), 2u, &f2) && f2 == 0u) {
+                    sawDataState0 = true;
+                }
+                if (pbFindBytesField(ev1[i].bytes.data(), ev1[i].bytes.size(), 5u, &f5) && !f5.empty()) {
+                    // Most recent sample (34.45 C vs EMA ~34.21 C -> ~+24) must come BEFORE first sample (0)
+                    size_t pos = 0;
+                    uint64_t firstVal = 0;
+                    if (pbReadVarint(f5.data(), f5.size(), &pos, &firstVal) && firstVal > 0u) {
+                        sawRecentFirst = true;
+                    }
                 }
             }
             if (ev1[i].msgType == kMcuMsgTempDetailResp) {
@@ -8641,9 +8784,11 @@ int runSelfTest() {
                 }
             }
         }
-        if (!(sawEmptyState0 && sawState1 && sawDetailRec)) {
-            std::fprintf(stderr, "[FAIL] SkinTemp self-test mismatch: empty0=%d state1=%d detail=%d\n",
-                         sawEmptyState0 ? 1 : 0, sawState1 ? 1 : 0, sawDetailRec ? 1 : 0);
+        if (!(sawEmptyState1 && sawCombinedEmptyTempState1 && sawDataState0 && sawRecentFirst && sawDetailRec)) {
+            std::fprintf(stderr,
+                         "[FAIL] SkinTemp self-test mismatch: empty1=%d comb1=%d data0=%d recent=%d detail=%d\n",
+                         sawEmptyState1 ? 1 : 0, sawCombinedEmptyTempState1 ? 1 : 0,
+                         sawDataState0 ? 1 : 0, sawRecentFirst ? 1 : 0, sawDetailRec ? 1 : 0);
             return 1;
         }
         tsvc->removeListener(listener, "self-test skintemp cleanup");
