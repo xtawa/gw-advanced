@@ -19,6 +19,10 @@
 - [[principles/serialize-shared-state-mutations]]
 - [[principles/subtract-before-you-add]]
 
-## Other
-- [[principles]]
+## Codebase
+- [[codebase/index]]
+
+## Plans
+- [[plans/index]]
+
 
