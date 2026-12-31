@@ -22,11 +22,11 @@
  *   4. Global Back & Non-Conflicting Edge Back:
  *      - Native kernel EV_KEY KEY_BACK (158) injection via virtual "gw_key_remap" uinput (UDP `BACK`,
  *        hardware Back binding, and strict horizontal-dominant left-edge swipe `dx > |dy| * 1.8`).
- *   5. Physical Key Remapper + Samsung Ultra 86dB Emergency Siren trigger:
+ *   5. Physical Key Remapper:
  *      - Zero-idle-CPU evdev monitor for SM-L705F gpio_keys (580 Function/Back + auto-detected Action/Quick),
  *        s2mpw05-power-keys (116 Top/Crown), and ssp_hotkey.
  *      - Short/double/long press remapping persisted in /data/system/gw_keys.conf (UDP KEYGET/KEYSET/KEYRESET).
- *      - Default: Long-press Action/Function button (1.6s) -> com.gwadvanced.keyremap/.SirenActivity;
+ *      - Default: Long-press Action/Function button (1.6s) -> NONE;
  *        Short-press Function button -> instant native global BACK; Short-press Action button -> FLASHLIGHT;
  *        Top button untouched (DEFAULT, ungrabbed) unless customized.
  */
@@ -139,32 +139,40 @@ enum class FocusWindowKind : int {
     NORMAL = 0,
     CONTROL_PANEL = 1,
     WATCHFACE_TILES = 2,
+    APP_GRID = 3,
 };
 
 static const char* focusKindStr(FocusWindowKind kind) {
     switch (kind) {
         case FocusWindowKind::CONTROL_PANEL: return "ctrl_panel";
         case FocusWindowKind::WATCHFACE_TILES: return "watchface";
+        case FocusWindowKind::APP_GRID: return "grid";
         default: return "normal";
     }
 }
 
 static FocusWindowKind classifyFocusWindow(const std::string& focusTag) {
     if (focusTag.empty()) return FocusWindowKind::NORMAL;
-    // Control Panel / Quick Settings overlays take priority (GlobalWindowView lives inside HeyLauncher pkg)
-    if (focusTag.find("GlobalWindowView") != std::string::npos ||
-        focusTag.find("GlobalWindowContainerView") != std::string::npos ||
-        focusTag.find("StatusBarWindowView") != std::string::npos ||
-        focusTag.find("QuickSettings") != std::string::npos ||
-        focusTag.find("ControlPanel") != std::string::npos ||
-        focusTag.find("ControlCenter") != std::string::npos ||
-        (focusTag.find("com.android.systemui") != std::string::npos &&
-         focusTag.find("Keyguard") == std::string::npos &&
-         focusTag.find("Volume") == std::string::npos)) {
-        return FocusWindowKind::CONTROL_PANEL;
+    const bool launcher = focusTag.rfind("com.heytap.wearable.launcher/", 0) == 0;
+    if (launcher || focusTag.rfind("com.android.systemui/", 0) == 0) {
+        for (const char* name : {"GlobalWindowView", "GlobalWindowContainerView", "StatusBarWindowView",
+                                 "QuickSettings", "QuickCenter", "ControlPanel", "ControlCenter"}) {
+            if (focusTag.find(name) != std::string::npos) return FocusWindowKind::CONTROL_PANEL;
+        }
     }
-    // WatchFace & Horizontal Tiles (HeyLauncher main Launcher activity or HealthCenter tiles)
-    if (focusTag.find("com.heytap.wearable.launcher/com.heytap.wearable.launcher.Launcher") != std::string::npos ||
+    if (launcher) {
+        for (const char* name : {"android.widget.GridView", "Honeycomb", "HoneyComb", "Beehive", "BeeHive", "AppGrid", "AppsGrid",
+                                 "Hexagon", "BubbleGrid", "GridMenu"}) {
+            if (focusTag.find(name) != std::string::npos) return FocusWindowKind::APP_GRID;
+        }
+    }
+    // A Launcher prefix also matches LauncherAppListActivity. Leave ordinary
+    // lists on the normal rotary path and match the dial activity exactly.
+    if (focusTag == "com.heytap.wearable.launcher/com.heytap.wearable.launcher.Launcher" ||
+        focusTag == "com.heytap.wearable.launcher/.Launcher" ||
+        (launcher && (focusTag.find("WatchFace") != std::string::npos ||
+                      focusTag.find("Watchface") != std::string::npos ||
+                      focusTag.find("TilePager") != std::string::npos)) ||
         focusTag.find("com.heytap.wearable.healthcenter") != std::string::npos ||
         focusTag.find("HealthCenter") != std::string::npos ||
         focusTag.find("\xe5\x81\xa5\xe5\xba\xb7\xe4\xb8\xad\xe5\xbf\x83") != std::string::npos) {
@@ -176,7 +184,7 @@ static FocusWindowKind classifyFocusWindow(const std::string& focusTag) {
 static bool isSmartEdgeBackAllowed(const std::string& focusTag, FocusWindowKind kind, int edgeBackMode) {
     if (edgeBackMode <= 0) return false;
     // Never steal left-to-right swipes on WatchFace/Tiles or Control Panel pages
-    if (kind == FocusWindowKind::WATCHFACE_TILES || kind == FocusWindowKind::CONTROL_PANEL) {
+    if (kind != FocusWindowKind::NORMAL) {
         return false;
     }
     if (edgeBackMode >= 2) return true;
@@ -1506,8 +1514,13 @@ public:
     }
 
     void setFocusWindow(const std::string& focusTag) {
+        const auto next = classifyFocusWindow(focusTag);
+        if (next != mFocusKind) {
+            resetInputState();
+            mLastHorizFlipMs = 0;
+        }
         mFocusTag = focusTag;
-        mFocusKind = classifyFocusWindow(focusTag);
+        mFocusKind = next;
     }
 
     const std::string& focusTag() const { return mFocusTag; }
@@ -1694,7 +1707,9 @@ public:
         if (mCfg.invert) dir = -dir;
 
         // Behavior B (Control Panel horizontal page switching) & Behavior C (WatchFace horizontal tiles)
+        const bool grid = mFocusKind == FocusWindowKind::APP_GRID;
         const bool useHorizRouting =
+            (grid && selectHorizSwipeFd() >= 0) ||
             (mFocusKind == FocusWindowKind::CONTROL_PANEL && mCfg.ctrlPanelHoriz) ||
             (mFocusKind == FocusWindowKind::WATCHFACE_TILES && mCfg.watchfaceHoriz);
         if (useHorizRouting) {
@@ -1713,7 +1728,7 @@ public:
                                                     angleDtMs, sameRawDir);
         const int velScaleX100 = computeVelocityScaleX100(mCfg.accel, dtMs, mStreak, detents);
 
-        if (mCfg.mode == BezelMode::ROTARY) {
+        if (mCfg.mode == BezelMode::ROTARY || (grid && mRotaryFd >= 0)) {
             releaseTouchIfDown();
             mPendingTouchDy = 0;
 
@@ -1841,11 +1856,29 @@ private:
         return mTouchFd;
     }
 
+    void updateSecondFinger(int firstX, bool down) {
+        if (!mPinch) return;
+        emitEvent(mHorizSwipeFd, EV_ABS, ABS_MT_SLOT, 1);
+        if (down) {
+            emitEvent(mHorizSwipeFd, EV_ABS, ABS_MT_TRACKING_ID, mTrackingId == 32767 ? 1 : mTrackingId + 1);
+            emitEvent(mHorizSwipeFd, EV_ABS, ABS_MT_POSITION_Y, kHorizSwipeY);
+            emitEvent(mHorizSwipeFd, EV_ABS, ABS_MT_TOUCH_MAJOR, 18);
+        }
+        emitEvent(mHorizSwipeFd, EV_ABS, ABS_MT_POSITION_X, 480 - firstX);
+        emitEvent(mHorizSwipeFd, EV_ABS, ABS_MT_SLOT, 0);
+    }
+
     void startHorizontalSwipe(int dir, int64_t nowMs) {
         // dir > 0 (CW -> next page/tile): drag finger right-to-left (360 -> 120 @ y=240)
         // dir < 0 (CCW -> prev page/tile): drag finger left-to-right (120 -> 360 @ y=240)
         mHorizStartX = (dir > 0) ? kHorizRightX : kHorizLeftX;
         mHorizEndX = (dir > 0) ? kHorizLeftX : kHorizRightX;
+        mPinch = mFocusKind == FocusWindowKind::APP_GRID;
+        if (mPinch) {
+            // Keep centroid fixed at (240,240). CW expands, CCW contracts.
+            mHorizStartX = dir > 0 ? 176 : 128;
+            mHorizEndX = dir > 0 ? 128 : 176;
+        }
         mHorizStepIdx = 0;
         mHorizSwipeFd = selectHorizSwipeFd();
         mHorizSwipeActive = true;
@@ -1867,6 +1900,7 @@ private:
             emitEvent(mHorizSwipeFd, EV_ABS, ABS_MT_TOUCH_MAJOR, 18);
             emitEvent(mHorizSwipeFd, EV_ABS, ABS_X, mHorizStartX);
             emitEvent(mHorizSwipeFd, EV_ABS, ABS_Y, kHorizSwipeY);
+            updateSecondFinger(mHorizStartX, true);
             emitEvent(mHorizSwipeFd, EV_KEY, BTN_TOUCH, 1);
             emitEvent(mHorizSwipeFd, EV_SYN, SYN_REPORT, 0);
         }
@@ -1881,6 +1915,7 @@ private:
                 emitEvent(mHorizSwipeFd, EV_ABS, ABS_MT_SLOT, 0);
                 emitEvent(mHorizSwipeFd, EV_ABS, ABS_MT_POSITION_X, curX);
                 emitEvent(mHorizSwipeFd, EV_ABS, ABS_MT_POSITION_Y, kHorizSwipeY);
+                updateSecondFinger(curX, false);
                 emitEvent(mHorizSwipeFd, EV_ABS, ABS_X, curX);
                 emitEvent(mHorizSwipeFd, EV_ABS, ABS_Y, kHorizSwipeY);
                 emitEvent(mHorizSwipeFd, EV_SYN, SYN_REPORT, 0);
@@ -1897,6 +1932,11 @@ private:
         if (mHorizSwipeFd >= 0) {
             emitEvent(mHorizSwipeFd, EV_ABS, ABS_MT_SLOT, 0);
             emitEvent(mHorizSwipeFd, EV_ABS, ABS_MT_TRACKING_ID, -1);
+            if (mPinch) {
+                emitEvent(mHorizSwipeFd, EV_ABS, ABS_MT_SLOT, 1);
+                emitEvent(mHorizSwipeFd, EV_ABS, ABS_MT_TRACKING_ID, -1);
+                emitEvent(mHorizSwipeFd, EV_ABS, ABS_MT_SLOT, 0);
+            }
             emitEvent(mHorizSwipeFd, EV_KEY, BTN_TOUCH, 0);
             emitEvent(mHorizSwipeFd, EV_SYN, SYN_REPORT, 0);
             if (mHorizSwipeFd == mMirrorTouchFd && mTapStabilizer) {
@@ -2008,6 +2048,7 @@ private:
     std::string mFocusTag;
     FocusWindowKind mFocusKind = FocusWindowKind::NORMAL;
     bool mHorizSwipeActive = false;
+    bool mPinch = false;
     int mHorizSwipeFd = -1;
     int mHorizStartX = kHorizRightX;
     int mHorizEndX = kHorizLeftX;
@@ -2058,7 +2099,7 @@ private:
 };
 
 // ============================================================================
-// Physical Key Remapper & Samsung Ultra Emergency Siren Controller
+// Physical Key Remapper
 // Monitors SM-L705F gpio_keys (580 Function/Back + auto-detected Action/Quick),
 // s2mpw05-power-keys (116 Top/Crown), and ssp_hotkey with ZERO idle CPU wakeups.
 // ============================================================================
@@ -2089,10 +2130,10 @@ struct KeyRemapConfig {
     KeyRemapConfig() {
         // Top button stays 100% untouched stock Crown/Home/Power unless user customizes it
         keys[static_cast<int>(WatchKeyId::TOP)] = {"DEFAULT", "DEFAULT", "DEFAULT"};
-        // Function (lower) button: instant native global Back on short press, 86dB Emergency Siren on 1.6s long press
-        keys[static_cast<int>(WatchKeyId::FUNC)] = {"BACK", "DEFAULT", "SIREN"};
-        // Action (orange middle) button: Flashlight on short press, 86dB Emergency Siren on 1.6s long press
-        keys[static_cast<int>(WatchKeyId::ACTION)] = {"FLASHLIGHT", "DEFAULT", "SIREN"};
+        // Function (lower) button: instant native global Back on short press, unassigned long press
+        keys[static_cast<int>(WatchKeyId::FUNC)] = {"BACK", "DEFAULT", "NONE"};
+        // Action (orange middle) button: Flashlight on short press, unassigned long press
+        keys[static_cast<int>(WatchKeyId::ACTION)] = {"FLASHLIGHT", "DEFAULT", "NONE"};
     }
 
     void clamp() {
@@ -2118,7 +2159,11 @@ static bool isValidComponentName(const std::string& comp) {
 
 static bool normalizeKeyAction(const std::string& raw, std::string* out) {
     if (!out || raw.empty() || raw.size() > 168) return false;
-    if (raw == "DEFAULT" || raw == "SIREN" || raw == "BACK" || raw == "HOME" ||
+    if (raw == "SIREN") {
+        *out = "NONE";
+        return true;
+    }
+    if (raw == "DEFAULT" || raw == "BACK" || raw == "HOME" ||
         raw == "RECENTS" || raw == "FLASHLIGHT" || raw == "MINIMAL_MODE" ||
         raw == "ENG_MENU" || raw == "POWER_MENU" || raw == "NONE") {
         *out = raw;
@@ -2127,6 +2172,11 @@ static bool normalizeKeyAction(const std::string& raw, std::string* out) {
     std::string comp = raw;
     if (comp.rfind("APP:", 0) == 0) {
         comp = comp.substr(4);
+    }
+    if (comp == "com.gwadvanced.keyremap/.SirenActivity" ||
+        comp == "com.gwadvanced.keyremap/com.gwadvanced.keyremap.SirenActivity") {
+        *out = "NONE";
+        return true;
     }
     if (isValidComponentName(comp)) {
         *out = comp;
@@ -2255,7 +2305,7 @@ static bool loadKeyConfigFile(const char* path, KeyRemapConfig* cfg) {
 }
 
 // Non-blocking zombie-free Activity launcher using double-fork + execv (ZERO shell invocation!)
-static void launchActivityAsync(const std::string& component, bool autoStartSiren = false) {
+static void launchActivityAsync(const std::string& component) {
     if (!isValidComponentName(component)) {
         ALOGW("Refusing invalid component launch: %s", component.c_str());
         return;
@@ -2284,11 +2334,6 @@ static void launchActivityAsync(const std::string& component, bool autoStartSire
             argv.push_back(const_cast<char*>(component.c_str()));
             argv.push_back(arg("-f"));
             argv.push_back(arg("0x10000000"));
-            if (autoStartSiren) {
-                argv.push_back(arg("--ez"));
-                argv.push_back(arg("auto_start"));
-                argv.push_back(arg("true"));
-            }
             argv.push_back(nullptr);
             execv("/system/bin/cmd", argv.data());
             _exit(127);
@@ -2590,10 +2635,7 @@ private:
 
         if (mDryRun) return;
 
-        if (action == "SIREN") {
-            ALOGI("KeyRemap: triggering Samsung Ultra-style Emergency Siren!");
-            launchActivityAsync("com.gwadvanced.keyremap/.SirenActivity", /*autoStartSiren=*/true);
-        } else if (action == "RECENTS") {
+        if (action == "RECENTS") {
             launchActivityAsync("com.heytap.wearable.launcher/com.android.quickstep.RecentsActivity");
         } else if (action == "FLASHLIGHT") {
             launchActivityAsync("com.gwadvanced.keyremap/.FlashlightActivity");
@@ -2847,6 +2889,33 @@ static int runSelfTest() {
             close(pfd[0]); close(pfd[1]);
             return 1;
         }
+        (void)read(pfd[0], evs, sizeof(evs));  // drain the dial swipe
+        for (int direction : {1, -1}) {
+            ctrl.setFocusWindow("com.heytap.wearable.launcher/LauncherHoneycombView");
+            if (ctrl.focusKind() != FocusWindowKind::APP_GRID) return 1;
+            const int t0 = direction == 1 ? 1800 : 2200;
+            ctrl.onRawDetent(direction, 15, t0);
+            for (int t = t0 + 8; t <= t0 + 96; t += 8) ctrl.tick(t);
+            nr = read(pfd[0], evs, sizeof(evs));
+            int slot = 0, lifts = 0, x[2] = {-1, -1}, first = 0, last = 0;
+            for (int i = 0; i < static_cast<int>(nr / static_cast<ssize_t>(sizeof(evs[0]))); ++i) {
+                const auto& e = evs[i];
+                if (e.type == EV_ABS && e.code == ABS_MT_SLOT) slot = e.value;
+                if (slot < 0 || slot > 1) return 1;
+                if (e.type == EV_ABS && e.code == ABS_MT_POSITION_X) x[slot] = e.value;
+                if (e.type == EV_ABS && e.code == ABS_MT_TRACKING_ID && e.value == -1) lifts |= 1 << slot;
+                if (e.type == EV_SYN && e.code == SYN_REPORT) {
+                    if (x[0] + x[1] != 480) return 1;
+                    last = x[1] - x[0];
+                    if (!first) first = last;
+                }
+            }
+            if (lifts != 3 || (last - first) * direction <= 0 || ctrl.isHorizSwipeActive()) return 1;
+        }
+        ctrl.onRawDetent(1, 15, 2600);
+        if (!ctrl.isHorizSwipeActive()) return 1;
+        ctrl.setFocusWindow("com.heytap.wearable.launcher/LauncherAppListActivity");
+        if (ctrl.focusKind() != FocusWindowKind::NORMAL || ctrl.isHorizSwipeActive()) return 1;
         // HealthCenter tiles also match WATCHFACE_TILES
         fReply = ctrl.handleControlCommand("FOCUS com.heytap.wearable.healthcenter/MainActivity", nullptr, nullptr);
         if (fReply != "OK focus=watchface\n") {
@@ -3127,7 +3196,7 @@ static int runSelfTest() {
         }
     }
 
-    // 9. Verify KeyRemapController: config persistence/validation, long-press Siren state machine,
+    // 9. Verify KeyRemapController: config persistence/validation, long-press state machine,
     //    double-tap vs instant short-press, auto-detected Action key, and native UDP BACK injection!
     {
         int kpfd[2] = {-1, -1};
@@ -3166,7 +3235,9 @@ static int runSelfTest() {
             close(kpfd[0]); close(kpfd[1]);
             return 1;
         }
-        // 9c. Function key (580) long press (1.6s) -> fires SIREN immediately at deadline, UP does not re-fire!
+        std::string legacy;
+        if (!normalizeKeyAction("SIREN", &legacy) || legacy != "NONE") return 1;
+        // 9c. Function key (580) long press (1.6s) -> fires NONE immediately at deadline, UP does not re-fire!
         const uint64_t firedBefore = krc.actionsFired();
         krc.onRawKeyEvent("gpio_keys", 580, 1, 2000);
         if (krc.nextTimeoutMs(2000) != 1600) {
@@ -3175,8 +3246,8 @@ static int runSelfTest() {
             return 1;
         }
         krc.tick(3600);
-        if (krc.lastFiredAction() != "SIREN" || krc.actionsFired() != firedBefore + 1u) {
-            std::fprintf(stderr, "[FAIL] Func long-press did not fire SIREN\n");
+        if (krc.lastFiredAction() != "NONE" || krc.actionsFired() != firedBefore + 1u) {
+            std::fprintf(stderr, "[FAIL] Func long-press did not fire NONE\n");
             close(kpfd[0]); close(kpfd[1]);
             return 1;
         }
@@ -3186,12 +3257,12 @@ static int runSelfTest() {
             close(kpfd[0]); close(kpfd[1]);
             return 1;
         }
-        // 9d. Auto-detected orange middle Action key (e.g. code 703 on gpio_keys) long-press -> SIREN!
+        // 9d. Auto-detected orange middle Action key (e.g. code 703 on gpio_keys) long-press -> NONE!
         krc.onRawKeyEvent("gpio_keys", 703, 1, 5000);
         krc.tick(6600);
         krc.onRawKeyEvent("gpio_keys", 703, 0, 6700);
-        if (krc.detectedActionCode() != 703 || krc.lastFiredAction() != "SIREN") {
-            std::fprintf(stderr, "[FAIL] Auto-detected Action key long-press SIREN failed\n");
+        if (krc.detectedActionCode() != 703 || krc.lastFiredAction() != "NONE") {
+            std::fprintf(stderr, "[FAIL] Auto-detected Action key long-press NONE failed\n");
             close(kpfd[0]); close(kpfd[1]);
             return 1;
         }
@@ -3247,7 +3318,7 @@ static int runSelfTest() {
 
     std::printf("[PASS] gw_bezel_daemon v2.1 self-test: OPPO-512x rotary(104..560), uniform 1:1 detent & <=64 slice pacing, "
                 "gentle velocity(1.0x..1.35x), CS40L26 haptics, TouchTapStabilizer(slot-safe/SYN_DROPPED/screen-off/drag/palm), "
-                "RightArc->360, CtrlPanel/WatchFace horiz swipe, EdgeBack(dx>1.8*dy), KeyRemap/Siren, UDP IPC OK\n");
+                "RightArc->360, CtrlPanel/WatchFace horiz swipe, EdgeBack(dx>1.8*dy), KeyRemap/GridZoom, UDP IPC OK\n");
     return 0;
 }
 
@@ -3262,7 +3333,7 @@ int main(int argc, char** argv) {
     signal(SIGTERM, handleSignal);
     signal(SIGPIPE, SIG_IGN);
 
-    ALOGI("Starting gw_bezel_daemon v3 (SM-L705F bezel v3 + slot-safe touch mirror + global Back + KeyRemap/Siren)");
+    ALOGI("Starting gw_bezel_daemon v3 (SM-L705F bezel v3 + slot-safe touch mirror + global Back + KeyRemap/GridZoom)");
 
     int touchFd = -1; // Created lazily ONLY in TOUCH mode so sec_touchscreen stays sole touchscreen!
     int rotaryFd = createUinputRotaryDevice();
@@ -3284,7 +3355,7 @@ int main(int argc, char** argv) {
     if (loadKeyConfigFile(kKeysConfigPath, &keyCtrl.config())) {
         ALOGI("Loaded saved key remap config: %s", serializeKeyConfig(keyCtrl.config()).c_str());
     } else {
-        ALOGI("Using default key remap config (Func/Action long=SIREN, Func short=BACK): %s",
+        ALOGI("Using default key remap config (Func/Action long=NONE, Func short=BACK): %s",
               serializeKeyConfig(keyCtrl.config()).c_str());
     }
 

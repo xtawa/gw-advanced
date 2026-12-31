@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">按键与警报</string>
-    <string name="siren_title">紧急高分贝警报</string>
+    <string name="app_name">按键设置</string>
     <string name="flashlight_title">高亮度手电筒</string>
     <string name="minimal_title">极简省电模式</string>
     <string name="pick_app_title">选择应用</string>

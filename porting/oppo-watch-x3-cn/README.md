@@ -1,6 +1,6 @@
 # OPPO Watch X3 (`OWW261_11_A.318`) -> Galaxy Watch Ultra (`SM-L705F`) DSU Port
 
-Reproducible Stage-2 EROFS DSU port of China domestic **OPPO Watch X3 (`OWW261_11_A.318`, project `25901`, ColorOS 17.0.0 Watch 8.0, Android 11 / SDK 30 / `armeabi-v7a`)** onto Samsung Galaxy Watch Ultra (`SM-L705F`, Exynos W1000 `s5e5535`, Android 16 vendor `202504`), upgraded to **`v0.4.7`** with bidirectional cross-process AFE4510S ACK handshakes, per-channel exponential backoff & single-sensor fault isolation, complete CPU partial-write rollback verification, priority-aware MCU dispatch queuing, exact `gsi_tool status` parsing, and SHA-256-matched strict zero-wipe incremental patching.
+Reproducible Stage-2 EROFS DSU port of China domestic **OPPO Watch X3 (`OWW261_11_A.318`, project `25901`, ColorOS 17.0.0 Watch 8.0, Android 11 / SDK 30 / `armeabi-v7a`)** onto Samsung Galaxy Watch Ultra (`SM-L705F`, Exynos W1000 `s5e5535`, Android 16 vendor `202504`). The v0.4.8 source adds backend retry gating, AFE release after HAL initialization, and support for root DSU status output. Build and validate the release on hardware before distribution.
 
 ## Verified Differences Adapted for X3 (`OWW261_11_A.318`) vs X2 (`OWW251_11_A.319`)
 
@@ -14,7 +14,7 @@ Reproducible Stage-2 EROFS DSU port of China domestic **OPPO Watch X3 (`OWW261_1
 | Lockscreen Password | Missing `secure_lock_screen` | `android.software.secure_lock_screen.xml` + MCU `3347->3348` | Fixes `LockPatternUtils` crash and completes `PasswordSetSyncMcuActivity` handshake |
 | Power / Overnight Deep Sleep / CPU & SELinux / Lift-to-Wake | QTI Perf storm + night MCU handoff | Zero-IPC `libqti_performance.so`, zero-spurious-wakeup `DisplayOffWatcher`, `CpuPowerProfileController` (node-level `requested`/`actual`/`pending`, readback verification, complete reverse rollback including write-succeeded/readback-failed nodes + mandatory full post-rollback disk re-verification, cache invalidation on failure, persisted baseline across Composer restarts, dynamic original cpuset restore without hardcoded `0-4`, verified Power HAL transactions, SELinux `sysfs_devices_system_cpu` + `cgroup`/`cgroup_v2` + `wake_alarm` + `gw_oww251_bridge self unix_dgram_socket`), `CLOCK_BOOTTIME` uevent `health@2.1` bridge (immediate plug/screen-on refresh + silent uevent stall recovery), motion-immune Wear Doze + notification/ANCS helper whitelist, `printk 3 4 1 3`, `wifi.supplicant_scan_interval=180`, unused Samsung vendor daemon pre-emption, read-only SIM/baseband wakeup telemetry | Eliminates overnight AP wakeups, partial-write CPU frequency lockups, silent SELinux/cpuset failures, permanent post-restart CPU capping, charging-status lag, and CHUB WOM bursts while keeping native X3 UX, 100% of `rild`/`HeyLPA`/`eUICC`/eSIM, and all thermal/battery safety cutoffs intact |
 | Health / Unified Sensor Lifecycle / 60s Checkup / OSA / Skin Temp | Foreground-only | `HardwareStateReconciler` + `DccAfeHandshakeClient` + `VirtualSensorLifecycle` (strict `requested`/`actual`/`pending` separation, serialized `mExecLock` + `generation` preemption, bidirectional cross-process `GWEV`->`GWAK` AFE4510S ACK gating with checked `sendto()`/retries/timeout and `mAfeReleasePending` resync so ECG & SpO2/HRV/HR can NEVER overlap, per-channel exponential backoff `500ms -> 8s` + single-sensor `60s` fault isolation eliminating 50ms retry/log storms, Light re-prime retries, explicit native ECG lead-off termination notice after >10s screen-off/timeout/stall, deadline-bounded FMQ watchdog with 0 idle wakeups, no 5-min Compass kill while screen is ON), `SemOpticalControlSet` (zero SemSensor false-OFF drain with backoff + reconnect + conflict gate), Binder DeathRecipient + `sessionId` workout cleanup, priority-aware bounded MCU async dispatch queue preserving critical control messages over high-rate telemetry, exact deadline `poll()` timeout, `timerfd_settime()` fallback + `CAP_WAKE_ALARM` diagnostics, `CLOCK_BOOTTIME_ALARM` + wall-clock jump handling, real `sleepModeActive` preference + 22:00/08:00 boundaries, **60s Checkup ECG+PPG/PWV 250Hz lockstep**, MLX90632 Skin Temp, `HeyOsa` | Placing a hand on the watch never activates all sensors or leaves optical LEDs stuck ON; failed SemSensor/HAL disables never masquerade as OFF or trigger 20 Hz IPC storms; ECG never collides with pending-disable SpO2; removing the watch during a workout pauses HR and resumes on re-wear; 60s Health Checkup ECG+PPG/PWV stays in 250 Hz lockstep; real sensor data only (zero fabricated metrics) |
-| Touch / Bezel / Back / Key Remap & Siren | v1 stabilizer | `TouchTapStabilizer` v3 (`SYN_DROPPED` & screen-off slot flush), right-arc-to-360° bezel, Control Panel & WatchFace horizontal bezel swipe, passive focus UDP, `KeyRemapController` + `WatchKeyRemap.apk` | Eliminates sleep touch lockup, multi-row drift, and back-key drop; adds customizable buttons & high-decibel emergency siren |
+| Touch / Bezel / Back / Key Remap | v1 stabilizer | `TouchTapStabilizer` v3 (`SYN_DROPPED` & screen-off slot flush), right-arc-to-360° bezel, Control Panel & WatchFace horizontal bezel swipe, passive focus UDP, `KeyRemapController` + `WatchKeyRemap.apk` | Eliminates sleep touch lockup, multi-row drift, and back-key drop; adds customizable buttons and two-finger zoom for detected honeycomb grids |
 | Camera / Safety / Media / Photo / Minimal Mode | — | `camera_assistant_ability=1`, `BmSwitch` `28161..28164`, `Safety` `17165` + grants, `hidden_api_policy=1` + CN captive portal, `WatchPhotoPicker.apk`, `WatchMinimalMode.apk` | Native AP Camera Remote, Bilibili playback fix, local watch photo picker, and standalone OLED minimal clock mode |
 | Reserve APKs & JNI `.so` | 57 dirs (19 JNI apps) | 55 dirs (19 JNI apps incl. `LiCarWatch`, `HeyHeartRateBroadcast`) | `build_dsu_bundle_a318.sh` dynamically extracts all `lib/armeabi-v7a/*.so` across all `/system/reserve/*/*.apk` |
 
@@ -25,15 +25,41 @@ Reproducible Stage-2 EROFS DSU port of China domestic **OPPO Watch X3 (`OWW261_1
   --oww-zip        /path/to/OWW261_11_OTA_3180_all_202610191219.zip \
   --vendor-selinux /path/to/l705f/vendor/etc/selinux \
   --odm-selinux    /path/to/l705f/odm/etc/selinux \
-  --out-dir        /path/to/dsu_out_oww261_a318_v0.4.7
+  --out-dir        /path/to/dsu_out_oww261_a318_v0.4.8
 ```
 
 (Or pass `--oww-parts /path/to/extracted/parts` containing `system.img`, `system_ext.img`, `product.img`.)
 
-## Strict Zero-Wipe Incremental Upgrade (`v0.4.6 -> v0.4.7`)
+### X3 v0.4.8 watch UX
 
-Run on stock Samsung One UI Watch (never inside DSU); uses exact line-by-line `gsi_tool status` parsing (rejecting `not installed`, `not enabled`, `normal`, and all negated/error forms), selects the target folder strictly by matching `system.img` SHA-256 across all candidate directories, never implicitly wipes `userdata_gsi` or calls `install.sh` without explicit `--wipe`, replaces only `system_gsi` in place, and positively confirms `enabled` via `gsi_tool status` before reporting success:
+* Reuse the v0.4.7 tool signing key for updates. The builder checks the adjacent
+  `build_oww261_v0.4.7/watchback.jks` when the current work directory has no key.
+  Set `WATCH_TOOLS_KEYSTORE` for a custom path. WatchBackKey v3 and WatchKeyRemap v2
+  rebuild from source by default. Older prebuilt overrides are incompatible.
+* The builder fetches [NFC卡模拟 9.2.0](https://sj.qq.com/appdetail/com.yuanwofei.cardemulator)
+  from Tencent, verifies the pinned SHA-256, package, signature, SDK and ABI, then stages
+  the unchanged APK. For offline builds pass `--nfc-card-apk /path/to/NfcCardEmulator.apk`.
+  On first boot the ordinary user app is installed unless already present. No root or
+  NFC permissions are granted automatically. Test compatibility on the target watch.
+* X3 applies font scale 0.94 once if the system scale is unset or 1.0. User changes
+  and 320 dpi are retained. Verify the quick panel in Chinese on the round display.
+* Check bezel GET focus while opening the grid (`grid`), quick panel (`ctrl_panel`)
+  and dial (`watchface`). Detection uses event class names and `quick_center_show`.
+  A launcher exposing only generic classes may require additional scene signals.
+* Check manual SpO2 during acquisition, removal, and an ECG handoff. READY can
+  refresh the UI once. Only completed sensor results supply a new measurement.
+
+## Strict Zero-Wipe Incremental Upgrade (`v0.4.7 -> v0.4.8`)
+
+Run on stock Samsung One UI Watch. The incremental script needs a release bundle containing
+`blkdelta_apply`, `system_a318_v047_to_v048.bdp` and `v048_release.env` with source and target
+hashes. Keep the matching extracted v0.4.7 folder on the watch. Include hashes for any retained
+`system_ext` and `product` images in the release metadata. A script alone cannot update a watch.
+
+The default mode replaces only `system_gsi`. It recognizes root slot, image and AVB key records
+as metadata and requires an explicit enabled status after installation. Avoid the full installer
+and the optional `--wipe` flag when retaining user data.
 
 ```sh
-sh /sdcard/oww261_a318_patch_v047/apply_patch_a318_v047.sh
+sh /sdcard/oww261_a318_patch_v048/apply_patch_a318_v048.sh
 ```

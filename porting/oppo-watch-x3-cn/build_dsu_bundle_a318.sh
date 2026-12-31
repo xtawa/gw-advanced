@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reproducible China OPPO Watch X3 (OWW261_11_A.318, project 25901, ColorOS 17.0.0 Watch 8.0)
-# -> SM-L705F Stage-2 EROFS DSU Bundle Builder (v0.4.7)
+# -> SM-L705F Stage-2 EROFS DSU Bundle Builder (v0.4.8)
 #
 # Reuses all shared Android 11 ARM32 HAL bridges, shims, SELinux bridge generator, and
 # companion Watch* apps from ../oppo-watch-x2-cn/ while applying X3-specific identity props
@@ -13,10 +13,10 @@
 #     (--oww-parts /path/to/oww261_a318/parts | --oww-zip /path/to/OWW261_11_OTA_3180_all_*.zip) \
 #     --vendor-selinux  /path/to/l705f/vendor/etc/selinux \
 #     --odm-selinux     /path/to/l705f/odm/etc/selinux \
-#     --out-dir         /path/to/dsu_out_oww261_a318_v0.4.7 \
+#     --out-dir         /path/to/dsu_out_oww261_a318_v0.4.8 \
 #     [--vendor-root    /path/to/l705f/vendor/root] \
 #     [--aosp-src       /home/antigravity/twrp_build/src] \
-#     [--work-dir       /path/to/build_oww261_v0.4.7] \
+#     [--work-dir       /path/to/build_oww261_v0.4.8] \
 #     [--erofs-bin-dir  /path/to/erofs-utils-1.8.9/bin] \
 #     [--aosp-bt-lib    /path/to/libbluetooth_aosp11.so] \
 #     [--bakasu-apk     /path/to/BakaSU-Wear.apk] \
@@ -49,6 +49,7 @@ MT_APK="${MT_MANAGER_APK:-}"
 MT_APK_URL="https://pan.mt2.cn/apk/26122081"
 MT_APK_SHA256="44eb58584727b27161c502b9ced19166121877225ef3e8718904271ffa271058"
 WATCH_BACK_APK="${WATCH_BACK_KEY_APK:-}"
+NFC_CARD_APK="${NFC_CARD_APK:-}"
 WATCH_BEZEL_APK="${WATCH_BEZEL_TUNE_APK:-}"
 WATCH_LOGREC_APK="${WATCH_LOG_RECORDER_APK:-}"
 WATCH_ENGMENU_APK="${WATCH_ENG_MENU_APK:-}"
@@ -72,6 +73,7 @@ while [ $# -gt 0 ]; do
         --aosp-nfc-apk)          AOSP_NFC_APK="$2"; shift 2 ;;
         --bakasu-apk)            BAKASU_APK="$2"; shift 2 ;;
         --mt-manager-apk)        MT_APK="$2"; shift 2 ;;
+        --nfc-card-apk)          NFC_CARD_APK="$2"; shift 2 ;;
         --watch-back-apk)        WATCH_BACK_APK="$2"; shift 2 ;;
         --watch-bezel-apk)       WATCH_BEZEL_APK="$2"; shift 2 ;;
         --watch-logrec-apk)      WATCH_LOGREC_APK="$2"; shift 2 ;;
@@ -106,7 +108,7 @@ if echo "${MKFS_VER:-}" | grep -qE '^1\.[0-7](\.|$)'; then
     exit 1
 fi
 
-[ -n "$WORK_DIR" ] || WORK_DIR="${OUT_DIR}/../build_oww261_v0.4.7"
+[ -n "$WORK_DIR" ] || WORK_DIR="${OUT_DIR}/../build_oww261_v0.4.8"
 BRIDGES_DIR="${WORK_DIR}/bridges"
 SELINUX_SRC="${WORK_DIR}/selinux_src"
 SELINUX_OUT="${WORK_DIR}/selinux"
@@ -284,13 +286,26 @@ if [ "$(readlink -f "$MT_APK")" != "$(readlink -f "${TOOLS_STAGE_DIR}/MTManager.
 fi
 echo "[PASS] Staged MTManager.apk (sha256=${GOT_MT_SHA:0:16}...)"
 
+# Retain signatures across incremental upgrades. A new signing key prevents
+# PackageManager from replacing the old tool APKs with data intact.
+if [ -z "${WATCH_TOOLS_KEYSTORE:-}" ]; then
+    WATCH_TOOLS_KEYSTORE="${WORK_DIR}/watchback.jks"
+    if [ ! -f "$WATCH_TOOLS_KEYSTORE" ] && [ -f "${WORK_DIR}/../build_oww261_v0.4.7/watchback.jks" ]; then
+        WATCH_TOOLS_KEYSTORE="${WORK_DIR}/../build_oww261_v0.4.7/watchback.jks"
+    fi
+elif [ ! -f "$WATCH_TOOLS_KEYSTORE" ]; then
+    echo "[ERROR] WATCH_TOOLS_KEYSTORE does not exist" >&2
+    exit 1
+fi
+
 # Stage pure-source Watch companion APKs (WatchBackKey, WatchBezelTune, WatchLogRecorder, WatchEngMenu)
 stage_source_apk() {
     local var_val="$1"
     local apk_name="$2"
     local app_subdir="$3"
     local chosen="$var_val"
-    if [ -z "$chosen" ]; then
+    # Old prebuilt copies lack the scene observer or still contain Siren.
+    if [ -z "$chosen" ] && [ "$app_subdir" != watch_back_key ] && [ "$app_subdir" != watch_key_siren ]; then
         for cand in \
             "${WORK_DIR}/../tools_apks/${apk_name}" \
             "${WORK_DIR}/../../tools_apks/${apk_name}" \
@@ -306,7 +321,7 @@ stage_source_apk() {
         echo "[INFO] Building ${apk_name} from pure source..."
         bash "${X2_SHARED_DIR}/apps/${app_subdir}/build_apk.sh" \
             --out "$chosen" \
-            --keystore "${WORK_DIR}/watchback.jks"
+            --keystore "$WATCH_TOOLS_KEYSTORE"
     elif [ "$(readlink -f "$chosen")" != "$(readlink -f "${TOOLS_STAGE_DIR}/${apk_name}")" ]; then
         cp -f "$chosen" "${TOOLS_STAGE_DIR}/${apk_name}"
     fi
@@ -322,6 +337,9 @@ stage_source_apk "$WATCH_ENGMENU_APK"     "WatchEngMenu.apk"     "watch_eng_menu
 stage_source_apk "$WATCH_PHOTOPICKER_APK" "WatchPhotoPicker.apk" "watch_photo_picker"
 stage_source_apk "$WATCH_KEYREMAP_APK"    "WatchKeyRemap.apk"    "watch_key_siren"
 stage_source_apk "$WATCH_MINIMAL_APK"     "WatchMinimalMode.apk" "watch_minimal_mode"
+
+python3 "$SCRIPT_DIR/stage_nfc_card.py" "${TOOLS_STAGE_DIR}/NfcCardEmulator.apk" \
+    --source "$NFC_CARD_APK"
 
 # Auto-discover optional clean AOSP 11 ARM32 libnfc_nci_jni.so override
 if [ -z "$AOSP_NFC_JNI" ] && [ -n "$AOSP_BT_LIB" ]; then
@@ -789,9 +807,9 @@ fi
     cat > MANIFEST.env <<EOF
 DONOR=oppo-watch-x3-cn-oww261-11-a.318
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=oww261-a318-stage2-v0.4.7
-MILESTONE=STAGE2_COLOROS17_OWW261_A318_V047_CROSS_PROC_AFE_ACK_BACKOFF_ROLLBACK
-STATUS=STAGE2_OWW261_A318_V047_VERIFIED
+VERSION=oww261-a318-stage2-v0.4.8
+MILESTONE=STAGE2_COLOROS17_OWW261_A318_V048_AFE_RESYNC_BACKEND_RETRY
+STATUS=STAGE2_OWW261_A318_V048_BUILT
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-fec2-rsa4096
 SYSTEM_BYTES=$(stat -c%s system.img)
 SYSTEM_EXT_BYTES=$(stat -c%s system_ext.img)

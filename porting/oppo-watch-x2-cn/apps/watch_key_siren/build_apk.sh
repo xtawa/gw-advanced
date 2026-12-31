@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Reproducible source-only builder for WatchKeyRemap.apk ("按键与警报" Wear app).
-# Zero binaries are committed to git; generates crisp 192x192 circular emergency siren +
+# Reproducible source-only builder for WatchKeyRemap.apk ("按键设置" Wear app).
+# Zero binaries are committed to git; generates crisp 192x192 circular
 # key icon + compiles Java/DEX + aligns + signs v1/v2 APK on demand.
 #
 # Usage:
@@ -26,9 +26,9 @@ fi
 
 SDK_BT=""
 for cand in \
+    /opt/android-sdk/build-tools/35.0.0 \
     /opt/android-sdk/build-tools/34.0.0 \
-    /opt/android-sdk/build-tools/33.0.2 \
-    /opt/android-sdk/build-tools/35.0.0; do
+    /opt/android-sdk/build-tools/33.0.2; do
     if [ -x "$cand/aapt2" ] && [ -x "$cand/apksigner" ] && [ -x "$cand/zipalign" ]; then
         SDK_BT="$cand"
         break
@@ -71,7 +71,7 @@ trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/res/mipmap-xxxhdpi" "$WORK/compiled" "$WORK/gen" "$WORK/classes" "$WORK/dex"
 cp -r "$SCRIPT_DIR/res/"* "$WORK/res/"
 
-# Generate crisp 192x192 circular launcher icon: dark titanium dial + crimson/orange Ultra siren waves + center bell/key beacon
+# Generate crisp 192x192 circular launcher icon: dark titanium dial + orange ring and white sliders
 python3 - "$WORK/res/mipmap-xxxhdpi/ic_launcher.png" <<'PY'
 import math, struct, sys, zlib
 
@@ -113,29 +113,12 @@ for y in range(H):
         bg = bg * (1 - 0.85 * ring) + 115 * 0.85 * ring
         bb = bb * (1 - 0.85 * ring) + 22 * 0.85 * ring
 
-        # Acoustic siren wave arcs left & right
-        ang = math.atan2(dy, dx)
-        in_wave_sector = (abs(ang) <= 0.72) or (abs(abs(ang) - math.pi) <= 0.72)
-        if in_wave_sector:
-            for wr, col in ((46.0, (248, 113, 113)), (64.0, (239, 68, 68))):
-                w = max(0.0, min(1.0, (4.5 - abs(r - wr)) / 1.5))
-                br = br * (1 - w) + col[0] * w
-                bg = bg * (1 - w) + col[1] * w
-                bb = bb * (1 - w) + col[2] * w
-
-        # Center glowing crimson siren beacon core (r <= 27)
-        core = max(0.0, min(1.0, (27.0 - r) / 1.8))
-        br = br * (1 - core) + 220 * core
-        bg = bg * (1 - core) + 38 * core
-        bb = bb * (1 - core) + 38 * core
-
-        # Crisp white exclamation beacon inside core
-        d_bar = dist_seg(px, py, cx, cy - 12.0, cx, cy + 2.0)
-        d_dot = math.hypot(px - cx, py - (cy + 12.0))
-        mark = max(
-            max(0.0, min(1.0, (4.4 - d_bar) / 1.4)),
-            max(0.0, min(1.0, (4.6 - d_dot) / 1.4)),
-        )
+        # Three slider tracks with alternating handles
+        mark = 0.0
+        for sy, sx in ((-29, -22), (0, 22), (29, -8)):
+            d = min(dist_seg(px, py, cx-45, cy+sy, cx+45, cy+sy)-3,
+                    math.hypot(dx-sx, dy-sy)-10)
+            mark = max(mark, min(1.0, 0.5-d))
         br = br * (1 - mark) + 255 * mark
         bg = bg * (1 - mark) + 255 * mark
         bb = bb * (1 - mark) + 255 * mark
@@ -159,10 +142,15 @@ PY
     --java "$WORK/gen" \
     "$WORK/compiled/res.zip"
 
+sources=()
+for src in "$SCRIPT_DIR/src/com/gwadvanced/keyremap/"*.java; do
+    case "$src" in */Siren*.java) continue ;; esac
+    sources+=("$src")
+done
 javac --release 8 \
     -classpath "$ANDROID_JAR" \
     -d "$WORK/classes" \
-    "$SCRIPT_DIR/src/com/gwadvanced/keyremap/"*.java \
+    "${sources[@]}" \
     "$WORK/gen/com/gwadvanced/keyremap/R.java"
 
 "$D8_BIN" --min-api 26 --lib "$ANDROID_JAR" --output "$WORK/dex" \

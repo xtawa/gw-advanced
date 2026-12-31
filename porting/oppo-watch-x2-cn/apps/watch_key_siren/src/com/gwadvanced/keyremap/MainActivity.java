@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.DialogInterface;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -28,9 +27,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Standalone Wear companion app ("按键与警报") for SM-L705F physical watch keys &
- * Samsung Galaxy Watch Ultra-style 86dB Emergency Siren.
- *
+ * Wear companion for physical key bindings.
  * Persists all physical button short/double/long bindings via localhost UDP (127.0.0.1:47321)
  * to gw_bezel_daemon (`/data/system/gw_keys.conf`) with zero idle CPU usage.
  */
@@ -59,7 +56,6 @@ public final class MainActivity extends Activity {
     private String pendingAppPickKeyField = null;
 
     private TextView statusBadge;
-    private Switch countdownSwitch;
     private Switch masterEnableSwitch;
     private TextView telemetryText;
     private Button btnBindDetected;
@@ -222,7 +218,7 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // 1. Header & daemon badge
-        TextView title = makeLabel("按键与警报", 16f, COL_TEXT, true);
+        TextView title = makeLabel("按键设置", 16f, COL_TEXT, true);
         title.setGravity(Gravity.CENTER);
         root.addView(title);
 
@@ -235,55 +231,6 @@ public final class MainActivity extends Activity {
         blp.topMargin = dp(5);
         blp.bottomMargin = dp(8);
         root.addView(statusBadge, blp);
-
-        // 2. Samsung Ultra 86dB Emergency Siren Card
-        LinearLayout sirenCard = makeCard();
-        sirenCard.setBackground(roundBg(0xFF221015, 0xFF7F1D1D, 14));
-        sirenCard.addView(makeLabel("三星 Ultra 高分贝紧急警报", 13f, 0xFFFCA5A5, true));
-        TextView sirenDesc = makeLabel(
-                "默认长按功能键 / 橙色快捷键即可响起 86dB 双频共振警报（停止后自动恢复原音量）",
-                10.5f, COL_SUBTEXT, false);
-        LinearLayout.LayoutParams sdlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        sdlp.topMargin = dp(3);
-        sdlp.bottomMargin = dp(8);
-        sirenCard.addView(sirenDesc, sdlp);
-
-        Button btnSiren = new Button(this);
-        btnSiren.setText("拉响 / 测试高分贝警报");
-        btnSiren.setAllCaps(false);
-        btnSiren.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        btnSiren.setTypeface(Typeface.DEFAULT_BOLD);
-        btnSiren.setTextColor(Color.WHITE);
-        btnSiren.setBackground(roundBg(COL_RED, 0xFFF87171, 12));
-        btnSiren.setMinHeight(dp(42));
-        btnSiren.setMinimumHeight(dp(42));
-        btnSiren.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                Intent i = new Intent(MainActivity.this, SirenActivity.class);
-                i.putExtra(SirenActivity.EXTRA_AUTO_START, true);
-                startActivity(i);
-            }
-        });
-        sirenCard.addView(btnSiren, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        SharedPreferences sp = getSharedPreferences(SirenActivity.PREFS_NAME, MODE_PRIVATE);
-        countdownSwitch = makeSwitchRow(sirenCard, "响起前 3 秒倒计时预警",
-                new CompoundButton.OnCheckedChangeListener() {
-                    @Override
-                    public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                        getSharedPreferences(SirenActivity.PREFS_NAME, MODE_PRIVATE)
-                                .edit().putBoolean(SirenActivity.PREF_COUNTDOWN, isChecked).apply();
-                    }
-                });
-        countdownSwitch.setChecked(sp.getBoolean(SirenActivity.PREF_COUNTDOWN, false));
-        LinearLayout.LayoutParams cdRowLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        cdRowLp.topMargin = dp(6);
-        sirenCard.getChildAt(sirenCard.getChildCount() - 1).setLayoutParams(cdRowLp);
-        root.addView(sirenCard);
 
         // 3. Master enable + Long-Press threshold + Live Key Telemetry Card
         LinearLayout cfgCard = makeCard();

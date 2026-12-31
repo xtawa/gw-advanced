@@ -26,9 +26,9 @@ fi
 
 SDK_BT=""
 for cand in \
+    /opt/android-sdk/build-tools/35.0.0 \
     /opt/android-sdk/build-tools/34.0.0 \
-    /opt/android-sdk/build-tools/33.0.2 \
-    /opt/android-sdk/build-tools/35.0.0; do
+    /opt/android-sdk/build-tools/33.0.2; do
     if [ -x "$cand/aapt2" ] && [ -x "$cand/apksigner" ] && [ -x "$cand/zipalign" ]; then
         SDK_BT="$cand"
         break
