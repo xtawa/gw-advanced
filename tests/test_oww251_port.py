@@ -5792,10 +5792,12 @@ def test_x3_oww261_a318_v047_cross_process_afe_rollback_and_dsu_parser(tmp_path:
             assert p_ne.returncode != 0, f"{ppath.name} falsely succeeded on post-enable status {bad_post!r}!"
             assert "[SUCCESS]" not in p_ne.stdout and not sent_ne.exists()
 
-        # 5d. Multi-directory SHA-256 selection: stale first dir skipped, exact matching dir patched & verified!
+        # 5d. Multi-directory SHA-256 selection + realistic Android 14+ multi-line gsi_tool status metadata!
         p_md, log_md, sent_md, rdir_md, sdir_md = run_v47_patcher_case(
             ppath, tag, src_v, dst_v, bdp, envf,
-            pre_status="installed", post_status="enabled\nsingle-boot", multi_dir_stale_first=True,
+            pre_status="disabled\nActive DSU: dsu\nInstall dir: /data/gsi/dsu/\n0123456789abcdef30f61162feaae70c0123456789abcdef0123456789abcdef",
+            post_status="enabled\nsingle-boot\nActive DSU: dsu\nInstall dir: /data/gsi/dsu/\n0123456789abcdef30f61162feaae70c0123456789abcdef0123456789abcdef",
+            multi_dir_stale_first=True,
         )
         assert p_md.returncode == 0, f"{ppath.name} multi-dir SHA-256 match failed:\n{p_md.stdout}\n{p_md.stderr}"
         assert "[SUCCESS]" in p_md.stdout and not sent_md.exists()

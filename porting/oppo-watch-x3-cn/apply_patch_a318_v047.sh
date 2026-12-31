@@ -146,7 +146,14 @@ parse_gsi_status() {
                         ;;
                 esac
                 ;;
-            "single-boot"|"single-boot "*|"one-shot"|"one-shot "*)
+            "single-boot"|"single-boot "*|"one-shot"|"one-shot "*|"boot_once"|"boot_once "*)
+                ;;
+            "dsu"|"dsu "*|"active"*|"install"*|"/*"|"userdata"*|"system"*|"product"*|"scratch"*|"avb"*|"public"*|"slot"*|"version"*|*":"*|*"="*)
+                case "$_line" in
+                    *"not enabled"*|*"disabled"*)
+                        _saw_not_enabled=1
+                        ;;
+                esac
                 ;;
             *)
                 case "$_line" in
@@ -154,7 +161,10 @@ parse_gsi_status() {
                         _saw_not_enabled=1
                         ;;
                     *)
-                        _saw_unknown_or_err=1
+                        # Android 14+ gsi_tool status prints DSU slot / AVB key hex digests (e.g. 64-char hex).
+                        if ! printf '%s' "$_line" | grep -qE '^[0-9a-f]{16,}$'; then
+                            _saw_unknown_or_err=1
+                        fi
                         ;;
                 esac
                 ;;
