@@ -229,6 +229,42 @@ struct BezelConfig {
 };
 
 // Pure helper functions (also verified in --self-test)
+struct EvdevProbeBackoff {
+    static constexpr int kMinIntervalMs = 1000;
+    static constexpr int kMaxIntervalMs = 30000;
+    int64_t lastProbeMs = 0;
+    int intervalMs = kMinIntervalMs;
+
+    bool shouldProbe(bool missingAny, bool displayOff, int64_t nowMs) const {
+        if (!missingAny || displayOff) return false;
+        if (lastProbeMs == 0) return true;
+        return (nowMs - lastProbeMs) >= intervalMs;
+    }
+
+    void noteProbeDone(int64_t nowMs, bool stillMissing) {
+        lastProbeMs = nowMs;
+        if (!stillMissing) {
+            intervalMs = kMinIntervalMs;
+        } else {
+            intervalMs = std::min(kMaxIntervalMs, intervalMs * 2);
+        }
+    }
+
+    void resetOnWake() {
+        lastProbeMs = 0;
+        intervalMs = kMinIntervalMs;
+    }
+
+    int nextPollTimeoutMs(bool missingAny, bool displayOff, bool hasDisplayWatch, int64_t nowMs) const {
+        if (!missingAny) return -1;
+        if (displayOff && hasDisplayWatch) return -1;
+        if (lastProbeMs == 0) return kMinIntervalMs;
+        const int64_t rem = (lastProbeMs + intervalMs) - nowMs;
+        if (rem <= 100) return 100;
+        return static_cast<int>(std::min<int64_t>(rem, kMaxIntervalMs));
+    }
+};
+
 static bool isAngleInArc(int angle, bool rightOnly, int arcMin, int arcMax) {
     if (!rightOnly) return true;
     if (angle < 0 || angle > 59) return false;
@@ -3320,9 +3356,47 @@ static int runSelfTest() {
         close(kpfd[1]);
     }
 
+    // Verify missing-evdev probe exponential backoff + screen-off pause (zero overnight wakeups)
+    {
+        EvdevProbeBackoff pb;
+        if (pb.nextPollTimeoutMs(false, false, true, 1000) != -1) {
+            std::fprintf(stderr, "[FAIL] EvdevProbeBackoff must return -1 when no devices missing\n");
+            return 1;
+        }
+        if (!pb.shouldProbe(true, false, 1000)) {
+            std::fprintf(stderr, "[FAIL] EvdevProbeBackoff must allow initial probe\n");
+            return 1;
+        }
+        pb.noteProbeDone(1000, /*stillMissing=*/true);
+        if (pb.intervalMs != 2000 || pb.nextPollTimeoutMs(true, false, true, 1000) != 2000) {
+            std::fprintf(stderr, "[FAIL] EvdevProbeBackoff step1 expected 2000ms got %d\n", pb.intervalMs);
+            return 1;
+        }
+        // Screen OFF with active display watch MUST pause evdev scanning completely (-1)!
+        if (pb.nextPollTimeoutMs(true, /*displayOff=*/true, /*hasDisplayWatch=*/true, 5000) != -1 ||
+            pb.shouldProbe(true, /*displayOff=*/true, 5000)) {
+            std::fprintf(stderr, "[FAIL] EvdevProbeBackoff must pause while displayOff with watch\n");
+            return 1;
+        }
+        pb.noteProbeDone(3000, true);  // 4s
+        pb.noteProbeDone(7000, true);  // 8s
+        pb.noteProbeDone(15000, true); // 16s
+        pb.noteProbeDone(31000, true); // 30s cap
+        pb.noteProbeDone(61000, true); // stays 30s
+        if (pb.intervalMs != 30000) {
+            std::fprintf(stderr, "[FAIL] EvdevProbeBackoff cap expected 30000ms got %d\n", pb.intervalMs);
+            return 1;
+        }
+        pb.resetOnWake();
+        if (pb.intervalMs != 1000 || !pb.shouldProbe(true, false, 62000)) {
+            std::fprintf(stderr, "[FAIL] EvdevProbeBackoff resetOnWake failed\n");
+            return 1;
+        }
+    }
+
     std::printf("[PASS] gw_bezel_daemon v2.1 self-test: OPPO-512x rotary(104..560), uniform 1:1 detent & <=64 slice pacing, "
                 "gentle velocity(1.0x..1.35x), CS40L26 haptics, TouchTapStabilizer(slot-safe/SYN_DROPPED/screen-off/drag/palm), "
-                "RightArc->360, CtrlPanel/WatchFace horiz swipe, EdgeBack(dx>1.8*dy), KeyRemap/GridZoom, UDP IPC OK\n");
+                "RightArc->360, CtrlPanel/WatchFace horiz swipe, EdgeBack(dx>1.8*dy), KeyRemap/GridZoom, EvdevProbeBackoff, UDP IPC OK\n");
     return 0;
 }
 
@@ -3419,7 +3493,7 @@ int main(int argc, char** argv) {
     int pendingAngle = -1;
     bool droppedFrame = false;
     bool physCancel = false;
-    int64_t lastProbeMs = 0;
+    EvdevProbeBackoff probeBackoff;
 
     auto writeMirrorOut = [&]() {
         if (touchMirrorFd >= 0 && !mirrorOut.empty()) {
@@ -3438,6 +3512,9 @@ int main(int argc, char** argv) {
         const bool curOff = readDisplayOffFile();
         if (curOff != lastDisplayOff) {
             lastDisplayOff = curOff;
+            if (!curOff) {
+                probeBackoff.resetOnWake();
+            }
             ALOGI("Display state changed -> %s; flushing active touch slots & bezel session",
                   curOff ? "OFF" : "ON");
             if (touchGrabbed && touchMirrorFd >= 0) {
@@ -3502,41 +3579,44 @@ int main(int argc, char** argv) {
 
     while (gRunning.load(std::memory_order_acquire)) {
         const int64_t nowMs = monotonicMs();
-        if ((bezelFd < 0 || touchScrFd < 0 || gpioKeysFd < 0 || powerKeysFd < 0 ||
-             (displayWatchWd < 0 && displayDirWd < 0)) &&
-            (nowMs - lastProbeMs) >= 1000) {
-            lastProbeMs = nowMs;
+        const bool missingWatch = (displayWatchWd < 0 && displayDirWd < 0);
+        const bool missingInput = (bezelFd < 0 || touchScrFd < 0 || gpioKeysFd < 0 || powerKeysFd < 0);
+        if (missingWatch || probeBackoff.shouldProbe(missingInput, lastDisplayOff, nowMs)) {
             ensureDisplayWatch();
-            if (bezelFd < 0) {
-                int initAngle = -1;
-                bool grabbed = false;
-                bezelFd = findAndOpenBezelDevice(&initAngle, &grabbed,
-                                                 shouldGrabBezel(ctrl.config().enabled,
-                                                                 ctrl.config().mode,
-                                                                 touchFd, rotaryFd));
-                if (bezelFd >= 0) {
-                    pendingWheel = 0;
-                    pendingAngle = -1;
-                    droppedFrame = false;
-                    ctrl.resetInputState();
-                    ctrl.setGrabbed(grabbed);
-                    if (initAngle >= 0) ctrl.setLastAngle(initAngle);
+            if (missingInput && !lastDisplayOff) {
+                if (bezelFd < 0) {
+                    int initAngle = -1;
+                    bool grabbed = false;
+                    bezelFd = findAndOpenBezelDevice(&initAngle, &grabbed,
+                                                     shouldGrabBezel(ctrl.config().enabled,
+                                                                     ctrl.config().mode,
+                                                                     touchFd, rotaryFd));
+                    if (bezelFd >= 0) {
+                        pendingWheel = 0;
+                        pendingAngle = -1;
+                        droppedFrame = false;
+                        ctrl.resetInputState();
+                        ctrl.setGrabbed(grabbed);
+                        if (initAngle >= 0) ctrl.setLastAngle(initAngle);
+                    }
                 }
-            }
-            if (touchScrFd < 0) {
-                touchScrFd = findAndOpenTouchscreenDevice(&touchMirrorFd, &touchGrabbed);
-                tapStabilizer.reset();
-                edgeBack.reset();
-                ctrl.setMirrorTouchFd(touchGrabbed ? touchMirrorFd : -1, &tapStabilizer);
-            }
-            if (gpioKeysFd < 0) {
-                gpioKeysFd = findAndOpenNamedInputDevice("gpio_keys", keyCtrl.needsGrabGpio(), &gpioKeysGrabbed);
-            }
-            if (powerKeysFd < 0) {
-                powerKeysFd = findAndOpenNamedInputDevice("s2mpw05-power-keys", keyCtrl.needsGrabTop(), &powerKeysGrabbed);
-            }
-            if (sspHotkeyFd < 0) {
-                sspHotkeyFd = findAndOpenNamedInputDevice("ssp_hotkey", keyCtrl.needsGrabGpio(), &sspHotkeyGrabbed);
+                if (touchScrFd < 0) {
+                    touchScrFd = findAndOpenTouchscreenDevice(&touchMirrorFd, &touchGrabbed);
+                    tapStabilizer.reset();
+                    edgeBack.reset();
+                    ctrl.setMirrorTouchFd(touchGrabbed ? touchMirrorFd : -1, &tapStabilizer);
+                }
+                if (gpioKeysFd < 0) {
+                    gpioKeysFd = findAndOpenNamedInputDevice("gpio_keys", keyCtrl.needsGrabGpio(), &gpioKeysGrabbed);
+                }
+                if (powerKeysFd < 0) {
+                    powerKeysFd = findAndOpenNamedInputDevice("s2mpw05-power-keys", keyCtrl.needsGrabTop(), &powerKeysGrabbed);
+                }
+                if (sspHotkeyFd < 0) {
+                    sspHotkeyFd = findAndOpenNamedInputDevice("ssp_hotkey", keyCtrl.needsGrabGpio(), &sspHotkeyGrabbed);
+                }
+                const bool stillMissing = (bezelFd < 0 || touchScrFd < 0 || gpioKeysFd < 0 || powerKeysFd < 0);
+                probeBackoff.noteProbeDone(nowMs, stillMissing);
             }
         }
 
@@ -3562,12 +3642,11 @@ int main(int argc, char** argv) {
         sspIdx = addPoll(sspHotkeyFd);
         inotifyIdx = addPoll(inotifyFd);
 
-        // Zero idle CPU wakeups: block indefinitely (-1) whenever devices are open and idle!
-        int timeoutMs = -1;
-        if (bezelFd < 0 || touchScrFd < 0 || gpioKeysFd < 0 || powerKeysFd < 0 ||
-            (displayWatchWd < 0 && displayDirWd < 0)) {
-            timeoutMs = 1000;
-        }
+        // Zero idle CPU wakeups: block indefinitely (-1) when devices are open or display is OFF
+        // (with active display watch), and exponentially back off missing-evdev scans (1s..30s) when screen ON.
+        const bool hasDisplayWatch = (displayWatchWd >= 0 || displayDirWd >= 0);
+        const bool stillMissingAny = (bezelFd < 0 || touchScrFd < 0 || gpioKeysFd < 0 || powerKeysFd < 0 || !hasDisplayWatch);
+        int timeoutMs = probeBackoff.nextPollTimeoutMs(stillMissingAny, lastDisplayOff, hasDisplayWatch, nowMs);
         if (ctrl.needsFastTick()) {
             const int fastMs = static_cast<int>(kPacerIntervalMs);
             if (timeoutMs < 0 || fastMs < timeoutMs) timeoutMs = fastMs;
@@ -3625,7 +3704,7 @@ int main(int argc, char** argv) {
             if (pfds[touchScrIdx].revents & (POLLERR | POLLHUP | POLLNVAL)) {
                 closeTouchscreen();
             } else if (pfds[touchScrIdx].revents & POLLIN) {
-                handleDisplayStateSync(evNowMs);
+                if (displayWatchWd < 0) handleDisplayStateSync(evNowMs);
                 struct input_event tevs[64];
                 for (;;) {
                     ssize_t r = read(touchScrFd, tevs, sizeof(tevs));
@@ -3699,7 +3778,7 @@ int main(int argc, char** argv) {
                 ctrl.resetInputState();
                 ctrl.setGrabbed(false);
             } else if (pfds[bezelIdx].revents & POLLIN) {
-                handleDisplayStateSync(evNowMs);
+                if (displayWatchWd < 0) handleDisplayStateSync(evNowMs);
                 struct input_event evs[32];
                 for (;;) {
                     ssize_t r = read(bezelFd, evs, sizeof(evs));
@@ -3767,7 +3846,7 @@ int main(int argc, char** argv) {
                 return;
             }
             if (!(pfds[idx].revents & POLLIN)) return;
-            handleDisplayStateSync(evNowMs);
+            if (displayWatchWd < 0) handleDisplayStateSync(evNowMs);
             struct input_event kevs[32];
             for (;;) {
                 ssize_t r = read(*fd, kevs, sizeof(kevs));

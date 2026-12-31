@@ -1532,7 +1532,9 @@ public:
                 mAfeAckedOn = false;
                 mAfeReleasePending = true;
                 ++mAfeReleaseFailStreak;
-                mAfeReleaseNextRetryNs = nowNs + computeBackoffNs(mAfeReleaseFailStreak, false);
+                // Back off 500ms -> 1s -> 2s -> 4s -> 8s -> 60s so a persistent DCC outage
+                // cannot wake the AP every 8s overnight while still recovering AFE OFF.
+                mAfeReleaseNextRetryNs = nowNs + computeBackoffNs(mAfeReleaseFailStreak, true);
             }
             return relOk;
         };
@@ -3674,7 +3676,11 @@ private:
 
         // Launch FMQ event, wake-lock, and event-driven display-off watcher threads
         mStopPumps.store(false);
-        mLastObservedDisplayOff = isSensorsDisplayOffGuardActive();
+        const bool initDispOff = isSensorsDisplayOffGuardActive();
+        mLastObservedDisplayOff = initDispOff;
+        mDisplayOffCached.store(initDispOff, std::memory_order_release);
+        mDisplayStateDirty.store(true, std::memory_order_release);
+        mDisplayWatchLive.store(false, std::memory_order_release);
         mDisplayStopFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         mEventPumpThread = std::thread(&Sensors21Bridge::eventPumpLoop, this);
         wakeEventPump();  // Reconcile the initial AFE OFF even with an empty FMQ.
@@ -3941,9 +3947,16 @@ private:
         }
     }
 
+    bool currentDisplayOff() const {
+        if (mDisplayWatchLive.load(std::memory_order_acquire)) {
+            return mDisplayOffCached.load(std::memory_order_acquire);
+        }
+        return isSensorsDisplayOffGuardActive();
+    }
+
     int64_t computeNextWatchdogWaitNs() {
         const int64_t nowNs = sensorsSteadyNs();
-        const bool dispOff = isSensorsDisplayOffGuardActive();
+        const bool dispOff = currentDisplayOff();
         int64_t waitNs = 0;
         {
             std::lock_guard<std::mutex> lk(mEcgLock);
@@ -3962,7 +3975,7 @@ private:
 
     void reconcileVirtualSensors() {
         const int64_t nowNs = sensorsSteadyNs();
-        const bool dispOff = isSensorsDisplayOffGuardActive();
+        const bool dispOff = currentDisplayOff();
         const bool screenJustWoke = (mLastObservedDisplayOff && !dispOff);
         mLastObservedDisplayOff = dispOff;
 
@@ -4047,6 +4060,12 @@ private:
 
     void displayWatchLoop() {
         SensorsDisplayOffWatcher watcher;
+        if (watcher.fd() >= 0) {
+            mDisplayOffCached.store(isSensorsDisplayOffGuardActive(), std::memory_order_release);
+            mDisplayWatchLive.store(true, std::memory_order_release);
+            mDisplayStateDirty.store(true, std::memory_order_release);
+            wakeEventPump();
+        }
         while (!mStopPumps.load()) {
             watcher.ensureWatch();
             struct pollfd pfds[2];
@@ -4068,10 +4087,13 @@ private:
             }
             if (watchSlot >= 0 && (pfds[watchSlot].revents & POLLIN)) {
                 if (watcher.drainAndRefresh()) {
+                    mDisplayOffCached.store(isSensorsDisplayOffGuardActive(), std::memory_order_release);
+                    mDisplayStateDirty.store(true, std::memory_order_release);
                     wakeEventPump();
                 }
             }
         }
+        mDisplayWatchLive.store(false, std::memory_order_release);
     }
 
     void eventPumpLoop() {
@@ -4087,13 +4109,34 @@ private:
             // Finite deadline wait ONLY while a bio virtual sensor (ECG/PPG) hardware channel is active;
             // infinite wait (0) when idle/overnight so zero spurious wakeups occur while displayWatchLoop
             // wakes us instantly on screen-off / screen-on transitions.
-            const int64_t waitNs = computeNextWatchdogWaitNs();
+            const bool anyVirtualNow =
+                mVirtualEcgActive.load(std::memory_order_acquire) ||
+                mVirtualPpgG0Active.load(std::memory_order_acquire) ||
+                mVirtualPpgIr0Active.load(std::memory_order_acquire) ||
+                mVirtualPpgR0Active.load(std::memory_order_acquire) ||
+                mVirtualOrientationActive.load(std::memory_order_acquire);
+            const int64_t waitNs = (anyVirtualNow || mHwReconciler.hasPending())
+                                       ? computeNextWatchdogWaitNs()
+                                       : 0;
             (void)mAidlEventFlag->wait(kEventQueueReadAndProcess, &efState, waitNs, true);
             if (mStopPumps.load()) break;
 
-            // Always reconcile display-off suspend, screen-on auto-resume, and bio timeout/no-data-stall
-            // BEFORE checking FMQ avail so zero-event stalls and screen transitions act immediately.
-            reconcileVirtualSensors();
+            // Fast-path: skip file opens and 3-mutex virtual-sensor reconciliation on ordinary
+            // pass-through sensor wakes (accel/step/rotvec) when display state did not change
+            // and no virtual sensor or pending hardware retry is active.
+            const bool dispDirty = mDisplayStateDirty.exchange(false, std::memory_order_acq_rel);
+            const bool needReconcile =
+                dispDirty || !mDisplayWatchLive.load(std::memory_order_acquire) ||
+                waitNs > 0 || anyVirtualNow ||
+                mVirtualEcgActive.load(std::memory_order_acquire) ||
+                mVirtualPpgG0Active.load(std::memory_order_acquire) ||
+                mVirtualPpgIr0Active.load(std::memory_order_acquire) ||
+                mVirtualPpgR0Active.load(std::memory_order_acquire) ||
+                mVirtualOrientationActive.load(std::memory_order_acquire) ||
+                mHwReconciler.hasPending();
+            if (needReconcile) {
+                reconcileVirtualSensors();
+            }
 
             size_t avail = mAidlEventQueue->availableToRead();
             while (avail > 0 && !mStopPumps.load()) {
@@ -4308,6 +4351,9 @@ private:
     std::atomic<bool> mStopPumps{false};
     int mDisplayStopFd = -1;
     bool mLastObservedDisplayOff = false;
+    std::atomic<bool> mDisplayOffCached{false};
+    std::atomic<bool> mDisplayStateDirty{true};
+    std::atomic<bool> mDisplayWatchLive{false};
     std::thread mEventPumpThread;
     std::thread mWakeLockPumpThread;
     std::thread mDisplayWatchThread;
