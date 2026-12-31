@@ -6273,3 +6273,163 @@ def test_x3_v049_checkup_spo2_afe_scheduling() -> None:
     assert "considerDeadline(mSpo2MeasureActive && !mSpo2DeferredForAfe," not in dcc_src, (
         "considerDeadline must include deferred SpO2 deadline"
     )
+
+
+def test_x3_v049_health_protocols_and_four_rings(tmp_path: Path) -> None:
+    """TDD Phase 4: Verify X3 A.318 watch-side health protocol fixes & Four Rings tracking:
+    1. 16129 Settings$HostSet fields (f18=HR, f6=OSA, f8=REM, f22=ALLSPO, f1..f4 goals) — NOT f5/f7/f26.
+    2. 16133->16134 (Settings$McuAllSw), 16137->16138, 1543->1544, 1835->1836, 2329->2330 handlers.
+    3. 1537->1538 SpO2$SpO2Item f2/f3 bit-packed ByteString (wire type 2, M1/a.java:638-650 exact decode).
+    4. 2305->2306 HeartRate$HeartRateItem f1 offset in SECONDS (not minutes).
+    5. Four Rings real activeHours bitmask, workout minutes/calories, user goals, kMaxStepHistory >= 512."""
+    import shutil
+    import subprocess
+
+    gxx = shutil.which("g++")
+    assert gxx is not None, "g++ is required for host unit tests"
+
+    dcc_src = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "// BEGIN GW_V049_HOST_TESTABLE_HEALTH_PROTOS",
+        "encodeSpo2DetailPacketProto(",
+        "encodeHrDetailPacketProto(",
+        "encodeActivityStatsPacketProto(",
+        "encodeHrStatDetailProto(",
+        "kMcuMsgHealthAllSwReq",
+        "kMcuMsgDailyOxygenStatsReq",
+        "mActiveHoursMask",
+        "mDailyWorkoutSec",
+        "mDailySportCalories",
+        "mStepGoal",
+    ):
+        assert sym in dcc_src, f"dccservice_stub.cpp missing Phase 4 symbol: {sym}"
+
+    m_cap = re.search(r"kMaxStepHistory\s*=\s*(\d+)", dcc_src)
+    assert m_cap and int(m_cap.group(1)) >= 512, (
+        f"kMaxStepHistory must be >= 512 (got {m_cap and m_cap.group(1)})"
+    )
+
+    pb_start = dcc_src.index("void pbAppendVarint(")
+    pb_end = dcc_src.index("// ============================================================================",
+                           dcc_src.index("bool pbFindVarintField(", pb_start))
+    hp_start = dcc_src.index("// BEGIN GW_V049_HOST_TESTABLE_HEALTH_PROTOS")
+    hp_end = dcc_src.index("// END GW_V049_HOST_TESTABLE_HEALTH_PROTOS", hp_start) + len("// END GW_V049_HOST_TESTABLE_HEALTH_PROTOS")
+
+    harness = tmp_path / "test_v049_health_protos.cpp"
+    harness.write_text(
+        "#include <algorithm>\n"
+        "#include <cassert>\n"
+        "#include <cmath>\n"
+        "#include <cstdint>\n"
+        "#include <cstdio>\n"
+        "#include <cstring>\n"
+        "#include <vector>\n\n"
+        + dcc_src[pb_start:pb_end] + "\n\n"
+        + dcc_src[hp_start:hp_end] + "\n\n"
+        "int main() {\n"
+        "    // 1. Settings$HostSet (16129): f18=HR, f6=OSA, f8=REM, f22=ALLSPO, f1..f4 goals.\n"
+        "    //    Old wrong McuSet fields (f5=FC, f7=BREATHE, f26=VOICEPACK) must NOT toggle HR/Stress/AllSpO2!\n"
+        "    std::vector<uint8_t> oldWrong, subOn;\n"
+        "    pbAppendUInt32(&subOn, 1u, 1u, true);\n"
+        "    pbAppendBytes(&oldWrong, 5u, subOn);\n"
+        "    pbAppendBytes(&oldWrong, 7u, subOn);\n"
+        "    pbAppendBytes(&oldWrong, 26u, subOn);\n"
+        "    auto pWrong = parseHealthSwitchMcuSet(oldWrong.data(), oldWrong.size());\n"
+        "    assert(!pWrong.hasHr && !pWrong.hasStress && !pWrong.hasAllSpo2 && !pWrong.hasOsa);\n\n"
+        "    std::vector<uint8_t> hostSet, gStep, gCal, gEx, gAct;\n"
+        "    pbAppendUInt32(&gStep, 1u, 10000u, true);\n"
+        "    pbAppendUInt32(&gCal, 1u, 450u, true);\n"
+        "    pbAppendUInt32(&gEx, 1u, 45u, true);\n"
+        "    pbAppendUInt32(&gAct, 1u, 10u, true);\n"
+        "    pbAppendBytes(&hostSet, 1u, gStep);\n"
+        "    pbAppendBytes(&hostSet, 2u, gCal);\n"
+        "    pbAppendBytes(&hostSet, 3u, gEx);\n"
+        "    pbAppendBytes(&hostSet, 4u, gAct);\n"
+        "    pbAppendBytes(&hostSet, 6u, subOn);   // OSA\n"
+        "    pbAppendBytes(&hostSet, 8u, subOn);   // REM\n"
+        "    pbAppendBytes(&hostSet, 18u, subOn);  // HR\n"
+        "    pbAppendBytes(&hostSet, 22u, subOn);  // ALLSPO\n"
+        "    auto pOk = parseHealthSwitchMcuSet(hostSet.data(), hostSet.size());\n"
+        "    assert(pOk.hasHr && pOk.hrEnable);\n"
+        "    assert(pOk.hasOsa && pOk.osaEnable);\n"
+        "    assert(pOk.hasRem && pOk.remEnable);\n"
+        "    assert(pOk.hasAllSpo2 && pOk.allSpo2Enable);\n"
+        "    assert(pOk.hasStepGoal && pOk.stepGoal == 10000u);\n"
+        "    assert(pOk.hasCalorieGoal && pOk.calorieGoal == 450u);\n"
+        "    assert(pOk.hasExerciseGoal && pOk.exerciseGoal == 45u);\n"
+        "    assert(pOk.hasActiveGoal && pOk.activeGoal == 10u);\n\n"
+        "    // 2. SpO2$SpO2Item (1537->1538): f2=type_offset ByteString, f3=spo2 ByteString (M1/a.java:638-650)\n"
+        "    std::vector<Spo2HistoryItem> spo2s = {{1700000025u, 97u}, {1700000145u, 95u}};\n"
+        "    auto spPkt = encodeSpo2DetailPacketProto(spo2s, 0u);\n"
+        "    uint64_t spStart = 0;\n"
+        "    assert(pbFindVarintField(spPkt.data(), spPkt.size(), 2u, &spStart));\n"
+        "    std::vector<uint8_t> spItem, f2Bytes, f3Bytes;\n"
+        "    assert(pbFindBytesField(spPkt.data(), spPkt.size(), 4u, &spItem));\n"
+        "    uint64_t minOff = 999;\n"
+        "    assert(pbFindVarintField(spItem.data(), spItem.size(), 1u, &minOff) && minOff == 0u);\n"
+        "    assert(pbFindBytesField(spItem.data(), spItem.size(), 2u, &f2Bytes) && f2Bytes.size() == 1u);\n"
+        "    assert(pbFindBytesField(spItem.data(), spItem.size(), 3u, &f3Bytes) && f3Bytes.size() == 1u);\n"
+        "    // Exact X3 M1/a.java:641-649 decode check:\n"
+        "    const uint32_t decSec = (f2Bytes[0] >> 2) & 0x3fu;\n"
+        "    const uint32_t decPct = ((f3Bytes[0] >> 3) & 0x1fu) + 69u;\n"
+        "    const uint32_t decRel = f3Bytes[0] & 0x3u;\n"
+        "    assert(spStart + minOff * 60u + decSec == 1700000025u);\n"
+        "    assert(decPct == 97u && decRel >= 2u);\n\n"
+        "    // 3. HeartRate$HeartRateItem (2305->2306): offset in SECONDS (M1/a.java:484)\n"
+        "    std::vector<HrHistoryItem> hrs = {{1700000000u, 68u, 3u}, {1700000125u, 74u, 3u}};\n"
+        "    auto hrPkt = encodeHrDetailPacketProto(hrs);\n"
+        "    uint64_t hrStart = 0;\n"
+        "    assert(pbFindVarintField(hrPkt.data(), hrPkt.size(), 2u, &hrStart));\n"
+        "    // Walk all field-4 submessages; second item must reconstruct 1700000125u (offset==145s, NOT 2m!)\n"
+        "    size_t pos = 0; int hrCount = 0; uint64_t secondOff = 0;\n"
+        "    while (pos < hrPkt.size()) {\n"
+        "        uint64_t tag = 0; assert(pbReadVarint(hrPkt.data(), hrPkt.size(), &pos, &tag));\n"
+        "        uint32_t fn = static_cast<uint32_t>(tag >> 3), wt = static_cast<uint32_t>(tag & 7u);\n"
+        "        if (wt == 0u) { uint64_t v = 0; assert(pbReadVarint(hrPkt.data(), hrPkt.size(), &pos, &v)); }\n"
+        "        else if (wt == 2u) {\n"
+        "            uint64_t sl = 0; assert(pbReadVarint(hrPkt.data(), hrPkt.size(), &pos, &sl));\n"
+        "            if (fn == 4u) {\n"
+        "                ++hrCount;\n"
+        "                if (hrCount == 2) assert(pbFindVarintField(hrPkt.data() + pos, sl, 1u, &secondOff));\n"
+        "            }\n"
+        "            pos += static_cast<size_t>(sl);\n"
+        "        }\n"
+        "    }\n"
+        "    assert(hrCount == 2 && hrStart + secondOff == 1700000125u && secondOff == 145u);\n\n"
+        "    // 4. Four Rings (Daily$DailyUiStats + Daily$ActivityStatsPacket 1835->1836) + HrStatDetail (2329->2330)\n"
+        "    FourRingsSummary fr{};\n"
+        "    fr.steps = 2500u; fr.activeCalories = 280u; fr.distanceM = 1800u;\n"
+        "    fr.exerciseMin = 35u; fr.activeHours = 7u;\n"
+        "    fr.stepGoal = 10000u; fr.calorieGoal = 450u; fr.exerciseGoal = 45u; fr.activeHourGoal = 10u;\n"
+        "    auto uiPkt = encodeDailyUiStatsProto(fr, 120u);\n"
+        "    std::vector<uint8_t> dSub, gSub;\n"
+        "    assert(pbFindBytesField(uiPkt.data(), uiPkt.size(), 1u, &dSub));\n"
+        "    assert(pbFindBytesField(uiPkt.data(), uiPkt.size(), 2u, &gSub));\n"
+        "    uint64_t cal = 0, exm = 0, actH = 0, gSteps = 0;\n"
+        "    assert(pbFindVarintField(dSub.data(), dSub.size(), 2u, &cal) && cal == 280u);\n"
+        "    assert(pbFindVarintField(dSub.data(), dSub.size(), 3u, &exm) && exm == 35u);\n"
+        "    assert(pbFindVarintField(dSub.data(), dSub.size(), 4u, &actH) && actH == 7u);\n"
+        "    assert(pbFindVarintField(gSub.data(), gSub.size(), 1u, &gSteps) && gSteps == 10000u);\n\n"
+        "    auto actStats = encodeActivityStatsPacketProto(1700000000u, fr);\n"
+        "    std::vector<uint8_t> actRec;\n"
+        "    assert(pbFindBytesField(actStats.data(), actStats.size(), 4u, &actRec));\n"
+        "    uint64_t recSteps = 0, recAct = 0;\n"
+        "    assert(pbFindVarintField(actRec.data(), actRec.size(), 3u, &recSteps) && recSteps == 2500u);\n"
+        "    assert(pbFindVarintField(actRec.data(), actRec.size(), 7u, &recAct) && recAct == 7u);\n\n"
+        "    auto hrStats = encodeHrStatDetailProto(1700000000u, 62u, 88u, 55u);\n"
+        "    std::vector<uint8_t> hrRec;\n"
+        "    uint64_t restHr = 0;\n"
+        "    assert(pbFindBytesField(hrStats.data(), hrStats.size(), 4u, &hrRec));\n"
+        "    assert(pbFindVarintField(hrRec.data(), hrRec.size(), 3u, &restHr) && restHr == 62u);\n"
+        "    std::printf(\"[PASS] v0.4.9 HealthProtos 16129+SpO2ByteString+HrSec+1835/2329+FourRings OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "test_v049_health_protos"
+    r = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror",
+                        str(harness), "-o", str(exe)], capture_output=True, text=True)
+    assert r.returncode == 0, f"compile failed:\n{r.stderr}"
+    run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.9 HealthProtos 16129+SpO2ByteString+HrSec+1835/2329+FourRings OK" in run.stdout
+
