@@ -1,0 +1,25 @@
+{
+  "brainmaxxing-inject-brain": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./hooks/inject-brain.sh",
+        "timeout": 10
+      }
+    ]
+  },
+  "brainmaxxing-auto-index": {
+    "PostToolUse": [
+      {
+        "matcher": "write_to_file|replace_file_content|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./hooks/auto-index-brain.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

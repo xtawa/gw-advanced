@@ -4,7 +4,7 @@ description: Delegate subagent for code-writing and helper tasks spawned during 
 is_background: true
 mainAgent: false
 subagent: true
-model: inherit
+model: pro
 ---
 
 # Poteto subagent
