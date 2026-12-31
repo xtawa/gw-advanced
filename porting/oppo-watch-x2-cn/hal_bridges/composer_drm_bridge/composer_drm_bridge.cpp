@@ -365,6 +365,19 @@ public:
         return path.rfind("/sys/", 0) == 0 || path.rfind("/dev/cpuset/", 0) == 0 || path.rfind("/proc/", 0) == 0;
     }
 
+    static bool valuesEquivalent(const std::string& want, const std::string& got) {
+        long long wantNum = 0, gotNum = 0;
+        if (parsePositiveLL(want, &wantNum) && parsePositiveLL(got, &gotNum)) {
+            return wantNum == gotNum;
+        }
+        const std::string wantMask = formatCpuListToMask(want);
+        const std::string gotMask = formatCpuListToMask(got);
+        if (!wantMask.empty() && !gotMask.empty()) {
+            return wantMask == gotMask;
+        }
+        return got == want;
+    }
+
     static bool writeAndVerify(const std::string& path, const std::string& val,
                                std::string* readbackOut, int* errOut) {
         if (readbackOut) readbackOut->clear();
@@ -403,28 +416,19 @@ public:
         if (readbackOut) *readbackOut = rb;
         // Compare normalized frequency or CPU mask so formatting differences never false-fail,
         // while real kernel clamping or permission rejection is caught deterministically.
-        long long wantNum = 0, gotNum = 0;
-        if (parsePositiveLL(val, &wantNum) && parsePositiveLL(rb, &gotNum)) {
-            if (wantNum != gotNum) {
-                if (errOut) *errOut = ERANGE;
-                return false;
-            }
-            return true;
-        }
-        const std::string wantMask = formatCpuListToMask(val);
-        const std::string gotMask = formatCpuListToMask(rb);
-        if (!wantMask.empty() && !gotMask.empty()) {
-            if (wantMask != gotMask) {
-                if (errOut) *errOut = ERANGE;
-                return false;
-            }
-            return true;
-        }
-        if (rb != val) {
+        if (!valuesEquivalent(val, rb)) {
             if (errOut) *errOut = ERANGE;
             return false;
         }
         return true;
+    }
+
+    using WriteVerifyHook = bool (*)(const std::string& path, const std::string& val,
+                                     std::string* readbackOut, int* errOut, void* ctx);
+
+    void setWriteVerifyHookForTest(WriteVerifyHook hook, void* ctx = nullptr) {
+        mWriteVerifyHook = hook;
+        mWriteVerifyHookCtx = ctx;
     }
 
     bool loadPersistedBaseline() {
@@ -567,21 +571,41 @@ public:
         std::vector<AppliedStep> doneSteps;
         doneSteps.reserve(3);
 
-        auto rollbackOnFailure = [&]() {
+        auto doWriteVerify = [&](const std::string& path, const std::string& val,
+                                 std::string* readbackOut, int* errOut) -> bool {
+            if (mWriteVerifyHook) {
+                return mWriteVerifyHook(path, val, readbackOut, errOut, mWriteVerifyHookCtx);
+            }
+            return writeAndVerify(path, val, readbackOut, errOut);
+        };
+
+        auto rollbackOnFailure = [&](const AppliedStep& failedStep) {
             // Invalidate cached state immediately so the next screen-on / retry NEVER skips!
             mLastAppliedDisplayOn = -1;
-            if (doneSteps.empty()) return;
+
+            // Include the currently failing node in rollback too: if write() mutated disk
+            // before readback failed (e.g., EIO/ERANGE/clamp), we MUST restore it instead of
+            // leaving it stuck at the mutated value while reporting rollbackOk=true!
+            std::vector<AppliedStep> allTouched = doneSteps;
+            allTouched.push_back(failedStep);
+
             res.rolledBack = true;
             res.rollbackOk = true;
-            for (auto it = doneSteps.rbegin(); it != doneSteps.rend(); ++it) {
+            for (auto it = allTouched.rbegin(); it != allTouched.rend(); ++it) {
                 if (it->prevVal.empty()) {
                     res.rollbackOk = false;
                     it->state->known = false;
                     continue;
                 }
+                std::string curVal;
+                if (readToken(it->path, &curVal) && valuesEquivalent(it->prevVal, curVal)) {
+                    it->state->actual = curVal;
+                    it->state->known = true;
+                    continue;
+                }
                 std::string rbBack;
                 int rbErr = 0;
-                if (writeAndVerify(it->path, it->prevVal, &rbBack, &rbErr)) {
+                if (doWriteVerify(it->path, it->prevVal, &rbBack, &rbErr)) {
                     it->state->actual = rbBack;
                     it->state->known = true;
                 } else {
@@ -590,16 +614,42 @@ public:
                     it->state->known = !rbBack.empty();
                 }
             }
+
+            // Mandatory final full-pass re-verification: rollbackOk may be true ONLY when EVERY
+            // touched node is positively read back on disk and matches its pre-call value.
+            for (const auto& step : allTouched) {
+                std::string verifyVal;
+                const bool readOk = readToken(step.path, &verifyVal);
+                if (!readOk || step.prevVal.empty() || !valuesEquivalent(step.prevVal, verifyVal)) {
+                    res.rollbackOk = false;
+                    step.state->actual = readOk ? verifyVal : std::string();
+                    step.state->known = readOk;
+                } else {
+                    step.state->actual = verifyVal;
+                    step.state->known = true;
+                }
+            }
+        };
+
+        auto fallbackActiveBaselineFor = [&](const CpuNodeState* st) -> std::string {
+            if (st == &mPolicy4MaxState) return mBaseline.policy4ActiveMax;
+            if (st == &mTopAppState) return mBaseline.topAppCpus;
+            if (st == &mForegroundState) return mBaseline.foregroundCpus;
+            return std::string();
         };
 
         auto applyStep = [&](const std::string& path, const std::string& val, CpuNodeState* st) -> bool {
             std::string prevVal;
-            if (!readToken(path, &prevVal) && st->known) {
-                prevVal = st->actual;
+            if (!readToken(path, &prevVal)) {
+                if (st->known && !st->actual.empty()) {
+                    prevVal = st->actual;
+                } else if (!displayOn) {
+                    prevVal = fallbackActiveBaselineFor(st);
+                }
             }
             std::string rb;
             int err = 0;
-            if (!writeAndVerify(path, val, &rb, &err)) {
+            if (!doWriteVerify(path, val, &rb, &err)) {
                 res.ok = false;
                 res.failedPath = path;
                 res.wantedVal = val;
@@ -607,7 +657,7 @@ public:
                 res.errNo = err;
                 st->actual = rb;
                 st->known = !rb.empty();
-                rollbackOnFailure();
+                rollbackOnFailure({path, prevVal, st});
                 return false;
             }
             st->actual = rb;
@@ -647,6 +697,8 @@ private:
     CpuNodeState mTopAppState;
     CpuNodeState mForegroundState;
     int mLastAppliedDisplayOn = -1;
+    WriteVerifyHook mWriteVerifyHook = nullptr;
+    void* mWriteVerifyHookCtx = nullptr;
 };
 // END GW_V045_HOST_TESTABLE_CPU_PROFILE
 

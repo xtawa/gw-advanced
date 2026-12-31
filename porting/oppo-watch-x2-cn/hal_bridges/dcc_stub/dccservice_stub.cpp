@@ -141,9 +141,13 @@ static constexpr int32_t kMaxPayloadBytes = 16364;  // Matches McuData.readFromP
 static constexpr size_t kOafDmBridgeMaxPayload = 16364; // Supports full multi-KB HeyHealthService sync payloads over RFCOMM & BLE
 static constexpr uint8_t kOafDmBridgeMagic[4] = {'G', 'W', 'D', 'M'};
 static constexpr uint8_t kDccEventMagic[4] = {'G', 'W', 'E', 'V'};
+static constexpr uint8_t kDccEventAckMagic[4] = {'G', 'W', 'A', 'K'};
 static constexpr uint8_t kDccEventTypeAncs = 1u;
 static constexpr uint8_t kDccEventTypeEcgLead = 2u;
 static constexpr uint8_t kDccEventTypeAfeEcgActive = 3u;
+static constexpr uint8_t kDccAfeAckOk = 0u;
+static constexpr uint8_t kDccAfeAckBusy = 1u;
+static constexpr uint8_t kDccAfeAckError = 2u;
 static constexpr uint8_t kOafBridgeChanDm = 0u;
 static constexpr uint8_t kOafBridgeChanHealth = 1u;
 static constexpr uint8_t kOafBridgeChanSports = 2u;
@@ -738,11 +742,12 @@ struct SemOpticalControlSet {
     template <typename DisableFn, typename ReconnectFn>
     bool reconcilePendingDisables(int64_t nowMs,
                                   int32_t spo2Type, int32_t hrvType, int32_t stressType,
-                                  DisableFn&& disableFn, ReconnectFn&& reconnectFn) {
+                                  DisableFn&& disableFn, ReconnectFn&& reconnectFn,
+                                  bool forceImmediate = false) {
         bool reconnectedThisPass = false;
         auto handleOne = [&](HwChannelState& ch, int32_t semType) {
             if (!ch.pendingDisable()) return;
-            if (ch.nextDisableRetryMs > 0 && nowMs < ch.nextDisableRetryMs) return;
+            if (!forceImmediate && ch.nextDisableRetryMs > 0 && nowMs < ch.nextDisableRetryMs) return;
             bool ok = disableFn(semType);
             if (!ok && !reconnectedThisPass && (ch.disableFailStreak + 1u) >= kReconnectThreshold) {
                 reconnectedThisPass = true;
@@ -855,6 +860,104 @@ static bool checkEffectiveCapWakeAlarm(uint64_t* capEffOut = nullptr) {
     return false;
 }
 // END GW_V046_HOST_TESTABLE_HARDWARE_STATE
+
+// BEGIN GW_V047_HOST_TESTABLE_MCU_QUEUE
+// Distinguishes overwritable high-frequency telemetry pushes from critical control/lifecycle
+// responses (start/stop workout, measurement finish/timeout, ECG lead-on, password/switch/ANCS).
+// Under queue pressure, matching telemetry is coalesced in place and oldest telemetry is evicted
+// before ANY critical control message is ever dropped; incoming telemetry can never evict a
+// critical control message.
+struct PendingDispatch {
+    int64_t dueAtMs = 0;
+    uint64_t seq = 0u;
+    int32_t reqMsgId = 0;
+    int32_t respMsgId = 0;
+    std::vector<uint8_t> payload;
+};
+
+struct McuDispatchEnqueueResult {
+    bool accepted = false;
+    bool coalesced = false;
+    bool evictedTelemetry = false;
+    bool evictedCritical = false;
+    int32_t droppedReqMsgId = 0;
+    int32_t droppedRespMsgId = 0;
+};
+
+static bool isOverwritableTelemetryMsg(int32_t respMsgId) {
+    switch (respMsgId) {
+        case 341:    // kMcuMsgSportSensorData (1 Hz live workout HR/cal)
+        case 407:    // kMcuMsgOwStatusResp (on-wrist telemetry push)
+        case 410:    // kMcuMsgLiftWristUpdate (transient gesture update)
+        case 1318:   // kMcuMsgHrvMeasureDataResp (periodic HRV/stress progress)
+        case 2318:   // kMcuMsgHrRealtimeResp (1 Hz live foreground HR)
+        case 15109:  // kMcuMsgAltitudePush (2 Hz live barometer/altitude)
+            return true;
+        default:
+            return false;
+    }
+}
+
+static McuDispatchEnqueueResult enqueueMcuDispatchWithPriority(
+        std::deque<PendingDispatch>* queue,
+        size_t maxPending,
+        PendingDispatch item) {
+    McuDispatchEnqueueResult res{};
+    if (!queue || maxPending == 0u) return res;
+
+    const bool incomingTelemetry = isOverwritableTelemetryMsg(item.respMsgId);
+
+    // 1. Coalesce matching telemetry in place when queue is already under pressure (>= half full)
+    //    or full, keeping the latest reading fresh without starving control messages.
+    if (incomingTelemetry && queue->size() >= (maxPending / 2u)) {
+        for (auto it = queue->rbegin(); it != queue->rend(); ++it) {
+            if (it->respMsgId == item.respMsgId) {
+                it->dueAtMs = std::min<int64_t>(it->dueAtMs, item.dueAtMs);
+                it->seq = item.seq;
+                it->reqMsgId = item.reqMsgId;
+                it->payload = std::move(item.payload);
+                res.accepted = true;
+                res.coalesced = true;
+                return res;
+            }
+        }
+    }
+
+    // 2. Queue full: evict oldest overwritable telemetry BEFORE touching any critical control message.
+    if (queue->size() >= maxPending) {
+        auto victim = queue->end();
+        for (auto it = queue->begin(); it != queue->end(); ++it) {
+            if (isOverwritableTelemetryMsg(it->respMsgId)) {
+                victim = it;
+                break;
+            }
+        }
+        if (victim != queue->end()) {
+            res.evictedTelemetry = true;
+            res.droppedReqMsgId = victim->reqMsgId;
+            res.droppedRespMsgId = victim->respMsgId;
+            queue->erase(victim);
+        } else {
+            // Queue is 100% critical control messages!
+            if (incomingTelemetry) {
+                // Never allow telemetry to evict a critical control/lifecycle response.
+                res.accepted = false;
+                res.droppedReqMsgId = item.reqMsgId;
+                res.droppedRespMsgId = item.respMsgId;
+                return res;
+            }
+            res.evictedCritical = true;
+            res.droppedReqMsgId = queue->front().reqMsgId;
+            res.droppedRespMsgId = queue->front().respMsgId;
+            queue->pop_front();
+        }
+    }
+
+    queue->push_back(std::move(item));
+    res.accepted = true;
+    return res;
+}
+// END GW_V047_HOST_TESTABLE_MCU_QUEUE
 
 // ============================================================================
 // Minimal zero-dependency Proto3 wire encoder / decoder
@@ -1776,8 +1879,9 @@ std::vector<uint8_t> encodeAncsStatusProto(bool connected,
 }
 
 bool parseDccEventPacket(const uint8_t* pkt, size_t n, uint8_t* outType, uint8_t* outVal,
-                         std::string* outBleMac = nullptr, std::string* outBtMac = nullptr) {
-    if (!pkt || (n != 6u && n != 18u) || !outType || !outVal) {
+                         std::string* outBleMac = nullptr, std::string* outBtMac = nullptr,
+                         uint32_t* outSeq = nullptr, bool* outHasSeq = nullptr) {
+    if (!pkt || (n != 6u && n != 10u && n != 18u) || !outType || !outVal) {
         return false;
     }
     if (std::memcmp(pkt, kDccEventMagic, sizeof(kDccEventMagic)) != 0) {
@@ -1785,6 +1889,17 @@ bool parseDccEventPacket(const uint8_t* pkt, size_t n, uint8_t* outType, uint8_t
     }
     *outType = pkt[4];
     *outVal = pkt[5];
+    if (outHasSeq) *outHasSeq = (n == 10u);
+    if (outSeq) {
+        if (n == 10u) {
+            *outSeq = static_cast<uint32_t>(pkt[6]) |
+                      (static_cast<uint32_t>(pkt[7]) << 8u) |
+                      (static_cast<uint32_t>(pkt[8]) << 16u) |
+                      (static_cast<uint32_t>(pkt[9]) << 24u);
+        } else {
+            *outSeq = 0u;
+        }
+    }
     if (outBleMac) {
         *outBleMac = (n == 18u) ? formatMacBytesUpper(pkt + 6) : std::string();
     }
@@ -1792,6 +1907,19 @@ bool parseDccEventPacket(const uint8_t* pkt, size_t n, uint8_t* outType, uint8_t
         *outBtMac = (n == 18u) ? formatMacBytesUpper(pkt + 12) : std::string();
     }
     return true;
+}
+
+void buildDccEventAckPacket(uint8_t evType, uint8_t ackStatus, uint32_t seq, uint8_t out[10]) {
+    out[0] = kDccEventAckMagic[0];
+    out[1] = kDccEventAckMagic[1];
+    out[2] = kDccEventAckMagic[2];
+    out[3] = kDccEventAckMagic[3];
+    out[4] = evType;
+    out[5] = ackStatus;
+    out[6] = static_cast<uint8_t>(seq & 0xffu);
+    out[7] = static_cast<uint8_t>((seq >> 8u) & 0xffu);
+    out[8] = static_cast<uint8_t>((seq >> 16u) & 0xffu);
+    out[9] = static_cast<uint8_t>((seq >> 24u) & 0xffu);
 }
 
 // Safe argv-only subprocess execution (no shell) with stdout capture for Android settings/pm/am.
@@ -5143,11 +5271,27 @@ public:
         }
     }
 
-    void onAfeEcgActiveEvent(bool active) {
-        const int64_t nowMs = monotonicMs();
-        bool changed = false;
+    void setOpticalHwStateForTest(bool loopRunning, bool opticalActualOn) {
         {
             std::lock_guard<std::mutex> lk(mSensorLock);
+            mSensorLoopRunning = loopRunning;
+            mOpticalHwActualOn = opticalActualOn;
+            if (!loopRunning) {
+                mAfeReconciledGen = mAfeRequestGen;
+            }
+        }
+        mAfeSyncCv.notify_all();
+    }
+
+    uint8_t onAfeEcgActiveEvent(bool active, uint32_t waitTimeoutMs = 350u) {
+        const int64_t nowMs = monotonicMs();
+        bool changed = false;
+        uint64_t reqGen = 0u;
+        bool loopRunning = false;
+        {
+            std::lock_guard<std::mutex> lk(mSensorLock);
+            reqGen = ++mAfeRequestGen;
+            loopRunning = mSensorLoopRunning;
             if (mBridgeAfeEcgActive != active) {
                 mBridgeAfeEcgActive = active;
                 changed = true;
@@ -5166,11 +5310,39 @@ public:
                 mSensorConfigDirty = true;
             }
         }
-        if (changed) {
-            ALOGI("SensorHubBridge: AFE4510S ECG active event -> %s (mutually excluding SemSensor SpO2/HRV)",
-                  active ? "ON" : "OFF");
+        if (changed || (active && loopRunning)) {
+            if (changed) {
+                ALOGI("SensorHubBridge: AFE4510S ECG active event -> %s (reqGen=%llu, mutually excluding SemSensor SpO2/HRV)",
+                      active ? "ON" : "OFF", static_cast<unsigned long long>(reqGen));
+            }
             wakeSensorLooper();
         }
+        if (!active) {
+            return kDccAfeAckOk;
+        }
+        // Strict bidirectional AFE ACK: NEVER return OK until SensorHubBridge positively confirms
+        // ALL optical hardware (SpO2 / HRV / Stress / HeartRate) actual state is OFF.
+        std::unique_lock<std::mutex> lk(mSensorLock);
+        if (mSensorLoopRunning) {
+            mAfeSyncCv.wait_for(lk, std::chrono::milliseconds(waitTimeoutMs), [&]() {
+                return !mSensorLoopRunning || mAfeReconciledGen >= reqGen;
+            });
+            const bool reconciled = (mAfeReconciledGen >= reqGen);
+            if (mOpticalHwActualOn || (!reconciled && mSensorLoopRunning)) {
+                ALOGW("SensorHubBridge: AFE4510S ECG ON -> ACK BUSY (reqGen=%llu reconciledGen=%llu opticalActualOn=%d loopRunning=%d)",
+                      static_cast<unsigned long long>(reqGen),
+                      static_cast<unsigned long long>(mAfeReconciledGen),
+                      mOpticalHwActualOn ? 1 : 0,
+                      mSensorLoopRunning ? 1 : 0);
+                return kDccAfeAckBusy;
+            }
+            return kDccAfeAckOk;
+        }
+        if (mOpticalHwActualOn) {
+            ALOGW("SensorHubBridge: AFE4510S ECG ON -> ACK BUSY (sensor loop offline, opticalActualOn=1)");
+            return kDccAfeAckBusy;
+        }
+        return kDccAfeAckOk;
     }
 
     // Detects when HeyLauncher's Watchface is the focused top window with QuickCenter closed
@@ -5390,17 +5562,22 @@ public:
             ALOGI("Started DCC event listener on @%s (fd=%d)", name.c_str(), fd);
             uint8_t buf[64];
             for (;;) {
-                ssize_t n = recv(fd, buf, sizeof(buf), 0);
+                sockaddr_un peer{};
+                socklen_t peerLen = sizeof(peer);
+                ssize_t n = recvfrom(fd, buf, sizeof(buf), 0,
+                                     reinterpret_cast<sockaddr*>(&peer), &peerLen);
                 if (n < 0) {
                     if (errno == EINTR) continue;
-                    ALOGW("DCC event listener recv() error errno=%d", errno);
+                    ALOGW("DCC event listener recvfrom() error errno=%d", errno);
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
                     continue;
                 }
                 uint8_t evType = 0, evVal = 0;
+                uint32_t evSeq = 0u;
+                bool hasSeq = false;
                 std::string bleMac, btMac;
                 if (!parseDccEventPacket(buf, static_cast<size_t>(n), &evType, &evVal,
-                                         &bleMac, &btMac)) {
+                                         &bleMac, &btMac, &evSeq, &hasSeq)) {
                     ALOGW("DCC event listener ignored malformed datagram (n=%zd)", n);
                     continue;
                 }
@@ -5409,7 +5586,17 @@ public:
                 } else if (evType == kDccEventTypeEcgLead) {
                     self->onEcgLeadEvent(evVal != 0u);
                 } else if (evType == kDccEventTypeAfeEcgActive) {
-                    self->onAfeEcgActiveEvent(evVal != 0u);
+                    const uint8_t ackStatus = self->onAfeEcgActiveEvent(evVal != 0u);
+                    if (hasSeq && peerLen > static_cast<socklen_t>(offsetof(sockaddr_un, sun_path))) {
+                        uint8_t ackPkt[10];
+                        buildDccEventAckPacket(evType, ackStatus, evSeq, ackPkt);
+                        ssize_t snt = sendto(fd, ackPkt, sizeof(ackPkt), MSG_NOSIGNAL,
+                                             reinterpret_cast<const sockaddr*>(&peer), peerLen);
+                        if (snt != static_cast<ssize_t>(sizeof(ackPkt))) {
+                            ALOGW("DCC event listener AFE ACK sendto() failed (seq=%u status=%u snt=%zd errno=%d)",
+                                  evSeq, static_cast<unsigned>(ackStatus), snt, errno);
+                        }
+                    }
                 }
             }
         }).detach();
@@ -5881,6 +6068,11 @@ private:
             const int64_t bootStartMs = monotonicMs();
             DisplayOffWatcher dispWatch;
 
+            {
+                std::lock_guard<std::mutex> lk(mSensorLock);
+                mSensorLoopRunning = true;
+                mOpticalHwActualOn = semCtrl.anyActualOn() || stHr.actual;
+            }
             ASensorEvent evBuf[32];
             for (;;) {
                 dispWatch.ensureWatch();
@@ -5925,9 +6117,11 @@ private:
                 bool sportActiveSnap = false;
                 bool sportLivePushSnap = false;
                 bool hrRealtimeSnap = false;
+                uint64_t afeReqGenSnap = 0u;
                 MeasurementTeardownNotifications screenOffTd;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
+                    afeReqGenSnap = mAfeRequestGen;
                     // On display-off, deterministically tear down all foreground UI measurements
                     // (except active non-paused workout HR) while keeping user opt-in background scheduler intact.
                     if (displayOff) {
@@ -6241,6 +6435,16 @@ private:
                               semCtrl.stress.actual ? 1 : 0, semCtrl.stress.disableFailStreak);
                     }
                 }
+                // Publish post-Phase-1 optical hardware state immediately so cross-process AFE ECG
+                // handshakes receive deterministic ACK OK (all optical confirmed OFF) or ACK BUSY.
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    mOpticalHwActualOn = semCtrl.anyActualOn() || stHr.actual;
+                    if (afeReqGenSnap > mAfeReconciledGen) {
+                        mAfeReconciledGen = afeReqGenSnap;
+                    }
+                }
+                mAfeSyncCv.notify_all();
                 if (queueDisableError) {
                     ALOGW("SensorHubBridge: SensorEventQueue disable failed; tearing down queue to guarantee hardware OFF");
                     break;
@@ -6379,6 +6583,10 @@ private:
                               mBgEnableFailStreak, static_cast<long long>(backoffMs));
                     }
                 }
+                {
+                    std::lock_guard<std::mutex> lk(mSensorLock);
+                    mOpticalHwActualOn = semCtrl.anyActualOn() || stHr.actual;
+                }
                 enAssessmentLead = wantAssessmentLead;
                 (void)enAssessmentLead;
 
@@ -6508,6 +6716,12 @@ private:
                 ALOGW("SensorHubBridge: SemSensor disable still pending after queue teardown; will keep retrying after reconnect");
             }
             queue.clear();
+            {
+                std::lock_guard<std::mutex> lk(mSensorLock);
+                mSensorLoopRunning = false;
+                mOpticalHwActualOn = semCtrl.anyActualOn();
+            }
+            mAfeSyncCv.notify_all();
             std::this_thread::sleep_for(std::chrono::seconds(2));
         }
     }
@@ -6527,14 +6741,6 @@ private:
         }
         scheduleDynamicResponseAsync(reqMsgId, respMsgId, std::move(buf), delayMs);
     }
-
-    struct PendingDispatch {
-        int64_t dueAtMs = 0;
-        uint64_t seq = 0u;
-        int32_t reqMsgId = 0;
-        int32_t respMsgId = 0;
-        std::vector<uint8_t> payload;
-    };
 
     void ensureDispatchWorkerStartedLocked() {
         if (mDispatchThread.joinable() || mDispatchStopping) return;
@@ -6597,24 +6803,36 @@ private:
     void scheduleDynamicResponseAsync(int32_t reqMsgId, int32_t respMsgId,
                                       std::vector<uint8_t> payload, uint32_t delayMs) {
         static constexpr size_t kMaxPendingDispatches = 256u;
+        bool shouldNotify = false;
         {
             std::lock_guard<std::mutex> lock(mDispatchLock);
             if (mDispatchStopping) return;
-            if (mDispatchQueue.size() >= kMaxPendingDispatches) {
-                ALOGW("Async MCU dispatch queue full (%zu); dropping oldest pending response %d -> %d",
-                      mDispatchQueue.size(), mDispatchQueue.front().reqMsgId, mDispatchQueue.front().respMsgId);
-                mDispatchQueue.pop_front();
-            }
             PendingDispatch item{};
             item.dueAtMs = monotonicMs() + static_cast<int64_t>(delayMs);
             item.seq = ++mDispatchSeq;
             item.reqMsgId = reqMsgId;
             item.respMsgId = respMsgId;
             item.payload = std::move(payload);
-            mDispatchQueue.push_back(std::move(item));
-            ensureDispatchWorkerStartedLocked();
+            const McuDispatchEnqueueResult enq =
+                enqueueMcuDispatchWithPriority(&mDispatchQueue, kMaxPendingDispatches, std::move(item));
+            if (enq.evictedTelemetry) {
+                ALOGW("Async MCU dispatch queue full (%zu); evicted telemetry %d -> %d to preserve %d -> %d",
+                      mDispatchQueue.size(), enq.droppedReqMsgId, enq.droppedRespMsgId, reqMsgId, respMsgId);
+            } else if (enq.evictedCritical) {
+                ALOGW("Async MCU dispatch queue 100%% critical (%zu); evicted oldest critical %d -> %d for %d -> %d",
+                      mDispatchQueue.size(), enq.droppedReqMsgId, enq.droppedRespMsgId, reqMsgId, respMsgId);
+            } else if (!enq.accepted) {
+                ALOGW("Async MCU dispatch queue 100%% critical (%zu); dropped incoming telemetry %d -> %d",
+                      mDispatchQueue.size(), reqMsgId, respMsgId);
+            }
+            if (enq.accepted) {
+                ensureDispatchWorkerStartedLocked();
+                shouldNotify = true;
+            }
         }
-        mDispatchCv.notify_one();
+        if (shouldNotify) {
+            mDispatchCv.notify_one();
+        }
     }
 
     void deliverDynamicResponse(int32_t reqMsgId, int32_t respMsgId,
@@ -6781,6 +6999,11 @@ private:
     int mLiveEcgLeadOn = -1;
     bool mBridgeAfeEcgActive = false;
     int64_t mLastAfeEcgOffMs = 0;
+    std::condition_variable mAfeSyncCv;
+    uint64_t mAfeRequestGen = 0u;
+    uint64_t mAfeReconciledGen = 0u;
+    bool mOpticalHwActualOn = false;
+    bool mSensorLoopRunning = false;
 
     // Low-duty-cycle 24h background health monitoring switches & active probe state.
     // All background probes default OFF (strict opt-in via MCU 16129 HealthSwitchSet / 17669 OsaStateSet)
@@ -8948,7 +9171,70 @@ int runSelfTest() {
         }
     }
 
-    std::printf("[PASS] oww251 dccservice_stub self-test: KSC(389/391), ANCS(7215/7216 3-field+MAC-preserve), GuideUnlock, WatchfaceIdle, OAF(DM 1095+health 7941/9907 16KB+sports+oobe), DetailFetchers(17/17), Sleep/DND(3329->3383/3407)+LiftWrist372Gate, SensorHubBridge(Offbody 405/407, Wrist 410/412, HR 2317/2318, SpO2 1547/1548+AFE4510S-Defer, HRV/Stress 1307..1318, ECGLead 3386, Baro/Alt 15105..15109, Steps 1795/1796, SkinTemp 15875..15881, OSA 17665..17672+2563/2564, HealthSwitch 16129/16130, PasswordSync 3347/3348, BmSwitch 28161..28164, Safety 17165, CombinedStats 7943/7944), Sports+AICoach(2153..2262+341), RebootHealthPersistV3+LowPowerOptIn+v044Teardown+v045AnomalyLifecycle+v046HwStateSafety OK\n");
+    // 27. Verify v0.4.7 bidirectional AFE ACK (BUSY while optical actual=ON, OK once OFF)
+    //     and priority MCU dispatch queue preserving critical control messages over telemetry.
+    {
+        uint8_t reqPkt[10] = {'G', 'W', 'E', 'V', kDccEventTypeAfeEcgActive, 1u, 0x34u, 0x12u, 0x00u, 0x00u};
+        uint8_t evType = 0u, evVal = 0u;
+        uint32_t evSeq = 0u;
+        bool hasSeq = false;
+        if (!parseDccEventPacket(reqPkt, sizeof(reqPkt), &evType, &evVal, nullptr, nullptr, &evSeq, &hasSeq) ||
+            evType != kDccEventTypeAfeEcgActive || evVal != 1u || !hasSeq || evSeq != 0x1234u) {
+            std::fprintf(stderr, "[FAIL] v047 sequenced GWEV parser failed\n");
+            return 1;
+        }
+        uint8_t ackPkt[10] = {};
+        buildDccEventAckPacket(kDccEventTypeAfeEcgActive, kDccAfeAckBusy, 0x1234u, ackPkt);
+        if (std::memcmp(ackPkt, kDccEventAckMagic, 4u) != 0 ||
+            ackPkt[4] != kDccEventTypeAfeEcgActive || ackPkt[5] != kDccAfeAckBusy ||
+            ackPkt[6] != 0x34u || ackPkt[7] != 0x12u) {
+            std::fprintf(stderr, "[FAIL] v047 GWAK packet builder failed\n");
+            return 1;
+        }
+        android::sp<DccStubService> asvc = new DccStubService();
+        asvc->setOpticalHwStateForTest(/*loopRunning=*/false, /*opticalActualOn=*/true);
+        if (asvc->onAfeEcgActiveEvent(true, 50u) != kDccAfeAckBusy) {
+            std::fprintf(stderr, "[FAIL] v047 AFE ON did not return BUSY when opticalActualOn=1!\n");
+            return 1;
+        }
+        asvc->setOpticalHwStateForTest(/*loopRunning=*/false, /*opticalActualOn=*/false);
+        if (asvc->onAfeEcgActiveEvent(true, 50u) != kDccAfeAckOk ||
+            asvc->onAfeEcgActiveEvent(false, 50u) != kDccAfeAckOk) {
+            std::fprintf(stderr, "[FAIL] v047 AFE ON/OFF did not return OK once optical confirmed OFF!\n");
+            return 1;
+        }
+
+        // Priority MCU dispatch queue: telemetry coalesces and yields before critical control messages.
+        std::deque<PendingDispatch> q;
+        PendingDispatch crit1{10, 1u, kMcuMsgSportStopReq, kMcuMsgSportStopResp, {1}};
+        PendingDispatch tel1{20, 2u, kMcuMsgHrSwitchReq, kMcuMsgHrRealtimeResp, {2}};
+        PendingDispatch crit2{30, 3u, kMcuMsgSpo2MeasureReq, kMcuMsgSpo2MeasureResp, {3}};
+        PendingDispatch tel2{40, 4u, kMcuMsgSportBeginReq, kMcuMsgSportSensorData, {4}};
+        (void)enqueueMcuDispatchWithPriority(&q, 4u, crit1);
+        (void)enqueueMcuDispatchWithPriority(&q, 4u, tel1);
+        (void)enqueueMcuDispatchWithPriority(&q, 4u, crit2);
+        (void)enqueueMcuDispatchWithPriority(&q, 4u, tel2);
+        PendingDispatch crit3{50, 5u, kMcuMsgAssessmentPwvReq, kMcuMsgEcgLeadOnResp, {5}};
+        const auto rEvictTel = enqueueMcuDispatchWithPriority(&q, 4u, crit3);
+        if (!rEvictTel.accepted || !rEvictTel.evictedTelemetry || rEvictTel.evictedCritical ||
+            rEvictTel.droppedRespMsgId != kMcuMsgHrRealtimeResp) {
+            std::fprintf(stderr, "[FAIL] v047 MCU queue did not evict telemetry before critical control!\n");
+            return 1;
+        }
+        // Fill remaining slot with critical control so queue is 100% critical; incoming telemetry must NOT evict critical!
+        PendingDispatch crit4{60, 6u, kMcuMsgHrvMeasureCloseReq, kMcuMsgHrvMeasureStopResp, {6}};
+        (void)enqueueMcuDispatchWithPriority(&q, 4u, crit4);
+        PendingDispatch crit5{70, 7u, kMcuMsgHealthSwitchSet, kMcuMsgHealthSwitchAck, {7}};
+        (void)enqueueMcuDispatchWithPriority(&q, 4u, crit5);
+        PendingDispatch telDrop{80, 8u, kMcuMsgHrSwitchReq, kMcuMsgHrRealtimeResp, {8}};
+        const auto rDropTel = enqueueMcuDispatchWithPriority(&q, 4u, telDrop);
+        if (rDropTel.accepted || rDropTel.evictedCritical) {
+            std::fprintf(stderr, "[FAIL] v047 incoming telemetry evicted a critical MCU control message!\n");
+            return 1;
+        }
+    }
+
+    std::printf("[PASS] oww251 dccservice_stub self-test: KSC(389/391), ANCS(7215/7216 3-field+MAC-preserve), GuideUnlock, WatchfaceIdle, OAF(DM 1095+health 7941/9907 16KB+sports+oobe), DetailFetchers(17/17), Sleep/DND(3329->3383/3407)+LiftWrist372Gate, SensorHubBridge(Offbody 405/407, Wrist 410/412, HR 2317/2318, SpO2 1547/1548+AFE4510S-Defer, HRV/Stress 1307..1318, ECGLead 3386, Baro/Alt 15105..15109, Steps 1795/1796, SkinTemp 15875..15881, OSA 17665..17672+2563/2564, HealthSwitch 16129/16130, PasswordSync 3347/3348, BmSwitch 28161..28164, Safety 17165, CombinedStats 7943/7944), Sports+AICoach(2153..2262+341), RebootHealthPersistV3+LowPowerOptIn+v044Teardown+v045AnomalyLifecycle+v046HwStateSafety+v047AfeAckAndMcuQueue OK\n");
     return 0;
 }
 

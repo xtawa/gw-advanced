@@ -368,6 +368,7 @@ def generate_bridge(
         lines.append("(allow gw_oww251_bridge system_data_file (dir (add_name remove_name write search open read getattr)))")
         lines.append("(allow gw_oww251_bridge system_data_file (file (create read write unlink rename getattr setattr open)))")
     lines.append("(allow gw_oww251_bridge self (udp_socket (create ioctl read write getattr setattr bind connect getopt setopt shutdown)))")
+    lines.append("(allow gw_oww251_bridge self (unix_dgram_socket (create ioctl read write getattr setattr bind connect getopt setopt shutdown sendto)))")
     if "node" in all_known_types:
         lines.append("(allow gw_oww251_bridge node (udp_socket (node_bind)))")
     if "port" in all_known_types:

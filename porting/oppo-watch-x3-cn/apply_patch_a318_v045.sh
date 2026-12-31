@@ -66,19 +66,121 @@ if [ "$(id -u)" -ne 0 ]; then
     fi
 fi
 
+# Exact line-by-line parser for `gsi_tool status` rejecting ALL negated/unknown/error forms
+# (e.g. "not installed", "not enabled", "normal", "none", "error", "unavailable", empty).
+parse_gsi_status() {
+    _rc="$1"
+    _raw="$2"
+    GSI_IS_RUNNING=0
+    GSI_HAS_EXISTING=0
+    GSI_IS_ENABLED=0
+    GSI_HAS_ERROR=0
+
+    if [ "$_rc" -ne 0 ]; then
+        GSI_HAS_ERROR=1
+        return 0
+    fi
+
+    _saw_positive_installed=0
+    _saw_positive_enabled=0
+    _saw_disabled=0
+    _saw_not_installed=0
+    _saw_not_enabled=0
+    _saw_unknown_or_err=0
+    _saw_any_line=0
+
+    _norm="$(printf '%s\n' "$_raw" | tr '[:upper:]' '[:lower:]' | tr '\r' '\n')"
+    while IFS= read -r _line; do
+        _line="$(printf '%s' "$_line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/[[:space:]][[:space:]]*/ /g')"
+        [ -n "$_line" ] || continue
+        _saw_any_line=1
+
+        case "$_line" in
+            *"not installed"*|*"uninstalled"*|*"no gsi"*|*"no dsu"*|"normal"|"normal "*|"normal("*|"none"|"none "*|"none("*)
+                _saw_not_installed=1
+                ;;
+            *"error"*|*"fail"*|*"denied"*|*"unavailable"*|*"cannot"*|*"unknown"*|*"invalid"*)
+                _saw_unknown_or_err=1
+                ;;
+            "not running"|"not running "*|"not running("*)
+                ;;
+            "not enabled"|"not enabled "*|"not enabled("*)
+                _saw_not_enabled=1
+                ;;
+            "running"|"running "*|"running("*)
+                GSI_IS_RUNNING=1
+                _saw_positive_installed=1
+                ;;
+            "enabled"|"enabled "*|"enabled("*)
+                case "$_line" in
+                    *"not enabled"*|*"disabled"*|*"false"*)
+                        _saw_not_enabled=1
+                        ;;
+                    *)
+                        _saw_positive_enabled=1
+                        _saw_positive_installed=1
+                        ;;
+                esac
+                ;;
+            "disabled"|"disabled "*|"disabled("*)
+                _saw_disabled=1
+                _saw_positive_installed=1
+                ;;
+            "installed"|"installed "*|"installed("*)
+                _saw_positive_installed=1
+                case "$_line" in
+                    *"not enabled"*|*"disabled"*)
+                        _saw_not_enabled=1
+                        ;;
+                    *"enabled"*)
+                        _saw_positive_enabled=1
+                        ;;
+                esac
+                ;;
+            "single-boot"|"single-boot "*|"one-shot"|"one-shot "*)
+                ;;
+            *)
+                case "$_line" in
+                    *"not enabled"*)
+                        _saw_not_enabled=1
+                        ;;
+                    *)
+                        _saw_unknown_or_err=1
+                        ;;
+                esac
+                ;;
+        esac
+    done <<EOF_GSI_PARSE
+${_norm}
+EOF_GSI_PARSE
+
+    if [ "$_saw_any_line" -eq 0 ] || [ "$_saw_unknown_or_err" -eq 1 ]; then
+        GSI_HAS_ERROR=1
+    fi
+    if [ "$GSI_HAS_ERROR" -eq 0 ] && [ "$_saw_not_installed" -eq 0 ] && [ "$_saw_positive_installed" -eq 1 ]; then
+        GSI_HAS_EXISTING=1
+    fi
+    if [ "$GSI_HAS_ERROR" -eq 0 ] && [ "$_saw_not_installed" -eq 0 ] && \
+       [ "$_saw_not_enabled" -eq 0 ] && [ "$_saw_disabled" -eq 0 ] && [ "$_saw_positive_enabled" -eq 1 ]; then
+        GSI_IS_ENABLED=1
+    fi
+}
+
 # Never run inside an active DSU; user must run from stock SM-L705F One UI Watch.
 GSI_RC=0
 GSI_STAT="$(gsi_tool status 2>&1)" || GSI_RC=$?
 echo "[INFO] Current gsi_tool status (rc=${GSI_RC}): ${GSI_STAT}"
-if echo "$GSI_STAT" | grep -qi "running"; then
+parse_gsi_status "$GSI_RC" "$GSI_STAT"
+if [ "$GSI_IS_RUNNING" -eq 1 ]; then
     echo "[ERROR] Currently booted inside DSU! Please reboot back to stock Samsung One UI Watch first." >&2
     exit 1
 fi
 
 # STRICT ZERO-WIPE GUARD: default mode MUST positively confirm an existing DSU before proceeding.
-# Never fall back to install.sh (--wipe-existing) when gsi_tool status fails or is unrecognized!
+# Never fall back to install.sh (--wipe-existing) when gsi_tool status fails, returns "not installed",
+# "not enabled", "normal", or is unrecognized!
 HAS_EXISTING_DSU=0
-if [ "$GSI_RC" -eq 0 ] && echo "$GSI_STAT" | grep -qiE "installed|enabled|disabled" && [ -d "$DSU_INSTALL_DIR" ]; then
+if [ "$GSI_HAS_EXISTING" -eq 1 ] && [ "$GSI_HAS_ERROR" -eq 0 ] && [ -d "$DSU_INSTALL_DIR" ]; then
     HAS_EXISTING_DSU=1
 fi
 if [ "$FORCE_WIPE" -eq 0 ] && [ "$HAS_EXISTING_DSU" -ne 1 ]; then
@@ -128,8 +230,39 @@ if [ ! -f "$PATCH_44_45" ] || [ ! -f "$APPLIER_SRC" ]; then
     exit 1
 fi
 
-# 1. Auto-discover existing X3 A.318 DSU directory on watch (also supports X2->X3 patched folders)
-TARGET_DIR=""
+# 1. Auto-discover matching X3 A.318 DSU directory by verifying system.img SHA-256 across ALL
+#    candidate folders (never blindly stopping at the first stale directory!).
+EXACT_SRC_DIR=""
+ALREADY_DST_DIR=""
+SEEN_DIRS=""
+MISMATCH_REPORT=""
+
+check_candidate_dir() {
+    _cand="$1"
+    [ -d "$_cand" ] || return 0
+    [ -f "${_cand}/system.img" ] && [ -f "${_cand}/system_ext.img" ] && \
+        [ -f "${_cand}/product.img" ] && [ -f "${_cand}/dsu_install_on_watch.sh" ] || return 0
+    _canon="$(cd -P "$_cand" 2>/dev/null && pwd -P)" || _canon="$_cand"
+    case "
+${SEEN_DIRS}
+" in
+        *"
+${_canon}
+"*) return 0 ;;
+    esac
+    SEEN_DIRS="${SEEN_DIRS}
+${_canon}"
+    _sha="$(sha256sum "${_canon}/system.img" | awk '{print $1}')"
+    if [ "$_sha" = "$V045_SYS_SHA" ]; then
+        [ -n "$ALREADY_DST_DIR" ] || ALREADY_DST_DIR="$_canon"
+    elif [ "$_sha" = "$V044_SYS_SHA" ]; then
+        [ -n "$EXACT_SRC_DIR" ] || EXACT_SRC_DIR="$_canon"
+    else
+        MISMATCH_REPORT="${MISMATCH_REPORT}
+  - ${_canon} (system.img sha256=${_sha})"
+    fi
+}
+
 for cand in \
     "${SDCARD_ROOT}/oww261_a318_stage2_v0.4.5" \
     "${SDCARD_ROOT}/Download/oww261_a318_stage2_v0.4.5" \
@@ -144,28 +277,30 @@ for cand in \
     "${SDCARD_ROOT}/Download/oww251_a319_stage2_v0.4.2" \
     "${SDCARD_ROOT}/oww251_a319_stage2_v0.3.1" \
     "${SDCARD_ROOT}/Download/oww251_a319_stage2_v0.3.1" \
-    /storage/emulated/0/oww251_a319_stage2_v0.3.1; do
-    if [ -f "${cand}/system.img" ] && [ -f "${cand}/system_ext.img" ] && \
-       [ -f "${cand}/product.img" ] && [ -f "${cand}/dsu_install_on_watch.sh" ]; then
-        TARGET_DIR="$cand"
-        break
-    fi
+    /storage/emulated/0/oww251_a319_stage2_v0.3.1 \
+    "${SDCARD_ROOT}"/* "${SDCARD_ROOT}"/Download/* "${SDCARD_ROOT}"/*/*; do
+    check_candidate_dir "$cand"
 done
 
-if [ -z "$TARGET_DIR" ]; then
-    for cand in "${SDCARD_ROOT}"/* "${SDCARD_ROOT}"/Download/* "${SDCARD_ROOT}"/*/*; do
-        if [ -f "${cand}/system.img" ] && [ -f "${cand}/dsu_install_on_watch.sh" ] && \
-           [ -f "${cand}/MANIFEST.env" ] && \
-           grep -qE 'oww261-a318-stage2-v0\.4\.[345]' "${cand}/MANIFEST.env" 2>/dev/null; then
-            TARGET_DIR="$cand"
-            break
-        fi
-    done
+TARGET_DIR=""
+CUR_SHA=""
+NEED_SYS_PATCH=0
+if [ -n "$ALREADY_DST_DIR" ]; then
+    TARGET_DIR="$ALREADY_DST_DIR"
+    CUR_SHA="$V045_SYS_SHA"
+    NEED_SYS_PATCH=0
+elif [ -n "$EXACT_SRC_DIR" ]; then
+    TARGET_DIR="$EXACT_SRC_DIR"
+    CUR_SHA="$V044_SYS_SHA"
+    NEED_SYS_PATCH=1
 fi
 
 if [ -z "$TARGET_DIR" ]; then
-    echo "[ERROR] Cannot find existing oww261_a318_stage2 (v0.4.4) folder on ${SDCARD_ROOT}!" >&2
-    echo "        Please keep your extracted X3 v0.4.4 folder on ${SDCARD_ROOT}." >&2
+    echo "[ERROR] Cannot find any folder with matching X3 A.318 v0.4.4 (${V044_SYS_SHA}) or v0.4.5 (${V045_SYS_SHA}) system.img on ${SDCARD_ROOT}!" >&2
+    if [ -n "$MISMATCH_REPORT" ]; then
+        echo "[INFO] Scanned non-matching DSU directories:${MISMATCH_REPORT}" >&2
+    fi
+    echo "[INFO] Existing DSU installation & userdata were NOT modified." >&2
     exit 1
 fi
 
@@ -184,22 +319,10 @@ else
 fi
 echo "========================================================================"
 
-# 2. Validate current images BEFORE modifying anything (or wiping DSU)
-echo "[INFO] Detecting current system.img version (SHA-256)..."
-CUR_SHA="$(sha256sum "${TARGET_DIR}/system.img" | awk '{print $1}')"
-echo "[INFO] Current system.img SHA-256: ${CUR_SHA}"
-
-NEED_SYS_PATCH=0
-if [ "$CUR_SHA" = "$V045_SYS_SHA" ]; then
+# 2. Report matched system.img SHA-256 and verify system_ext.img / product.img BEFORE modifying anything
+echo "[INFO] Matched system.img SHA-256: ${CUR_SHA}"
+if [ "$NEED_SYS_PATCH" -eq 0 ]; then
     echo "[PASS] system.img is already at X3 A.318 v0.4.5; skipping delta apply."
-elif [ "$CUR_SHA" = "$V044_SYS_SHA" ]; then
-    NEED_SYS_PATCH=1
-else
-    echo "[ERROR] Unsupported system.img SHA-256: ${CUR_SHA}" >&2
-    echo "        This patch supports X3 A.318 v0.4.4 (${V044_SYS_SHA})." >&2
-    echo "        Upgrade to X3 v0.4.4 first (apply_patch_a318_v044.sh) or use the full v0.4.5 bundle." >&2
-    echo "[INFO] Existing DSU installation & userdata were NOT modified." >&2
-    exit 1
 fi
 
 SEXT_SHA="$(sha256sum "${TARGET_DIR}/system_ext.img" | awk '{print $1}')"
@@ -346,8 +469,9 @@ if [ "$KEEP_USERDATA" -eq 1 ]; then
     fi
     FINAL_RC=0
     FINAL_STAT="$(gsi_tool status 2>&1)" || FINAL_RC=$?
-    if [ "$FINAL_RC" -ne 0 ] || ! echo "$FINAL_STAT" | grep -qi "enabled" || echo "$FINAL_STAT" | grep -qi "disabled"; then
-        echo "[ERROR] Final gsi_tool status failed to confirm enabled (rc=${FINAL_RC}): ${FINAL_STAT}" >&2
+    parse_gsi_status "$FINAL_RC" "$FINAL_STAT"
+    if [ "$GSI_IS_ENABLED" -ne 1 ] || [ "$GSI_IS_RUNNING" -eq 1 ] || [ "$GSI_HAS_ERROR" -ne 0 ]; then
+        echo "[ERROR] Final gsi_tool status failed to positively confirm enabled (rc=${FINAL_RC}): ${FINAL_STAT}" >&2
         echo "[SAFE]  Your userdata_gsi was NOT wiped, but DSU boot enablement could not be verified." >&2
         exit 1
     fi

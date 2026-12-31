@@ -3109,13 +3109,13 @@ def test_x3_oww261_a318_port_invariants_and_host_bt_units(tmp_path: Path) -> Non
         assert sk["ro.oppo.salemode.state"] == "3"
         assert sk["ro.adb.secure"] == "0"
         assert sk["ro.gw_port.donor"] == "oppo-watch-x3-cn-oww261-11-a.318"
-        assert sk["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.6"
-        assert sk["ro.gw_port.patch"] == "v0.4.6"
+        assert sk["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.7"
+        assert sk["ro.gw_port.patch"] == "v0.4.7"
 
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.sf.lcd_density"] == "320"
-    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.6"
-    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.6"
+    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.7"
+    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.7"
 
     # No leaked X2 identity strings in donor metadata or prop_patches
     for part in cfg["partitions"].values():
@@ -3180,12 +3180,13 @@ def test_x3_oww261_a318_port_invariants_and_host_bt_units(tmp_path: Path) -> Non
     assert "preadapt_config_a318.json" in build_sh
     assert "gw_oww261_port_a318.rc" in build_sh
     assert "DONOR=oppo-watch-x3-cn-oww261-11-a.318" in build_sh
-    assert "VERSION=oww261-a318-stage2-v0.4.6" in build_sh
+    assert "VERSION=oww261-a318-stage2-v0.4.7" in build_sh
     assert "WatchPhotoPicker.apk" in build_sh
     assert "WatchKeyRemap.apk" in build_sh
     assert "WatchMinimalMode.apk" in build_sh
     assert "reserve_libs" in build_sh
     install_sh = install_sh_path.read_text(encoding="utf-8")
+    assert "/sdcard/oww261_a318_stage2_v0.4.7" in install_sh
     assert "/sdcard/oww261_a318_stage2_v0.4.6" in install_sh
     assert "/sdcard/oww261_a318_stage2_v0.4.5" in install_sh
     assert "/sdcard/oww261_a318_stage2_v0.4.4" in install_sh
@@ -4731,23 +4732,25 @@ def test_x3_oww261_a318_v046_fault_injection_and_safety(tmp_path: Path) -> None:
         "    HardwareStateReconciler rec;\n"
         "    BridgeDesiredHardware d{};\n"
         "    d.hr = true; d.hrRaw = true; d.light = true;\n"
-        "    rec.updateDesired(h, d);\n\n"
+        "    rec.updateDesired(h, d);\n"
+        "    int64_t nowNs = 10000000000LL;\n\n"
         "    // 2a. Backend unavailable: zero actual mutations, pending()==true, zero AFE notifications\n"
         "    int afeCount = 0;\n"
-        "    assert(rec.reconcile([] { return false; }, [](int32_t, bool) { return 0; },\n"
-        "                         [&](bool) { ++afeCount; }, nullptr, nullptr) == HardwareStateReconciler::kErrBackendUnavailable);\n"
+        "    assert(rec.reconcile(nowNs, [] { return false; }, [](int32_t, bool) { return 0; },\n"
+        "                         [&](bool) { ++afeCount; return true; }, nullptr, nullptr) == HardwareStateReconciler::kErrBackendUnavailable);\n"
         "    auto s0 = rec.snapshot();\n"
         "    assert(!s0.hr.actual && s0.hr.pending() && !s0.hrRaw.actual && !s0.light.actual && afeCount == 0);\n\n"
         "    // Bring backend up -> converges cleanly\n"
         "    std::map<int32_t, bool> hw;\n"
         "    auto normalAct = [&](int32_t handle, bool en) -> int32_t { hw[handle] = en; return 0; };\n"
-        "    assert(rec.reconcile([] { return true; }, normalAct, nullptr, nullptr, nullptr) == 0);\n"
+        "    assert(rec.reconcile(nowNs, [] { return true; }, normalAct, nullptr, nullptr, nullptr) == 0);\n"
         "    assert(!rec.hasPending() && hw[h.hr] && hw[h.hrRaw] && hw[h.light]);\n\n"
         "    // 2b. Request ECG while HR disable fails -> MUST ABORT immediately; ECG NEVER enabled; AFE notified OFF!\n"
         "    d.hr = false; d.hrRaw = false; d.ecg = true;\n"
         "    rec.updateDesired(h, d);\n"
         "    bool lastAfe = true;\n"
         "    int32_t rcPreemptHr = rec.reconcile(\n"
+        "        nowNs,\n"
         "        [] { return true; },\n"
         "        [&](int32_t handle, bool en) -> int32_t {\n"
         "            if (handle == h.hr && !en) return -5;\n"
@@ -4755,11 +4758,13 @@ def test_x3_oww261_a318_v046_fault_injection_and_safety(tmp_path: Path) -> None:
         "            assert(!(hw[h.ecg] && (hw[h.hr] || hw[h.hrRaw])));\n"
         "            return 0;\n"
         "        },\n"
-        "        [&](bool a) { lastAfe = a; }, nullptr, nullptr);\n"
+        "        [&](bool a) { lastAfe = a; return true; }, nullptr, nullptr);\n"
         "    assert(rcPreemptHr == -5 && !hw[h.ecg] && hw[h.hr] && !lastAfe);\n"
         "    assert(!rec.snapshot().ecg.actual && rec.snapshot().hr.actual && rec.snapshot().ecg.pendingEnable());\n\n"
-        "    // 2c. HR disable succeeds, HR_RAW disable fails -> MUST ABORT immediately; ECG NEVER enabled!\n"
+        "    // 2c. Advance past backoff; HR disable succeeds, HR_RAW disable fails -> MUST ABORT immediately; ECG NEVER enabled!\n"
+        "    nowNs += 500000000LL;\n"
         "    int32_t rcPreemptRaw = rec.reconcile(\n"
+        "        nowNs,\n"
         "        [] { return true; },\n"
         "        [&](int32_t handle, bool en) -> int32_t {\n"
         "            if (handle == h.hrRaw && !en) return -6;\n"
@@ -4767,15 +4772,17 @@ def test_x3_oww261_a318_v046_fault_injection_and_safety(tmp_path: Path) -> None:
         "            assert(!(hw[h.ecg] && (hw[h.hr] || hw[h.hrRaw])));\n"
         "            return 0;\n"
         "        },\n"
-        "        [&](bool a) { lastAfe = a; }, nullptr, nullptr);\n"
+        "        [&](bool a) { lastAfe = a; return true; }, nullptr, nullptr);\n"
         "    assert(rcPreemptRaw == -6 && !hw[h.ecg] && !hw[h.hr] && hw[h.hrRaw] && !lastAfe);\n\n"
-        "    // Now both HR & HR_RAW can disable -> ECG enables cleanly\n"
-        "    assert(rec.reconcile([] { return true; }, normalAct, [&](bool a) { lastAfe = a; }, nullptr, nullptr) == 0);\n"
+        "    // Now advance past 2nd backoff; both HR & HR_RAW can disable -> ECG enables cleanly\n"
+        "    nowNs += 1000000000LL;\n"
+        "    assert(rec.reconcile(nowNs, [] { return true; }, normalAct, [&](bool a) { lastAfe = a; return true; }, nullptr, nullptr) == 0);\n"
         "    assert(hw[h.ecg] && !hw[h.hr] && !hw[h.hrRaw] && lastAfe && !rec.hasPending());\n\n"
         "    // 2d. Request HR while ECG disable fails -> MUST ABORT immediately; HR NEVER enabled while ECG is ON!\n"
         "    d.ecg = false; d.hr = true;\n"
         "    rec.updateDesired(h, d);\n"
         "    int32_t rcEcgDisFail = rec.reconcile(\n"
+        "        nowNs,\n"
         "        [] { return true; },\n"
         "        [&](int32_t handle, bool en) -> int32_t {\n"
         "            if (handle == h.ecg && !en) return -7;\n"
@@ -4783,17 +4790,18 @@ def test_x3_oww261_a318_v046_fault_injection_and_safety(tmp_path: Path) -> None:
         "            assert(!(hw[h.ecg] && (hw[h.hr] || hw[h.hrRaw])));\n"
         "            return 0;\n"
         "        },\n"
-        "        [&](bool a) { lastAfe = a; }, nullptr, nullptr);\n"
+        "        [&](bool a) { lastAfe = a; return true; }, nullptr, nullptr);\n"
         "    assert(rcEcgDisFail == -7 && hw[h.ecg] && !hw[h.hr] && lastAfe);\n"
         "    assert(rec.snapshot().ecg.actual && !rec.snapshot().hr.actual);\n\n"
-        "    // Clean ECG disable -> HR restores\n"
-        "    assert(rec.reconcile([] { return true; }, normalAct, [&](bool a) { lastAfe = a; }, nullptr, nullptr) == 0);\n"
+        "    // Advance past backoff; clean ECG disable -> HR restores\n"
+        "    nowNs += 500000000LL;\n"
+        "    assert(rec.reconcile(nowNs, [] { return true; }, normalAct, [&](bool a) { lastAfe = a; return true; }, nullptr, nullptr) == 0);\n"
         "    assert(!hw[h.ecg] && hw[h.hr] && !lastAfe && !rec.hasPending());\n\n"
         "    // 2e. Light sensor re-prime fault injection: disable fail, transient 2x enable fail, persistent 3x fail\n"
-        "    assert(rec.reprimeLight([] { return true; }, [&](int32_t, bool en) { return en ? 0 : -8; }, nullptr) == -8);\n"
+        "    assert(rec.reprimeLight(nowNs, [] { return true; }, [&](int32_t, bool en) { return en ? 0 : -8; }, nullptr) == -8);\n"
         "    assert(rec.snapshot().light.actual); // disable failed -> actual stayed TRUE\n"
         "    int enAttempts = 0;\n"
-        "    assert(rec.reprimeLight([] { return true; },\n"
+        "    assert(rec.reprimeLight(nowNs, [] { return true; },\n"
         "        [&](int32_t handle, bool en) -> int32_t {\n"
         "            if (!en) { hw[handle] = false; return 0; }\n"
         "            ++enAttempts;\n"
@@ -4801,11 +4809,12 @@ def test_x3_oww261_a318_v046_fault_injection_and_safety(tmp_path: Path) -> None:
         "            hw[handle] = true; return 0;\n"
         "        }, nullptr) == 0);\n"
         "    assert(enAttempts == 3 && hw[h.light] && rec.snapshot().light.actual && !rec.snapshot().light.pending());\n"
-        "    // Persistent enable failure leaves light.actual==false & light.pendingEnable()==true -> healed by reconcile()\n"
-        "    assert(rec.reprimeLight([] { return true; },\n"
+        "    // Persistent enable failure leaves light.actual==false & light.pendingEnable()==true -> healed by reconcile() after backoff\n"
+        "    assert(rec.reprimeLight(nowNs, [] { return true; },\n"
         "        [&](int32_t handle, bool en) -> int32_t { if (!en) { hw[handle] = false; return 0; } return -10; }, nullptr) == -10);\n"
         "    assert(!hw[h.light] && !rec.snapshot().light.actual && rec.snapshot().light.pendingEnable());\n"
-        "    assert(rec.reconcile([] { return true; }, normalAct, nullptr, nullptr, nullptr) == 0);\n"
+        "    nowNs += 500000000LL;\n"
+        "    assert(rec.reconcile(nowNs, [] { return true; }, normalAct, nullptr, nullptr, nullptr) == 0);\n"
         "    assert(hw[h.light] && rec.snapshot().light.actual && !rec.hasPending());\n\n"
         "    // 2f. Multi-threaded concurrency & rapid screen on/off stress (generation preemption + zero AFE overlap)\n"
         "    std::mutex hwMtx;\n"
@@ -5259,3 +5268,548 @@ def test_x3_oww261_a318_v046_fault_injection_and_safety(tmp_path: Path) -> None:
         assert not sent_ok.exists()
         log_txt = log_ok.read_text(encoding="utf-8")
         assert "create-partition" in log_txt and "enable --single-boot" in log_txt and "wipe" not in log_txt
+
+
+def test_x3_oww261_a318_v047_cross_process_afe_rollback_and_dsu_parser(tmp_path: Path) -> None:
+    """Verify v0.4.7 fixes via real fault-injection execution reproducing every v0.4.6 audit finding:
+    1. Cross-process abstract UNIX DGRAM AFE4510S bidirectional ACK (`GWEV` -> `GWAK` OK/BUSY):
+       SpO2 disable failure (500ms retry in DCC) forces `GWAK BUSY` so Sensors HAL NEVER enables ECG at t+35ms,
+       backs off 500ms, and enables ECG ONLY after DCC confirms SpO2.actual==0 with `GWAK OK`; plus
+       SendError/Timeout abort and `mAfeReleasePending` resync on lost AFE OFF notifications.
+    2. HardwareStateReconciler exponential backoff (500ms -> 1s -> 2s -> 4s -> 8s -> 60s isolation),
+       eliminating the 50ms (20 Hz) retry storm and preventing a broken sensor from stalling unrelated channels.
+    3. CpuPowerProfileController write-succeeds-then-readback-fails rollback (both injected readback fail
+       restoring 1200000 with rollbackOk=1, real chmod 0222 write-only node restoring 1200000 on disk with
+       rollbackOk=0 because unverified, and double rollback failure reporting rollbackOk=0).
+    4. Priority MCU async dispatch queue coalescing telemetry and protecting critical control responses.
+    5. Live shell execution of v045/v046/v047 patchers: strict rejection of `not installed`, `not enabled`,
+       `installed\\nnot enabled`, `normal`, and SHA-256-matched directory selection skipping stale first folders.
+    6. SELinux self unix_dgram_socket rule + eSIM/cellular/thermal safety preservation.
+    """
+    import hashlib
+    import os
+    import shutil
+    import subprocess
+
+    gxx = shutil.which("g++")
+    assert gxx is not None
+
+    dcc_src = (PORT_DIR / "hal_bridges" / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    sens_src = (PORT_DIR / "hal_bridges" / "sensors_bridge" / "sensors21_bridge_service.cpp").read_text(encoding="utf-8")
+    comp_src = (PORT_DIR / "hal_bridges" / "composer_drm_bridge" / "composer_drm_bridge.cpp").read_text(encoding="utf-8")
+    se_src = (PORT_DIR / "selinux" / "generate_202504_bridge.py").read_text(encoding="utf-8")
+
+    # ------------------------------------------------------------------
+    # 1 & 2. Cross-process UNIX DGRAM AFE handshake + SpO2 disable-fail race +
+    #        exponential backoff (500ms..8s -> 60s fault isolation) + lost AFE OFF retry
+    # ------------------------------------------------------------------
+    hw_start = dcc_src.index("// BEGIN GW_V046_HOST_TESTABLE_HARDWARE_STATE")
+    hw_end = dcc_src.index("// END GW_V046_HOST_TESTABLE_HARDWARE_STATE", hw_start) + len("// END GW_V046_HOST_TESTABLE_HARDWARE_STATE")
+    afe_start = sens_src.index("// BEGIN GW_V047_HOST_TESTABLE_AFE_HANDSHAKE")
+    afe_end = sens_src.index("// END GW_V047_HOST_TESTABLE_AFE_HANDSHAKE", afe_start) + len("// END GW_V047_HOST_TESTABLE_AFE_HANDSHAKE")
+    rec_start = sens_src.index("// BEGIN GW_V046_HOST_TESTABLE_HW_RECONCILER")
+    rec_end = sens_src.index("// END GW_V046_HOST_TESTABLE_HW_RECONCILER", rec_start) + len("// END GW_V046_HOST_TESTABLE_HW_RECONCILER")
+
+    afe_harness = tmp_path / "test_v047_afe_and_backoff.cpp"
+    afe_harness.write_text(
+        "#include <algorithm>\n#include <atomic>\n#include <cassert>\n#include <cerrno>\n"
+        "#include <chrono>\n#include <cstddef>\n#include <cstdint>\n#include <cstdio>\n"
+        "#include <cstring>\n#include <fstream>\n#include <functional>\n#include <map>\n"
+        "#include <mutex>\n#include <poll.h>\n#include <string>\n#include <sys/socket.h>\n"
+        "#include <sys/un.h>\n#include <thread>\n#include <time.h>\n#include <unistd.h>\n"
+        "#include <vector>\n\n"
+        + dcc_src[hw_start:hw_end] + "\n\n"
+        + sens_src[afe_start:afe_end] + "\n\n"
+        + sens_src[rec_start:rec_end] + "\n\n"
+        "int main() {\n"
+        "    constexpr int64_t kMs = 1000000LL;\n"
+        "    // 1a. Live abstract UNIX DGRAM bidirectional AFE ACK reproducing SpO2 disable failure -> 500ms retry:\n"
+        "    //     Previously at t=1035ms Sensors HAL enabled ECG while SpO2.actual=1 & pendingDisable=1!\n"
+        "    char sockName[64];\n"
+        "    std::snprintf(sockName, sizeof(sockName), \"gw_v047_afe_test_%d\", static_cast<int>(getpid()));\n"
+        "    std::mutex dccMtx;\n"
+        "    SemOpticalControlSet dccSem{};\n"
+        "    dccSem.spo2.requested = true;\n"
+        "    dccSem.spo2.noteEnableResult(true); // SpO2 hardware is ON!\n"
+        "    int64_t dccClockMs = 1000;\n"
+        "    bool spo2DisableShouldFail = true;\n"
+        "    int spo2DisableCalls = 0;\n"
+        "    int spo2ReconnectCalls = 0;\n"
+        "    std::atomic<bool> stopServer{false};\n"
+        "    std::atomic<bool> serverReady{false};\n"
+        "    std::atomic<int> busyAcksSent{0};\n"
+        "    std::atomic<int> okAcksSent{0};\n\n"
+        "    std::thread dccThread([&]() {\n"
+        "        int sfd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);\n"
+        "        assert(sfd >= 0);\n"
+        "        sockaddr_un addr{};\n"
+        "        addr.sun_family = AF_UNIX;\n"
+        "        addr.sun_path[0] = '\\0';\n"
+        "        const size_t nlen = std::strlen(sockName);\n"
+        "        std::memcpy(addr.sun_path + 1, sockName, nlen);\n"
+        "        const socklen_t alen = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1u + nlen);\n"
+        "        assert(bind(sfd, reinterpret_cast<const sockaddr*>(&addr), alen) == 0);\n"
+        "        serverReady.store(true);\n"
+        "        while (!stopServer.load()) {\n"
+        "            struct pollfd pfd{sfd, POLLIN, 0};\n"
+        "            if (poll(&pfd, 1, 20) <= 0) continue;\n"
+        "            uint8_t buf[32];\n"
+        "            sockaddr_un peer{};\n"
+        "            socklen_t peerLen = sizeof(peer);\n"
+        "            ssize_t rn = recvfrom(sfd, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&peer), &peerLen);\n"
+        "            if (rn != 10 || std::memcmp(buf, kDccEventMagic, 4u) != 0 || buf[4] != kDccEventTypeAfeEcgActive) continue;\n"
+        "            const bool active = (buf[5] != 0u);\n"
+        "            uint8_t ackStatus = kDccAfeAckOk;\n"
+        "            {\n"
+        "                std::lock_guard<std::mutex> lk(dccMtx);\n"
+        "                if (active) {\n"
+        "                    dccSem.spo2.requested = false;\n"
+        "                    (void)dccSem.reconcilePendingDisables(\n"
+        "                        dccClockMs, 35, 57, 32,\n"
+        "                        [&](int32_t) -> bool { ++spo2DisableCalls; return !spo2DisableShouldFail; },\n"
+        "                        [&]() -> bool { ++spo2ReconnectCalls; spo2DisableShouldFail = false; return true; });\n"
+        "                    ackStatus = dccSem.anyActualOn() ? kDccAfeAckBusy : kDccAfeAckOk;\n"
+        "                } else {\n"
+        "                    ackStatus = kDccAfeAckOk;\n"
+        "                }\n"
+        "            }\n"
+        "            if (ackStatus == kDccAfeAckBusy) busyAcksSent.fetch_add(1); else okAcksSent.fetch_add(1);\n"
+        "            uint8_t ack[10] = {'G','W','A','K', kDccEventTypeAfeEcgActive, ackStatus, buf[6], buf[7], buf[8], buf[9]};\n"
+        "            ssize_t sn = sendto(sfd, ack, sizeof(ack), MSG_NOSIGNAL, reinterpret_cast<const sockaddr*>(&peer), peerLen);\n"
+        "            assert(sn == 10);\n"
+        "        }\n"
+        "        close(sfd);\n"
+        "    });\n"
+        "    while (!serverReady.load()) usleep(1000);\n\n"
+        "    BridgeHardwareHandles h{101, 102, 103, 104, 105, 106, 107};\n"
+        "    HardwareStateReconciler rec;\n"
+        "    BridgeDesiredHardware d{};\n"
+        "    d.ecg = true;\n"
+        "    rec.updateDesired(h, d);\n"
+        "    bool ecgHw = false;\n"
+        "    int ecgEnableAttempts = 0;\n"
+        "    auto actFn = [&](int32_t handle, bool en) -> int32_t {\n"
+        "        if (handle == h.ecg) {\n"
+        "            if (en) ++ecgEnableAttempts;\n"
+        "            std::lock_guard<std::mutex> lk(dccMtx);\n"
+        "            // HARD INVARIANT: ECG hardware and SpO2 optical hardware MUST NEVER be ON simultaneously!\n"
+        "            assert(!(en && dccSem.spo2.actual));\n"
+        "            ecgHw = en;\n"
+        "        }\n"
+        "        return 0;\n"
+        "    };\n"
+        "    auto liveAfeFn = [&](bool active) -> bool {\n"
+        "        auto r = DccAfeHandshakeClient::requestAfeState(sockName, active, 300u, 2u);\n"
+        "        return r.status == AfeHandshakeStatus::AckOk;\n"
+        "    };\n\n"
+        "    // t=1000ms: SpO2 disable fails (500ms backoff in DCC) -> DCC sends GWAK BUSY -> ECG MUST NOT enable!\n"
+        "    int32_t rc1 = rec.reconcile(1000 * kMs, [] { return true; }, actFn, liveAfeFn, nullptr, nullptr);\n"
+        "    assert(rc1 == HardwareStateReconciler::kErrAfeBusy);\n"
+        "    assert(!ecgHw && ecgEnableAttempts == 0 && !rec.snapshot().ecg.actual);\n"
+        "    assert(busyAcksSent.load() == 1);\n"
+        "    assert(rec.nextRetryWaitNs(1000 * kMs) == 500 * kMs); // NOT 35ms and NOT 50ms!\n"
+        "    // t=1035ms (exact user repro timestamp): backed off -> ZERO IPC, ECG stays OFF while SpO2.actual=1!\n"
+        "    { std::lock_guard<std::mutex> lk(dccMtx); dccClockMs = 1035; assert(dccSem.spo2.actual && dccSem.anyPendingDisable()); }\n"
+        "    assert(rec.reconcile(1035 * kMs, [] { return true; }, actFn, liveAfeFn, nullptr, nullptr) == 0);\n"
+        "    assert(!ecgHw && ecgEnableAttempts == 0 && busyAcksSent.load() == 1);\n"
+        "    // t=1500ms: SpO2 500ms retry expires -> DCC reconnects & disables SpO2 -> GWAK OK -> ECG enables cleanly!\n"
+        "    { std::lock_guard<std::mutex> lk(dccMtx); dccClockMs = 1500; }\n"
+        "    assert(rec.reconcile(1500 * kMs, [] { return true; }, actFn, liveAfeFn, nullptr, nullptr) == 0);\n"
+        "    { std::lock_guard<std::mutex> lk(dccMtx); assert(!dccSem.spo2.actual && spo2ReconnectCalls == 1); }\n"
+        "    assert(ecgHw && ecgEnableAttempts == 1 && rec.snapshot().ecg.actual && rec.snapshot().afeAckedOn && !rec.hasPending());\n\n"
+        "    // Clean ECG OFF -> DCC receives AFE OFF and ACKs OK\n"
+        "    d.ecg = false;\n"
+        "    rec.updateDesired(h, d);\n"
+        "    assert(rec.reconcile(1600 * kMs, [] { return true; }, actFn, liveAfeFn, nullptr, nullptr) == 0);\n"
+        "    assert(!ecgHw && !rec.snapshot().ecg.actual && !rec.snapshot().afeRequestedOn && !rec.hasPending());\n"
+        "    stopServer.store(true);\n"
+        "    dccThread.join();\n\n"
+        "    // 1b. Missing DCC socket (SendError) & blackhole socket (Timeout) MUST abort ECG enable!\n"
+        "    auto missingRes = DccAfeHandshakeClient::requestAfeState(\"gw_v047_nonexistent_sock_99999\", true, 50u, 2u);\n"
+        "    assert(missingRes.status == AfeHandshakeStatus::SendError && missingRes.attempts == 2u);\n"
+        "    char bhName[64];\n"
+        "    std::snprintf(bhName, sizeof(bhName), \"gw_v047_blackhole_%d\", static_cast<int>(getpid()));\n"
+        "    int bhFd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);\n"
+        "    assert(bhFd >= 0);\n"
+        "    sockaddr_un bhAddr{}; bhAddr.sun_family = AF_UNIX; bhAddr.sun_path[0] = '\\0';\n"
+        "    std::memcpy(bhAddr.sun_path + 1, bhName, std::strlen(bhName));\n"
+        "    assert(bind(bhFd, reinterpret_cast<const sockaddr*>(&bhAddr),\n"
+        "                static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1u + std::strlen(bhName))) == 0);\n"
+        "    auto toRes = DccAfeHandshakeClient::requestAfeState(bhName, true, 40u, 2u);\n"
+        "    close(bhFd);\n"
+        "    assert(toRes.status == AfeHandshakeStatus::Timeout && toRes.attempts == 2u);\n\n"
+        "    // 1c. Lost AFE OFF release notification retries with exponential backoff via mAfeReleasePending\n"
+        "    HardwareStateReconciler recRel;\n"
+        "    BridgeDesiredHardware dr{}; dr.ecg = true;\n"
+        "    recRel.updateDesired(h, dr);\n"
+        "    assert(recRel.reconcile(1000 * kMs, [] { return true; }, [](int32_t, bool) { return 0; },\n"
+        "                            [](bool) { return true; }, nullptr, nullptr) == 0);\n"
+        "    dr.ecg = false;\n"
+        "    recRel.updateDesired(h, dr);\n"
+        "    int relCalls = 0;\n"
+        "    auto flakyRel = [&](bool active) -> bool { if (active) return true; ++relCalls; return relCalls >= 3; };\n"
+        "    assert(recRel.reconcile(2000 * kMs, [] { return true; }, [](int32_t, bool) { return 0; }, flakyRel, nullptr, nullptr) == HardwareStateReconciler::kErrAfeComm);\n"
+        "    assert(recRel.snapshot().afeReleasePending && recRel.hasPending() && recRel.nextRetryWaitNs(2000 * kMs) == 500 * kMs);\n"
+        "    assert(recRel.reconcile(2500 * kMs, [] { return true; }, [](int32_t, bool) { return 0; }, flakyRel, nullptr, nullptr) == HardwareStateReconciler::kErrAfeComm);\n"
+        "    assert(recRel.nextRetryWaitNs(2500 * kMs) == 1000 * kMs);\n"
+        "    assert(recRel.reconcile(3500 * kMs, [] { return true; }, [](int32_t, bool) { return 0; }, flakyRel, nullptr, nullptr) == 0);\n"
+        "    assert(!recRel.snapshot().afeReleasePending && !recRel.snapshot().afeRequestedOn && !recRel.hasPending() && relCalls == 3);\n\n"
+        "    // 2. Exponential backoff (500ms -> 1s -> 2s -> 4s -> 8s -> 60s isolation) & single-sensor isolation\n"
+        "    HardwareStateReconciler recIso;\n"
+        "    BridgeDesiredHardware di{}; di.mag = true;\n"
+        "    recIso.updateDesired(h, di);\n"
+        "    int magCalls = 0, lightCalls = 0;\n"
+        "    auto brokenMagAct = [&](int32_t handle, bool) -> int32_t {\n"
+        "        if (handle == h.mag) { ++magCalls; return -12; }\n"
+        "        if (handle == h.light) { ++lightCalls; return 0; }\n"
+        "        return 0;\n"
+        "    };\n"
+        "    const int64_t expectedWaitsMs[6] = {500, 1000, 2000, 4000, 8000, 60000};\n"
+        "    int64_t tNs = 10000 * kMs;\n"
+        "    for (int i = 0; i < 6; ++i) {\n"
+        "        assert(recIso.reconcile(tNs, [] { return true; }, brokenMagAct, nullptr, nullptr, nullptr) == -12);\n"
+        "        assert(magCalls == i + 1);\n"
+        "        assert(recIso.nextRetryWaitNs(tNs) == expectedWaitsMs[i] * kMs);\n"
+        "        auto snap = recIso.snapshot();\n"
+        "        assert(snap.mag.failStreak == static_cast<uint32_t>(i + 1) && snap.mag.lastError == -12);\n"
+        "        assert(snap.mag.faultIsolated == (i == 5));\n"
+        "        if (i < 5) tNs += expectedWaitsMs[i] * kMs;\n"
+        "    }\n"
+        "    // While mag is fault-isolated (10s into 60s window), toggling light MUST reconcile immediately with ZERO mag IPC!\n"
+        "    di.light = true;\n"
+        "    recIso.updateDesired(h, di);\n"
+        "    assert(recIso.reconcile(tNs + 10000 * kMs, [] { return true; }, brokenMagAct, nullptr, nullptr, nullptr) == 0);\n"
+        "    assert(lightCalls == 1 && magCalls == 6 && recIso.snapshot().light.actual && recIso.snapshot().mag.faultIsolated);\n"
+        "    assert(recIso.nextRetryWaitNs(tNs + 10000 * kMs) == 50000 * kMs);\n\n"
+        "    std::printf(\"[PASS] v0.4.7 cross-process AFE ACK + exponential backoff + fault isolation OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    afe_exe = tmp_path / "test_v047_afe_and_backoff"
+    rc = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror", str(afe_harness), "-lpthread", "-o", str(afe_exe)], capture_output=True, text=True)
+    assert rc.returncode == 0, f"v0.4.7 AFE/backoff compile failed:\n{rc.stderr}"
+    run = subprocess.run([str(afe_exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.7 cross-process AFE ACK + exponential backoff + fault isolation OK" in run.stdout
+    assert "mHwReconciler.nextRetryWaitNs(nowNs)" in sens_src
+    assert "kVirtualWatchdogMinWaitNs" not in sens_src.split("computeNextWatchdogWaitNs()")[1].split("void reconcileVirtualSensors()")[0]
+
+    # ------------------------------------------------------------------
+    # 3. CpuPowerProfileController write-succeeded-then-readback-failed rollback & full re-verification
+    # ------------------------------------------------------------------
+    cpu_start = comp_src.index("// BEGIN GW_V045_HOST_TESTABLE_CPU_PROFILE")
+    cpu_end = comp_src.index("// END GW_V045_HOST_TESTABLE_CPU_PROFILE", cpu_start) + len("// END GW_V045_HOST_TESTABLE_CPU_PROFILE")
+    cpu_v47_harness = tmp_path / "test_v047_cpu_write_readback_rollback.cpp"
+    cpu_v47_harness.write_text(
+        "#include <algorithm>\n#include <cassert>\n#include <cerrno>\n#include <cstdio>\n"
+        "#include <cstdlib>\n#include <cstring>\n#include <fcntl.h>\n#include <fstream>\n"
+        "#include <string>\n#include <sys/stat.h>\n#include <unistd.h>\n#include <vector>\n\n"
+        + comp_src[cpu_start:cpu_end] + "\n\n"
+        "static void writeText(const std::string& p, const std::string& s) {\n"
+        "    std::ofstream ofs(p, std::ios::out | std::ios::trunc);\n"
+        "    ofs << s;\n"
+        "    assert(ofs.good());\n"
+        "}\n"
+        "static std::string readTrim(const std::string& p) {\n"
+        "    std::string out;\n"
+        "    assert(CpuPowerProfileController::readToken(p, &out));\n"
+        "    return out;\n"
+        "}\n"
+        "struct HookCtx {\n"
+        "    std::string targetPath;\n"
+        "    bool failFirstWriteReadback = false;\n"
+        "    bool failRollbackToo = false;\n"
+        "    int writeCount = 0;\n"
+        "};\n"
+        "static bool injectedWriteVerify(const std::string& path, const std::string& val,\n"
+        "                                std::string* rbOut, int* errOut, void* rawCtx) {\n"
+        "    auto* ctx = static_cast<HookCtx*>(rawCtx);\n"
+        "    if (path == ctx->targetPath) {\n"
+        "        ++ctx->writeCount;\n"
+        "        if (ctx->failFirstWriteReadback && ctx->writeCount == 1) {\n"
+        "            // Simulate exact bug: write(400000) MUTATES disk, then readback FAILS with EIO!\n"
+        "            writeText(path, val + \"\\n\");\n"
+        "            if (rbOut) rbOut->clear();\n"
+        "            if (errOut) *errOut = EIO;\n"
+        "            return false;\n"
+        "        }\n"
+        "        if (ctx->failRollbackToo && ctx->writeCount >= 2) {\n"
+        "            if (rbOut) rbOut->clear();\n"
+        "            if (errOut) *errOut = EACCES;\n"
+        "            return false;\n"
+        "        }\n"
+        "    }\n"
+        "    return CpuPowerProfileController::writeAndVerify(path, val, rbOut, errOut);\n"
+        "}\n"
+        "int main(int argc, char** argv) {\n"
+        "    assert(argc == 2);\n"
+        "    const std::string dir(argv[1]);\n"
+        "    CpuProfilePaths p{};\n"
+        "    p.policy4ScalingMax = dir + \"/scaling_max_freq\";\n"
+        "    p.policy4CpuinfoMin = dir + \"/cpuinfo_min_freq\";\n"
+        "    p.policy4CpuinfoMax = dir + \"/cpuinfo_max_freq\";\n"
+        "    p.policy0RelatedCpus = dir + \"/related_cpus\";\n"
+        "    p.cpuPresent = dir + \"/present\";\n"
+        "    p.topAppCpus = dir + \"/top_app_cpus\";\n"
+        "    p.foregroundCpus = dir + \"/fg_cpus\";\n"
+        "    p.baselineCache = dir + \"/baseline.env\";\n"
+        "    writeText(p.policy4ScalingMax, \"1200000\\n\");\n"
+        "    writeText(p.policy4CpuinfoMin, \"400000\\n\");\n"
+        "    writeText(p.policy4CpuinfoMax, \"1500000\\n\");\n"
+        "    writeText(p.policy0RelatedCpus, \"0 1 2 3\\n\");\n"
+        "    writeText(p.cpuPresent, \"0-4\\n\");\n"
+        "    writeText(p.topAppCpus, \"0-4\\n\");\n"
+        "    writeText(p.foregroundCpus, \"0-4\\n\");\n\n"
+        "    // 3a. Write(400000) succeeds on disk -> readback fails -> MUST roll back failing node to 1200000!\n"
+        "    CpuPowerProfileController ctrl(p);\n"
+        "    HookCtx ctx{p.policy4ScalingMax, true, false, 0};\n"
+        "    ctrl.setWriteVerifyHookForTest(&injectedWriteVerify, &ctx);\n"
+        "    auto r1 = ctrl.apply(false);\n"
+        "    assert(!r1.ok && r1.rolledBack && r1.rollbackOk);\n"
+        "    assert(readTrim(p.policy4ScalingMax) == \"1200000\"); // NEVER stuck at 400000!\n"
+        "    assert(readTrim(p.topAppCpus) == \"0-4\" && readTrim(p.foregroundCpus) == \"0-4\");\n"
+        "    assert(ctrl.lastAppliedDisplayOn() == -1);\n\n"
+        "    // 3b. Real filesystem chmod 0222 (write-only, ZERO mocks): write(400000) mutates disk, readback fails;\n"
+        "    //     rollback restores 1200000 on disk AND sets rollbackOk=false because readback could not verify!\n"
+        "    ctrl.setWriteVerifyHookForTest(nullptr, nullptr);\n"
+        "    assert(chmod(p.policy4ScalingMax.c_str(), 0222) == 0);\n"
+        "    auto r2 = ctrl.apply(false);\n"
+        "    assert(!r2.ok && r2.rolledBack && !r2.rollbackOk);\n"
+        "    assert(chmod(p.policy4ScalingMax.c_str(), 0644) == 0);\n"
+        "    assert(readTrim(p.policy4ScalingMax) == \"1200000\"); // disk value already restored!\n"
+        "    assert(readTrim(p.topAppCpus) == \"0-4\" && readTrim(p.foregroundCpus) == \"0-4\");\n\n"
+        "    // 3c. Rollback double-failure (failing node stays 400000) -> final re-verify MUST report rollbackOk=false!\n"
+        "    HookCtx ctxFail{p.policy4ScalingMax, true, true, 0};\n"
+        "    ctrl.setWriteVerifyHookForTest(&injectedWriteVerify, &ctxFail);\n"
+        "    auto r3 = ctrl.apply(false);\n"
+        "    assert(!r3.ok && r3.rolledBack && !r3.rollbackOk);\n"
+        "    assert(readTrim(p.policy4ScalingMax) == \"400000\");\n"
+        "    // Next screen-on MUST NOT skip and restores 1200000 cleanly!\n"
+        "    ctrl.setWriteVerifyHookForTest(nullptr, nullptr);\n"
+        "    auto r4 = ctrl.apply(true);\n"
+        "    assert(r4.ok && !r4.skippedNoOp && readTrim(p.policy4ScalingMax) == \"1200000\");\n"
+        "    std::printf(\"[PASS] v0.4.7 CpuPowerProfileController write-then-readback-fail rollback OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    cpu_v47_exe = tmp_path / "test_v047_cpu_write_readback_rollback"
+    cpu_v47_dir = tmp_path / "cpu_v47_nodes"
+    cpu_v47_dir.mkdir()
+    rc = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror", str(cpu_v47_harness), "-o", str(cpu_v47_exe)], capture_output=True, text=True)
+    assert rc.returncode == 0, f"v0.4.7 cpu rollback test compile failed:\n{rc.stderr}"
+    run = subprocess.run([str(cpu_v47_exe), str(cpu_v47_dir)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.7 CpuPowerProfileController write-then-readback-fail rollback OK" in run.stdout
+
+    # ------------------------------------------------------------------
+    # 4. Priority MCU async dispatch queue (telemetry coalescing + critical protection)
+    # ------------------------------------------------------------------
+    mq_start = dcc_src.index("// BEGIN GW_V047_HOST_TESTABLE_MCU_QUEUE")
+    mq_end = dcc_src.index("// END GW_V047_HOST_TESTABLE_MCU_QUEUE", mq_start) + len("// END GW_V047_HOST_TESTABLE_MCU_QUEUE")
+    mq_harness = tmp_path / "test_v047_mcu_priority_queue.cpp"
+    mq_harness.write_text(
+        "#include <algorithm>\n#include <cassert>\n#include <cstdint>\n#include <cstdio>\n"
+        "#include <deque>\n#include <vector>\n\n"
+        + dcc_src[mq_start:mq_end] + "\n\n"
+        "int main() {\n"
+        "    std::deque<PendingDispatch> q;\n"
+        "    // Fill 4-slot queue with 2 critical control responses + 2 overwritable telemetry pushes.\n"
+        "    assert(enqueueMcuDispatchWithPriority(&q, 4u, PendingDispatch{10, 1, 2155, 2156, {1}}).accepted);\n"
+        "    assert(enqueueMcuDispatchWithPriority(&q, 4u, PendingDispatch{20, 2, 2317, 2318, {2}}).accepted);\n"
+        "    assert(enqueueMcuDispatchWithPriority(&q, 4u, PendingDispatch{30, 3, 1547, 1548, {3}}).accepted);\n"
+        "    // Matching telemetry under >=50% pressure coalesces in place with latest payload!\n"
+        "    auto cRes = enqueueMcuDispatchWithPriority(&q, 4u, PendingDispatch{25, 4, 2317, 2318, {99}});\n"
+        "    assert(cRes.accepted && cRes.coalesced && q.size() == 3u && q[1].payload[0] == 99);\n"
+        "    // Add another telemetry type to reach full capacity (4/4).\n"
+        "    assert(enqueueMcuDispatchWithPriority(&q, 4u, PendingDispatch{40, 5, 15105, 15109, {5}}).accepted);\n"
+        "    assert(q.size() == 4u);\n"
+        "    // Critical ECG lead-on response arrives on full queue -> MUST evict oldest telemetry (2318), NOT critical 2156!\n"
+        "    auto e1 = enqueueMcuDispatchWithPriority(&q, 4u, PendingDispatch{50, 6, 3385, 3386, {6}});\n"
+        "    assert(e1.accepted && e1.evictedTelemetry && !e1.evictedCritical && e1.droppedRespMsgId == 2318);\n"
+        "    // Another critical response evicts remaining telemetry (15109), leaving 4/4 critical.\n"
+        "    auto e2 = enqueueMcuDispatchWithPriority(&q, 4u, PendingDispatch{60, 7, 16129, 16130, {7}});\n"
+        "    assert(e2.accepted && e2.evictedTelemetry && !e2.evictedCritical && e2.droppedRespMsgId == 15109);\n"
+        "    // Now queue is 100% critical: incoming telemetry MUST be rejected without evicting any critical message!\n"
+        "    auto dropTel = enqueueMcuDispatchWithPriority(&q, 4u, PendingDispatch{70, 8, 2153, 341, {8}});\n"
+        "    assert(!dropTel.accepted && !dropTel.evictedCritical && q.size() == 4u && q.front().respMsgId == 2156);\n"
+        "    std::printf(\"[PASS] v0.4.7 MCU priority dispatch queue OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    mq_exe = tmp_path / "test_v047_mcu_priority_queue"
+    rc = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror", str(mq_harness), "-o", str(mq_exe)], capture_output=True, text=True)
+    assert rc.returncode == 0, f"v0.4.7 mcu queue test compile failed:\n{rc.stderr}"
+    run = subprocess.run([str(mq_exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.7 MCU priority dispatch queue OK" in run.stdout
+    assert "27. Verify v0.4.7" in dcc_src
+    assert "recvfrom(" in dcc_src and "buildDccEventAckPacket(" in dcc_src
+
+    # ------------------------------------------------------------------
+    # 5. Live shell execution of v045 / v046 / v047 patchers:
+    #    exact gsi_tool status parsing (rejecting `not installed` / `not enabled`)
+    #    & SHA-256-matched directory selection skipping stale first directories!
+    # ------------------------------------------------------------------
+    x3_dir = REPO_ROOT / "porting" / "oppo-watch-x3-cn"
+    patchers = [
+        (x3_dir / "apply_patch_a318_v045.sh", "v045", "V044_SYS_SHA", "V045_SYS_SHA", "system_a318_v044_to_v045.bdp", "v045_release.env"),
+        (x3_dir / "apply_patch_a318_v046.sh", "v046", "V045_SYS_SHA", "V046_SYS_SHA", "system_a318_v045_to_v046.bdp", "v046_release.env"),
+        (x3_dir / "apply_patch_a318_v047.sh", "v047", "V046_SYS_SHA", "V047_SYS_SHA", "system_a318_v046_to_v047.bdp", "v047_release.env"),
+    ]
+    for ppath, *_ in patchers:
+        assert ppath.is_file() and os.access(ppath, os.X_OK), f"{ppath} missing or not executable"
+
+    def run_v47_patcher_case(
+        script_src: Path,
+        tag: str,
+        src_sha_var: str,
+        dst_sha_var: str,
+        bdp_name: str,
+        env_name: str,
+        pre_status: str,
+        post_status: str = "enabled\nsingle-boot",
+        multi_dir_stale_first: bool = False,
+    ) -> tuple[subprocess.CompletedProcess, Path, Path, Path, Path]:
+        case_root = tmp_path / f"v47_{tag}_{abs(hash((pre_status, post_status, multi_dir_stale_first))) % 1000000}"
+        if case_root.exists():
+            shutil.rmtree(case_root)
+        patch_dir = case_root / "patch"
+        sdcard_dir = case_root / "sdcard"
+        dsu_dir = case_root / "dsu"
+        tmp_dir = case_root / "tmp"
+        mock_bin = case_root / "bin"
+        for d in (patch_dir, sdcard_dir, dsu_dir, tmp_dir, mock_bin):
+            d.mkdir(parents=True)
+
+        v_old_bytes = f"OLD_SYSTEM_IMAGE_{tag}".encode("utf-8")
+        v_new_bytes = f"NEW_SYSTEM_IMAGE_{tag}".encode("utf-8")
+        v_old_sha = hashlib.sha256(v_old_bytes).hexdigest()
+        v_new_sha = hashlib.sha256(v_new_bytes).hexdigest()
+        sext_bytes = b"MOCK_SYSTEM_EXT_V047"
+        prod_bytes = b"MOCK_PRODUCT_V047"
+        sext_sha = hashlib.sha256(sext_bytes).hexdigest()
+        prod_sha = hashlib.sha256(prod_bytes).hexdigest()
+
+        script_copy = patch_dir / script_src.name
+        script_txt = script_src.read_text(encoding="utf-8")
+        if tag == "v045":
+            script_txt = script_txt.replace(
+                'V044_SYS_SHA="6ff47e7668a59c7db10fceb43b4bea849464c5edeff90344da48715d7abb1729"',
+                f'V044_SYS_SHA="{v_old_sha}"',
+            )
+        script_copy.write_text(script_txt, encoding="utf-8")
+        os.chmod(script_copy, 0o755)
+        (patch_dir / bdp_name).write_bytes(v_new_bytes)
+        (patch_dir / env_name).write_text(
+            f'{src_sha_var}="{v_old_sha}"\n'
+            f'{dst_sha_var}="{v_new_sha}"\n'
+            f'{tag.upper()}_SEXT_SHA="{sext_sha}"\n'
+            f'{tag.upper()}_PROD_SHA="{prod_sha}"\n',
+            encoding="utf-8",
+        )
+        applier = patch_dir / "blkdelta_apply"
+        applier.write_text("#!/bin/sh\ncp -f \"$2\" \"$3\"\n", encoding="utf-8")
+        os.chmod(applier, 0o755)
+
+        wipe_sentinel = case_root / "wipe_called"
+        stale_dir = sdcard_dir / f"oww261_a318_stage2_v0.4.{tag[-1]}"
+        if multi_dir_stale_first:
+            # Stale directory listed FIRST in search order with WRONG system.img SHA-256!
+            stale_dir.mkdir(parents=True)
+            (stale_dir / "system.img").write_bytes(b"STALE_WRONG_VERSION_IMAGE")
+            (stale_dir / "system_ext.img").write_bytes(sext_bytes)
+            (stale_dir / "product.img").write_bytes(prod_bytes)
+            (stale_dir / "dsu_install_on_watch.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            real_dir = sdcard_dir / "Download" / "real_matched_x3_dir"
+        else:
+            real_dir = sdcard_dir / "oww261_a318_stage2_v0.4.6"
+        real_dir.mkdir(parents=True)
+        (real_dir / "system.img").write_bytes(v_old_bytes)
+        (real_dir / "system_ext.img").write_bytes(sext_bytes)
+        (real_dir / "product.img").write_bytes(prod_bytes)
+        (real_dir / "dsu_install_on_watch.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (real_dir / "install.sh").write_text(f"#!/bin/sh\ntouch '{wipe_sentinel}'\nexit 0\n", encoding="utf-8")
+        os.chmod(real_dir / "install.sh", 0o755)
+
+        gsi_log = case_root / "gsi.log"
+        gsi_state = case_root / "gsi_enabled"
+        for tool_name, body in (
+            ("id", "#!/bin/sh\necho 0\n"),
+            ("getenforce", "#!/bin/sh\necho Permissive\n"),
+            ("df", "#!/bin/sh\necho 'FS 1024-blocks Used Available Cap Mnt'\necho '/dev/fake 9999999 1000000 8000000 10% /sdcard'\n"),
+        ):
+            p = mock_bin / tool_name
+            p.write_text(body, encoding="utf-8")
+            os.chmod(p, 0o755)
+
+        pre_file = case_root / "pre_status.txt"
+        post_file = case_root / "post_status.txt"
+        pre_file.write_text(pre_status + "\n", encoding="utf-8")
+        post_file.write_text(post_status + "\n", encoding="utf-8")
+        mock_gsi = mock_bin / "gsi_tool"
+        mock_gsi.write_text(
+            "#!/bin/sh\n"
+            f"echo \"$*\" >> '{gsi_log}'\n"
+            "case \"$1\" in\n"
+            "  status)\n"
+            f"    if [ -f '{gsi_state}' ]; then cat '{post_file}'; exit 0; fi\n"
+            f"    cat '{pre_file}'; exit 0\n"
+            "    ;;\n"
+            "  create-partition) cat >/dev/null; exit 0 ;;\n"
+            f"  enable) touch '{gsi_state}'; exit 0 ;;\n"
+            "  cancel|wipe) exit 0 ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        os.chmod(mock_gsi, 0o755)
+
+        env = os.environ.copy()
+        env["OWW_TEST_PATH_PREFIX"] = str(mock_bin)
+        env["OWW_DSU_INSTALL_DIR"] = str(dsu_dir)
+        env["OWW_SDCARD_ROOT"] = str(sdcard_dir)
+        env["OWW_TMP_ROOT"] = str(tmp_dir)
+        proc = subprocess.run(["sh", str(script_copy)], env=env, capture_output=True, text=True)
+        return proc, gsi_log, wipe_sentinel, real_dir, stale_dir
+
+    for ppath, tag, src_v, dst_v, bdp, envf in patchers:
+        # 5a. `not installed` MUST abort immediately without touching system.img, create-partition, wipe, or install.sh!
+        p_ni, log_ni, sent_ni, rdir_ni, _ = run_v47_patcher_case(ppath, tag, src_v, dst_v, bdp, envf, pre_status="not installed")
+        assert p_ni.returncode != 0, f"{ppath.name} erroneously accepted 'not installed'!"
+        assert not sent_ni.exists()
+        assert "create-partition" not in log_ni.read_text(encoding="utf-8")
+        assert "wipe" not in log_ni.read_text(encoding="utf-8")
+        assert (rdir_ni / "system.img").read_bytes() == f"OLD_SYSTEM_IMAGE_{tag}".encode("utf-8")
+
+        # 5b. Pre-check `not enabled` and `normal` MUST abort!
+        for bad_pre in ("not enabled", "normal"):
+            p_bad, log_bad, sent_bad, _, _ = run_v47_patcher_case(ppath, tag, src_v, dst_v, bdp, envf, pre_status=bad_pre)
+            assert p_bad.returncode != 0 and not sent_bad.exists()
+            assert "create-partition" not in log_bad.read_text(encoding="utf-8")
+
+        # 5c. Post-enable `not enabled` AND `installed\nnot enabled` MUST fail and NEVER print [SUCCESS]!
+        for bad_post in ("not enabled", "installed\nnot enabled", "GSI is not enabled"):
+            p_ne, _, sent_ne, _, _ = run_v47_patcher_case(ppath, tag, src_v, dst_v, bdp, envf, pre_status="installed", post_status=bad_post)
+            assert p_ne.returncode != 0, f"{ppath.name} falsely succeeded on post-enable status {bad_post!r}!"
+            assert "[SUCCESS]" not in p_ne.stdout and not sent_ne.exists()
+
+        # 5d. Multi-directory SHA-256 selection: stale first dir skipped, exact matching dir patched & verified!
+        p_md, log_md, sent_md, rdir_md, sdir_md = run_v47_patcher_case(
+            ppath, tag, src_v, dst_v, bdp, envf,
+            pre_status="installed", post_status="enabled\nsingle-boot", multi_dir_stale_first=True,
+        )
+        assert p_md.returncode == 0, f"{ppath.name} multi-dir SHA-256 match failed:\n{p_md.stdout}\n{p_md.stderr}"
+        assert "[SUCCESS]" in p_md.stdout and not sent_md.exists()
+        assert (sdir_md / "system.img").read_bytes() == b"STALE_WRONG_VERSION_IMAGE"
+        assert (rdir_md / "system.img").read_bytes() == f"NEW_SYSTEM_IMAGE_{tag}".encode("utf-8")
+        assert "create-partition" in log_md.read_text(encoding="utf-8")
+        assert "wipe" not in log_md.read_text(encoding="utf-8")
+
+    # ------------------------------------------------------------------
+    # 6. SELinux self unix_dgram_socket permission + eSIM/thermal protection preservation
+    # ------------------------------------------------------------------
+    assert "(allow gw_oww251_bridge self (unix_dgram_socket" in se_src and "sendto" in se_src
+    rc_txt = (x3_dir / "overlay_files" / "gw_oww261_port_a318.rc").read_text(encoding="utf-8")
+    for preserved in ("rild", "cpboot-daemon"):
+        assert f"stop {preserved}" not in rc_txt
+    for unsafe_node in ("batt_temp", "chg_temp", "wpc_temp", "charge_control_limit"):
+        assert f"write /sys/class/power_supply/battery/{unsafe_node}" not in rc_txt

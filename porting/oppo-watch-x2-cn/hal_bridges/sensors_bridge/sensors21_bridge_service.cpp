@@ -730,10 +730,189 @@ constexpr double kOppoEcgCountsPerMv = 1000.0 / kOppoEcgUvPerLsb;
 constexpr int64_t kEcgStartupRailRawThreshold = 950000LL;
 constexpr uint32_t kEcgMaxStartupGuardPackets = 10u;
 
-constexpr const char* kDccEventsSocketName = "gw_oww251_dcc_events";
-constexpr uint8_t kDccEventMagic[4] = {'G', 'W', 'E', 'V'};
-constexpr uint8_t kDccEventTypeEcgLead = 2u;
-constexpr uint8_t kDccEventTypeAfeEcgActive = 3u;
+// BEGIN GW_V047_HOST_TESTABLE_AFE_HANDSHAKE
+static constexpr const char* kDccEventsSocketName = "gw_oww251_dcc_events";
+static constexpr uint8_t kDccEventMagic[4] = {'G', 'W', 'E', 'V'};
+static constexpr uint8_t kDccEventAckMagic[4] = {'G', 'W', 'A', 'K'};
+static constexpr uint8_t kDccEventTypeEcgLead = 2u;
+static constexpr uint8_t kDccEventTypeAfeEcgActive = 3u;
+static constexpr uint8_t kDccAfeAckOk = 0u;
+static constexpr uint8_t kDccAfeAckBusy = 1u;
+static constexpr uint8_t kDccAfeAckError = 2u;
+
+enum class AfeHandshakeStatus : uint8_t {
+    AckOk = 0,
+    AckBusy = 1,
+    SendError = 2,
+    Timeout = 3,
+};
+
+struct AfeHandshakeResult {
+    AfeHandshakeStatus status = AfeHandshakeStatus::SendError;
+    int lastErrno = 0;
+    uint32_t attempts = 0u;
+    uint32_t seq = 0u;
+};
+
+class DccAfeHandshakeClient {
+public:
+    static AfeHandshakeResult requestAfeState(const char* sockName,
+                                              bool active,
+                                              uint32_t timeoutMs = 400u,
+                                              uint32_t maxSendAttempts = 2u) {
+        AfeHandshakeResult res{};
+        if (!sockName || sockName[0] == '\0' || maxSendAttempts == 0u) {
+            res.status = AfeHandshakeStatus::SendError;
+            res.lastErrno = EINVAL;
+            return res;
+        }
+        const size_t nameLen = std::strlen(sockName);
+        if (nameLen >= sizeof(sockaddr_un::sun_path) - 1u) {
+            res.status = AfeHandshakeStatus::SendError;
+            res.lastErrno = ENAMETOOLONG;
+            return res;
+        }
+
+        const int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) {
+            res.status = AfeHandshakeStatus::SendError;
+            res.lastErrno = errno;
+            return res;
+        }
+
+        static std::atomic<uint32_t> sSeqGen{1u};
+        const uint32_t seq = sSeqGen.fetch_add(1u, std::memory_order_relaxed);
+        res.seq = seq;
+
+        // Bind a unique abstract client address so dccservice_stub can recvfrom() + sendto() GWAK.
+        char clientName[64];
+        const int cn = std::snprintf(clientName, sizeof(clientName),
+                                     "gw_oww251_afe_ack_%d_%u",
+                                     static_cast<int>(getpid()), seq);
+        if (cn <= 0 || static_cast<size_t>(cn) >= sizeof(sockaddr_un::sun_path) - 1u) {
+            close(fd);
+            res.status = AfeHandshakeStatus::SendError;
+            res.lastErrno = EINVAL;
+            return res;
+        }
+        sockaddr_un localAddr{};
+        localAddr.sun_family = AF_UNIX;
+        localAddr.sun_path[0] = '\0';
+        std::memcpy(localAddr.sun_path + 1, clientName, static_cast<size_t>(cn));
+        const socklen_t localLen =
+            static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1u + static_cast<size_t>(cn));
+        if (bind(fd, reinterpret_cast<const sockaddr*>(&localAddr), localLen) != 0) {
+            res.status = AfeHandshakeStatus::SendError;
+            res.lastErrno = errno;
+            close(fd);
+            return res;
+        }
+
+        sockaddr_un dstAddr{};
+        dstAddr.sun_family = AF_UNIX;
+        dstAddr.sun_path[0] = '\0';
+        std::memcpy(dstAddr.sun_path + 1, sockName, nameLen);
+        const socklen_t dstLen =
+            static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1u + nameLen);
+
+        const uint8_t pkt[10] = {
+            kDccEventMagic[0], kDccEventMagic[1], kDccEventMagic[2], kDccEventMagic[3],
+            kDccEventTypeAfeEcgActive,
+            static_cast<uint8_t>(active ? 1u : 0u),
+            static_cast<uint8_t>(seq & 0xffu),
+            static_cast<uint8_t>((seq >> 8u) & 0xffu),
+            static_cast<uint8_t>((seq >> 16u) & 0xffu),
+            static_cast<uint8_t>((seq >> 24u) & 0xffu),
+        };
+
+        auto monoMs = []() -> int64_t {
+            struct timespec ts {};
+            if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+                return static_cast<int64_t>(ts.tv_sec) * 1000LL + (ts.tv_nsec / 1000000LL);
+            }
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+
+        bool anySendSucceeded = false;
+        for (uint32_t attempt = 0; attempt < maxSendAttempts; ++attempt) {
+            res.attempts = attempt + 1u;
+            ssize_t snt = -1;
+            do {
+                snt = sendto(fd, pkt, sizeof(pkt), MSG_NOSIGNAL,
+                             reinterpret_cast<const sockaddr*>(&dstAddr), dstLen);
+            } while (snt < 0 && errno == EINTR);
+
+            if (snt != static_cast<ssize_t>(sizeof(pkt))) {
+                res.lastErrno = (snt < 0) ? errno : EIO;
+                if (attempt + 1u < maxSendAttempts &&
+                    (res.lastErrno == EAGAIN || res.lastErrno == EWOULDBLOCK ||
+                     res.lastErrno == ECONNREFUSED || res.lastErrno == ENOENT)) {
+                    usleep(15000);
+                    continue;
+                }
+                res.status = AfeHandshakeStatus::SendError;
+                close(fd);
+                return res;
+            }
+            anySendSucceeded = true;
+
+            const int64_t deadlineMs = monoMs() + static_cast<int64_t>(timeoutMs);
+            for (;;) {
+                const int64_t nowMs = monoMs();
+                const int64_t remMs = deadlineMs - nowMs;
+                if (remMs <= 0) {
+                    break;
+                }
+                struct pollfd pfd{fd, POLLIN, 0};
+                const int prc = poll(&pfd, 1, static_cast<int>(remMs));
+                if (prc < 0) {
+                    if (errno == EINTR) continue;
+                    res.lastErrno = errno;
+                    res.status = AfeHandshakeStatus::SendError;
+                    close(fd);
+                    return res;
+                }
+                if (prc == 0) {
+                    break;
+                }
+                if (pfd.revents & POLLIN) {
+                    uint8_t ack[32];
+                    const ssize_t rn = recv(fd, ack, sizeof(ack), MSG_DONTWAIT);
+                    if (rn == 10 &&
+                        std::memcmp(ack, kDccEventAckMagic, 4u) == 0 &&
+                        ack[4] == kDccEventTypeAfeEcgActive) {
+                        const uint32_t ackSeq = static_cast<uint32_t>(ack[6]) |
+                                                (static_cast<uint32_t>(ack[7]) << 8u) |
+                                                (static_cast<uint32_t>(ack[8]) << 16u) |
+                                                (static_cast<uint32_t>(ack[9]) << 24u);
+                        if (ackSeq != seq) {
+                            continue;  // Ignore stale/mismatched sequence reply
+                        }
+                        if (ack[5] == kDccAfeAckOk) {
+                            res.status = AfeHandshakeStatus::AckOk;
+                            res.lastErrno = 0;
+                        } else if (ack[5] == kDccAfeAckBusy) {
+                            res.status = AfeHandshakeStatus::AckBusy;
+                            res.lastErrno = EBUSY;
+                        } else {
+                            res.status = AfeHandshakeStatus::SendError;
+                            res.lastErrno = EPROTO;
+                        }
+                        close(fd);
+                        return res;
+                    }
+                }
+            }
+        }
+
+        close(fd);
+        res.status = anySendSucceeded ? AfeHandshakeStatus::Timeout : AfeHandshakeStatus::SendError;
+        if (anySendSucceeded) res.lastErrno = ETIMEDOUT;
+        return res;
+    }
+};
+// END GW_V047_HOST_TESTABLE_AFE_HANDSHAKE
 
 static inline bool isVirtualOppoPpgHandle(int32_t handle) {
     return handle == kVirtualOppoPpgG0Handle ||
@@ -753,9 +932,9 @@ static inline int32_t readLeInt32(const uint8_t* p) {
     return static_cast<int32_t>(u);
 }
 
-static void notifyDccEvent(uint8_t evType, uint8_t evVal) {
+static bool notifyDccEvent(uint8_t evType, uint8_t evVal) {
     int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return;
+    if (fd < 0) return false;
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     addr.sun_path[0] = '\0';
@@ -766,17 +945,33 @@ static void notifyDccEvent(uint8_t evType, uint8_t evVal) {
         kDccEventMagic[0], kDccEventMagic[1], kDccEventMagic[2], kDccEventMagic[3],
         evType, evVal,
     };
-    (void)sendto(fd, pkt, sizeof(pkt), MSG_DONTWAIT,
-                 reinterpret_cast<const sockaddr*>(&addr), addrLen);
+    ssize_t snt = sendto(fd, pkt, sizeof(pkt), MSG_DONTWAIT | MSG_NOSIGNAL,
+                         reinterpret_cast<const sockaddr*>(&addr), addrLen);
+    const int err = (snt < 0) ? errno : 0;
     close(fd);
+    if (snt != static_cast<ssize_t>(sizeof(pkt))) {
+        ALOGW("notifyDccEvent(type=%u val=%u) sendto failed snt=%zd errno=%d",
+              static_cast<unsigned>(evType), static_cast<unsigned>(evVal), snt, err);
+        return false;
+    }
+    return true;
 }
 
 static void notifyDccEcgLeadState(bool leadOn) {
-    notifyDccEvent(kDccEventTypeEcgLead, static_cast<uint8_t>(leadOn ? 1u : 0u));
+    (void)notifyDccEvent(kDccEventTypeEcgLead, static_cast<uint8_t>(leadOn ? 1u : 0u));
 }
 
-static void notifyDccAfeEcgActive(bool active) {
-    notifyDccEvent(kDccEventTypeAfeEcgActive, static_cast<uint8_t>(active ? 1u : 0u));
+static bool notifyDccAfeEcgActive(bool active, AfeHandshakeResult* outRes = nullptr) {
+    const AfeHandshakeResult res = DccAfeHandshakeClient::requestAfeState(
+        kDccEventsSocketName, active, active ? 400u : 200u, 2u);
+    if (outRes) *outRes = res;
+    if (res.status != AfeHandshakeStatus::AckOk) {
+        ALOGW("AFE4510S handshake(active=%d seq=%u) failed: status=%u errno=%d attempts=%u",
+              active ? 1 : 0, res.seq, static_cast<unsigned>(res.status),
+              res.lastErrno, res.attempts);
+        return false;
+    }
+    return true;
 }
 
 // BEGIN GW_V044_HOST_TESTABLE_SENSOR_FILTER
@@ -1076,25 +1271,38 @@ struct VirtualSensorLifecycle {
 // Strict requested / actual / pending hardware reconciler for shared & virtual vendor sensors.
 // Invariants enforced under serialized mExecLock + generation preemption:
 //   1. Never commit `actual = enable` before the backend activate() RPC returns 0 (OK).
-//   2. Backend unavailable leaves `actual` untouched and `pending() == true` for later recovery.
-//   3. Strict AFE4510S mutual exclusion:
-//        - Enabling ECG MUST disable `hr` and `hrRaw` first; ANY disable failure ABORTS ECG enable
-//          immediately and notifies DCC AFE OFF.
+//   2. Backend unavailable leaves `actual` untouched and `pending() == true` with exponential backoff.
+//   3. Strict cross-process + intra-process AFE4510S mutual exclusion:
+//        - Enabling ECG MUST first receive a positive ACK (`notifyAfeFn(true) == true`) confirming
+//          DCC's optical sensors (SpO2 / HRV / Stress / HR) are ALL OFF, AND then disable local
+//          `hr` / `hrRaw`; ANY ACK BUSY / IPC error / preempt disable failure ABORTS ECG enable
+//          immediately and keeps `ecg.actual == false` with exponential backoff.
 //        - Disabling ECG MUST confirm ECG OFF before enabling `hr` or `hrRaw`; if ECG disable fails,
 //          ABORT immediately and keep `ecg.actual == true` (NEVER overlap ECG + HR/HR_RAW).
-//   4. Every concurrent update bumps `generation`; after each IPC/delay, stale passes re-plan from
-//      the latest `requested` snapshot so out-of-order writes can never overwrite newer state.
-//   5. Light re-prime is serialized on the same `mExecLock`, checks disable/enable return codes,
-//      retries enable up to 3 times if still requested, and leaves `light.pending() == true` on
-//      persistent failure so the next reconcile pass self-heals auto-brightness.
+//        - Lost AFE OFF release notifications (`notifyAfeFn(false) == false`) are tracked via
+//          `mAfeReleasePending` and retried with exponential backoff until DCC positively ACKs.
+//   4. Every concurrent state/handle update bumps `generation`; after each IPC/delay, stale passes
+//      re-plan from the latest `requested` snapshot so out-of-order writes cannot clobber newer state.
+//   5. Per-channel exponential backoff (500ms -> 1s -> 2s -> 4s -> 8s) and single-sensor fault
+//      isolation (>=6 consecutive failures -> 60s low-frequency recovery with preserved fault record)
+//      eliminate 50ms retry storms and prevent one broken sensor from stalling unrelated channels.
+//   6. Light re-prime is serialized on `mExecLock`, checks disable/enable return codes, retries enable
+//      up to 3 times if still requested, and records backoff on persistent failure.
 struct BridgeChannelState {
     int32_t handle = -1;
     bool requested = false;
     bool actual = false;
+    uint32_t failStreak = 0u;
+    int32_t lastError = 0;
+    int64_t nextRetryNs = 0;
+    bool faultIsolated = false;
 
     bool pending() const { return handle >= 0 && requested != actual; }
     bool pendingDisable() const { return handle >= 0 && !requested && actual; }
     bool pendingEnable() const { return handle >= 0 && requested && !actual; }
+    bool readyToRetry(int64_t nowNs) const {
+        return pending() && (nextRetryNs <= 0 || nowNs >= nextRetryNs);
+    }
 };
 
 struct BridgeHardwareHandles {
@@ -1126,21 +1334,46 @@ struct BridgeHardwareSnapshot {
     BridgeChannelState accel;
     BridgeChannelState light;
     bool afeNotifiedOn = false;
+    bool afeRequestedOn = false;
+    bool afeAckedOn = false;
+    bool afeReleasePending = false;
+    int64_t afeReleaseNextRetryNs = 0;
     uint64_t generation = 0;
 
-    bool anyPending() const {
+    bool anyChannelPending() const {
         return ecg.pending() || hrRaw.pending() || hr.pending() ||
                rotVec.pending() || mag.pending() || accel.pending() || light.pending();
+    }
+
+    bool anyPending() const {
+        return anyChannelPending() || afeReleasePending ||
+               (afeRequestedOn && !ecg.requested && !ecg.actual);
     }
 };
 
 class HardwareStateReconciler {
 public:
     static constexpr int32_t kErrBackendUnavailable = -1001;
+    static constexpr int32_t kErrAfeBusy = -1002;
+    static constexpr int32_t kErrAfeComm = -1003;
     static constexpr uint32_t kAfeDccSettleUs = 35000u;
     static constexpr uint32_t kAfePreemptSettleUs = 40000u;
     static constexpr uint32_t kLightReprimeRetryDelayUs = 20000u;
     static constexpr int kLightReprimeMaxEnableAttempts = 3;
+    static constexpr int64_t kRetryBaseBackoffNs = 500LL * 1000000LL;        // 500ms initial retry
+    static constexpr int64_t kRetryMaxBackoffNs = 8000LL * 1000000LL;        // 8s exponential cap
+    static constexpr int64_t kFaultIsolatedRetryNs = 60000LL * 1000000LL;    // 60s low-freq recovery
+    static constexpr uint32_t kFaultIsolationThreshold = 6u;                 // 500ms..8s (5 fails), 6th -> isolated
+
+    static int64_t computeBackoffNs(uint32_t failStreak, bool allowIsolation = true) {
+        if (failStreak == 0u) return 0;
+        if (allowIsolation && failStreak >= kFaultIsolationThreshold) {
+            return kFaultIsolatedRetryNs;
+        }
+        const uint32_t shift = (failStreak > 5u) ? 4u : (failStreak - 1u);
+        const int64_t backoff = kRetryBaseBackoffNs << shift;
+        return (backoff > kRetryMaxBackoffNs) ? kRetryMaxBackoffNs : backoff;
+    }
 
     void setHandles(const BridgeHardwareHandles& h) {
         std::lock_guard<std::mutex> lk(mStateLock);
@@ -1155,42 +1388,60 @@ public:
 
     uint64_t updateDesired(const BridgeHardwareHandles& h, const BridgeDesiredHardware& d) {
         std::lock_guard<std::mutex> lk(mStateLock);
-        mEcg.handle = h.ecg;
-        mHrRaw.handle = h.hrRaw;
-        mHr.handle = h.hr;
-        mRotVec.handle = h.rotVec;
-        mMag.handle = h.mag;
-        mAccel.handle = h.accel;
-        mLight.handle = h.light;
-
-        mEcg.requested = (h.ecg >= 0) && d.ecg;
-        mHrRaw.requested = (h.hrRaw >= 0) && d.hrRaw;
-        mHr.requested = (h.hr >= 0) && d.hr;
-        mRotVec.requested = (h.rotVec >= 0) && d.rotVec;
-        mMag.requested = (h.mag >= 0) && d.mag;
-        mAccel.requested = (h.accel >= 0) && d.accel;
-        mLight.requested = (h.light >= 0) && d.light;
-        return ++mGeneration;
+        bool changed = false;
+        auto setCh = [&](BridgeChannelState& ch, int32_t handle, bool want) {
+            const bool req = (handle >= 0) && want;
+            if (ch.handle != handle || ch.requested != req) {
+                ch.handle = handle;
+                ch.requested = req;
+                // A fresh transition must be attempted immediately without waiting on an old backoff,
+                // while preserving fault record (failStreak/lastError/faultIsolated) until hardware succeeds.
+                ch.nextRetryNs = 0;
+                changed = true;
+            }
+        };
+        const bool prevEcgReq = mEcg.requested;
+        setCh(mEcg, h.ecg, d.ecg);
+        setCh(mHrRaw, h.hrRaw, d.hrRaw);
+        setCh(mHr, h.hr, d.hr);
+        setCh(mRotVec, h.rotVec, d.rotVec);
+        setCh(mMag, h.mag, d.mag);
+        setCh(mAccel, h.accel, d.accel);
+        setCh(mLight, h.light, d.light);
+        if (prevEcgReq && !mEcg.requested && mAfeRequestedOn) {
+            mAfeReleaseNextRetryNs = 0;
+        }
+        if (changed) {
+            ++mGeneration;
+        }
+        return mGeneration;
     }
 
     void resetAllForReinit() {
         std::lock_guard<std::mutex> execLk(mExecLock);
         std::lock_guard<std::mutex> stLk(mStateLock);
-        mEcg.requested = false;
-        mEcg.actual = false;
-        mHrRaw.requested = false;
-        mHrRaw.actual = false;
-        mHr.requested = false;
-        mHr.actual = false;
-        mRotVec.requested = false;
-        mRotVec.actual = false;
-        mMag.requested = false;
-        mMag.actual = false;
-        mAccel.requested = false;
-        mAccel.actual = false;
-        mLight.requested = false;
-        mLight.actual = false;
-        mAfeNotifiedOn = false;
+        auto resetCh = [](BridgeChannelState& ch) {
+            ch.requested = false;
+            ch.actual = false;
+            ch.failStreak = 0u;
+            ch.lastError = 0;
+            ch.nextRetryNs = 0;
+            ch.faultIsolated = false;
+        };
+        resetCh(mEcg);
+        resetCh(mHrRaw);
+        resetCh(mHr);
+        resetCh(mRotVec);
+        resetCh(mMag);
+        resetCh(mAccel);
+        resetCh(mLight);
+        mAfeRequestedOn = false;
+        mAfeAckedOn = false;
+        mAfeReleasePending = false;
+        mAfeReleaseFailStreak = 0u;
+        mAfeReleaseNextRetryNs = 0;
+        mBackendFailStreak = 0u;
+        mBackendNextRetryNs = 0;
         ++mGeneration;
     }
 
@@ -1214,15 +1465,73 @@ public:
         return snapshotLocked().anyPending();
     }
 
+    // Returns exact wait duration (ns) until the earliest pending retry/recovery deadline,
+    // or 0 if nothing is pending. Guarantees wait >= kRetryBaseBackoffNs (500ms) when backed off,
+    // eliminating the old 50ms (20 Hz) retry storm.
+    int64_t nextRetryWaitNs(int64_t nowNs) const {
+        std::lock_guard<std::mutex> lk(mStateLock);
+        const BridgeHardwareSnapshot s = snapshotLocked();
+        if (!s.anyPending()) return 0;
+
+        int64_t earliest = -1;
+        auto considerDeadline = [&](int64_t deadlineNs) {
+            int64_t rem = kRetryBaseBackoffNs;
+            if (deadlineNs > nowNs) {
+                rem = deadlineNs - nowNs;
+            }
+            if (earliest < 0 || rem < earliest) {
+                earliest = rem;
+            }
+        };
+
+        if (mBackendFailStreak > 0u && mBackendNextRetryNs > 0) {
+            considerDeadline(mBackendNextRetryNs);
+        }
+        if (mAfeReleasePending || (mAfeRequestedOn && !mEcg.requested && !mEcg.actual)) {
+            considerDeadline(mAfeReleaseNextRetryNs);
+        }
+        auto considerCh = [&](const BridgeChannelState& ch) {
+            if (!ch.pending()) return;
+            considerDeadline(ch.nextRetryNs);
+        };
+        considerCh(mEcg);
+        considerCh(mHrRaw);
+        considerCh(mHr);
+        considerCh(mRotVec);
+        considerCh(mMag);
+        considerCh(mAccel);
+        considerCh(mLight);
+        return (earliest > 0) ? earliest : kRetryBaseBackoffNs;
+    }
+
     int32_t reconcile(
+            int64_t nowNs,
             const std::function<bool()>& hasBackendFn,
             const std::function<int32_t(int32_t handle, bool enable)>& activateFn,
-            const std::function<void(bool active)>& notifyAfeFn,
+            const std::function<bool(bool active)>& notifyAfeFn,
             const std::function<void()>& notifyLeadOffFn,
             const std::function<void(uint32_t usec)>& sleepUsFn) {
         std::lock_guard<std::mutex> execLk(mExecLock);
         int32_t firstErr = 0;
         constexpr int kMaxPasses = 32;
+
+        auto releaseAfeOff = [&]() -> bool {
+            const bool relOk = notifyAfeFn ? notifyAfeFn(false) : true;
+            std::lock_guard<std::mutex> stLk(mStateLock);
+            if (relOk) {
+                mAfeRequestedOn = false;
+                mAfeAckedOn = false;
+                mAfeReleasePending = false;
+                mAfeReleaseFailStreak = 0u;
+                mAfeReleaseNextRetryNs = 0;
+            } else {
+                mAfeAckedOn = false;
+                mAfeReleasePending = true;
+                ++mAfeReleaseFailStreak;
+                mAfeReleaseNextRetryNs = nowNs + computeBackoffNs(mAfeReleaseFailStreak, false);
+            }
+            return relOk;
+        };
 
         for (int pass = 0; pass < kMaxPasses; ++pass) {
             BridgeHardwareSnapshot snap;
@@ -1231,23 +1540,49 @@ public:
                 snap = snapshotLocked();
             }
 
-            if (!snap.anyPending()) {
-                if (snap.afeNotifiedOn && !snap.ecg.actual) {
-                    if (notifyAfeFn) notifyAfeFn(false);
+            // Re-sync pending AFE OFF release whenever ECG is neither requested nor active.
+            if (!snap.ecg.requested && !snap.ecg.actual &&
+                (snap.afeRequestedOn || snap.afeReleasePending)) {
+                if (!snap.afeReleasePending || snap.afeReleaseNextRetryNs <= 0 ||
+                    nowNs >= snap.afeReleaseNextRetryNs) {
+                    if (!releaseAfeOff() && firstErr == 0) {
+                        firstErr = kErrAfeComm;
+                    }
                     std::lock_guard<std::mutex> stLk(mStateLock);
-                    mAfeNotifiedOn = false;
+                    snap = snapshotLocked();
                 }
+            }
+
+            if (!snap.anyChannelPending()) {
+                return firstErr;
+            }
+
+            // Skip backend probe if no pending channel is ready to run yet (all in backoff/isolated).
+            const bool anyChannelReady =
+                snap.ecg.readyToRetry(nowNs) || snap.hrRaw.readyToRetry(nowNs) ||
+                snap.hr.readyToRetry(nowNs) || snap.rotVec.readyToRetry(nowNs) ||
+                snap.mag.readyToRetry(nowNs) || snap.accel.readyToRetry(nowNs) ||
+                snap.light.readyToRetry(nowNs);
+            if (!anyChannelReady) {
                 return firstErr;
             }
 
             if (hasBackendFn && !hasBackendFn()) {
-                // Backend unavailable: keep actual untouched and pending()==true.
-                if (snap.afeNotifiedOn && !snap.ecg.actual) {
-                    if (notifyAfeFn) notifyAfeFn(false);
+                // Backend unavailable: keep actual untouched, pending()==true, apply exponential backoff.
+                {
                     std::lock_guard<std::mutex> stLk(mStateLock);
-                    mAfeNotifiedOn = false;
+                    ++mBackendFailStreak;
+                    mBackendNextRetryNs = nowNs + computeBackoffNs(mBackendFailStreak, true);
+                }
+                if (snap.afeRequestedOn && !snap.ecg.actual) {
+                    (void)releaseAfeOff();
                 }
                 return (firstErr != 0) ? firstErr : kErrBackendUnavailable;
+            }
+            {
+                std::lock_guard<std::mutex> stLk(mStateLock);
+                mBackendFailStreak = 0u;
+                mBackendNextRetryNs = 0;
             }
 
             auto isStale = [&]() -> bool {
@@ -1262,76 +1597,97 @@ public:
                 if (rc == 0) {
                     {
                         std::lock_guard<std::mutex> stLk(mStateLock);
-                        (this->*member).actual = enable;
+                        recordSuccessLocked(this->*member, enable);
                     }
                     if (postDelayUs > 0u && sleepUsFn) {
                         sleepUsFn(postDelayUs);
                     }
+                } else {
+                    std::lock_guard<std::mutex> stLk(mStateLock);
+                    recordFailureLocked(this->*member, rc, nowNs);
                 }
                 return rc;
             };
 
-            // Phase 1a: Enabling ECG — strictly preempt HR and HR_RAW first; abort immediately on ANY failure.
-            if (snap.ecg.pendingEnable()) {
-                if (!snap.afeNotifiedOn) {
-                    if (notifyAfeFn) notifyAfeFn(true);
+            // Phase 1a: Enabling ECG — strictly require positive DCC AFE ACK OK FIRST,
+            // then preempt local HR and HR_RAW; abort immediately on ANY ACK BUSY / error / preempt fail.
+            if (snap.ecg.pendingEnable() && snap.ecg.readyToRetry(nowNs)) {
+                bool ecgCanProceed = true;
+                if (!snap.afeAckedOn) {
                     {
                         std::lock_guard<std::mutex> stLk(mStateLock);
-                        mAfeNotifiedOn = true;
+                        mAfeRequestedOn = true;
                     }
-                    if (sleepUsFn) sleepUsFn(kAfeDccSettleUs);
-                    if (isStale()) continue;
-                }
-                if (snap.hr.handle >= 0 && snap.hr.actual) {
-                    const int32_t rc = doToggle(&HardwareStateReconciler::mHr,
-                                                snap.hr.handle, false, kAfePreemptSettleUs);
-                    if (rc != 0) {
-                        if (notifyAfeFn) notifyAfeFn(false);
-                        std::lock_guard<std::mutex> stLk(mStateLock);
-                        mAfeNotifiedOn = false;
-                        return rc;
+                    const bool afeOk = notifyAfeFn ? notifyAfeFn(true) : true;
+                    if (!afeOk) {
+                        {
+                            std::lock_guard<std::mutex> stLk(mStateLock);
+                            recordFailureLocked(mEcg, kErrAfeBusy, nowNs);
+                        }
+                        if (firstErr == 0) firstErr = kErrAfeBusy;
+                        ecgCanProceed = false;
+                    } else {
+                        {
+                            std::lock_guard<std::mutex> stLk(mStateLock);
+                            mAfeAckedOn = true;
+                            mAfeReleasePending = false;
+                            mAfeReleaseFailStreak = 0u;
+                            mAfeReleaseNextRetryNs = 0;
+                        }
+                        if (sleepUsFn) sleepUsFn(kAfeDccSettleUs);
+                        if (isStale()) continue;
                     }
-                    if (isStale()) continue;
                 }
-                if (snap.hrRaw.handle >= 0 && snap.hrRaw.actual) {
-                    const int32_t rc = doToggle(&HardwareStateReconciler::mHrRaw,
-                                                snap.hrRaw.handle, false, kAfePreemptSettleUs);
-                    if (rc != 0) {
-                        if (notifyAfeFn) notifyAfeFn(false);
-                        std::lock_guard<std::mutex> stLk(mStateLock);
-                        mAfeNotifiedOn = false;
-                        return rc;
+                if (ecgCanProceed) {
+                    if (snap.hr.handle >= 0 && snap.hr.actual) {
+                        const int32_t rc = doToggle(&HardwareStateReconciler::mHr,
+                                                    snap.hr.handle, false, kAfePreemptSettleUs);
+                        if (rc != 0) {
+                            {
+                                std::lock_guard<std::mutex> stLk(mStateLock);
+                                recordFailureLocked(mEcg, rc, nowNs);
+                            }
+                            (void)releaseAfeOff();
+                            return rc;
+                        }
+                        if (isStale()) continue;
                     }
-                    if (isStale()) continue;
-                }
-                // Re-verify generation + mutual exclusion invariant immediately before enabling ECG.
-                {
-                    std::lock_guard<std::mutex> stLk(mStateLock);
-                    if (mGeneration != snap.generation) continue;
-                    if (!mEcg.requested || mHr.actual || mHrRaw.actual) continue;
-                }
-                const int32_t rc = doToggle(&HardwareStateReconciler::mEcg,
-                                            snap.ecg.handle, true, 0u);
-                if (rc != 0) {
-                    if (notifyAfeFn) notifyAfeFn(false);
+                    if (snap.hrRaw.handle >= 0 && snap.hrRaw.actual) {
+                        const int32_t rc = doToggle(&HardwareStateReconciler::mHrRaw,
+                                                    snap.hrRaw.handle, false, kAfePreemptSettleUs);
+                        if (rc != 0) {
+                            {
+                                std::lock_guard<std::mutex> stLk(mStateLock);
+                                recordFailureLocked(mEcg, rc, nowNs);
+                            }
+                            (void)releaseAfeOff();
+                            return rc;
+                        }
+                        if (isStale()) continue;
+                    }
+                    // Re-verify generation + AFE ACK + mutual exclusion invariant before enabling ECG.
                     {
                         std::lock_guard<std::mutex> stLk(mStateLock);
-                        mAfeNotifiedOn = false;
+                        if (mGeneration != snap.generation) continue;
+                        if (!mEcg.requested || !mAfeAckedOn || mHr.actual || mHrRaw.actual) continue;
                     }
-                    if (firstErr == 0) firstErr = rc;
-                    // Fall through only for non-optical sensors? Re-plan cleanly if other sensors wait,
-                    // or return immediately if ECG was the only pending change.
-                    if (!snap.rotVec.pending() && !snap.mag.pending() &&
-                        !snap.accel.pending() && !snap.light.pending()) {
-                        return firstErr;
+                    const int32_t rc = doToggle(&HardwareStateReconciler::mEcg,
+                                                snap.ecg.handle, true, 0u);
+                    if (rc != 0) {
+                        (void)releaseAfeOff();
+                        if (firstErr == 0) firstErr = rc;
+                        if (!snap.rotVec.readyToRetry(nowNs) && !snap.mag.readyToRetry(nowNs) &&
+                            !snap.accel.readyToRetry(nowNs) && !snap.light.readyToRetry(nowNs)) {
+                            return firstErr;
+                        }
+                    } else {
+                        continue;
                     }
-                } else {
-                    continue;
                 }
             }
 
             // Phase 1b: Disabling ECG — MUST confirm ECG OFF before restoring HR / HR_RAW.
-            if (snap.ecg.pendingDisable()) {
+            if (snap.ecg.pendingDisable() && snap.ecg.readyToRetry(nowNs)) {
                 if (notifyLeadOffFn) notifyLeadOffFn();
                 const int32_t rc = doToggle(&HardwareStateReconciler::mEcg,
                                             snap.ecg.handle, false, kAfePreemptSettleUs);
@@ -1339,26 +1695,24 @@ public:
                     // ECG failed to turn OFF: abort immediately so HR/HR_RAW NEVER overlap AFE4510S.
                     return rc;
                 }
-                if (notifyAfeFn) notifyAfeFn(false);
-                {
-                    std::lock_guard<std::mutex> stLk(mStateLock);
-                    mAfeNotifiedOn = false;
+                if (!releaseAfeOff() && firstErr == 0) {
+                    firstErr = kErrAfeComm;
                 }
                 continue;
             }
 
-            // Phase 2: Reconcile remaining channels (HR_RAW, HR, RotVec, Mag, Accel, Light).
-            // Check generation after every toggle so newer requests preempt stale plans immediately.
+            // Phase 2: Reconcile remaining ready channels (HR_RAW, HR, RotVec, Mag, Accel, Light).
+            // Channels currently backed off or fault-isolated are skipped without IPC.
             bool madeProgress = false;
             bool preempted = false;
 
             auto reconcileOne = [&](BridgeChannelState HardwareStateReconciler::*member,
                                     const BridgeChannelState& ch, bool opticalAfeChannel) {
-                if (preempted || !ch.pending()) return;
+                if (preempted || !ch.readyToRetry(nowNs)) return;
                 if (opticalAfeChannel && ch.requested) {
-                    // Hard AFE4510S invariant: NEVER enable HR / HR_RAW while ECG is actually ON.
+                    // Hard AFE4510S invariant: NEVER enable HR / HR_RAW while ECG or AFE lock is active.
                     std::lock_guard<std::mutex> stLk(mStateLock);
-                    if (mEcg.actual) return;
+                    if (mEcg.actual || mAfeAckedOn) return;
                 }
                 const int32_t rc = doToggle(member, ch.handle, ch.requested, 0u);
                 if (rc == 0) {
@@ -1384,10 +1738,23 @@ public:
         return firstErr;
     }
 
+    // Convenience overload using current steady_clock nanoseconds for callers without explicit clock.
+    int32_t reconcile(
+            const std::function<bool()>& hasBackendFn,
+            const std::function<int32_t(int32_t handle, bool enable)>& activateFn,
+            const std::function<bool(bool active)>& notifyAfeFn,
+            const std::function<void()>& notifyLeadOffFn,
+            const std::function<void(uint32_t usec)>& sleepUsFn) {
+        const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        return reconcile(nowNs, hasBackendFn, activateFn, notifyAfeFn, notifyLeadOffFn, sleepUsFn);
+    }
+
     // Serialized screen-on Light sensor re-prime (disable -> bounded enable retry).
     // Never lies about `light.actual`: if disable fails, actual stays true; if all enable retries
-    // fail, actual stays false with `light.pendingEnable() == true` so subsequent reconciles recover.
+    // fail, actual stays false with `light.pendingEnable() == true` and backoff recorded.
     int32_t reprimeLight(
+            int64_t nowNs,
             const std::function<bool()>& hasBackendFn,
             const std::function<int32_t(int32_t handle, bool enable)>& activateFn,
             const std::function<void(uint32_t usec)>& sleepUsFn) {
@@ -1407,6 +1774,8 @@ public:
         if (actual) {
             const int32_t disRc = activateFn ? activateFn(lightHandle, false) : kErrBackendUnavailable;
             if (disRc != 0) {
+                std::lock_guard<std::mutex> stLk(mStateLock);
+                recordFailureLocked(mLight, disRc, nowNs);
                 return disRc;
             }
             {
@@ -1421,13 +1790,14 @@ public:
                 std::lock_guard<std::mutex> stLk(mStateLock);
                 if (!mLight.requested) {
                     // Subscription was cancelled while re-priming: actual==false matches requested.
+                    recordSuccessLocked(mLight, false);
                     return 0;
                 }
             }
             const int32_t enRc = activateFn ? activateFn(lightHandle, true) : kErrBackendUnavailable;
             if (enRc == 0) {
                 std::lock_guard<std::mutex> stLk(mStateLock);
-                mLight.actual = true;
+                recordSuccessLocked(mLight, true);
                 return 0;
             }
             lastErr = enRc;
@@ -1435,10 +1805,40 @@ public:
                 sleepUsFn(kLightReprimeRetryDelayUs);
             }
         }
+        {
+            std::lock_guard<std::mutex> stLk(mStateLock);
+            recordFailureLocked(mLight, lastErr, nowNs);
+        }
         return lastErr;
     }
 
+    int32_t reprimeLight(
+            const std::function<bool()>& hasBackendFn,
+            const std::function<int32_t(int32_t handle, bool enable)>& activateFn,
+            const std::function<void(uint32_t usec)>& sleepUsFn) {
+        const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        return reprimeLight(nowNs, hasBackendFn, activateFn, sleepUsFn);
+    }
+
 private:
+    static void recordSuccessLocked(BridgeChannelState& ch, bool newActual) {
+        ch.actual = newActual;
+        ch.failStreak = 0u;
+        ch.lastError = 0;
+        ch.nextRetryNs = 0;
+        ch.faultIsolated = false;
+    }
+
+    static void recordFailureLocked(BridgeChannelState& ch, int32_t err, int64_t nowNs) {
+        ++ch.failStreak;
+        ch.lastError = err;
+        if (ch.failStreak >= kFaultIsolationThreshold) {
+            ch.faultIsolated = true;
+        }
+        ch.nextRetryNs = nowNs + computeBackoffNs(ch.failStreak, true);
+    }
+
     BridgeHardwareSnapshot snapshotLocked() const {
         BridgeHardwareSnapshot s;
         s.ecg = mEcg;
@@ -1448,7 +1848,11 @@ private:
         s.mag = mMag;
         s.accel = mAccel;
         s.light = mLight;
-        s.afeNotifiedOn = mAfeNotifiedOn;
+        s.afeNotifiedOn = mAfeAckedOn;
+        s.afeRequestedOn = mAfeRequestedOn;
+        s.afeAckedOn = mAfeAckedOn;
+        s.afeReleasePending = mAfeReleasePending;
+        s.afeReleaseNextRetryNs = mAfeReleaseNextRetryNs;
         s.generation = mGeneration;
         return s;
     }
@@ -1462,7 +1866,13 @@ private:
     BridgeChannelState mMag{};
     BridgeChannelState mAccel{};
     BridgeChannelState mLight{};
-    bool mAfeNotifiedOn = false;
+    bool mAfeRequestedOn = false;
+    bool mAfeAckedOn = false;
+    bool mAfeReleasePending = false;
+    uint32_t mAfeReleaseFailStreak = 0u;
+    int64_t mAfeReleaseNextRetryNs = 0;
+    uint32_t mBackendFailStreak = 0u;
+    int64_t mBackendNextRetryNs = 0;
     uint64_t mGeneration = 0;
 };
 // END GW_V046_HOST_TESTABLE_HW_RECONCILER
@@ -2473,7 +2883,8 @@ public:
         return mVirtualLifecycle.ecgHwWanted() || mVirtualLifecycle.ppgHwWanted();
     }
 
-    V1_0::Result reconcileHardwareState(bool wakeWatchdogIfBioWanted) {
+    V1_0::Result reconcileHardwareState(bool wakeWatchdogIfBioWanted, bool allowPendingWake = true) {
+        const int64_t nowNs = sensorsSteadyNs();
         ScopedAIBinder b = getBackend();
         auto hasBackend = [&]() -> bool { return static_cast<bool>(b); };
         auto activateHw = [&](int32_t handle, bool enable) -> int32_t {
@@ -2485,23 +2896,26 @@ public:
             }
             return static_cast<int32_t>(r);
         };
-        auto notifyAfe = [](bool active) { notifyDccAfeEcgActive(active); };
+        auto notifyAfe = [](bool active) -> bool { return notifyDccAfeEcgActive(active); };
         auto notifyLeadOff = []() { notifyDccEcgLeadState(false); };
         auto sleepUs = [](uint32_t usec) { usleep(usec); };
 
         const int32_t rc = mHwReconciler.reconcile(
-            hasBackend, activateHw, notifyAfe, notifyLeadOff, sleepUs);
-        if (wakeWatchdogIfBioWanted) {
+            nowNs, hasBackend, activateHw, notifyAfe, notifyLeadOff, sleepUs);
+        if (wakeWatchdogIfBioWanted || (allowPendingWake && mHwReconciler.hasPending())) {
             wakeEventPump();
         }
         if (rc == 0) return V1_0::Result::OK;
-        if (rc == HardwareStateReconciler::kErrBackendUnavailable) {
+        if (rc == HardwareStateReconciler::kErrBackendUnavailable ||
+            rc == HardwareStateReconciler::kErrAfeBusy ||
+            rc == HardwareStateReconciler::kErrAfeComm) {
             return V1_0::Result::INVALID_OPERATION;
         }
         return static_cast<V1_0::Result>(rc);
     }
 
     void reprimeLightHardware() {
+        const int64_t nowNs = sensorsSteadyNs();
         ScopedAIBinder b = getBackend();
         auto hasBackend = [&]() -> bool { return static_cast<bool>(b); };
         auto activateHw = [&](int32_t handle, bool enable) -> int32_t {
@@ -2514,9 +2928,9 @@ public:
             return static_cast<int32_t>(r);
         };
         auto sleepUs = [](uint32_t usec) { usleep(usec); };
-        const int32_t rc = mHwReconciler.reprimeLight(hasBackend, activateHw, sleepUs);
+        const int32_t rc = mHwReconciler.reprimeLight(nowNs, hasBackend, activateHw, sleepUs);
         if (rc != 0) {
-            ALOGW("LightReprime: incomplete (rc=%d pending=%d) — will retry on next reconcile",
+            ALOGW("LightReprime: incomplete (rc=%d pending=%d) — will retry with backoff",
                   rc, mHwReconciler.hasPending() ? 1 : 0);
         }
     }
@@ -2601,7 +3015,7 @@ public:
             if (!b) return V1_0::Result::INVALID_OPERATION;
             return transactActivate(b.get(), sensorHandle, enabled);
         }
-        const V1_0::Result res = reconcileHardwareState(wakeBioWatchdog || mHwReconciler.hasPending());
+        const V1_0::Result res = reconcileHardwareState(wakeBioWatchdog, /*allowPendingWake=*/true);
         return res;
     }
 
@@ -3412,11 +3826,12 @@ private:
             std::lock_guard<std::mutex> lk(mEcgLock);
             waitNs = mVirtualLifecycle.nextWatchdogTimeoutNs(nowNs, dispOff);
         }
-        // If any hardware channel has requested != actual (e.g. failed disable at screen-off or
-        // failed Light re-enable on wake), keep a bounded 1s self-healing retry until converged.
-        if (mHwReconciler.hasPending()) {
-            if (waitNs <= 0 || waitNs > kVirtualWatchdogMinWaitNs) {
-                waitNs = kVirtualWatchdogMinWaitNs;
+        // Use exact per-channel exponential backoff / fault-isolation schedule (500ms -> 8s -> 60s)
+        // instead of the 50ms watchdog floor to prevent 20 Hz IPC and log storms on persistent errors.
+        const int64_t retryWaitNs = mHwReconciler.nextRetryWaitNs(nowNs);
+        if (retryWaitNs > 0) {
+            if (waitNs <= 0 || retryWaitNs < waitNs) {
+                waitNs = retryWaitNs;
             }
         }
         return waitNs;
@@ -3472,10 +3887,14 @@ private:
         }
 
         // Called from eventPumpLoop right before computing the next wait timeout: avoid self-wake.
-        const V1_0::Result recRes = reconcileHardwareState(false);
+        const V1_0::Result recRes = reconcileHardwareState(false, false);
         if (recRes != V1_0::Result::OK) {
-            ALOGW("reconcileVirtualSensors: hardware reconcile returned %d (pending=%d)",
-                  static_cast<int>(recRes), mHwReconciler.hasPending() ? 1 : 0);
+            if (mLastReconcileWarnNs == 0 || (nowNs - mLastReconcileWarnNs) >= 5000000000LL) {
+                mLastReconcileWarnNs = nowNs;
+                ALOGW("reconcileVirtualSensors: hardware reconcile returned %d (pending=%d nextRetryMs=%lld)",
+                      static_cast<int>(recRes), mHwReconciler.hasPending() ? 1 : 0,
+                      static_cast<long long>(mHwReconciler.nextRetryWaitNs(nowNs) / 1000000LL));
+            }
         }
 
         if (emitEcgTermination) {
@@ -3785,6 +4204,7 @@ private:
     int32_t mVendorLightHandle = -1;
     std::atomic<bool> mVendorLightDirectActive{false};
     int64_t mLastVirtualWatchdogCheckNs = 0;
+    int64_t mLastReconcileWarnNs = 0;
     std::atomic<bool> mVirtualPpgG0Active{false};
     std::atomic<bool> mVirtualPpgIr0Active{false};
     std::atomic<bool> mVirtualPpgR0Active{false};
@@ -4237,51 +4657,72 @@ static bool runSelfTest() {
         return false;
     }
 
-    // 12. Verify v0.4.6 HardwareStateReconciler (requested/actual/pending, backend rollback,
-    //     AFE abort-on-preempt-failure, Light re-prime retries) & ECG >10s termination notice.
+    // 12. Verify v0.4.6/v0.4.7 HardwareStateReconciler (requested/actual/pending, backend rollback,
+    //     bidirectional AFE ACK BUSY abort, exponential backoff + fault isolation, Light re-prime)
+    //     & ECG >10s termination notice.
     {
         HardwareStateReconciler rec;
         BridgeHardwareHandles h{};
         h.ecg = 101;
         h.hrRaw = 102;
         h.hr = 103;
+        h.mag = 105;
         h.light = 104;
         BridgeDesiredHardware d{};
         d.hr = true;
         rec.updateDesired(h, d);
 
+        int64_t nowNs = 10000000000LL;
         // Backend unavailable must NOT commit actual and must keep pending()==true
         int afeCalls = 0;
-        if (rec.reconcile([] { return false; },
+        if (rec.reconcile(nowNs, [] { return false; },
                           [](int32_t, bool) { return 0; },
-                          [&](bool) { ++afeCalls; },
+                          [&](bool) { ++afeCalls; return true; },
                           nullptr, nullptr) != HardwareStateReconciler::kErrBackendUnavailable ||
-            rec.snapshot().hr.actual || !rec.snapshot().hr.pending() || afeCalls != 0) {
+            rec.snapshot().hr.actual || !rec.snapshot().hr.pending() || afeCalls != 0 ||
+            rec.nextRetryWaitNs(nowNs) != HardwareStateReconciler::kRetryBaseBackoffNs) {
             fprintf(stderr, "[FAIL] HardwareStateReconciler backend-unavailable rollback check failed\n");
             return false;
         }
         // Recover when backend returns
-        if (rec.reconcile([] { return true; },
+        if (rec.reconcile(nowNs, [] { return true; },
                           [](int32_t, bool) { return 0; },
                           nullptr, nullptr, nullptr) != 0 ||
             !rec.snapshot().hr.actual || rec.hasPending()) {
             fprintf(stderr, "[FAIL] HardwareStateReconciler recovery check failed\n");
             return false;
         }
-        // Request ECG while HR disable fails -> MUST abort and NEVER enable ECG!
+        // DCC AFE BUSY (SpO2 still ON) MUST abort immediately without enabling ECG!
         bool ecgTouched = false;
-        bool lastAfe = true;
         d.hr = false;
         d.ecg = true;
         rec.updateDesired(h, d);
+        int32_t busyRc = rec.reconcile(
+            nowNs,
+            [] { return true; },
+            [&](int32_t handle, bool) -> int32_t {
+                if (handle == h.ecg) ecgTouched = true;
+                return 0;
+            },
+            [](bool active) { return !active; },  // AFE ON -> BUSY (false)
+            nullptr, nullptr);
+        if (busyRc != HardwareStateReconciler::kErrAfeBusy || ecgTouched ||
+            rec.snapshot().ecg.actual || rec.nextRetryWaitNs(nowNs) != 500000000LL) {
+            fprintf(stderr, "[FAIL] HardwareStateReconciler v047 AFE BUSY abort check failed\n");
+            return false;
+        }
+        // Advance 500ms, DCC ACKs OK, but local HR disable fails -> MUST abort and release AFE OFF!
+        nowNs += 500000000LL;
+        bool lastAfe = true;
         int32_t rc = rec.reconcile(
+            nowNs,
             [] { return true; },
             [&](int32_t handle, bool en) -> int32_t {
                 if (handle == h.hr && !en) return -5;
                 if (handle == h.ecg) ecgTouched = true;
                 return 0;
             },
-            [&](bool active) { lastAfe = active; },
+            [&](bool active) { lastAfe = active; return true; },
             nullptr, nullptr);
         if (rc != -5 || ecgTouched || !rec.snapshot().hr.actual || rec.snapshot().ecg.actual || lastAfe) {
             fprintf(stderr, "[FAIL] HardwareStateReconciler AFE preempt-abort check failed\n");
@@ -4303,7 +4744,7 @@ static bool runSelfTest() {
     sp<Sensors21Bridge> svc = new Sensors21Bridge();
     sp<Sensors21Bridge> svc2 = new Sensors21Bridge();
     svc2.clear();
-    printf("[PASS] oww251 sensors@2.1 -> AIDL ISensors V3 bridge instantiated (%p) + sizeof(Event)=96B + memfd FMQ + class/status(-12) + SSENSOR remap + Samsung ECG v1(size=0/250Hz/4438-gain/rail-guard/AFE-mutex-PWV-lockstep) + RawBioFilter + Watchdog(120s) + Reconciler(v0.4.6) + Virtual ORIENTATION(type=3) & PPG(0x110a9/ab/ae) OK\n",
+    printf("[PASS] oww251 sensors@2.1 -> AIDL ISensors V3 bridge instantiated (%p) + sizeof(Event)=96B + memfd FMQ + class/status(-12) + SSENSOR remap + Samsung ECG v1(size=0/250Hz/4438-gain/rail-guard/AFE-mutex-PWV-lockstep) + RawBioFilter + Watchdog(120s) + Reconciler(v0.4.7) + Virtual ORIENTATION(type=3) & PPG(0x110a9/ab/ae) OK\n",
            svc.get());
     return true;
 }
