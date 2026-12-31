@@ -6433,3 +6433,345 @@ def test_x3_v049_health_protocols_and_four_rings(tmp_path: Path) -> None:
     run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
     assert "[PASS] v0.4.9 HealthProtos 16129+SpO2ByteString+HrSec+1835/2329+FourRings OK" in run.stdout
 
+
+def test_x3_v049_bt_ancs_dm_work_mode_and_oaf_shim(tmp_path: Path) -> None:
+    """Phase 5+6 TDD: X3 6-field DM_WORK_MODE(35), OAF_LINK vs ANCS separation, SC REQ vs SC RSP, wear:health2, perm 106->100, MCU health CIDs, pending TX queue, adv suppression, shadow a49ebb15 retry."""
+    import shutil
+    import subprocess
+
+    gcc = shutil.which("gcc")
+    assert gcc is not None, "gcc is required for libbluetooth_shim host test"
+
+    shim_path = (PORT_DIR / "shims" / "libbluetooth_shim.c").resolve()
+    bt_src = shim_path.read_text(encoding="utf-8")
+
+    # Static invariants for Phase 5 & Phase 6
+    for sym in (
+        "GW_DCC_EVENT_TYPE_OAF_LINK",
+        "notify_dcc_oaf_link_state",
+        "parse_dm_work_mode_req",
+        "build_dm_work_mode_reply_v2",
+        "is_mcu_health_sync_cid",
+        "maybe_rewrite_dm_perm_106_to_100",
+        "send_oaf_inbound_to_dcc",
+        "gw_oaf_pending_queue_t",
+        "gw_oaf_pending_q_push",
+        "gw_oaf_pending_q_pop_channel",
+        "shadow_retry_count",
+    ):
+        assert sym in bt_src, f"libbluetooth_shim.c missing Phase 5/6 symbol: {sym}"
+
+    # BLE disconnect must suppress bb15 connectable adv when RFCOMM OAF is live
+    conn_cb_idx = bt_src.index("static void shim_gatts_connection_cb(")
+    conn_cb_end = bt_src.index("static void shim_gatts_service_added_cb(", conn_cb_idx)
+    conn_cb_body = bt_src[conn_cb_idx:conn_cb_end]
+    assert "!g_rfcomm_ancs_active" in conn_cb_body, "shim_gatts_connection_cb must suppress bb15 adv while RFCOMM is active"
+    assert "g_aa15_ancs_has_ble = 0" in conn_cb_body, "shim_gatts_connection_cb must clear g_aa15_ancs_has_ble on disconnect"
+
+    # RFCOMM disconnect must clear g_rfcomm_has_bt and emit OAF_LINK (never fake ANCS)
+    rf_idx = bt_src.index("static void* oaf_rfcomm_stream_proxy_thread(")
+    rf_end = bt_src.index("static int spawn_oaf_rfcomm_stream_proxy(", rf_idx)
+    rf_body = bt_src[rf_idx:rf_end]
+    assert "g_rfcomm_has_bt = 0" in rf_body, "RFCOMM teardown must clear g_rfcomm_has_bt"
+    assert "notify_dcc_oaf_link_state(" in rf_body, "RFCOMM proxy must notify OAF_LINK state"
+    assert "notify_dcc_ancs_state(" not in rf_body, "RFCOMM proxy must NEVER emit fake iOS ANCS state on Android"
+
+    # shim_gatts_delete_service must also clear g_aa15_oobe_session_id
+    del_idx = bt_src.index("static int shim_gatts_delete_service(")
+    del_end = bt_src.index("static int shim_gatts_send_indication(", del_idx)
+    del_body = bt_src[del_idx:del_end]
+    assert "g_aa15_oobe_session_id = 0" in del_body, "shim_gatts_delete_service must clear g_aa15_oobe_session_id"
+
+    (tmp_path / "android").mkdir()
+    (tmp_path / "sys").mkdir()
+    (tmp_path / "android" / "log.h").write_text(
+        "#define ANDROID_LOG_INFO 4\n#define ANDROID_LOG_WARN 5\n#define ANDROID_LOG_ERROR 6\n"
+        "static inline int __android_log_print(int p, const char* t, const char* f, ...) { (void)p;(void)t;(void)f; return 0; }\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "sys" / "system_properties.h").write_text(
+        "#define PROP_VALUE_MAX 92\n"
+        "static inline int __system_property_get(const char* k, char* v) { (void)k; v[0]=0; return 0; }\n",
+        encoding="utf-8",
+    )
+
+    driver = tmp_path / "bt_v049_test.c"
+    driver.write_text(
+        f"""
+#define _GNU_SOURCE
+#define _Static_assert(a, b)
+#include "{shim_path}"
+#include <assert.h>
+
+static size_t make_sc_frame(uint8_t out[128], uint8_t msg_type, const char* prof,
+                            uint8_t status, uint16_t sess_id) {{
+    uint8_t body[96];
+    size_t pos = 0u;
+    body[pos++] = 0x00u;
+    body[pos++] = 0x04u;
+    body[pos++] = msg_type;
+    write_be16(body + pos, 100u); pos += 2u;
+    write_be16(body + pos, 200u); pos += 2u;
+    size_t plen = strlen(prof);
+    memcpy(body + pos, prof, plen); pos += plen;
+    body[pos++] = ';';
+    if (msg_type == 0x02u) {{
+        body[pos++] = status;
+        if (status == 0x00u) {{
+            write_be16(body + pos, 1u); pos += 2u;
+            write_be16(body + pos, sess_id); pos += 2u;
+        }} else {{
+            write_be16(body + pos, 0u); pos += 2u;
+        }}
+    }}
+    return oaf_wrap_frame(out, body, pos);
+}}
+
+int main(void) {{
+    // 1. X3 A.318 6-field DM_WORK_MODE(35) parse & reply_v2 (m55c0.bin 0x1071cf84)
+    const uint8_t x3_wm_req[] = {{
+        0x08u, 0x00u,                         // f1 work_mode = 0
+        0x10u, 0x07u,                         // f2 req_seq = 7
+        0x18u, 0x01u,                         // f3 = 1
+        0x20u, 0x01u,                         // f4 phone_type = 1 (Android)
+        0x28u, 0x01u,                         // f5 pairing_seq = 1 (primary)
+        0x32u, 0x06u, 0xAAu, 0xBBu, 0xCCu, 0xDDu, 0xEEu, 0xFFu // f6 6-byte MAC
+    }};
+    gw_dm_work_mode_req_t parsed;
+    memset(&parsed, 0, sizeof(parsed));
+    assert(parse_dm_work_mode_req(x3_wm_req, sizeof(x3_wm_req), &parsed) == 1);
+    assert(parsed.req_f2 == 7u);
+    assert(parsed.has_f4 && parsed.phone_type == 1u);
+    assert(parsed.has_f5 && parsed.pairing_seq == 1u);
+    assert(parsed.has_f6 && parsed.f6_len == 6u && parsed.f6[0] == 0xAAu && parsed.f6[5] == 0xFFu);
+
+    uint32_t compat_f2 = 0u;
+    assert(is_pure_varint_dm_work_mode_req(x3_wm_req, sizeof(x3_wm_req), &compat_f2) == 1);
+    assert(compat_f2 == 7u);
+
+    // PeerDeviceInfo(35) has string in f1 (wire type 2) -> MUST be rejected!
+    const uint8_t peer_info[] = {{0x0Au, 0x04u, 'O', 'P', 'P', 'O'}};
+    assert(parse_dm_work_mode_req(peer_info, sizeof(peer_info), &parsed) == 0);
+    assert(is_pure_varint_dm_work_mode_req(peer_info, sizeof(peer_info), &compat_f2) == 0);
+
+    // Reply must echo f2=7, constant f3=1, f4=1, f5=1, f6=MAC, work_mode f1=1
+    uint8_t wm_rsp[64];
+    size_t wm_rlen = build_dm_work_mode_reply_v2(wm_rsp, 5u, &parsed);
+    assert(wm_rlen >= 24u);
+    uint16_t wm_blen = read_be16(wm_rsp);
+    assert(wm_rlen == (size_t)wm_blen + 6u);
+    assert(oaf_crc16_arc(wm_rsp, 2u) == read_be16(wm_rsp + 2u));
+    assert(oaf_crc16_arc(wm_rsp + 4u, wm_blen) == read_be16(wm_rsp + 4u + wm_blen));
+    assert(wm_rsp[6] == 0x00u && wm_rsp[7] == (uint8_t)GW_OAF_DM_CMD_WORK_MODE);
+    gw_dm_work_mode_req_t dec_rsp;
+    memset(&dec_rsp, 0, sizeof(dec_rsp));
+    assert(parse_dm_work_mode_req(wm_rsp + 8u, (size_t)wm_blen - 4u, &dec_rsp) == 1);
+    assert(dec_rsp.work_mode == 1u && dec_rsp.req_f2 == 7u && dec_rsp.f3 == 1u);
+    assert(dec_rsp.has_f4 && dec_rsp.phone_type == 1u);
+    assert(dec_rsp.has_f5 && dec_rsp.pairing_seq == 1u);
+    assert(dec_rsp.has_f6 && dec_rsp.f6_len == 6u && dec_rsp.f6[0] == 0xAAu && dec_rsp.f6[5] == 0xFFu);
+
+    // 2. oaf_profile_matches accepts v2 aliases ("wear:health2", "wear:devicemanager2") & rejects ".game"
+    assert(oaf_profile_matches((const uint8_t*)"wear:health", 11u, "wear:health") == 1);
+    assert(oaf_profile_matches((const uint8_t*)"wear:health:1.0", 15u, "wear:health") == 1);
+    assert(oaf_profile_matches((const uint8_t*)"wear:health2", 12u, "wear:health") == 1);
+    assert(oaf_profile_matches((const uint8_t*)"wear:health2:1.0", 16u, "wear:health") == 1);
+    assert(oaf_profile_matches((const uint8_t*)"wear:devicemanager2", 19u, "wear:devicemanager") == 1);
+    assert(oaf_profile_matches((const uint8_t*)"wear:health.game", 16u, "wear:health") == 0);
+    assert(oaf_profile_matches((const uint8_t*)"wear:health.ftsport_record2", 27u, "wear:health") == 0);
+    assert(oaf_profile_matches((const uint8_t*)"wear:health20", 13u, "wear:health") == 0);
+
+    // 3. SC REQ (0x01) and rejected SC RSP (status!=0) must NOT fire OAF_LINK; accepted SC RSP (status==0) MUST!
+    uint8_t sc_req[128], sc_rej[128], sc_ok[128];
+    size_t l_req = make_sc_frame(sc_req, 0x01u, "wear:health2", 0x00u, 0u);
+    size_t l_rej = make_sc_frame(sc_rej, 0x02u, "wear:health2", 0x04u, 0u);
+    size_t l_ok  = make_sc_frame(sc_ok,  0x02u, "wear:health2", 0x00u, 9u);
+
+    g_aa15_ancs_conn_id = -1;
+    g_aa15_health_session_id = 0u;
+    g_aa15_health_conn_id = -1;
+    gw_byte_vec_t v_req = {{sc_req, sc_req + l_req, sc_req + l_req}};
+    gw_byte_vec_t v_rej = {{sc_rej, sc_rej + l_rej, sc_rej + l_rej}};
+    gw_byte_vec_t v_ok  = {{sc_ok,  sc_ok  + l_ok,  sc_ok  + l_ok}};
+    int link_notify = -1;
+    uint8_t opened_mask = 0u;
+    snoop_aa15_oaf_locked(42, &v_req, "rx", &link_notify, &opened_mask);
+    assert(link_notify == -1 && g_aa15_ancs_conn_id == -1 && opened_mask == 0u);
+    snoop_aa15_oaf_locked(42, &v_rej, "tx", &link_notify, &opened_mask);
+    assert(link_notify == -1 && g_aa15_ancs_conn_id == -1 && opened_mask == 0u);
+    snoop_aa15_oaf_locked(42, &v_ok, "tx", &link_notify, &opened_mask);
+    assert(link_notify == 1 && g_aa15_ancs_conn_id == 42);
+    assert(g_aa15_health_session_id == 9u && g_aa15_health_conn_id == 42);
+    assert((opened_mask & (1u << GW_OAF_BRIDGE_CHAN_HEALTH)) != 0u);
+
+    // Same for RFCOMM snooping
+    gw_rfcomm_oaf_proxy_t rf;
+    memset(&rf, 0, sizeof(rf));
+    g_rfcomm_ancs_active = 0;
+    link_notify = -1; opened_mask = 0u;
+    snoop_rfcomm_oaf_frame_locked(&rf, sc_req, l_req, "rx", &link_notify, &opened_mask);
+    assert(link_notify == -1 && g_rfcomm_ancs_active == 0 && opened_mask == 0u);
+    snoop_rfcomm_oaf_frame_locked(&rf, sc_rej, l_rej, "tx", &link_notify, &opened_mask);
+    assert(link_notify == -1 && g_rfcomm_ancs_active == 0 && opened_mask == 0u);
+    snoop_rfcomm_oaf_frame_locked(&rf, sc_ok, l_ok, "tx", &link_notify, &opened_mask);
+    assert(link_notify == 1 && g_rfcomm_ancs_active == 1 && rf.health_session_id == 9u);
+    assert((opened_mask & (1u << GW_OAF_BRIDGE_CHAN_HEALTH)) != 0u);
+
+    // 4. Screenshot permission cmd 106 -> 100 rewrite with valid OAF CRC16
+    const uint8_t perm_pb[] = {{0x08u, 0x01u, 0x10u, 0x01u}};
+    uint8_t dm106[64], dm100[64];
+    size_t l106 = build_oaf_dm_data_frame(dm106, sizeof(dm106), 5u, 106u, perm_pb, sizeof(perm_pb));
+    size_t l100 = 0u, plen100 = 0u;
+    const uint8_t* pptr100 = NULL;
+    assert(maybe_rewrite_dm_perm_106_to_100(dm106, l106, 5u, dm100, sizeof(dm100), &l100, &pptr100, &plen100) == 1);
+    assert(l100 == l106 && dm100[7] == 100u && plen100 == sizeof(perm_pb));
+    assert(memcmp(pptr100, perm_pb, sizeof(perm_pb)) == 0);
+    uint16_t b100 = read_be16(dm100);
+    assert(oaf_crc16_arc(dm100 + 4u, b100) == read_be16(dm100 + 4u + b100));
+    // Non-106 cmd untouched
+    uint8_t dm7[64];
+    size_t l7 = build_oaf_dm_data_frame(dm7, sizeof(dm7), 5u, 7u, perm_pb, sizeof(perm_pb));
+    assert(maybe_rewrite_dm_perm_106_to_100(dm7, l7, 5u, dm100, sizeof(dm100), &l100, &pptr100, &plen100) == 0);
+
+    // 5. MCU-owned health sync CIDs (disjoint from AP HeyHealthService P2/c.java)
+    const uint8_t mcu_cids[] = {{10, 12, 47, 53, 61, 83, 85, 87, 121, 123, 198, 199, 218, 219, 229}};
+    for (size_t i = 0; i < sizeof(mcu_cids); ++i) {{
+        assert(is_mcu_health_sync_cid(mcu_cids[i]) == 1);
+    }}
+    const uint8_t ap_cids[] = {{3, 26, 39, 68, 106, 135, 161, 166, 225, 234}};
+    for (size_t i = 0; i < sizeof(ap_cids); ++i) {{
+        assert(is_mcu_health_sync_cid(ap_cids[i]) == 0);
+    }}
+
+    // 6. Bounded pending OAF TX queue (cap=16, FIFO per channel, TTL=300s)
+    gw_oaf_pending_queue_t q;
+    gw_oaf_pending_q_init(&q);
+    for (uint8_t i = 0; i < 18u; ++i) {{
+        uint8_t b = i;
+        uint8_t ch = (i % 2u == 0u) ? GW_OAF_BRIDGE_CHAN_HEALTH : GW_OAF_BRIDGE_CHAN_DM;
+        gw_oaf_pending_q_push(&q, ch, (uint8_t)(100u + i), &b, 1u, 1000LL + (int64_t)i);
+    }}
+    assert(q.count == GW_OAF_PENDING_Q_CAP);
+    // Oldest 2 (i=0,1) were evicted, so earliest HEALTH is i=2 (cmd=102)
+    uint8_t pop_cmd = 0u;
+    uint8_t* pop_buf = NULL;
+    size_t pop_len = 0u;
+    assert(gw_oaf_pending_q_pop_channel(&q, GW_OAF_BRIDGE_CHAN_HEALTH, 2000LL, &pop_cmd, &pop_buf, &pop_len) == 1);
+    assert(pop_cmd == 102u && pop_len == 1u && pop_buf != NULL && pop_buf[0] == 2u);
+    free(pop_buf);
+    // TTL expiry prunes items older than 300s
+    assert(gw_oaf_pending_q_pop_channel(&q, GW_OAF_BRIDGE_CHAN_DM, 1000LL + GW_OAF_PENDING_Q_TTL_MS + 100LL,
+                                        &pop_cmd, &pop_buf, &pop_len) == 0);
+    assert(q.count == 0u);
+    gw_oaf_pending_q_clear(&q);
+
+    printf("[PASS] v0.4.9 BT_OAF_SHIM_PHASE5_6 OK\\n");
+    return 0;
+}}
+""",
+        encoding="utf-8",
+    )
+
+    exe = tmp_path / "bt_v049_test"
+    r_cc = subprocess.run(
+        [
+            gcc,
+            "-std=gnu11",
+            "-Wall",
+            "-Wextra",
+            "-Wno-pointer-to-int-cast",
+            "-Wno-int-to-pointer-cast",
+            "-Wno-format-truncation",
+            f"-I{tmp_path}",
+            str(driver),
+            "-lpthread",
+            "-ldl",
+            "-o",
+            str(exe),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert r_cc.returncode == 0, f"BT v0.4.9 host test compile failed:\n{r_cc.stderr}"
+    r_run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.9 BT_OAF_SHIM_PHASE5_6 OK" in r_run.stdout
+
+
+def test_x3_v049_dcc_gwor_health_sync_perm_and_oaf_link(tmp_path: Path) -> None:
+    """Phase 5+6 TDD: DCC GWOR health sync responder, 1114/1115/1113 <-> cmd 142/106, OAF_LINK vs ANCS separation, and OAF TX retry queue."""
+    import shutil
+    import subprocess
+
+    gxx = shutil.which("g++")
+    assert gxx is not None, "g++ is required for DCC v0.4.9 host tests"
+
+    dcc_path = PORT_DIR / "hal_bridges" / "dcc_stub" / "dccservice_stub.cpp"
+    dcc_src = dcc_path.read_text(encoding="utf-8")
+
+    for sym in (
+        "kDccEventTypeOafLink",
+        "kOafInboundReqMagic",
+        "kMcuMsgSysPermissionNotify",
+        "kMcuMsgSysPermissionQuery",
+        "kMcuMsgSysPermissionRefresh",
+        "onOafLinkStateEvent",
+        "handleInboundOafRequest",
+        "parseOafInboundRequestPacket",
+        "mOafTxRetryQueue",
+        "GW_V049_HOST_TESTABLE_OAF_SYNC",
+    ):
+        assert sym in dcc_src, f"dccservice_stub.cpp missing Phase 5/6 symbol: {sym}"
+
+    # Verify syncLiveOafState no longer fabricates ancs_connect=1 or 7216 when !hasSeenAncsEvent
+    sync_idx = dcc_src.index("auto syncLiveOafState =")
+    sync_end = dcc_src.index("auto runContinuousPostOobeLoop =", sync_idx)
+    sync_body = dcc_src[sync_idx:sync_end]
+    assert "isOafLinkConnected()" in sync_body, "syncLiveOafState must track isOafLinkConnected() separately from ANCS"
+
+    # Compile and execute GW_V049_HOST_TESTABLE_OAF_SYNC unit test
+    oaf_start = dcc_src.index("// BEGIN GW_V049_HOST_TESTABLE_OAF_SYNC")
+    oaf_end = dcc_src.index("// END GW_V049_HOST_TESTABLE_OAF_SYNC", oaf_start) + len("// END GW_V049_HOST_TESTABLE_OAF_SYNC")
+    harness = tmp_path / "test_v049_oaf_sync.cpp"
+    harness.write_text(
+        "#include <cassert>\n"
+        "#include <cstdint>\n"
+        "#include <cstdio>\n"
+        "#include <cstring>\n"
+        "#include <vector>\n\n"
+        "static constexpr uint8_t kOafInboundReqMagic[4] = {'G', 'W', 'O', 'R'};\n"
+        "static constexpr uint8_t kOafBridgeChanDm = 0u;\n"
+        "static constexpr uint8_t kOafBridgeChanHealth = 1u;\n"
+        "static constexpr uint8_t kOafBridgeChanSports = 2u;\n"
+        "static constexpr uint8_t kOafBridgeChanOobe = 3u;\n"
+        "static constexpr size_t kOafInboundMaxPayload = 2040u;\n\n"
+        + dcc_src[oaf_start:oaf_end] + "\n\n"
+        "int main() {\n"
+        "    const uint8_t body[] = {0x08u, 0x90u, 0x01u};\n"
+        "    auto pkt = buildOafInboundRequestPacket(218u, kOafBridgeChanHealth, body, sizeof(body));\n"
+        "    assert(pkt.size() == 8u + sizeof(body));\n"
+        "    uint8_t cmd = 0u, chan = 0u;\n"
+        "    const uint8_t* ptr = nullptr;\n"
+        "    size_t plen = 0u;\n"
+        "    assert(parseOafInboundRequestPacket(pkt.data(), pkt.size(), &cmd, &chan, &ptr, &plen));\n"
+        "    assert(cmd == 218u && chan == kOafBridgeChanHealth && plen == sizeof(body));\n"
+        "    assert(std::memcmp(ptr, body, sizeof(body)) == 0);\n"
+        "    // Reject truncated or bad magic\n"
+        "    assert(!parseOafInboundRequestPacket(pkt.data(), pkt.size() - 1u, &cmd, &chan, &ptr, &plen));\n"
+        "    pkt[0] = 'X';\n"
+        "    assert(!parseOafInboundRequestPacket(pkt.data(), pkt.size(), &cmd, &chan, &ptr, &plen));\n"
+        "    std::printf(\"[PASS] v0.4.9 GWOR_PARSE OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "test_v049_oaf_sync"
+    r = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(harness), "-o", str(exe)],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, f"GWOR unit test compile failed:\n{r.stderr}"
+    run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.9 GWOR_PARSE OK" in run.stdout
+
+    # Also verify full dccservice_stub.cpp --self-test includes Phase 5+6 self-test coverage
+    assert "v049OafSyncPermAndLink" in dcc_src, "dccservice_stub.cpp --self-test must exercise Phase 5+6"
+
+

@@ -63,6 +63,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <log/log.h>
+#include <sys/stat.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/eventfd.h>
@@ -140,11 +141,14 @@ static const char* const kDccEventsSocketName = "gw_oww251_dcc_events";
 static constexpr int32_t kMaxPayloadBytes = 16364;  // Matches McuData.readFromParcel cap (0x3fec)
 static constexpr size_t kOafDmBridgeMaxPayload = 16364; // Supports full multi-KB HeyHealthService sync payloads over RFCOMM & BLE
 static constexpr uint8_t kOafDmBridgeMagic[4] = {'G', 'W', 'D', 'M'};
+static constexpr uint8_t kOafInboundReqMagic[4] = {'G', 'W', 'O', 'R'};
+static constexpr size_t kOafInboundMaxPayload = 2040u;
 static constexpr uint8_t kDccEventMagic[4] = {'G', 'W', 'E', 'V'};
 static constexpr uint8_t kDccEventAckMagic[4] = {'G', 'W', 'A', 'K'};
 static constexpr uint8_t kDccEventTypeAncs = 1u;
 static constexpr uint8_t kDccEventTypeEcgLead = 2u;
 static constexpr uint8_t kDccEventTypeAfeEcgActive = 3u;
+static constexpr uint8_t kDccEventTypeOafLink = 4u;
 static constexpr uint8_t kDccAfeAckOk = 0u;
 static constexpr uint8_t kDccAfeAckBusy = 1u;
 static constexpr uint8_t kDccAfeAckError = 2u;
@@ -156,6 +160,7 @@ static constexpr size_t kMaxListeners = 64;
 static constexpr uint32_t kDefaultResponseDelayMs = 30;
 static constexpr uint32_t kLogFirstN = 200;
 static constexpr uint32_t kLogEveryN = 100;
+static constexpr const char* kDefaultSysPermPath = "/data/system/oww251_sys_permission.pb";
 
 // Verified A.319/AOSP-11 IPowerManager transaction codes (framework.jar IPowerManager$Stub$Proxy).
 static constexpr uint32_t kPowerTxWakeUp = 12u;
@@ -173,6 +178,10 @@ static constexpr int32_t kMcuMsgOwStatusReq = 408;
 static constexpr int32_t kMcuMsgLiftWristUpdate = 410;    // WristProto$liftwrist_response_update_status_t (0=drop, 1=lift)
 static constexpr int32_t kMcuMsgLiftWristSwitchReq = 411; // Set/query lift-wrist switch
 static constexpr int32_t kMcuMsgLiftWristSwitchResp = 412;// WristProto$liftwrist_switch_response_info_t (1=ON, 2=OFF)
+
+static constexpr int32_t kMcuMsgSysPermissionNotify = (4 << 8) | 89;   // 1113: MCU -> AP screenshot/app permission state
+static constexpr int32_t kMcuMsgSysPermissionQuery = (4 << 8) | 90;    // 1114: AP -> MCU query cached permission state
+static constexpr int32_t kMcuMsgSysPermissionRefresh = (4 << 8) | 91;  // 1115: AP -> MCU refresh phone permissions (DM cmd 142)
 
 static constexpr int32_t kMcuMsgHrvMeasureReq = (5 << 8) | 27;       // 1307: Stress$HrvMeasureRequest {1:mode}
 static constexpr int32_t kMcuMsgHrvMeasureStartResp = (5 << 8) | 28; // 1308: Stress$HrvMeasureStartResponse
@@ -1770,6 +1779,50 @@ std::vector<uint8_t> encodeHrvStatsDataProto(uint32_t stress, uint32_t level, ui
     return out;
 }
 
+// Stress$HrvDetailPacket (msgId 1282 / wear:health cid 198):
+//   1=hasMore(0), 2=startTimestamp(minute-aligned), 3=endTimestamp,
+//   4=repeated HrvDetailItem {1:minOffset, 2:type(0), 3:hrvMs, 4:stressValue, 5:stressState}
+std::vector<uint8_t> encodeHrvDetailPacketProto(const std::vector<HrvHistoryItem>& items) {
+    std::vector<uint8_t> out;
+    pbAppendUInt32(&out, 1u, 0u, true);
+    if (items.empty()) return out;
+    const uint32_t baseMin = (items.front().tsSec / 60u) * 60u;
+    pbAppendUInt32(&out, 2u, baseMin, true);
+    pbAppendUInt32(&out, 3u, items.back().tsSec, true);
+    for (const auto& it : items) {
+        std::vector<uint8_t> sub;
+        const uint32_t offMin = (it.tsSec >= baseMin) ? ((it.tsSec - baseMin) / 60u) : 0u;
+        pbAppendUInt32(&sub, 1u, offMin, true);
+        pbAppendUInt32(&sub, 2u, 0u, true);
+        pbAppendUInt32(&sub, 3u, it.hrvMs, true);
+        pbAppendUInt32(&sub, 4u, it.stress, true);
+        pbAppendUInt32(&sub, 5u, it.level, true);
+        pbAppendBytes(&out, 4u, sub);
+    }
+    return out;
+}
+
+// wear:health cid 229 sync timestamp summary: repeated field 1 {1:type_id, 2:last_ts}
+//   1=daily(cid 10), 2=hr(cid 12), 4=spo2(cid 85), 28=temp(cid 121/123), 32=hrv(cid 198)
+std::vector<uint8_t> encodeHealthSyncTimestampsProto(uint32_t dailyTs, uint32_t hrTs,
+                                                     uint32_t spo2Ts, uint32_t tempTs,
+                                                     uint32_t hrvTs) {
+    std::vector<uint8_t> out;
+    auto addEntry = [&](uint32_t typeId, uint32_t ts) {
+        if (ts == 0u) return;
+        std::vector<uint8_t> sub;
+        pbAppendUInt32(&sub, 1u, typeId, true);
+        pbAppendUInt32(&sub, 2u, ts, true);
+        pbAppendBytes(&out, 1u, sub);
+    };
+    addEntry(1u, dailyTs);
+    addEntry(2u, hrTs);
+    addEntry(4u, spo2Ts);
+    addEntry(28u, tempTs);
+    addEntry(32u, hrvTs);
+    return out;
+}
+
 // Ecg$EcgLeadOnStatus (msgId 3386): 1=status_ (1=lead-on, 0=lead-off), 2=ts_ (int64 ms)
 std::vector<uint8_t> encodeEcgLeadOnStatusProto(uint32_t status, uint64_t tsMs) {
     std::vector<uint8_t> out;
@@ -2215,6 +2268,52 @@ void buildDccEventAckPacket(uint8_t evType, uint8_t ackStatus, uint32_t seq, uin
     out[9] = static_cast<uint8_t>((seq >> 24u) & 0xffu);
 }
 
+// BEGIN GW_V049_HOST_TESTABLE_OAF_SYNC
+// Wire format for phone -> libbluetooth_shim -> dccservice_stub inbound OAF requests:
+//   [0..3] = "GWOR", [4] = cmdId, [5] = channel (0=DM, 1=HEALTH, 2=SPORTS, 3=OOBE),
+//   [6..7] = big-endian uint16 payloadLen (<= kOafInboundMaxPayload), [8..] = payload.
+std::vector<uint8_t> buildOafInboundRequestPacket(uint8_t cmdId, uint8_t channel,
+                                                  const uint8_t* payload, size_t payloadLen) {
+    if (channel > kOafBridgeChanOobe || payloadLen > kOafInboundMaxPayload ||
+        (payloadLen > 0u && payload == nullptr)) {
+        return {};
+    }
+    std::vector<uint8_t> pkt(8u + payloadLen);
+    std::memcpy(pkt.data(), kOafInboundReqMagic, 4u);
+    pkt[4] = cmdId;
+    pkt[5] = channel;
+    pkt[6] = static_cast<uint8_t>((payloadLen >> 8u) & 0xffu);
+    pkt[7] = static_cast<uint8_t>(payloadLen & 0xffu);
+    if (payloadLen > 0u) {
+        std::memcpy(pkt.data() + 8u, payload, payloadLen);
+    }
+    return pkt;
+}
+
+bool parseOafInboundRequestPacket(const uint8_t* pkt, size_t n,
+                                  uint8_t* outCmd, uint8_t* outChannel,
+                                  const uint8_t** outPayload, size_t* outLen) {
+    if (!pkt || n < 8u || !outCmd || !outChannel || !outPayload || !outLen) {
+        return false;
+    }
+    if (std::memcmp(pkt, kOafInboundReqMagic, 4u) != 0) {
+        return false;
+    }
+    if (pkt[5] > kOafBridgeChanOobe) {
+        return false;
+    }
+    const size_t plen = (static_cast<size_t>(pkt[6]) << 8u) | static_cast<size_t>(pkt[7]);
+    if (plen > kOafInboundMaxPayload || n != 8u + plen) {
+        return false;
+    }
+    *outCmd = pkt[4];
+    *outChannel = pkt[5];
+    *outPayload = (plen > 0u) ? (pkt + 8u) : nullptr;
+    *outLen = plen;
+    return true;
+}
+// END GW_V049_HOST_TESTABLE_OAF_SYNC
+
 // Safe argv-only subprocess execution (no shell) with stdout capture for Android settings/pm/am.
 int runToolCapture(const std::vector<std::string>& args, std::string* outStdout = nullptr) {
     if (args.empty()) return -1;
@@ -2366,6 +2465,9 @@ bool mapMcuMsgToOafDmCmd(int32_t msgId, size_t payloadLen, uint8_t* outCmd) {
             return true;
         case 1105:  // (4<<8)+81: A.319 PeerDeviceInfoHandler -> commandId 35
             *outCmd = 35u;
+            return true;
+        case kMcuMsgSysPermissionRefresh:  // 1115 ((4<<8)+91): req app permission -> commandId 142
+            *outCmd = 142u;
             return true;
         case 1118:  // (4<<8)+94: A.319 TouchTransferWFHandler -> commandId 166 (0xA6)
             *outCmd = 166u;
@@ -3000,6 +3102,7 @@ public:
                             lookupResponse(msgId) != nullptr ||
                             msgId == kMcuMsgOwSwitchReq ||
                             msgId == kMcuMsgOwStatusReq ||
+                            msgId == kMcuMsgSysPermissionQuery ||
                             msgId == kMcuMsgDailyStatsReq ||
                             msgId == kMcuMsgHrStatsReq ||
                             msgId == kMcuMsgCombinedStatsReq ||
@@ -3060,11 +3163,10 @@ public:
                         const uint8_t* fwdPtr = payloadBytes.empty() ? nullptr : payloadBytes.data();
                         size_t fwdLen = payloadBytes.size();
                         stripA319DmChannelPrefix(msgId, fwdPtr, fwdLen, &fwdPtr, &fwdLen);
-                        (void)forwardDmPayloadToOafBridge(msgId, oafCmd,
-                                                          fwdPtr,
-                                                          fwdLen,
-                                                          nullptr,
-                                                          oafChan);
+                        (void)forwardDmPayloadToOafBridgeWithRetry(msgId, oafCmd,
+                                                                   fwdPtr,
+                                                                   fwdLen,
+                                                                   oafChan);
                         // After SystemInfo (1038 -> cmd 7) updates phone_linkage_capacity=2 (iOS),
                         // schedule one delayed 3-field MCU 7216 re-sync so HeyDeviceCompanion,
                         // HeyLauncher (mIsPrimaryLinkIOS=true), and HeySystemUI all converge to connected=1.
@@ -3204,8 +3306,182 @@ public:
         return mHasSeenAncsEvent.load(std::memory_order_acquire);
     }
 
+    bool isOafLinkConnected() const {
+        return mOafLinkConnected.load(std::memory_order_acquire);
+    }
+
+    bool hasSeenOafLinkEvent() const {
+        return mHasSeenOafLinkEvent.load(std::memory_order_acquire);
+    }
+
+    bool isOafLinkRfcomm() const {
+        return mOafLinkIsRfcomm.load(std::memory_order_acquire);
+    }
+
     void enableRuntimeHelpers(bool enabled) {
         mRuntimeHelpersEnabled.store(enabled, std::memory_order_release);
+    }
+
+    void setOafBridgeSockOverrideForTest(const std::string& sockName) {
+        std::lock_guard<std::mutex> lk(mOafTxRetryLock);
+        mOafBridgeSockOverride = sockName;
+    }
+
+    void setSysPermissionPathForTest(const std::string& path) {
+        std::lock_guard<std::mutex> lk(mSysPermLock);
+        mSysPermPath = path;
+        mSysPermProto.clear();
+        mSysPermLoadedFromDisk = false;
+    }
+
+    size_t oafTxRetryQueueSize() const {
+        std::lock_guard<std::mutex> lk(mOafTxRetryLock);
+        return mOafTxRetryQueue.size();
+    }
+
+    ssize_t forwardDmPayloadToOafBridgeWithRetry(int32_t msgId, uint8_t cmdId,
+                                                 const uint8_t* payload, size_t payloadLen,
+                                                 uint8_t channel = kOafBridgeChanDm) {
+        std::string sockOverride;
+        {
+            std::lock_guard<std::mutex> lk(mOafTxRetryLock);
+            sockOverride = mOafBridgeSockOverride;
+        }
+        const char* sockPtr = sockOverride.empty() ? nullptr : sockOverride.c_str();
+        const ssize_t rc = forwardDmPayloadToOafBridge(msgId, cmdId, payload, payloadLen,
+                                                       sockPtr, channel);
+        if (rc < 0 && validOafPayload(payload, payloadLen, kOafDmBridgeMaxPayload)) {
+            const int64_t nowMs = monotonicMs();
+            std::lock_guard<std::mutex> lk(mOafTxRetryLock);
+            while (!mOafTxRetryQueue.empty() &&
+                   nowMs > mOafTxRetryQueue.front().enqueuedMs &&
+                   (nowMs - mOafTxRetryQueue.front().enqueuedMs) > kOafTxRetryTtlMs) {
+                mOafTxRetryQueue.pop_front();
+            }
+            if (mOafTxRetryQueue.size() >= kMaxOafTxRetryQueue) {
+                mOafTxRetryQueue.pop_front();
+            }
+            OafTxRetryItem item{};
+            item.msgId = msgId;
+            item.channel = channel;
+            item.cmdId = cmdId;
+            if (payloadLen > 0u && payload != nullptr) {
+                item.payload.assign(payload, payload + payloadLen);
+            }
+            item.enqueuedMs = nowMs;
+            item.attempts = 1u;
+            mOafTxRetryQueue.push_back(std::move(item));
+            ALOGI("OAF TX retry queue: enqueued msgId=%d ch=%u cmd=%u len=%zu (depth=%zu)",
+                  msgId, static_cast<unsigned>(channel), static_cast<unsigned>(cmdId),
+                  payloadLen, mOafTxRetryQueue.size());
+        }
+        return rc;
+    }
+
+    size_t flushOafTxRetryQueue() {
+        std::deque<OafTxRetryItem> batch;
+        std::string sockOverride;
+        const int64_t nowMs = monotonicMs();
+        {
+            std::lock_guard<std::mutex> lk(mOafTxRetryLock);
+            sockOverride = mOafBridgeSockOverride;
+            while (!mOafTxRetryQueue.empty() &&
+                   nowMs > mOafTxRetryQueue.front().enqueuedMs &&
+                   (nowMs - mOafTxRetryQueue.front().enqueuedMs) > kOafTxRetryTtlMs) {
+                mOafTxRetryQueue.pop_front();
+            }
+            batch.swap(mOafTxRetryQueue);
+        }
+        if (batch.empty()) return 0u;
+        const char* sockPtr = sockOverride.empty() ? nullptr : sockOverride.c_str();
+        size_t delivered = 0u;
+        std::deque<OafTxRetryItem> remaining;
+        bool failedOnce = false;
+        for (auto& item : batch) {
+            if (failedOnce) {
+                remaining.push_back(std::move(item));
+                continue;
+            }
+            const ssize_t rc = forwardDmPayloadToOafBridge(
+                item.msgId, item.cmdId,
+                item.payload.empty() ? nullptr : item.payload.data(),
+                item.payload.size(), sockPtr, item.channel);
+            if (rc >= 0) {
+                ++delivered;
+            } else {
+                failedOnce = true;
+                if (item.attempts < 5u) {
+                    item.attempts++;
+                    remaining.push_back(std::move(item));
+                }
+            }
+        }
+        if (!remaining.empty()) {
+            std::lock_guard<std::mutex> lk(mOafTxRetryLock);
+            while (!remaining.empty() && mOafTxRetryQueue.size() < kMaxOafTxRetryQueue) {
+                mOafTxRetryQueue.push_front(std::move(remaining.back()));
+                remaining.pop_back();
+            }
+        }
+        if (delivered > 0u) {
+            ALOGI("OAF TX retry queue: flushed %zu pending frame(s)", delivered);
+        }
+        return delivered;
+    }
+
+    void persistSysPermission(const std::vector<uint8_t>& proto) {
+        if (proto.empty() || proto.size() > kOafInboundMaxPayload) return;
+        std::string pathCopy;
+        {
+            std::lock_guard<std::mutex> lk(mSysPermLock);
+            mSysPermProto = proto;
+            mSysPermLoadedFromDisk = true;
+            pathCopy = mSysPermPath;
+        }
+        if (pathCopy.empty()) return;
+        const std::string tmpPath = pathCopy + ".tmp";
+        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) {
+            ALOGW("persistSysPermission: failed to open %s", tmpPath.c_str());
+            return;
+        }
+        out.write(reinterpret_cast<const char*>(proto.data()),
+                  static_cast<std::streamsize>(proto.size()));
+        out.flush();
+        const bool ok = out.good();
+        out.close();
+        if (ok) {
+            (void)::chmod(tmpPath.c_str(), 0600);
+            if (::rename(tmpPath.c_str(), pathCopy.c_str()) != 0) {
+                ALOGW("persistSysPermission: rename(%s -> %s) failed errno=%d",
+                      tmpPath.c_str(), pathCopy.c_str(), errno);
+                (void)::unlink(tmpPath.c_str());
+            } else {
+                ALOGI("Persisted sys permission state (%zu B) to %s", proto.size(), pathCopy.c_str());
+            }
+        } else {
+            (void)::unlink(tmpPath.c_str());
+        }
+    }
+
+    std::vector<uint8_t> loadSysPermissionCopy() {
+        std::lock_guard<std::mutex> lk(mSysPermLock);
+        if (!mSysPermLoadedFromDisk) {
+            mSysPermLoadedFromDisk = true;
+            if (!mSysPermPath.empty()) {
+                std::ifstream in(mSysPermPath, std::ios::binary);
+                if (in.is_open()) {
+                    std::vector<uint8_t> buf((std::istreambuf_iterator<char>(in)),
+                                             std::istreambuf_iterator<char>());
+                    if (!buf.empty() && buf.size() <= kOafInboundMaxPayload) {
+                        mSysPermProto = std::move(buf);
+                        ALOGI("Loaded persisted sys permission state (%zu B) from %s",
+                              mSysPermProto.size(), mSysPermPath.c_str());
+                    }
+                }
+            }
+        }
+        return mSysPermProto;
     }
 
     std::vector<uint8_t> buildCurrentAncsProto(bool connected) {
@@ -3254,8 +3530,8 @@ public:
     }
 
     // Directly synchronizes BOTH iOS (Settings.Global.ancs_connect) and pre-OOBE/boot-race
-    // (Settings.System.link_service_device_connection_state) connection keys so HeySystemUI
-    // and HeyLauncher reflect live 0000aa15 OAF/ANCS link state immediately.
+    // (Settings.System.link_service_device_connection_state) connection keys when genuine
+    // ANCS state changes.
     void syncConnectionStateSettings(bool connected) {
         if (!mRuntimeHelpersEnabled.load(std::memory_order_acquire)) {
             return;
@@ -3263,6 +3539,16 @@ public:
         const std::string val = connected ? "1" : "0";
         (void)writeAndroidSetting("global", "ancs_connect", val);
         (void)writeAndroidSetting("system", "link_service_device_connection_state", val);
+    }
+
+    // Synchronizes only Settings.System.link_service_device_connection_state (for OAF link
+    // events without touching iOS-only Settings.Global.ancs_connect).
+    void syncOafLinkStateSetting(bool connected) {
+        if (!mRuntimeHelpersEnabled.load(std::memory_order_acquire)) {
+            return;
+        }
+        (void)writeAndroidSetting("system", "link_service_device_connection_state",
+                                  connected ? "1" : "0");
     }
 
     // Unlocks post-OOBE watch UX:
@@ -3352,11 +3638,11 @@ public:
     }
 
     // Populates missing A.319 Settings.Secure primary iOS device address keys
-    // (multiple_link_primary_address & primary_device_ios_bt_address) while ALWAYS
-    // preferring existing non-empty stored primary addresses for 7216 broadcasts so A.319
-    // HeyDeviceCompanion McuDataServiceClient.saveAncsStatus matches cleanly.
+    // (multiple_link_primary_address & primary_device_ios_bt_address) ONLY when paired
+    // to iOS (phone_linkage_capacity == "2") and with a verified non-RPA BT identity.
     // Must only be called on background worker threads (never on Binder threads).
     void syncPrimaryIosAddressesFromSettings(const std::string& hintBle, const std::string& hintBt) {
+        const std::string cap = readAndroidSetting("secure", "phone_linkage_capacity");
         std::string curBle = readAndroidSetting("secure", "multiple_link_primary_address");
         std::string curBt = readAndroidSetting("secure", "primary_device_ios_bt_address");
         std::string fallbackBle = readAndroidSetting("global", "ios_device_mac");
@@ -3376,7 +3662,9 @@ public:
                 ALOGI("Populated Settings.Secure multiple_link_primary_address=%s", resolved.ble.c_str());
             }
         }
-        if (resolved.writeSecureBt) {
+        // Never write Android MAC or rotating BLE RPA into iOS-only primary_device_ios_bt_address.
+        const bool hasRealBtIdentity = !normalizeMacUpper(hintBt).empty() || !cfgId.empty();
+        if (resolved.writeSecureBt && cap == "2" && hasRealBtIdentity) {
             if (writeAndroidSetting("secure", "primary_device_ios_bt_address", resolved.bt)) {
                 ALOGI("Populated Settings.Secure primary_device_ios_bt_address=%s", resolved.bt.c_str());
             }
@@ -3417,7 +3705,46 @@ public:
         }).detach();
     }
 
-    // Updates ANCS state from libbluetooth_shim (@gw_oww251_dcc_events) and broadcasts
+    // Updates genuine OAF transport link state (BLE 0000aa15 or Classic BT RFCOMM) from
+    // libbluetooth_shim (@gw_oww251_dcc_events type=4) WITHOUT fabricating iOS ancs_connect=1,
+    // WITHOUT polluting primary_device_ios_bt_address on Android, and WITHOUT broadcasting fake 7216.
+    void onOafLinkStateEvent(bool connected,
+                             const std::string& bleMac = std::string(),
+                             const std::string& btMac = std::string(),
+                             bool isRfcomm = false,
+                             bool syncSettings = false) {
+        const std::string normBle = normalizeMacUpper(bleMac);
+        const std::string normBt = normalizeMacUpper(btMac);
+        mHasSeenOafLinkEvent.store(true, std::memory_order_release);
+        mOafLinkIsRfcomm.store(connected && isRfcomm, std::memory_order_release);
+        const bool prev = mOafLinkConnected.exchange(connected, std::memory_order_acq_rel);
+
+        if (syncSettings && mRuntimeHelpersEnabled.load(std::memory_order_acquire)) {
+            syncOafLinkStateSetting(connected);
+            if (connected) {
+                const std::string primaryMac = isRfcomm ? normBt : normBle;
+                if (!primaryMac.empty()) {
+                    const std::string curPrimary =
+                        normalizeMacUpper(readAndroidSetting("secure", "multiple_link_primary_address"));
+                    if (curPrimary.empty()) {
+                        (void)writeAndroidSetting("secure", "multiple_link_primary_address", primaryMac);
+                        ALOGI("OAF link populated empty multiple_link_primary_address=%s (rfcomm=%d)",
+                              primaryMac.c_str(), isRfcomm ? 1 : 0);
+                    }
+                }
+            }
+        }
+        ALOGI("OAF link state transition %d -> %d (rfcomm=%d, ble=%s, bt=%s; ancs=%d untouched)",
+              prev ? 1 : 0, connected ? 1 : 0, isRfcomm ? 1 : 0,
+              normBle.empty() ? "<empty>" : normBle.c_str(),
+              normBt.empty() ? "<empty>" : normBt.c_str(),
+              mAncsConnected.load(std::memory_order_acquire) ? 1 : 0);
+        if (connected) {
+            (void)flushOafTxRetryQueue();
+        }
+    }
+
+    // Updates ANCS state from libbluetooth_shim (@gw_oww251_dcc_events type=1) and broadcasts
     // full 3-field MCU 7216 {status, btAddress, bleAddress} on transitions (or when peer
     // address newly arrives). Dedupes identical state+address notifications.
     void onAncsStateEvent(bool connected,
@@ -3466,6 +3793,161 @@ public:
               logBt.empty() ? "<empty>" : logBt.c_str(),
               logBle.empty() ? "<empty>" : logBle.c_str());
         scheduleDynamicResponseAsync(7215, 7216, std::move(buf), 0);
+    }
+
+    // Handles inbound phone -> libbluetooth_shim -> dccservice_stub GWOR requests:
+    //   - Channel 0 (DM) cmd 106/100: persist phone app permissions & notify AP via MCU 1113 (4:89)
+    //   - Channel 1 (HEALTH): answer MCU-owned health-sync CIDs (10,12,47,53,61,83,85,87,121,123,
+    //     198,199,218,219,229) with real SensorHubBridge data over the OAF bridge.
+    void handleInboundOafRequest(uint8_t channel, uint8_t cmdId,
+                                 const uint8_t* payload, size_t payloadLen) {
+        if (channel == kOafBridgeChanDm) {
+            if ((cmdId == 106u || cmdId == 100u) && payload != nullptr && payloadLen > 0u) {
+                std::vector<uint8_t> perm(payload, payload + payloadLen);
+                persistSysPermission(perm);
+                ALOGI("GWOR DM permission cmd=%u (%zu B) -> persisted & notifying AP 1113",
+                      static_cast<unsigned>(cmdId), payloadLen);
+                scheduleDynamicResponseAsync(kMcuMsgSysPermissionQuery,
+                                             kMcuMsgSysPermissionNotify,
+                                             std::move(perm), 0u);
+            }
+            return;
+        }
+        if (channel != kOafBridgeChanHealth) {
+            return;
+        }
+
+        uint64_t reqStart = 0u;
+        uint64_t reqEnd = 0u;
+        if (payload != nullptr && payloadLen > 0u) {
+            (void)pbFindVarintField(payload, payloadLen, 1u, &reqStart);
+            (void)pbFindVarintField(payload, payloadLen, 2u, &reqEnd);
+        }
+
+        auto inRange = [&](uint32_t ts) -> bool {
+            if (ts < reqStart) return false;
+            if (reqEnd > 0u && ts > reqEnd) return false;
+            return true;
+        };
+
+        std::vector<uint8_t> resp;
+        const int64_t nowMs = monotonicMs();
+        {
+            std::lock_guard<std::mutex> lk(mSensorLock);
+            switch (cmdId) {
+                case 10u: {  // Daily$ActivityDetailPacket
+                    std::vector<StepHistoryItem> items;
+                    for (const auto& s : mStepHistory) {
+                        if (inRange(s.tsSec)) items.push_back(s);
+                    }
+                    resp = encodeActivityDetailPacketProto(items);
+                    break;
+                }
+                case 12u: {  // HeartRate$HeartRateDetailPacket (offset in SECONDS!)
+                    std::vector<HrHistoryItem> items;
+                    for (const auto& h : mHrHistory) {
+                        if (inRange(h.tsSec)) items.push_back(h);
+                    }
+                    resp = encodeHrDetailPacketProto(items);
+                    break;
+                }
+                case 53u: {  // HeartRate$HrStatDetailPacket
+                    const uint32_t dayTs = localDayStartSec();
+                    if (mLatestHrBpm > 0u && inRange(dayTs)) {
+                        const uint32_t minHr = (mMinHrBpm > 0u) ? mMinHrBpm : mLatestHrBpm;
+                        const uint32_t maxHr = (mMaxHrBpm > 0u) ? mMaxHrBpm : mLatestHrBpm;
+                        resp = encodeHrStatDetailProto(dayTs, minHr, maxHr, minHr);
+                    } else {
+                        pbAppendUInt32(&resp, 1u, 0u, true);
+                    }
+                    break;
+                }
+                case 85u:   // SpO2$SpO2DetailPacket (type 0: manual/all-day)
+                case 87u: { // SpO2$SpO2DetailPacket (type 1: sleep/auto)
+                    std::vector<Spo2HistoryItem> items;
+                    for (const auto& s : mSpo2History) {
+                        if (inRange(s.tsSec)) items.push_back(s);
+                    }
+                    resp = encodeSpo2DetailPacketProto(items, cmdId == 87u ? 1u : 0u);
+                    break;
+                }
+                case 123u: {  // Temperature$TemperatureStatsPacket
+                    std::vector<SkinTempRecordItem> items;
+                    for (const auto& r : mSkinTempRecords) {
+                        if (inRange(r.tsSec)) items.push_back(r);
+                    }
+                    resp = encodeTemperatureStatsPacketProto(items);
+                    break;
+                }
+                case 198u: {  // Stress$HrvDetailPacket
+                    std::vector<HrvHistoryItem> items;
+                    for (const auto& h : mHrvHistory) {
+                        if (inRange(h.tsSec)) items.push_back(h);
+                    }
+                    resp = encodeHrvDetailPacketProto(items);
+                    break;
+                }
+                case 199u: {  // Stress$HrvStatsData
+                    if (mLatestStressScore > 0u && mLatestStressTs > 0u && inRange(mLatestStressTs)) {
+                        resp = encodeHrvStatsDataProto(
+                            mLatestStressScore,
+                            stressScoreToOppoLevel(mLatestStressScore),
+                            mLatestStressTs);
+                    } else {
+                        pbAppendUInt32(&resp, 1u, 0u, true);
+                    }
+                    break;
+                }
+                case 218u: {  // Daily$ActivityStatsPacket (Four Rings)
+                    const uint32_t dayTs = localDayStartSec();
+                    if ((mDailySteps > 0u || mDailySportCalories > 0u || mDailyWorkoutSec > 0u ||
+                         mActiveHoursMask != 0u) && inRange(dayTs)) {
+                        resp = encodeActivityStatsPacketProto(dayTs, buildFourRingsSummaryLocked(nowMs));
+                    } else {
+                        pbAppendUInt32(&resp, 1u, 0u, true);
+                    }
+                    break;
+                }
+                case 229u: {  // Health sync timestamp summary
+                    const uint32_t dailyTs = !mStepHistory.empty()
+                        ? mStepHistory.back().tsSec
+                        : (mDailySteps > 0u ? wallClockSec() : 0u);
+                    const uint32_t hrTs = (mLatestHrTs > 0u)
+                        ? mLatestHrTs
+                        : (!mHrHistory.empty() ? mHrHistory.back().tsSec : 0u);
+                    const uint32_t spo2Ts = (mLatestSpo2Ts > 0u)
+                        ? mLatestSpo2Ts
+                        : (!mSpo2History.empty() ? mSpo2History.back().tsSec : 0u);
+                    uint32_t tempTs = 0u;
+                    for (const auto& r : mSkinTempRecords) {
+                        if (r.tsSec > tempTs) tempTs = r.tsSec;
+                    }
+                    const uint32_t hrvTs = (mLatestStressTs > 0u)
+                        ? mLatestStressTs
+                        : (!mHrvHistory.empty() ? mHrvHistory.back().tsSec : 0u);
+                    resp = encodeHealthSyncTimestampsProto(dailyTs, hrTs, spo2Ts, tempTs, hrvTs);
+                    break;
+                }
+                case 47u:
+                case 61u:
+                case 83u:
+                case 121u:
+                case 219u:
+                default:
+                    // Honest empty packet (hasMore=false) so phone sync advances without stalling.
+                    pbAppendUInt32(&resp, 1u, 0u, true);
+                    break;
+            }
+        }
+        ALOGI("GWOR health sync cid=%u (start=%llu, end=%llu) -> replying %zu B over wear:health",
+              static_cast<unsigned>(cmdId),
+              static_cast<unsigned long long>(reqStart),
+              static_cast<unsigned long long>(reqEnd),
+              resp.size());
+        (void)forwardDmPayloadToOafBridgeWithRetry(0, cmdId,
+                                                   resp.empty() ? nullptr : resp.data(),
+                                                   resp.size(),
+                                                   kOafBridgeChanHealth);
     }
 
     // ========================================================================
@@ -4611,24 +5093,21 @@ public:
                     for (const auto& h : mHrvHistory) {
                         if (h.tsSec >= reqStart) items.push_back(h);
                     }
-                    pbAppendUInt32(&pkt, 1u, 0u, true);
-                    if (!items.empty()) {
-                        const uint32_t baseMin = (items.front().tsSec / 60u) * 60u;
-                        pbAppendUInt32(&pkt, 2u, baseMin, true);
-                        pbAppendUInt32(&pkt, 3u, items.back().tsSec, true);
-                        for (const auto& it : items) {
-                            std::vector<uint8_t> sub;
-                            const uint32_t offMin = (it.tsSec >= baseMin) ? ((it.tsSec - baseMin) / 60u) : 0u;
-                            pbAppendUInt32(&sub, 1u, offMin, true);       // minOffset
-                            pbAppendUInt32(&sub, 2u, 0u, true);           // type
-                            pbAppendUInt32(&sub, 3u, it.hrvMs, true);     // hrv
-                            pbAppendUInt32(&sub, 4u, it.stress, true);    // stressValue
-                            pbAppendUInt32(&sub, 5u, it.level, true);     // stressState
-                            pbAppendBytes(&pkt, 4u, sub);
-                        }
-                    }
+                    pkt = encodeHrvDetailPacketProto(items);
                 }
                 scheduleDynamicResponseAsync(msgId, 1282, std::move(pkt), kDefaultResponseDelayMs);
+                return true;
+            }
+            case kMcuMsgSysPermissionQuery: {  // 1114 (4:90): replay persisted permission via 1113 or query phone (cmd 142)
+                std::vector<uint8_t> cached = loadSysPermissionCopy();
+                if (!cached.empty()) {
+                    scheduleDynamicResponseAsync(msgId, kMcuMsgSysPermissionNotify,
+                                                 std::move(cached), kDefaultResponseDelayMs);
+                }
+                if (cached.empty() || isOafLinkConnected()) {
+                    (void)forwardDmPayloadToOafBridgeWithRetry(
+                        kMcuMsgSysPermissionRefresh, 142u, nullptr, 0u, kOafBridgeChanDm);
+                }
                 return true;
             }
             case kMcuMsgPreferenceBody: {  // 372: PreferenceProvider$PreferenceBody (McuGestureController lift-wrist switch)
@@ -5982,7 +6461,7 @@ public:
                 return;
             }
             ALOGI("Started DCC event listener on @%s (fd=%d)", name.c_str(), fd);
-            uint8_t buf[64];
+            uint8_t buf[2048];
             for (;;) {
                 sockaddr_un peer{};
                 socklen_t peerLen = sizeof(peer);
@@ -5992,6 +6471,14 @@ public:
                     if (errno == EINTR) continue;
                     ALOGW("DCC event listener recvfrom() error errno=%d", errno);
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    continue;
+                }
+                uint8_t inCmd = 0u, inChan = 0u;
+                const uint8_t* inPtr = nullptr;
+                size_t inLen = 0u;
+                if (parseOafInboundRequestPacket(buf, static_cast<size_t>(n),
+                                                 &inCmd, &inChan, &inPtr, &inLen)) {
+                    self->handleInboundOafRequest(inChan, inCmd, inPtr, inLen);
                     continue;
                 }
                 uint8_t evType = 0, evVal = 0;
@@ -6005,6 +6492,10 @@ public:
                 }
                 if (evType == kDccEventTypeAncs) {
                     self->onAncsStateEvent(evVal != 0u, bleMac, btMac, true);
+                } else if (evType == kDccEventTypeOafLink) {
+                    const bool conn = (evVal & 0x01u) != 0u;
+                    const bool isRfcomm = (evVal & 0x02u) != 0u;
+                    self->onOafLinkStateEvent(conn, bleMac, btMac, isRfcomm, true);
                 } else if (evType == kDccEventTypeEcgLead) {
                     self->onEcgLeadEvent(evVal != 0u);
                 } else if (evType == kDccEventTypeAfeEcgActive) {
@@ -6031,38 +6522,36 @@ public:
     // on SM-L705F, onCompletion() never fires and OOBE stays stuck forever (device_provisioned=1,
     // user_setup_complete=0). If that exact post-sync state persists for >= 3s, emit native
     // wear:oobe cmd=10 CapabilitySync and execute the exact native k()+h()+La1/n.e(cr, false)
-    // transition (setup_wizard_skip_state=0), then launch HeyLauncher and re-sync ANCS 7216.
+    // transition (setup_wizard_skip_state=0), then launch HeyLauncher and re-sync link state.
     void startOobeCompletionWatchdog() {
         android::sp<DccStubService> self(this);
         std::thread([self]() {
             ALOGI("Started A.319 OOBE completion & continuous post-OOBE UX/connection monitor");
             bool nudgedLauncherIosMode = false;
-            int lastSyncedConn = -1;
+            int lastSyncedAncs = -1;
+            int lastSyncedOaf = -1;
 
             auto syncLiveOafState = [&](const char* reason, bool forceBroadcast) {
+                const bool shimOaf = self->isOafLinkConnected();
                 const bool shimAncs = self->isAncsConnected();
                 const std::string linkStatus = readAndroidSetting("secure", "device_accessory_link_status");
                 const bool hasLinkStatusUp = (linkStatus.find("_1") != std::string::npos);
-                const bool liveConnected = shimAncs ||
-                    (!self->hasSeenAncsEvent() && hasLinkStatusUp);
+                const bool liveOaf = shimOaf || shimAncs ||
+                    (!self->hasSeenOafLinkEvent() && !self->hasSeenAncsEvent() && hasLinkStatusUp);
 
-                const std::string curAncs = readAndroidSetting("global", "ancs_connect");
                 const std::string curLink = readAndroidSetting("system", "link_service_device_connection_state");
-                const std::string wantVal = liveConnected ? "1" : "0";
-                const bool settingsDrift = (curAncs != wantVal) || (curLink != wantVal);
-                const int connInt = liveConnected ? 1 : 0;
-
-                if (forceBroadcast || settingsDrift || connInt != lastSyncedConn) {
-                    if (liveConnected) {
-                        std::string bleHint;
-                        const size_t underPos = linkStatus.find('_');
-                        if (underPos == 17u) {
-                            bleHint = linkStatus.substr(0, 17u);
-                        }
-                        self->syncPrimaryIosAddressesFromSettings(bleHint, std::string());
-                    }
-                    self->syncConnectionStateSettings(liveConnected);
-                    if (liveConnected && !nudgedLauncherIosMode) {
+                const std::string wantLink = liveOaf ? "1" : "0";
+                const int oafInt = liveOaf ? 1 : 0;
+                if (curLink != wantLink || oafInt != lastSyncedOaf) {
+                    self->syncOafLinkStateSetting(liveOaf);
+                    lastSyncedOaf = oafInt;
+                    ALOGI("Post-OOBE monitor (%s): synced OAF link_state=%d (shimOaf=%d, linkStatus=%s)",
+                          reason, oafInt, shimOaf ? 1 : 0,
+                          linkStatus.empty() ? "<empty>" : linkStatus.c_str());
+                }
+                if (liveOaf) {
+                    (void)self->flushOafTxRetryQueue();
+                    if (!nudgedLauncherIosMode) {
                         const std::string cap = readAndroidSetting("secure", "phone_linkage_capacity");
                         if (cap == "2") {
                             (void)writeAndroidSetting("global", "device_provisioned", "1");
@@ -6071,13 +6560,32 @@ public:
                                   reason);
                         }
                     }
-                    std::vector<uint8_t> buf = self->buildCurrentAncsProto(liveConnected);
-                    ALOGI("Post-OOBE monitor (%s): synced conn=%d (shim=%d, linkStatus=%s, drift=%d) -> MCU 7216 (%zu B)",
-                          reason, connInt, shimAncs ? 1 : 0,
-                          linkStatus.empty() ? "<empty>" : linkStatus.c_str(),
-                          settingsDrift ? 1 : 0, buf.size());
+                }
+
+                // Never fabricate iOS ancs_connect=1 or broadcast 7216 when no genuine ANCS
+                // session has ever been reported.
+                if (!self->hasSeenAncsEvent()) {
+                    return;
+                }
+                const std::string curAncs = readAndroidSetting("global", "ancs_connect");
+                const std::string wantAncs = shimAncs ? "1" : "0";
+                const bool ancsDrift = (curAncs != wantAncs);
+                const int ancsInt = shimAncs ? 1 : 0;
+                if (forceBroadcast || ancsDrift || ancsInt != lastSyncedAncs) {
+                    if (shimAncs) {
+                        std::string bleHint;
+                        const size_t underPos = linkStatus.find('_');
+                        if (underPos == 17u) {
+                            bleHint = linkStatus.substr(0, 17u);
+                        }
+                        self->syncPrimaryIosAddressesFromSettings(bleHint, std::string());
+                    }
+                    self->syncConnectionStateSettings(shimAncs);
+                    std::vector<uint8_t> buf = self->buildCurrentAncsProto(shimAncs);
+                    ALOGI("Post-OOBE monitor (%s): synced ANCS=%d (drift=%d) -> MCU 7216 (%zu B)",
+                          reason, ancsInt, ancsDrift ? 1 : 0, buf.size());
                     self->scheduleDynamicResponseAsync(7215, 7216, std::move(buf), 0);
-                    lastSyncedConn = connInt;
+                    lastSyncedAncs = ancsInt;
                 }
             };
 
@@ -7372,10 +7880,30 @@ private:
     std::atomic<uint32_t> mSendSeq{0};
     std::atomic<bool> mAncsConnected{false};
     std::atomic<bool> mHasSeenAncsEvent{false};
+    std::atomic<bool> mOafLinkConnected{false};
+    std::atomic<bool> mHasSeenOafLinkEvent{false};
+    std::atomic<bool> mOafLinkIsRfcomm{false};
     std::atomic<bool> mRuntimeHelpersEnabled{false};
     std::mutex mAncsAddrLock;
     std::string mAncsBleAddr;
     std::string mAncsBtAddr;
+    std::mutex mSysPermLock;
+    std::vector<uint8_t> mSysPermProto;
+    std::string mSysPermPath = kDefaultSysPermPath;
+    bool mSysPermLoadedFromDisk = false;
+    struct OafTxRetryItem {
+        int32_t msgId = 0;
+        uint8_t channel = kOafBridgeChanDm;
+        uint8_t cmdId = 0u;
+        std::vector<uint8_t> payload;
+        int64_t enqueuedMs = 0;
+        uint8_t attempts = 0u;
+    };
+    static constexpr size_t kMaxOafTxRetryQueue = 32u;
+    static constexpr int64_t kOafTxRetryTtlMs = 300000LL;
+    mutable std::mutex mOafTxRetryLock;
+    std::deque<OafTxRetryItem> mOafTxRetryQueue;
+    std::string mOafBridgeSockOverride;
     std::mutex mDispatchLock;
     std::condition_variable mDispatchCv;
     std::condition_variable mDispatchDoneCv;
@@ -9955,7 +10483,190 @@ int runSelfTest() {
         }
     }
 
-    std::printf("[PASS] oww251 dccservice_stub self-test: KSC(389/391), ANCS(7215/7216 3-field+MAC-preserve), GuideUnlock, WatchfaceIdle, OAF(DM 1095+health 7941/9907 16KB+sports+oobe), DetailFetchers(17/17), Sleep/DND(3329->3383/3407)+LiftWrist372Gate, SensorHubBridge(Offbody 405/407, Wrist 410/412, HR 2317/2318, SpO2 1547/1548+AFE4510S-Defer, HRV/Stress 1307..1318, ECGLead 3386, Baro/Alt 15105..15109, Steps 1795/1796, SkinTemp 15875..15881, OSA 17665..17672+2563/2564, HealthSwitch 16129/16130, PasswordSync 3347/3348, BmSwitch 28161..28164, Safety 17165, CombinedStats 7943/7944), Sports+AICoach(2153..2262+341), RebootHealthPersistV3+LowPowerOptIn+v044Teardown+v045AnomalyLifecycle+v046HwStateSafety+v047AfeAckAndMcuQueue OK\n");
+    // 26. Verify Phase 5 & Phase 6 (v049OafSyncPermAndLink):
+    //     (a) OAF_LINK(4) on Android RFCOMM updates isOafLinkConnected/isOafLinkRfcomm WITHOUT
+    //         setting isAncsConnected() or broadcasting fake iOS 7216.
+    //     (b) 1115 -> DM cmd 142; GWOR (DM, 106, permProto) persists to disk & emits 1113;
+    //         fresh instance receiving 1114 replays persisted permProto via 1113.
+    //     (c) GWOR (HEALTH, cid 10/12/53/85/123/198/199/218/229 & empty 47/61/83/121/219)
+    //         delivers real encoded GWDM responses over the OAF bridge socket.
+    //     (d) mOafTxRetryQueue buffers failed sends when bridge socket is offline and flushes
+    //         cleanly when onOafLinkStateEvent(true) fires after socket comes online.
+    {
+        android::sp<DccStubService> s5 = new DccStubService();
+        s5->addListener(listener, -1);
+
+        // (a) Android RFCOMM OAF_LINK must NOT fabricate ANCS=1 or emit 7216!
+        const size_t beforeOaf = listener->snapshot().size();
+        s5->onOafLinkStateEvent(true, "", "AA:BB:CC:DD:EE:FF", /*isRfcomm=*/true, /*syncSettings=*/false);
+        s5->waitForPendingDispatches(200);
+        auto evOaf = listener->snapshot();
+        bool sawFake7216 = false;
+        for (size_t i = beforeOaf; i < evOaf.size(); ++i) {
+            if (evOaf[i].msgType == 7216) sawFake7216 = true;
+        }
+        if (!s5->isOafLinkConnected() || !s5->isOafLinkRfcomm() ||
+            s5->isAncsConnected() || s5->hasSeenAncsEvent() || sawFake7216) {
+            std::fprintf(stderr, "[FAIL] v049 OAF_LINK contaminated ANCS state or emitted fake 7216!\n");
+            return 1;
+        }
+
+        // (b) 1115 -> DM cmd 142 + GWOR (DM, 106) persist & 1113 notify + 1114 reboot replay
+        uint8_t dmPermCmd = 0u;
+        if (!mapMcuMsgToOafDmCmd(kMcuMsgSysPermissionRefresh, 0u, &dmPermCmd) || dmPermCmd != 142u) {
+            std::fprintf(stderr, "[FAIL] v049 1115 did not map to DM cmd 142!\n");
+            return 1;
+        }
+        const std::string permTmp = "/tmp/oww251_v049_perm_" + std::to_string(::getpid()) + ".pb";
+        (void)::unlink(permTmp.c_str());
+        s5->setSysPermissionPathForTest(permTmp);
+        const std::vector<uint8_t> samplePerm = {0x08u, 0x01u, 0x10u, 0x01u, 0x18u, 0x01u};
+        const auto gworPerm = buildOafInboundRequestPacket(106u, kOafBridgeChanDm,
+                                                           samplePerm.data(), samplePerm.size());
+        uint8_t decCmd = 0u, decChan = 0u;
+        const uint8_t* decPtr = nullptr;
+        size_t decLen = 0u;
+        if (!parseOafInboundRequestPacket(gworPerm.data(), gworPerm.size(),
+                                          &decCmd, &decChan, &decPtr, &decLen) ||
+            decCmd != 106u || decChan != kOafBridgeChanDm || decLen != samplePerm.size()) {
+            (void)::unlink(permTmp.c_str());
+            std::fprintf(stderr, "[FAIL] v049 GWOR build/parse round-trip failed!\n");
+            return 1;
+        }
+        const size_t beforePerm = listener->snapshot().size();
+        s5->handleInboundOafRequest(decChan, decCmd, decPtr, decLen);
+        s5->waitForPendingDispatches(500);
+        auto evPerm = listener->snapshot();
+        bool saw1113 = false;
+        for (size_t i = beforePerm; i < evPerm.size(); ++i) {
+            if (evPerm[i].msgType == kMcuMsgSysPermissionNotify && evPerm[i].bytes == samplePerm) {
+                saw1113 = true;
+            }
+        }
+        if (!saw1113) {
+            (void)::unlink(permTmp.c_str());
+            std::fprintf(stderr, "[FAIL] v049 GWOR DM cmd 106 did not emit 1113 permission notify!\n");
+            return 1;
+        }
+        // Reload persisted permission in a fresh DccStubService and verify 1114 -> 1113 replay
+        android::sp<DccStubService> s5Reload = new DccStubService();
+        s5Reload->setSysPermissionPathForTest(permTmp);
+        s5Reload->addListener(listener, -1);
+        const size_t beforeReplay = listener->snapshot().size();
+        if (!sendToSvc(s5Reload, kMcuMsgSysPermissionQuery, nullptr, 0)) {
+            (void)::unlink(permTmp.c_str());
+            return 1;
+        }
+        s5Reload->waitForPendingDispatches(500);
+        auto evReplay = listener->snapshot();
+        bool sawReplay1113 = false;
+        for (size_t i = beforeReplay; i < evReplay.size(); ++i) {
+            if (evReplay[i].msgType == kMcuMsgSysPermissionNotify && evReplay[i].bytes == samplePerm) {
+                sawReplay1113 = true;
+            }
+        }
+        (void)::unlink(permTmp.c_str());
+        if (!sawReplay1113) {
+            std::fprintf(stderr, "[FAIL] v049 1114 query did not replay persisted permission via 1113!\n");
+            return 1;
+        }
+
+        // (c) + (d) Real GWOR health sync round-trip & mOafTxRetryQueue over abstract Unix DGRAM socket
+        const std::string testSock = "gw_v049_oaf_test_" + std::to_string(::getpid());
+        s5->setOafBridgeSockOverrideForTest(testSock);
+
+        // First test retry queue while socket is NOT yet bound
+        const uint8_t queuedBody[] = {0x08u, 0x2Au};
+        if (s5->forwardDmPayloadToOafBridgeWithRetry(7941, 135u, queuedBody, sizeof(queuedBody),
+                                                     kOafBridgeChanHealth) >= 0 ||
+            s5->oafTxRetryQueueSize() != 1u) {
+            std::fprintf(stderr, "[FAIL] v049 mOafTxRetryQueue did not enqueue failed send!\n");
+            return 1;
+        }
+
+        // Bind receiver socket and trigger onOafLinkStateEvent(true) -> must flush queued frame!
+        int rxFd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        if (rxFd < 0) return 1;
+        sockaddr_un raddr{};
+        raddr.sun_family = AF_UNIX;
+        raddr.sun_path[0] = '\0';
+        std::memcpy(raddr.sun_path + 1, testSock.data(), testSock.size());
+        const socklen_t raddrLen = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + testSock.size());
+        if (bind(rxFd, reinterpret_cast<const sockaddr*>(&raddr), raddrLen) != 0) {
+            close(rxFd);
+            return 1;
+        }
+        struct timeval rtv{1, 0};
+        (void)setsockopt(rxFd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+
+        s5->onOafLinkStateEvent(true, "", "AA:BB:CC:DD:EE:FF", true, false);
+        uint8_t rxPkt[2048];
+        ssize_t rn = recv(rxFd, rxPkt, sizeof(rxPkt), 0);
+        if (s5->oafTxRetryQueueSize() != 0u || rn != 10 ||
+            std::memcmp(rxPkt, kOafDmBridgeMagic, 4u) != 0 ||
+            rxPkt[4] != 135u || rxPkt[5] != kOafBridgeChanHealth ||
+            rxPkt[8] != 0x08u || rxPkt[9] != 0x2Au) {
+            close(rxFd);
+            std::fprintf(stderr, "[FAIL] v049 mOafTxRetryQueue failed to flush on OAF_LINK reconnect!\n");
+            return 1;
+        }
+
+        // Populate real steps, HR, SpO2, HRV, and SkinTemp into s5
+        s5->onHardwareSensorSample(kSensorTypeLowLatencyOffbody, 1.0f, 3, 0u, false);
+        s5->onHardwareSensorSample(kSensorTypeStepCounter, 0.0f, 3, 1000u, false);
+        s5->onHardwareSensorSample(kSensorTypeStepCounter, 0.0f, 3, 2500u, false);
+        s5->onHardwareSensorSample(kSensorTypeHeartRate, 72.0f, 3, 0u, false);
+        const uint8_t spo2On[] = {0x08u, 0x01u, 0x10u, 0x01u};
+        (void)sendToSvc(s5, kMcuMsgSpo2MeasureReq, spo2On, sizeof(spo2On));
+        uint8_t samSp[28] = {0};
+        samSp[4] = 0u; samSp[5] = 0u; samSp[25] = 2u; samSp[26] = 97u; samSp[27] = 72u;
+        s5->onSemSensorData(kSemTypeSpo2Manual, samSp, sizeof(samSp), 5000LL);
+        float packedTemp[16] = {};
+        packedTemp[0] = 1.0f; packedTemp[1] = 0.0f; packedTemp[2] = 26.0f; packedTemp[3] = 34.3f;
+        s5->onHardwareSkinTempEvent(packedTemp, false);
+        const uint8_t hrvOn[] = {0x08u, 0x01u};
+        (void)sendToSvc(s5, kMcuMsgHrvMeasureReq, hrvOn, sizeof(hrvOn));
+        uint8_t samHrv[61] = {0};
+        uint32_t hCnt = 2u; float sdnn = 50.0f, rmssd = 40.0f, pnn50 = 20.0f;
+        std::memcpy(samHrv + 1, &hCnt, 4u);
+        std::memcpy(samHrv + 5 + 28 + 16, &sdnn, 4u);
+        std::memcpy(samHrv + 5 + 28 + 20, &rmssd, 4u);
+        std::memcpy(samHrv + 5 + 28 + 24, &pnn50, 4u);
+        s5->onSemSensorData(kSemTypeHrVariability, samHrv, sizeof(samHrv), 6000LL);
+        s5->waitForPendingDispatches(500);
+
+        const uint8_t checkCids[] = {10u, 12u, 53u, 85u, 123u, 198u, 199u, 218u, 229u, 47u, 61u, 83u, 121u, 219u};
+        for (uint8_t cid : checkCids) {
+            const uint8_t reqEmpty[] = {0x08u, 0x00u};
+            s5->handleInboundOafRequest(kOafBridgeChanHealth, cid, reqEmpty, sizeof(reqEmpty));
+            rn = recv(rxFd, rxPkt, sizeof(rxPkt), 0);
+            if (rn < 8 || std::memcmp(rxPkt, kOafDmBridgeMagic, 4u) != 0 ||
+                rxPkt[4] != cid || rxPkt[5] != kOafBridgeChanHealth) {
+                close(rxFd);
+                std::fprintf(stderr, "[FAIL] v049 GWOR health cid=%u missing/malformed GWDM reply (rn=%zd)!\n",
+                             static_cast<unsigned>(cid), rn);
+                return 1;
+            }
+            const size_t plLen = (static_cast<size_t>(rxPkt[6]) << 8u) | static_cast<size_t>(rxPkt[7]);
+            if (static_cast<size_t>(rn) != 8u + plLen || plLen < 2u) {
+                close(rxFd);
+                std::fprintf(stderr, "[FAIL] v049 GWOR health cid=%u bad payload len=%zu!\n",
+                             static_cast<unsigned>(cid), plLen);
+                return 1;
+            }
+            // Non-empty data CIDs must carry actual records/timestamps (> 2 bytes)
+            if ((cid == 12u || cid == 53u || cid == 85u || cid == 123u ||
+                 cid == 198u || cid == 199u || cid == 218u || cid == 229u) && plLen <= 2u) {
+                close(rxFd);
+                std::fprintf(stderr, "[FAIL] v049 GWOR health cid=%u unexpectedly empty (len=%zu)!\n",
+                             static_cast<unsigned>(cid), plLen);
+                return 1;
+            }
+        }
+        close(rxFd);
+    }
+
+    std::printf("[PASS] oww251 dccservice_stub self-test: KSC(389/391), ANCS(7215/7216 3-field+MAC-preserve), GuideUnlock, WatchfaceIdle, OAF(DM 1095+health 7941/9907 16KB+sports+oobe), DetailFetchers(17/17), Sleep/DND(3329->3383/3407)+LiftWrist372Gate, SensorHubBridge(Offbody 405/407, Wrist 410/412, HR 2317/2318, SpO2 1547/1548+AFE4510S-Defer, HRV/Stress 1307..1318, ECGLead 3386, Baro/Alt 15105..15109, Steps 1795/1796, SkinTemp 15875..15881, OSA 17665..17672+2563/2564, HealthSwitch 16129/16130, PasswordSync 3347/3348, BmSwitch 28161..28164, Safety 17165, CombinedStats 7943/7944), Sports+AICoach(2153..2262+341), RebootHealthPersistV3+LowPowerOptIn+v044Teardown+v045AnomalyLifecycle+v046HwStateSafety+v047AfeAckAndMcuQueue+v049OafSyncPermAndLink OK\n");
     return 0;
 }
 
