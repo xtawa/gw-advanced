@@ -839,7 +839,7 @@ public:
             res.attempts = attempt + 1u;
             ssize_t snt = -1;
             do {
-                snt = sendto(fd, pkt, sizeof(pkt), MSG_NOSIGNAL,
+                snt = sendto(fd, pkt, sizeof(pkt), MSG_NOSIGNAL | MSG_DONTWAIT,
                              reinterpret_cast<const sockaddr*>(&dstAddr), dstLen);
             } while (snt < 0 && errno == EINTR);
 
@@ -1437,7 +1437,10 @@ public:
         resetCh(mLight);
         mAfeRequestedOn = false;
         mAfeAckedOn = false;
-        mAfeReleasePending = false;
+        // A successful vendor initialize resets all channels, but the DCC process may
+        // have survived even a complete HAL restart. Reassert OFF on a fresh process too.
+        // Reconcile retries a lost ACK independently of backend availability.
+        mAfeReleasePending = true;
         mAfeReleaseFailStreak = 0u;
         mAfeReleaseNextRetryNs = 0;
         mBackendFailStreak = 0u;
@@ -1484,15 +1487,13 @@ public:
             }
         };
 
-        if (mBackendFailStreak > 0u && mBackendNextRetryNs > 0) {
-            considerDeadline(mBackendNextRetryNs);
-        }
         if (mAfeReleasePending || (mAfeRequestedOn && !mEcg.requested && !mEcg.actual)) {
             considerDeadline(mAfeReleaseNextRetryNs);
         }
         auto considerCh = [&](const BridgeChannelState& ch) {
             if (!ch.pending()) return;
-            considerDeadline(ch.nextRetryNs);
+            // Both the channel and backend must be ready. AFE OFF above needs neither.
+            considerDeadline(std::max(ch.nextRetryNs, mBackendNextRetryNs));
         };
         considerCh(mEcg);
         considerCh(mHrRaw);
@@ -1567,24 +1568,12 @@ public:
                 return firstErr;
             }
 
-            if (hasBackendFn && !hasBackendFn()) {
-                // Backend unavailable: keep actual untouched, pending()==true, apply exponential backoff.
-                {
-                    std::lock_guard<std::mutex> stLk(mStateLock);
-                    ++mBackendFailStreak;
-                    mBackendNextRetryNs = nowNs + computeBackoffNs(mBackendFailStreak, true);
-                }
-                if (snap.afeRequestedOn && !snap.ecg.actual) {
+            if (!backendReady(nowNs, hasBackendFn)) {
+                if (snap.afeRequestedOn && !snap.ecg.actual && !snap.afeReleasePending) {
                     (void)releaseAfeOff();
                 }
                 return (firstErr != 0) ? firstErr : kErrBackendUnavailable;
             }
-            {
-                std::lock_guard<std::mutex> stLk(mStateLock);
-                mBackendFailStreak = 0u;
-                mBackendNextRetryNs = 0;
-            }
-
             auto isStale = [&]() -> bool {
                 std::lock_guard<std::mutex> stLk(mStateLock);
                 return mGeneration != snap.generation;
@@ -1769,7 +1758,7 @@ public:
             actual = mLight.actual;
         }
         if (lightHandle < 0 || !requested) return 0;
-        if (hasBackendFn && !hasBackendFn()) return kErrBackendUnavailable;
+        if (!backendReady(nowNs, hasBackendFn)) return kErrBackendUnavailable;
 
         if (actual) {
             const int32_t disRc = activateFn ? activateFn(lightHandle, false) : kErrBackendUnavailable;
@@ -1855,6 +1844,24 @@ private:
         s.afeReleaseNextRetryNs = mAfeReleaseNextRetryNs;
         s.generation = mGeneration;
         return s;
+    }
+
+    // Caller holds mExecLock. Never hold mStateLock across a Binder lookup.
+    bool backendReady(int64_t nowNs, const std::function<bool()>& probe) {
+        {
+            std::lock_guard<std::mutex> lk(mStateLock);
+            if (mBackendNextRetryNs > nowNs) return false;
+        }
+        const bool ready = !probe || probe();
+        std::lock_guard<std::mutex> lk(mStateLock);
+        if (ready) {
+            mBackendFailStreak = 0u;
+            mBackendNextRetryNs = 0;
+        } else {
+            ++mBackendFailStreak;
+            mBackendNextRetryNs = nowNs + computeBackoffNs(mBackendFailStreak);
+        }
+        return ready;
     }
 
     mutable std::mutex mExecLock;
@@ -2885,8 +2892,11 @@ public:
 
     V1_0::Result reconcileHardwareState(bool wakeWatchdogIfBioWanted, bool allowPendingWake = true) {
         const int64_t nowNs = sensorsSteadyNs();
-        ScopedAIBinder b = getBackend();
-        auto hasBackend = [&]() -> bool { return static_cast<bool>(b); };
+        ScopedAIBinder b;
+        auto hasBackend = [&]() -> bool {
+            if (!b) b = getBackend(/*waitForService=*/false);
+            return static_cast<bool>(b);
+        };
         auto activateHw = [&](int32_t handle, bool enable) -> int32_t {
             if (!b) return HardwareStateReconciler::kErrBackendUnavailable;
             const V1_0::Result r = transactActivate(b.get(), handle, enable);
@@ -2916,8 +2926,11 @@ public:
 
     void reprimeLightHardware() {
         const int64_t nowNs = sensorsSteadyNs();
-        ScopedAIBinder b = getBackend();
-        auto hasBackend = [&]() -> bool { return static_cast<bool>(b); };
+        ScopedAIBinder b;
+        auto hasBackend = [&]() -> bool {
+            if (!b) b = getBackend(/*waitForService=*/false);
+            return static_cast<bool>(b);
+        };
         auto activateHw = [&](int32_t handle, bool enable) -> int32_t {
             if (!b) return HardwareStateReconciler::kErrBackendUnavailable;
             const V1_0::Result r = transactActivate(b.get(), handle, enable);
@@ -3014,6 +3027,13 @@ public:
             ScopedAIBinder b = getBackend();
             if (!b) return V1_0::Result::INVALID_OPERATION;
             return transactActivate(b.get(), sensorHandle, enabled);
+        }
+        // Queue virtual ECG acquisition on the pump. SensorService can hold its own
+        // lock during activate(), and DCC may need that lock to release HeartRate.
+        // The subscription is accepted now; no ECG hardware starts before GWAK OK.
+        if (enabled && sensorHandle == kVirtualOppoEcgHandle && wakeBioWatchdog) {
+            wakeEventPump();
+            return V1_0::Result::OK;
         }
         const V1_0::Result res = reconcileHardwareState(wakeBioWatchdog, /*allowPendingWake=*/true);
         return res;
@@ -3204,7 +3224,9 @@ private:
         return res;
     }
 
-    ScopedAIBinder getBackend() {
+    ScopedAIBinder getBackend() { return getBackend(true); }
+
+    ScopedAIBinder getBackend(bool waitForService) {
         std::lock_guard<std::mutex> lk(mBackendLock);
         if (mAidlBinder && AIBinder_isAlive(mAidlBinder)) {
             AIBinder_incStrong(mAidlBinder);
@@ -3214,7 +3236,7 @@ private:
             AIBinder_decStrong(mAidlBinder);
             mAidlBinder = nullptr;
         }
-        AIBinder* b = AServiceManager_getService(kSensorsService);
+        AIBinder* b = waitForService ? AServiceManager_getService(kSensorsService) : nullptr;
         if (!b) {
             b = AServiceManager_checkService(kSensorsService);
         }
@@ -3555,6 +3577,7 @@ private:
         mLastObservedDisplayOff = isSensorsDisplayOffGuardActive();
         mDisplayStopFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         mEventPumpThread = std::thread(&Sensors21Bridge::eventPumpLoop, this);
+        wakeEventPump();  // Reconcile the initial AFE OFF even with an empty FMQ.
         mWakeLockPumpThread = std::thread(&Sensors21Bridge::wakeLockPumpLoop, this);
         mDisplayWatchThread = std::thread(&Sensors21Bridge::displayWatchLoop, this);
         ALOGI("Sensors 2.1 -> AIDL V3 FMQ bridge initialized (quantum=%zu, depth=1024)",
@@ -4684,6 +4707,12 @@ static bool runSelfTest() {
             fprintf(stderr, "[FAIL] HardwareStateReconciler backend-unavailable rollback check failed\n");
             return false;
         }
+        // No early lookup, even if an unrelated event wakes the pump.
+        int earlyProbes = 0;
+        (void)rec.reconcile(nowNs + 10000000LL, [&] { ++earlyProbes; return true; },
+                            nullptr, nullptr, nullptr, nullptr);
+        if (earlyProbes != 0 || !rec.hasPending()) return false;
+        nowNs += HardwareStateReconciler::kRetryBaseBackoffNs;
         // Recover when backend returns
         if (rec.reconcile(nowNs, [] { return true; },
                           [](int32_t, bool) { return 0; },

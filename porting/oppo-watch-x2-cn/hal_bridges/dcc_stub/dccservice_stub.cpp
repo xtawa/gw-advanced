@@ -5276,21 +5276,21 @@ public:
             std::lock_guard<std::mutex> lk(mSensorLock);
             mSensorLoopRunning = loopRunning;
             mOpticalHwActualOn = opticalActualOn;
-            if (!loopRunning) {
-                mAfeReconciledGen = mAfeRequestGen;
-            }
+            if (loopRunning) mAfeReconciledGen = mAfeRequestGen;
         }
-        mAfeSyncCv.notify_all();
     }
 
-    uint8_t onAfeEcgActiveEvent(bool active, uint32_t waitTimeoutMs = 350u) {
+    uint8_t onAfeEcgActiveEvent(bool active) {
         const int64_t nowMs = monotonicMs();
         bool changed = false;
         uint64_t reqGen = 0u;
         bool loopRunning = false;
         {
             std::lock_guard<std::mutex> lk(mSensorLock);
-            reqGen = ++mAfeRequestGen;
+            // Retries of ON refer to the same ownership transition. Only a new
+            // transition invalidates an already completed sensor-loop pass.
+            if (mBridgeAfeEcgActive != active) ++mAfeRequestGen;
+            reqGen = mAfeRequestGen;
             loopRunning = mSensorLoopRunning;
             if (mBridgeAfeEcgActive != active) {
                 mBridgeAfeEcgActive = active;
@@ -5320,26 +5320,11 @@ public:
         if (!active) {
             return kDccAfeAckOk;
         }
-        // Strict bidirectional AFE ACK: NEVER return OK until SensorHubBridge positively confirms
-        // ALL optical hardware (SpO2 / HRV / Stress / HeartRate) actual state is OFF.
-        std::unique_lock<std::mutex> lk(mSensorLock);
-        if (mSensorLoopRunning) {
-            mAfeSyncCv.wait_for(lk, std::chrono::milliseconds(waitTimeoutMs), [&]() {
-                return !mSensorLoopRunning || mAfeReconciledGen >= reqGen;
-            });
-            const bool reconciled = (mAfeReconciledGen >= reqGen);
-            if (mOpticalHwActualOn || (!reconciled && mSensorLoopRunning)) {
-                ALOGW("SensorHubBridge: AFE4510S ECG ON -> ACK BUSY (reqGen=%llu reconciledGen=%llu opticalActualOn=%d loopRunning=%d)",
-                      static_cast<unsigned long long>(reqGen),
-                      static_cast<unsigned long long>(mAfeReconciledGen),
-                      mOpticalHwActualOn ? 1 : 0,
-                      mSensorLoopRunning ? 1 : 0);
-                return kDccAfeAckBusy;
-            }
-            return kDccAfeAckOk;
-        }
-        if (mOpticalHwActualOn) {
-            ALOGW("SensorHubBridge: AFE4510S ECG ON -> ACK BUSY (sensor loop offline, opticalActualOn=1)");
+        // Never wait in the socket listener for SensorService to call back into
+        // the HAL. BUSY keeps ECG off until the sensor loop confirms this generation.
+        std::lock_guard<std::mutex> lk(mSensorLock);
+        if (!mSensorLoopRunning || !mBridgeAfeEcgActive || mAfeRequestGen != reqGen ||
+            mAfeReconciledGen != reqGen || mOpticalHwActualOn) {
             return kDccAfeAckBusy;
         }
         return kDccAfeAckOk;
@@ -5590,7 +5575,7 @@ public:
                     if (hasSeq && peerLen > static_cast<socklen_t>(offsetof(sockaddr_un, sun_path))) {
                         uint8_t ackPkt[10];
                         buildDccEventAckPacket(evType, ackStatus, evSeq, ackPkt);
-                        ssize_t snt = sendto(fd, ackPkt, sizeof(ackPkt), MSG_NOSIGNAL,
+                        ssize_t snt = sendto(fd, ackPkt, sizeof(ackPkt), MSG_NOSIGNAL | MSG_DONTWAIT,
                                              reinterpret_cast<const sockaddr*>(&peer), peerLen);
                         if (snt != static_cast<ssize_t>(sizeof(ackPkt))) {
                             ALOGW("DCC event listener AFE ACK sendto() failed (seq=%u status=%u snt=%zd errno=%d)",
@@ -6444,7 +6429,6 @@ private:
                         mAfeReconciledGen = afeReqGenSnap;
                     }
                 }
-                mAfeSyncCv.notify_all();
                 if (queueDisableError) {
                     ALOGW("SensorHubBridge: SensorEventQueue disable failed; tearing down queue to guarantee hardware OFF");
                     break;
@@ -6721,7 +6705,6 @@ private:
                 mSensorLoopRunning = false;
                 mOpticalHwActualOn = semCtrl.anyActualOn();
             }
-            mAfeSyncCv.notify_all();
             std::this_thread::sleep_for(std::chrono::seconds(2));
         }
     }
@@ -6999,7 +6982,6 @@ private:
     int mLiveEcgLeadOn = -1;
     bool mBridgeAfeEcgActive = false;
     int64_t mLastAfeEcgOffMs = 0;
-    std::condition_variable mAfeSyncCv;
     uint64_t mAfeRequestGen = 0u;
     uint64_t mAfeReconciledGen = 0u;
     bool mOpticalHwActualOn = false;
@@ -9193,13 +9175,18 @@ int runSelfTest() {
         }
         android::sp<DccStubService> asvc = new DccStubService();
         asvc->setOpticalHwStateForTest(/*loopRunning=*/false, /*opticalActualOn=*/true);
-        if (asvc->onAfeEcgActiveEvent(true, 50u) != kDccAfeAckBusy) {
+        if (asvc->onAfeEcgActiveEvent(true) != kDccAfeAckBusy) {
             std::fprintf(stderr, "[FAIL] v047 AFE ON did not return BUSY when opticalActualOn=1!\n");
             return 1;
         }
         asvc->setOpticalHwStateForTest(/*loopRunning=*/false, /*opticalActualOn=*/false);
-        if (asvc->onAfeEcgActiveEvent(true, 50u) != kDccAfeAckOk ||
-            asvc->onAfeEcgActiveEvent(false, 50u) != kDccAfeAckOk) {
+        if (asvc->onAfeEcgActiveEvent(true) != kDccAfeAckBusy) {
+            std::fprintf(stderr, "[FAIL] granted ECG while the optical worker was offline\n");
+            return 1;
+        }
+        asvc->setOpticalHwStateForTest(/*loopRunning=*/true, /*opticalActualOn=*/false);
+        if (asvc->onAfeEcgActiveEvent(true) != kDccAfeAckOk ||
+            asvc->onAfeEcgActiveEvent(false) != kDccAfeAckOk) {
             std::fprintf(stderr, "[FAIL] v047 AFE ON/OFF did not return OK once optical confirmed OFF!\n");
             return 1;
         }

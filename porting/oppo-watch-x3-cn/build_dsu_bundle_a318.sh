@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reproducible China OPPO Watch X3 (OWW261_11_A.318, project 25901, ColorOS 17.0.0 Watch 8.0)
-# -> SM-L705F Stage-2 EROFS DSU Bundle Builder (v0.4.7)
+# -> SM-L705F Stage-2 EROFS DSU Bundle Builder (v0.4.8)
 #
 # Reuses all shared Android 11 ARM32 HAL bridges, shims, SELinux bridge generator, and
 # companion Watch* apps from ../oppo-watch-x2-cn/ while applying X3-specific identity props
@@ -13,10 +13,10 @@
 #     (--oww-parts /path/to/oww261_a318/parts | --oww-zip /path/to/OWW261_11_OTA_3180_all_*.zip) \
 #     --vendor-selinux  /path/to/l705f/vendor/etc/selinux \
 #     --odm-selinux     /path/to/l705f/odm/etc/selinux \
-#     --out-dir         /path/to/dsu_out_oww261_a318_v0.4.7 \
+#     --out-dir         /path/to/dsu_out_oww261_a318_v0.4.8 \
 #     [--vendor-root    /path/to/l705f/vendor/root] \
 #     [--aosp-src       /home/antigravity/twrp_build/src] \
-#     [--work-dir       /path/to/build_oww261_v0.4.7] \
+#     [--work-dir       /path/to/build_oww261_v0.4.8] \
 #     [--erofs-bin-dir  /path/to/erofs-utils-1.8.9/bin] \
 #     [--aosp-bt-lib    /path/to/libbluetooth_aosp11.so] \
 #     [--bakasu-apk     /path/to/BakaSU-Wear.apk] \
@@ -106,7 +106,7 @@ if echo "${MKFS_VER:-}" | grep -qE '^1\.[0-7](\.|$)'; then
     exit 1
 fi
 
-[ -n "$WORK_DIR" ] || WORK_DIR="${OUT_DIR}/../build_oww261_v0.4.7"
+[ -n "$WORK_DIR" ] || WORK_DIR="${OUT_DIR}/../build_oww261_v0.4.8"
 BRIDGES_DIR="${WORK_DIR}/bridges"
 SELINUX_SRC="${WORK_DIR}/selinux_src"
 SELINUX_OUT="${WORK_DIR}/selinux"
@@ -789,9 +789,9 @@ fi
     cat > MANIFEST.env <<EOF
 DONOR=oppo-watch-x3-cn-oww261-11-a.318
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=oww261-a318-stage2-v0.4.7
-MILESTONE=STAGE2_COLOROS17_OWW261_A318_V047_CROSS_PROC_AFE_ACK_BACKOFF_ROLLBACK
-STATUS=STAGE2_OWW261_A318_V047_VERIFIED
+VERSION=oww261-a318-stage2-v0.4.8
+MILESTONE=STAGE2_COLOROS17_OWW261_A318_V048_AFE_RESYNC_BACKEND_RETRY
+STATUS=STAGE2_OWW261_A318_V048_BUILT
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-fec2-rsa4096
 SYSTEM_BYTES=$(stat -c%s system.img)
 SYSTEM_EXT_BYTES=$(stat -c%s system_ext.img)

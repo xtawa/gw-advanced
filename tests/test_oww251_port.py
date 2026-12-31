@@ -3109,13 +3109,13 @@ def test_x3_oww261_a318_port_invariants_and_host_bt_units(tmp_path: Path) -> Non
         assert sk["ro.oppo.salemode.state"] == "3"
         assert sk["ro.adb.secure"] == "0"
         assert sk["ro.gw_port.donor"] == "oppo-watch-x3-cn-oww261-11-a.318"
-        assert sk["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.7"
-        assert sk["ro.gw_port.patch"] == "v0.4.7"
+        assert sk["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.8"
+        assert sk["ro.gw_port.patch"] == "v0.4.8"
 
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.sf.lcd_density"] == "320"
-    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.7"
-    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.7"
+    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.8"
+    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.8"
 
     # No leaked X2 identity strings in donor metadata or prop_patches
     for part in cfg["partitions"].values():
@@ -3180,13 +3180,13 @@ def test_x3_oww261_a318_port_invariants_and_host_bt_units(tmp_path: Path) -> Non
     assert "preadapt_config_a318.json" in build_sh
     assert "gw_oww261_port_a318.rc" in build_sh
     assert "DONOR=oppo-watch-x3-cn-oww261-11-a.318" in build_sh
-    assert "VERSION=oww261-a318-stage2-v0.4.7" in build_sh
+    assert "VERSION=oww261-a318-stage2-v0.4.8" in build_sh
     assert "WatchPhotoPicker.apk" in build_sh
     assert "WatchKeyRemap.apk" in build_sh
     assert "WatchMinimalMode.apk" in build_sh
     assert "reserve_libs" in build_sh
     install_sh = install_sh_path.read_text(encoding="utf-8")
-    assert "/sdcard/oww261_a318_stage2_v0.4.7" in install_sh
+    assert "/sdcard/oww261_a318_stage2_v0.4.8" in install_sh
     assert "/sdcard/oww261_a318_stage2_v0.4.6" in install_sh
     assert "/sdcard/oww261_a318_stage2_v0.4.5" in install_sh
     assert "/sdcard/oww261_a318_stage2_v0.4.4" in install_sh
@@ -4740,6 +4740,7 @@ def test_x3_oww261_a318_v046_fault_injection_and_safety(tmp_path: Path) -> None:
         "                         [&](bool) { ++afeCount; return true; }, nullptr, nullptr) == HardwareStateReconciler::kErrBackendUnavailable);\n"
         "    auto s0 = rec.snapshot();\n"
         "    assert(!s0.hr.actual && s0.hr.pending() && !s0.hrRaw.actual && !s0.light.actual && afeCount == 0);\n\n"
+        "    nowNs += HardwareStateReconciler::kRetryBaseBackoffNs;\n"
         "    // Bring backend up -> converges cleanly\n"
         "    std::map<int32_t, bool> hw;\n"
         "    auto normalAct = [&](int32_t handle, bool en) -> int32_t { hw[handle] = en; return 0; };\n"
@@ -5655,6 +5656,7 @@ def test_x3_oww261_a318_v047_cross_process_afe_rollback_and_dsu_parser(tmp_path:
         (x3_dir / "apply_patch_a318_v045.sh", "v045", "V044_SYS_SHA", "V045_SYS_SHA", "system_a318_v044_to_v045.bdp", "v045_release.env"),
         (x3_dir / "apply_patch_a318_v046.sh", "v046", "V045_SYS_SHA", "V046_SYS_SHA", "system_a318_v045_to_v046.bdp", "v046_release.env"),
         (x3_dir / "apply_patch_a318_v047.sh", "v047", "V046_SYS_SHA", "V047_SYS_SHA", "system_a318_v046_to_v047.bdp", "v047_release.env"),
+        (x3_dir / "apply_patch_a318_v048.sh", "v048", "V047_SYS_SHA", "V048_SYS_SHA", "system_a318_v047_to_v048.bdp", "v048_release.env"),
     ]
     for ppath, *_ in patchers:
         assert ppath.is_file() and os.access(ppath, os.X_OK), f"{ppath} missing or not executable"
@@ -5781,16 +5783,27 @@ def test_x3_oww261_a318_v047_cross_process_afe_rollback_and_dsu_parser(tmp_path:
         assert (rdir_ni / "system.img").read_bytes() == f"OLD_SYSTEM_IMAGE_{tag}".encode("utf-8")
 
         # 5b. Pre-check `not enabled` and `normal` MUST abort!
-        for bad_pre in ("not enabled", "normal"):
+        for bad_pre in ("not enabled", "normal", "running\ninstalled\nenabled",
+                        "installed\nunknown", "[0] dsu\ninstalled: system_gsi",
+                        "installed\nenabled\ndisabled", "installed\nAVB public key (sha1): junk"):
             p_bad, log_bad, sent_bad, _, _ = run_v47_patcher_case(ppath, tag, src_v, dst_v, bdp, envf, pre_status=bad_pre)
             assert p_bad.returncode != 0 and not sent_bad.exists()
             assert "create-partition" not in log_bad.read_text(encoding="utf-8")
 
         # 5c. Post-enable `not enabled` AND `installed\nnot enabled` MUST fail and NEVER print [SUCCESS]!
-        for bad_post in ("not enabled", "installed\nnot enabled", "GSI is not enabled"):
+        for bad_post in ("not enabled", "installed\nnot enabled", "GSI is not enabled",
+                         "installed (enabled=false)", "installed\nenabled=false", "installed\nenabled\ndisabled"):
             p_ne, _, sent_ne, _, _ = run_v47_patcher_case(ppath, tag, src_v, dst_v, bdp, envf, pre_status="installed", post_status=bad_post)
             assert p_ne.returncode != 0, f"{ppath.name} falsely succeeded on post-enable status {bad_post!r}!"
             assert "[SUCCESS]" not in p_ne.stdout and not sent_ne.exists()
+
+        metadata = ("\n[0] dsu\ninstalled: system_gsi\nAVB public key (sha1): [NONE]"
+                    "\ninstalled: product_gsi\nAVB public key (sha1): " + "a0" * 20)
+        root, log, sentinel, _, _ = run_v47_patcher_case(
+            ppath, tag, src_v, dst_v, bdp, envf, "installed\ndisabled" + metadata,
+            "installed\nenabled" + metadata)
+        assert root.returncode == 0 and "[SUCCESS]" in root.stdout, (root.stdout, root.stderr)
+        assert not sentinel.exists() and "wipe" not in log.read_text()
 
         # 5d. Multi-directory SHA-256 selection: stale first dir skipped, exact matching dir patched & verified!
         p_md, log_md, sent_md, rdir_md, sdir_md = run_v47_patcher_case(
@@ -5813,3 +5826,77 @@ def test_x3_oww261_a318_v047_cross_process_afe_rollback_and_dsu_parser(tmp_path:
         assert f"stop {preserved}" not in rc_txt
     for unsafe_node in ("batt_temp", "chg_temp", "wpc_temp", "charge_control_limit"):
         assert f"write /sys/class/power_supply/battery/{unsafe_node}" not in rc_txt
+
+
+def test_x3_v048_backend_gate_and_afe_restart(tmp_path: Path) -> None:
+    """Run the production reconciler with a deterministic clock and an independent DCC state."""
+    import subprocess
+
+    src = (PORT_DIR / "hal_bridges/sensors_bridge/sensors21_bridge_service.cpp").read_text()
+    body = src[src.index("// BEGIN GW_V046_HOST_TESTABLE_HW_RECONCILER"):
+               src.index("// END GW_V046_HOST_TESTABLE_HW_RECONCILER")]
+    unit = tmp_path / "restart.cpp"
+    unit.write_text("""
+#include <algorithm>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+""" + body + r"""
+int main() {
+    using Rec = HardwareStateReconciler;
+    constexpr int64_t ms = 1000000LL;
+    BridgeHardwareHandles h{101,102,103,104,105,106,107};
+    Rec rec;
+    BridgeDesiredHardware d{};
+    d.mag = d.light = true;
+    rec.updateDesired(h,d);
+    int probes = 0;
+    auto unavailable = [&] { ++probes; return false; };
+    int64_t t = 1000 * ms;
+    for (int wait : {500,1000,2000,4000,8000,60000}) {
+        int before = probes;
+        assert(rec.reconcile(t, unavailable, nullptr, nullptr, nullptr, nullptr) == Rec::kErrBackendUnavailable);
+        assert(rec.nextRetryWaitNs(t) == wait*ms);
+        for (int i = 1; i <= 8; ++i) {
+            (void)rec.reconcile(t+10*i*ms, unavailable, nullptr, nullptr, nullptr, nullptr);
+            (void)rec.reprimeLight(t+10*i*ms, unavailable, nullptr, nullptr);
+        }
+        assert(probes == before + 1);
+        assert(rec.nextRetryWaitNs(t+80*ms) == (wait-80)*ms);
+        t += wait*ms;
+    }
+    auto ready = [] { return true; };
+    auto toggle = [](int32_t, bool) { return 0; };
+    assert(rec.reconcile(t, ready, toggle, nullptr, nullptr, nullptr) == 0);
+    assert(!rec.hasPending());
+    bool remote = false;
+    int releases = 0;
+    auto ack = [&](bool on) {
+        if (!on && ++releases == 1) return false;
+        remote = on;
+        return true;
+    };
+    d.ecg = true;
+    rec.updateDesired(h,d);
+    assert(rec.reconcile(t, ready, toggle, ack, nullptr, nullptr) == 0);
+    assert(remote && rec.isEcgActualOn());
+    rec.resetAllForReinit();
+    assert(!rec.isEcgActualOn() && rec.hasPending());
+    assert(rec.reconcile(t, unavailable, toggle, ack, nullptr, nullptr) == Rec::kErrAfeComm);
+    assert(remote && rec.nextRetryWaitNs(t) == 500*ms);
+    assert(rec.reconcile(t+500*ms, unavailable, toggle, ack, nullptr, nullptr) == 0);
+    assert(!remote && releases == 2 && !rec.hasPending());
+    // A new process has no local memory of the previous owner's grant.
+    Rec fresh;
+    remote = true;
+    fresh.resetAllForReinit();
+    assert(fresh.reconcile(t, unavailable, toggle, ack, nullptr, nullptr) == 0);
+    assert(!remote && !fresh.hasPending());
+}
+""")
+    exe = tmp_path / "restart"
+    subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-pthread",
+                    str(unit), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True, timeout=10)

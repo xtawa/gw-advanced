@@ -1,6 +1,6 @@
 # OPPO Watch X3 (`OWW261_11_A.318`) -> Galaxy Watch Ultra (`SM-L705F`) DSU Port
 
-Reproducible Stage-2 EROFS DSU port of China domestic **OPPO Watch X3 (`OWW261_11_A.318`, project `25901`, ColorOS 17.0.0 Watch 8.0, Android 11 / SDK 30 / `armeabi-v7a`)** onto Samsung Galaxy Watch Ultra (`SM-L705F`, Exynos W1000 `s5e5535`, Android 16 vendor `202504`), upgraded to **`v0.4.7`** with bidirectional cross-process AFE4510S ACK handshakes, per-channel exponential backoff & single-sensor fault isolation, complete CPU partial-write rollback verification, priority-aware MCU dispatch queuing, exact `gsi_tool status` parsing, and SHA-256-matched strict zero-wipe incremental patching.
+Reproducible Stage-2 EROFS DSU port of China domestic **OPPO Watch X3 (`OWW261_11_A.318`, project `25901`, ColorOS 17.0.0 Watch 8.0, Android 11 / SDK 30 / `armeabi-v7a`)** onto Samsung Galaxy Watch Ultra (`SM-L705F`, Exynos W1000 `s5e5535`, Android 16 vendor `202504`). The v0.4.8 source adds backend retry gating, AFE release after HAL initialization, and support for root DSU status output. Build and validate the release on hardware before distribution.
 
 ## Verified Differences Adapted for X3 (`OWW261_11_A.318`) vs X2 (`OWW251_11_A.319`)
 
@@ -25,15 +25,22 @@ Reproducible Stage-2 EROFS DSU port of China domestic **OPPO Watch X3 (`OWW261_1
   --oww-zip        /path/to/OWW261_11_OTA_3180_all_202610191219.zip \
   --vendor-selinux /path/to/l705f/vendor/etc/selinux \
   --odm-selinux    /path/to/l705f/odm/etc/selinux \
-  --out-dir        /path/to/dsu_out_oww261_a318_v0.4.7
+  --out-dir        /path/to/dsu_out_oww261_a318_v0.4.8
 ```
 
 (Or pass `--oww-parts /path/to/extracted/parts` containing `system.img`, `system_ext.img`, `product.img`.)
 
-## Strict Zero-Wipe Incremental Upgrade (`v0.4.6 -> v0.4.7`)
+## Strict Zero-Wipe Incremental Upgrade (`v0.4.7 -> v0.4.8`)
 
-Run on stock Samsung One UI Watch (never inside DSU); uses exact line-by-line `gsi_tool status` parsing (rejecting `not installed`, `not enabled`, `normal`, and all negated/error forms), selects the target folder strictly by matching `system.img` SHA-256 across all candidate directories, never implicitly wipes `userdata_gsi` or calls `install.sh` without explicit `--wipe`, replaces only `system_gsi` in place, and positively confirms `enabled` via `gsi_tool status` before reporting success:
+Run on stock Samsung One UI Watch. The incremental script needs a release bundle containing
+`blkdelta_apply`, `system_a318_v047_to_v048.bdp` and `v048_release.env` with source and target
+hashes. Keep the matching extracted v0.4.7 folder on the watch. Include hashes for any retained
+`system_ext` and `product` images in the release metadata. A script alone cannot update a watch.
+
+The default mode replaces only `system_gsi`. It recognizes root slot, image and AVB key records
+as metadata and requires an explicit enabled status after installation. Avoid the full installer
+and the optional `--wipe` flag when retaining user data.
 
 ```sh
-sh /sdcard/oww261_a318_patch_v047/apply_patch_a318_v047.sh
+sh /sdcard/oww261_a318_patch_v048/apply_patch_a318_v048.sh
 ```

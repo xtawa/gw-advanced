@@ -103,65 +103,31 @@ parse_gsi_status() {
         [ -n "$_line" ] || continue
         _saw_any_line=1
 
+        # AOSP root status appends slot/image/key records. Never infer state from metadata.
         case "$_line" in
-            *"not installed"*|*"uninstalled"*|*"no gsi"*|*"no dsu"*|"normal"|"normal "*|"normal("*|"none"|"none "*|"none("*)
-                _saw_not_installed=1
-                ;;
-            *"error"*|*"fail"*|*"denied"*|*"unavailable"*|*"cannot"*|*"unknown"*|*"invalid"*)
-                _saw_unknown_or_err=1
-                ;;
-            "not running"|"not running "*|"not running("*)
-                ;;
-            "not enabled"|"not enabled "*|"not enabled("*)
-                _saw_not_enabled=1
-                ;;
-            "running"|"running "*|"running("*)
-                GSI_IS_RUNNING=1
-                _saw_positive_installed=1
-                ;;
-            "enabled"|"enabled "*|"enabled("*)
-                case "$_line" in
-                    *"not enabled"*|*"disabled"*|*"false"*)
-                        _saw_not_enabled=1
-                        ;;
-                    *)
-                        _saw_positive_enabled=1
-                        _saw_positive_installed=1
-                        ;;
-                esac
-                ;;
-            "disabled"|"disabled "*|"disabled("*)
+            "running") GSI_IS_RUNNING=1 ;;
+            "installed") _saw_positive_installed=1 ;;
+            "enabled"|"installed (enabled=true)")
+                _saw_positive_enabled=1
+                _saw_positive_installed=1 ;;
+            "disabled"|"installed (enabled=false)")
                 _saw_disabled=1
-                _saw_positive_installed=1
-                ;;
-            "installed"|"installed "*|"installed("*)
-                _saw_positive_installed=1
-                case "$_line" in
-                    *"not enabled"*|*"disabled"*)
-                        _saw_not_enabled=1
-                        ;;
-                    *"enabled"*)
-                        _saw_positive_enabled=1
-                        ;;
-                esac
-                ;;
-            "single-boot"|"single-boot "*|"one-shot"|"one-shot "*)
-                ;;
+                _saw_positive_installed=1 ;;
+            "not enabled") _saw_not_enabled=1 ;;
+            "not installed"|"normal"|"none") _saw_not_installed=1 ;;
+            "not running"|"single-boot"|"one-shot") ;;
             *)
-                case "$_line" in
-                    *"not enabled"*)
-                        _saw_not_enabled=1
-                        ;;
-                    *)
-                        _saw_unknown_or_err=1
-                        ;;
-                esac
-                ;;
+                if ! printf '%s\n' "$_line" | grep -Eq '^(\[[0-9]+\] [a-z0-9_.-]+|installed: [a-z0-9_.-]+|avb public key \(sha1\): (\[none\]|[0-9a-f]{40}))$'; then
+                    _saw_unknown_or_err=1
+                fi ;;
         esac
     done <<EOF_GSI_PARSE
 ${_norm}
 EOF_GSI_PARSE
 
+    if [ "$_saw_positive_enabled" -eq 1 ] && { [ "$_saw_disabled" -eq 1 ] || [ "$_saw_not_enabled" -eq 1 ]; }; then
+        GSI_HAS_ERROR=1
+    fi
     if [ "$_saw_any_line" -eq 0 ] || [ "$_saw_unknown_or_err" -eq 1 ]; then
         GSI_HAS_ERROR=1
     fi
