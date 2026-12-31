@@ -2536,6 +2536,16 @@ static gw_bb15_adv_profile_t gw_choose_bb15_adv_profile(int display_off, int low
     }
     return p;
 }
+
+static int gw_should_downshift_ble_adv_on_display_off(int display_off,
+                                                      int adv_id,
+                                                      int already_low_power,
+                                                      int bt_on,
+                                                      int shadow_ready,
+                                                      size_t live_conns) {
+    return (display_off != 0 && adv_id >= 0 && !already_low_power &&
+            bt_on != 0 && shadow_ready != 0 && live_conns == 0u) ? 1 : 0;
+}
 /* END GW_A319_HOST_TESTABLE_BLE_ADV_PROFILE */
 
 static int gw_read_display_off_flag(void) {
@@ -3888,14 +3898,24 @@ static int send_ble_oaf_single_frame(uint8_t channel, int target_conn_id,
     memset(stale_bda, 0, sizeof(stale_bda));
 
     if (can_send) {
-        cpp_operator_new_fn op_new = (cpp_operator_new_fn)dlsym(RTLD_DEFAULT, "_Znwj");
-        if (!op_new && aosp_handle) {
-            op_new = (cpp_operator_new_fn)dlsym(aosp_handle, "_Znwj");
+        static int s_cpp_alloc_resolved = 0;
+        static cpp_operator_new_fn s_op_new = NULL;
+        static cpp_operator_delete_fn s_op_del = NULL;
+        if (!s_cpp_alloc_resolved) {
+            cpp_operator_new_fn fn_new = (cpp_operator_new_fn)dlsym(RTLD_DEFAULT, "_Znwj");
+            if (!fn_new && aosp_handle) {
+                fn_new = (cpp_operator_new_fn)dlsym(aosp_handle, "_Znwj");
+            }
+            cpp_operator_delete_fn fn_del = (cpp_operator_delete_fn)dlsym(RTLD_DEFAULT, "_ZdlPv");
+            if (!fn_del && aosp_handle) {
+                fn_del = (cpp_operator_delete_fn)dlsym(aosp_handle, "_ZdlPv");
+            }
+            s_op_new = fn_new;
+            s_op_del = fn_del;
+            s_cpp_alloc_resolved = 1;
         }
-        cpp_operator_delete_fn op_del = (cpp_operator_delete_fn)dlsym(RTLD_DEFAULT, "_ZdlPv");
-        if (!op_del && aosp_handle) {
-            op_del = (cpp_operator_delete_fn)dlsym(aosp_handle, "_ZdlPv");
-        }
+        cpp_operator_new_fn op_new = s_op_new;
+        cpp_operator_delete_fn op_del = s_op_del;
 
         int used_cpp_new = 0;
         uint8_t* buf = NULL;
@@ -4315,6 +4335,33 @@ static void* dm_bridge_listener_thread(void* arg) {
             }
             ALOGE("MCU->OAF DM bridge recv() error errno=%d", errno);
             usleep(50000);
+            continue;
+        }
+        if (n == 5 && pkt[0] == (uint8_t)'G' && pkt[1] == (uint8_t)'W' &&
+            pkt[2] == (uint8_t)'D' && pkt[3] == (uint8_t)'P') {
+            const int display_off = (pkt[4] != 0u) ? 1 : 0;
+            void* unreg_iface = NULL;
+            int adv_id = -1;
+            int do_downshift = 0;
+            pthread_mutex_lock(&g_shim_lock);
+            if (is_coloros17_multilink_dm() &&
+                gw_should_downshift_ble_adv_on_display_off(
+                    display_off, g_a319_adv_id, g_a319_adv_low_power,
+                    g_bt_state_on, g_bb15_shadow_ready, aa15_live_conn_count_locked())) {
+                adv_id = g_a319_adv_id;
+                unreg_iface = g_ble_advertiser;
+                g_a319_adv_id = -1;
+                g_a319_adv_gen++;
+                g_a319_adv_low_power = 1;
+                do_downshift = 1;
+            }
+            pthread_mutex_unlock(&g_shim_lock);
+            if (do_downshift) {
+                ALOGI("Display OFF mid-burst: downshifting 0000bb15 BLE adv (adv_id=%d) FAST_60S -> LOW_POWER",
+                      adv_id);
+                a319_bb15_adv_unregister_now(unreg_iface, adv_id, "display_off_downshift");
+                schedule_a319_bb15_adv_start("low_power_fallback", 150, 0u);
+            }
             continue;
         }
         uint8_t cmd_id = 0u;

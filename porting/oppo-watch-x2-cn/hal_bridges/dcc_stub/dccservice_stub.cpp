@@ -6368,6 +6368,20 @@ public:
         return false;
     }
 
+    static void notifyBtShimDisplayState(bool displayOff) {
+        int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (fd < 0) return;
+        struct sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        const size_t nlen = std::strlen(kOafDmBridgeSocketName);
+        addr.sun_path[0] = '\0';
+        std::memcpy(addr.sun_path + 1, kOafDmBridgeSocketName, nlen);
+        const socklen_t alen = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + 1u + nlen);
+        const uint8_t pkt[5] = {'G', 'W', 'D', 'P', static_cast<uint8_t>(displayOff ? 1u : 0u)};
+        (void)sendto(fd, pkt, sizeof(pkt), MSG_NOSIGNAL, reinterpret_cast<const struct sockaddr*>(&addr), alen);
+        close(fd);
+    }
+
     void startWatchfaceIdleMonitor() {
         android::sp<DccStubService> self(this);
         std::thread([self]() {
@@ -6400,6 +6414,7 @@ public:
             int64_t lastInputMs = monotonicMs();
             int64_t lastTimeoutReadMs = 0;
             int64_t cachedTimeoutMs = 15000LL;
+            int64_t idleCheckIntervalMs = cachedTimeoutMs;
             bool wasDisplayOff = true;
 
             for (;;) {
@@ -6408,6 +6423,8 @@ public:
                     if (!wasDisplayOff) {
                         closeInputs();
                         wasDisplayOff = true;
+                        // Immediately downshift any in-flight FAST_60S BLE adv burst to LOW_POWER.
+                        notifyBtShimDisplayState(true);
                         // Immediately notify SensorHubBridge so any lingering foreground UI
                         // optical/temp/baro sensor disables right away on screen-off.
                         self->wakeSensorLooper();
@@ -6433,12 +6450,13 @@ public:
                     openInputs();
                     lastInputMs = monotonicMs();
                     lastTimeoutReadMs = 0;
+                    idleCheckIntervalMs = cachedTimeoutMs;
                 } else if (inputFds.empty()) {
                     openInputs();
                 }
 
                 const int64_t nowMs = monotonicMs();
-                if (lastTimeoutReadMs == 0 || (nowMs - lastTimeoutReadMs) >= 30000LL) {
+                if (lastTimeoutReadMs == 0 || (nowMs - lastTimeoutReadMs) >= 120000LL) {
                     lastTimeoutReadMs = nowMs;
                     const std::string rawTo = readAndroidSetting("system", "screen_off_timeout");
                     if (!rawTo.empty()) {
@@ -6446,12 +6464,15 @@ public:
                         const long long parsed = std::strtoll(rawTo.c_str(), &endp, 10);
                         if (endp != rawTo.c_str() && parsed > 0) {
                             cachedTimeoutMs = std::max<int64_t>(5000LL, std::min<int64_t>(120000LL, parsed));
+                            if (idleCheckIntervalMs < cachedTimeoutMs) {
+                                idleCheckIntervalMs = cachedTimeoutMs;
+                            }
                         }
                     }
                 }
 
                 const int64_t elapsedMs = nowMs - lastInputMs;
-                if (elapsedMs < cachedTimeoutMs) {
+                if (elapsedMs < idleCheckIntervalMs) {
                     const int ifd = dispWatch.fd();
                     std::vector<struct pollfd> pfds;
                     pfds.reserve(inputFds.size() + 1u);
@@ -6461,7 +6482,7 @@ public:
                     if (ifd >= 0) {
                         pfds.push_back(pollfd{ifd, POLLIN, 0});
                     }
-                    const int waitMs = static_cast<int>(std::min<int64_t>(cachedTimeoutMs - elapsedMs, 30000LL));
+                    const int waitMs = static_cast<int>(std::min<int64_t>(idleCheckIntervalMs - elapsedMs, 60000LL));
                     const int prc = pfds.empty()
                         ? 0
                         : poll(pfds.data(), static_cast<nfds_t>(pfds.size()), waitMs);
@@ -6481,6 +6502,7 @@ public:
                         }
                         if (sawInput) {
                             lastInputMs = monotonicMs();
+                            idleCheckIntervalMs = cachedTimeoutMs;
                             // Coalesce high-rate (120Hz) touch swipe bursts with zero busy wakeups.
                             std::this_thread::sleep_for(std::chrono::milliseconds(250));
                             for (int fd : inputFds) {
@@ -6492,7 +6514,7 @@ public:
                     continue;
                 }
 
-                // Full screen_off_timeout elapsed with zero input while display is still ON.
+                // Full idle timeout elapsed with zero input while display is still ON.
                 const std::string qcShow = readAndroidSetting("global", "quick_center_show");
                 std::string winDump;
                 (void)runToolCapture({"/system/bin/dumpsys", "window", "displays"}, &winDump);
@@ -6506,6 +6528,11 @@ public:
                           static_cast<long long>(cachedTimeoutMs),
                           qcShow.empty() ? "0" : qcShow.c_str());
                     self->sleepDisplayForWatchfaceTimeout();
+                    idleCheckIntervalMs = cachedTimeoutMs;
+                } else {
+                    // Non-watchface app (e.g. workout/video/charging) intentionally holds screen ON:
+                    // back off dumpsys polling to 60s until next input or display toggle.
+                    idleCheckIntervalMs = std::max<int64_t>(cachedTimeoutMs, 60000LL);
                 }
                 lastInputMs = monotonicMs();
             }
@@ -6700,6 +6727,7 @@ public:
                 }
                 DisplayOffWatcher dispWatch;
                 bool wasDisplayOff = false;
+                int64_t lastMonitorMs = monotonicMs();
                 for (;;) {
                     dispWatch.ensureWatch();
                     const int ifd = dispWatch.fd();
@@ -6729,17 +6757,25 @@ public:
                         self->ensurePostOobeUxUnlocked("display-on");
                         self->syncGestureAndModeSettings("display-on");
                         syncLiveOafState("display-on", false);
+                        lastMonitorMs = monotonicMs();
                     }
+                    const int64_t nowMs = monotonicMs();
+                    const int64_t elapsedMs = nowMs - lastMonitorMs;
+                    const int waitMs = (elapsedMs >= 120000LL)
+                        ? 120000
+                        : static_cast<int>(std::max<int64_t>(1000LL, 120000LL - elapsedMs));
                     if (ifd >= 0) {
                         struct pollfd pfd{ifd, POLLIN, 0};
-                        int rc = poll(&pfd, 1, 120000);
+                        int rc = poll(&pfd, 1, waitMs);
                         if (rc > 0 && (pfd.revents & POLLIN)) {
                             dispWatch.drainAndRefresh();
                         }
                     } else {
-                        std::this_thread::sleep_for(std::chrono::seconds(120));
+                        std::this_thread::sleep_for(std::chrono::milliseconds(waitMs));
                     }
-                    if (!isDisplayOffGuardActive()) {
+                    const int64_t afterMs = monotonicMs();
+                    if (!isDisplayOffGuardActive() && (afterMs - lastMonitorMs) >= 120000LL) {
+                        lastMonitorMs = afterMs;
                         self->ensurePostOobeUxUnlocked("monitor");
                         self->syncGestureAndModeSettings("monitor");
                         syncLiveOafState("monitor", false);
@@ -6747,8 +6783,23 @@ public:
                 }
             };
 
+            DisplayOffWatcher preOobeDispWatch;
             int stuckSeconds = 0;
             for (;;) {
+                if (stuckSeconds == 0 && isDisplayOffGuardActive()) {
+                    preOobeDispWatch.ensureWatch();
+                    const int pfdFd = preOobeDispWatch.fd();
+                    if (pfdFd >= 0) {
+                        struct pollfd pfd{pfdFd, POLLIN, 0};
+                        int rc = poll(&pfd, 1, -1);
+                        if (rc > 0 && (pfd.revents & POLLIN)) {
+                            (void)preOobeDispWatch.drainAndRefresh();
+                        }
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::seconds(10));
+                    }
+                    continue;
+                }
                 std::this_thread::sleep_for(std::chrono::seconds(1));
                 std::string setupComplete = readAndroidSetting("secure", "user_setup_complete");
                 if (setupComplete == "1") {
@@ -7083,6 +7134,7 @@ private:
             HwChannelState stHr{};
             HwChannelState stBaro{};
             HwChannelState stTemp{};
+            HwChannelState stStep{};
             if (sOffbody) {
                 stOffbody.requested = true;
                 android::status_t rc = queue->enableSensor(sOffbody);
@@ -7091,7 +7143,9 @@ private:
                       sOffbody->isWakeUpSensor() ? 1 : 0, rc);
             }
             if (sStepCounter) {
+                stStep.requested = true;
                 android::status_t rc = queue->enableSensor(sStepCounter);
+                stStep.noteEnableResult(rc == android::OK);
                 ALOGI("SensorHubBridge: enable(StepCounter) rc=%d", rc);
             }
             bool enAssessmentLead = false;
@@ -7127,6 +7181,7 @@ private:
                 }
 
                 bool wantOffbody = true;
+                bool wantStepCounter = true;
                 bool wantWristTilt = false;
                 bool wantWristDown = false;
                 bool wantHr = false;
@@ -7394,6 +7449,13 @@ private:
                         bgAllowed && (mBgHrEnabled || mBgTempEnabled || mBgSpo2Enabled || mBgOsaEnabled);
                     wantOffbody = !(displayOff && (mSleepModeActive || mTheaterModeActive) &&
                                     !mSportActive && !anyBgOvernightEnabled);
+                    // Pause CHUB StepCounter while confirmed off-wrist (e.g. charging puck / nightstand)
+                    // or during Sleep/Theater screen-off so idle/charging watch takes zero step wakeups.
+                    const bool confirmedOffWrist =
+                        mHasOffbody && (mOnWristState == 0u) && (mOffbodyPendingZeroDeadlineMs == 0);
+                    wantStepCounter = !(displayOff &&
+                                        (confirmedOffWrist || mSleepModeActive || mTheaterModeActive) &&
+                                        !mSportActive);
                     wantWristTilt = isLiftWristAllowedLocked();
                     // Never keep wrist_down (69655, LibType 58) active while display is already OFF.
                     wantWristDown = wantWristTilt && !displayOff;
@@ -7477,6 +7539,7 @@ private:
 
                 // Update requested state for every channel before executing hardware transitions.
                 stOffbody.requested = wantOffbody;
+                stStep.requested = wantStepCounter;
                 stWristTilt.requested = wantWristTilt;
                 stWristDown.requested = wantWristDown;
                 stHr.requested = wantHr;
@@ -7501,6 +7564,7 @@ private:
                     }
                 };
                 disableQueueSensor(sOffbody, stOffbody, "Offbody");
+                disableQueueSensor(sStepCounter, stStep, "StepCounter");
                 disableQueueSensor(sWristTilt, stWristTilt, "wrist_tilt_gesture");
                 disableQueueSensor(sWristDown, stWristDown, "wrist_down");
                 disableQueueSensor(sHeartRate, stHr, "HeartRate");
@@ -7558,6 +7622,11 @@ private:
                             ALOGW("SensorHubBridge: Offbody reprime re-enable failed rc=%d (actual=OFF, pending=1)", erc);
                         }
                     }
+                }
+                if (sStepCounter && stStep.pendingEnable()) {
+                    const android::status_t rc = queue->enableSensor(sStepCounter);
+                    stStep.noteEnableResult(rc == android::OK);
+                    ALOGI("SensorHubBridge: StepCounter hardware -> %s (rc=%d)", stStep.actual ? "ON" : "OFF", rc);
                 }
                 if (sWristTilt && stWristTilt.pendingEnable()) {
                     const android::status_t rc = queue->enableSensor(sWristTilt);

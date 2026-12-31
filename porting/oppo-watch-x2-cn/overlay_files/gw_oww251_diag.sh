@@ -218,6 +218,9 @@ snapshot() {
 }
 
 OOBE_LOCK_DIR="/dev/.oww251_oobe_lock"
+OOBE_DONE_FLAG="/dev/.oww251_oobe_done"
+VIB_DONE_FLAG="/dev/.oww251_vib_synced"
+LAST_VIB_LEVEL=""
 NFC_DONE_FLAG="/dev/.oww251_nfc_disabled"
 WIFI_MODS_FLAG="/dev/.oww251_wifi_mods_checked"
 BAKASU_DONE_FLAG="/dev/.oww251_bakasu_checked"
@@ -557,6 +560,7 @@ sync_vibrator_intensity() {
     # VibratorService intensity tiers (1=LOW, 2=MEDIUM, 3=HIGH) and ensure haptic feedback
     # is enabled so SM-L705F CS40L26 vibrations feel crisp across UI, notifications & calls.
     lvl="$(/system/bin/cmd settings get system vibrator_level 2>/dev/null | tr -d '\r\n' || true)"
+    [ -n "$LAST_VIB_LEVEL" ] && [ "${lvl:-_unset}" = "$LAST_VIB_LEVEL" ] && return 0
     case "$lvl" in
         0) hi=1; ni=2; ri=2 ;;
         1) hi=2; ni=2; ri=3 ;;
@@ -573,6 +577,8 @@ sync_vibrator_intensity() {
     [ "$cur_ri" = "$ri" ] || /system/bin/cmd settings put system ring_vibration_intensity "$ri" >/dev/null 2>&1 || true
     [ "$cur_he" = "1" ] || /system/bin/cmd settings put system haptic_feedback_enabled 1 >/dev/null 2>&1 || true
     [ "$cur_vr" = "1" ] || /system/bin/cmd settings put system vibrate_when_ringing 1 >/dev/null 2>&1 || true
+    LAST_VIB_LEVEL="${lvl:-_unset}"
+    touch "$VIB_DONE_FLAG" 2>/dev/null || true
 }
 
 mirror_crashes_to_cache() {
@@ -873,6 +879,7 @@ start_auto_hw_touch_collector() {
 }
 
 enable_oobe_skip_mcu() {
+    [ -f "$OOBE_DONE_FLAG" ] && return 0
     mkdir "$OOBE_LOCK_DIR" 2>/dev/null || return 0
     rc=1
     silence_nfc_erpc_crash || true
@@ -896,6 +903,7 @@ enable_oobe_skip_mcu() {
     fi
     cur="$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || true)"
     if [ "$cur" = "1" ]; then
+        [ -f "$NFC_DONE_FLAG" ] && [ "$setup_done" = "1" ] && touch "$OOBE_DONE_FLAG" 2>/dev/null || true
         rmdir "$OOBE_LOCK_DIR" 2>/dev/null || true
         return 0
     fi
@@ -915,6 +923,7 @@ enable_oobe_skip_mcu() {
                 echo "--- [OOBE MCU Skip] Done (oobe_skip_update_mcu=$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || echo ?)) ---"
             } >> "$LOG"
             sync 2>/dev/null || true
+            [ -f "$NFC_DONE_FLAG" ] && [ "$setup_done" = "1" ] && touch "$OOBE_DONE_FLAG" 2>/dev/null || true
             rc=0
         fi
     fi
@@ -925,7 +934,11 @@ enable_oobe_skip_mcu() {
 ensure_adb_5555
 ensure_wifi_modules
 ensure_virtual_bezel || true
-snapshot "T+0s (early core)"
+if [ -f /cache/.gw_want_boot_logcat ]; then
+    snapshot "T+0s (early core)"
+else
+    log_hdr "Boot started (lightweight daily mode; touch /cache/.gw_want_boot_logcat for full snapshots)"
+fi
 
 # Fast watcher: set oobe_skip_update_mcu=1, enable virtual bezel (bezel_enable,1),
 # whitelist HeyTap BT/OAF packages from Doze, unlock upper-key Home, enable clean NFC,
@@ -935,8 +948,8 @@ snapshot "T+0s (early core)"
 # and mirror grab_hw_touch_logs.sh on boot_completed.
 (
     i=0
-    while [ "$i" -lt 120 ]; do
-        enable_oobe_skip_mcu || true
+    while [ "$i" -lt 45 ]; do
+        [ -f "$OOBE_DONE_FLAG" ] || enable_oobe_skip_mcu || true
         disable_rtos_powersaver || true
         ensure_bt_doze_keepalive || true
         ensure_virtual_bezel || true
@@ -949,16 +962,20 @@ snapshot "T+0s (early core)"
         ensure_watch_photo_picker_app || true
         ensure_watch_key_remap_app || true
         ensure_watch_minimal_mode_app || true
-        sync_vibrator_intensity || true
+        [ -f "$VIB_DONE_FLAG" ] || sync_vibrator_intensity || true
         if [ -f "$NFC_DONE_FLAG" ] && [ -f "$RTOS_PS_DONE_FLAG" ] && [ -f "$BT_KEEPALIVE_DONE_FLAG" ] && \
            [ -f "$BEZEL_DONE_FLAG" ] && [ -f "$BAKASU_DONE_FLAG" ] && [ -f "$MT_DONE_FLAG" ] && \
            [ -f "$BACK_DONE_FLAG" ] && [ -f "$BEZEL_APP_DONE_FLAG" ] && [ -f "$LOGREC_APP_DONE_FLAG" ] && \
            [ -f "$ENGMENU_APP_DONE_FLAG" ] && [ -f "$PHOTOPICKER_APP_DONE_FLAG" ] && \
            [ -f "$KEYREMAP_APP_DONE_FLAG" ] && [ -f "$MINIMALMODE_APP_DONE_FLAG" ] && \
-           [ "$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || true)" = "1" ]; then
+           [ -f "$VIB_DONE_FLAG" ] && [ -f "$OOBE_DONE_FLAG" ]; then
             break
         fi
-        sleep 1
+        if [ "$i" -lt 10 ]; then
+            sleep 1
+        else
+            sleep 3
+        fi
         i=$((i + 1))
     done
 ) >/dev/null 2>&1 &
@@ -984,7 +1001,9 @@ for delay in 5 10 15 30 60; do
     configure_x3_tools || true
     start_auto_hw_touch_collector || true
     mirror_crashes_to_cache || true
-    snapshot "T+${delay}s step"
+    if [ -f /cache/.gw_want_boot_logcat ]; then
+        snapshot "T+${delay}s step"
+    fi
 done
 
 # Ensure optional automatic hardware/touch log bundle finishes cleanly
@@ -1001,6 +1020,9 @@ while true; do
     fi
     sleep 600
     [ "$(cat /dev/.oww251_display_off 2>/dev/null | tr -d '\r\n' || echo 0)" = "1" ] && continue
+    if [ -d /sys/class/net/wlan0 ] && command -v iw >/dev/null 2>&1; then
+        iw dev wlan0 set power_save on >/dev/null 2>&1 || true
+    fi
     sync_vibrator_intensity || true
     mirror_crashes_to_cache || true
 done
