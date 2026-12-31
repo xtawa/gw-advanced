@@ -3109,13 +3109,13 @@ def test_x3_oww261_a318_port_invariants_and_host_bt_units(tmp_path: Path) -> Non
         assert sk["ro.oppo.salemode.state"] == "3"
         assert sk["ro.adb.secure"] == "0"
         assert sk["ro.gw_port.donor"] == "oppo-watch-x3-cn-oww261-11-a.318"
-        assert sk["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.5"
-        assert sk["ro.gw_port.patch"] == "v0.4.5"
+        assert sk["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.6"
+        assert sk["ro.gw_port.patch"] == "v0.4.6"
 
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.sf.lcd_density"] == "320"
-    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.5"
-    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.5"
+    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.6"
+    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.6"
 
     # No leaked X2 identity strings in donor metadata or prop_patches
     for part in cfg["partitions"].values():
@@ -3180,12 +3180,13 @@ def test_x3_oww261_a318_port_invariants_and_host_bt_units(tmp_path: Path) -> Non
     assert "preadapt_config_a318.json" in build_sh
     assert "gw_oww261_port_a318.rc" in build_sh
     assert "DONOR=oppo-watch-x3-cn-oww261-11-a.318" in build_sh
-    assert "VERSION=oww261-a318-stage2-v0.4.5" in build_sh
+    assert "VERSION=oww261-a318-stage2-v0.4.6" in build_sh
     assert "WatchPhotoPicker.apk" in build_sh
     assert "WatchKeyRemap.apk" in build_sh
     assert "WatchMinimalMode.apk" in build_sh
     assert "reserve_libs" in build_sh
     install_sh = install_sh_path.read_text(encoding="utf-8")
+    assert "/sdcard/oww261_a318_stage2_v0.4.6" in install_sh
     assert "/sdcard/oww261_a318_stage2_v0.4.5" in install_sh
     assert "/sdcard/oww261_a318_stage2_v0.4.4" in install_sh
     assert "/sdcard/oww261_a318_stage2_v0.4.3" in install_sh
@@ -4136,7 +4137,7 @@ def test_x3_oww261_a318_v044_overnight_power_and_sensor_gating(tmp_path: Path) -
     ):
         assert sw in dcc_src, f"Expected v0.4.4 invariant {sw} in dccservice_stub.cpp"
     assert "hdr.version >= 3u" in dcc_src
-    assert "bool enSemHrv = false;" in dcc_src and "bool enSemStress = false;" in dcc_src
+    assert "SemOpticalControlSet semCtrl" in dcc_src and "HwChannelState hrv" in dcc_src and "HwChannelState stress" in dcc_src
     assert "ensureConnectedLocked()" in dcc_src[dcc_src.index("bool disable("):dcc_src.index("bool disable(") + 450]
     for readonly_case in ("case kMcuMsgHrStatsReq:", "case kMcuMsgCombinedStatsReq:", "case kMcuMsgTempDetailReq:"):
         c_idx = dcc_src.index(readonly_case)
@@ -4597,3 +4598,664 @@ def test_x3_oww261_a318_v045_anomaly_and_stability_fixes(tmp_path: Path) -> None
     assert "com.heytap.wearable.notification" in diag_txt
     assert "com.heytap.wearable.ancs" in diag_txt
     assert "baseband_ws=" in diag_txt
+
+
+def test_x3_oww261_a318_v046_fault_injection_and_safety(tmp_path: Path) -> None:
+    """Verify v0.4.6 P0/P1 fixes via real fault-injection tests: SemSensor disable failure & backoff/reconnect,
+    exact deadline poll & timerfd fallback, Sensors21 HardwareStateReconciler AFE preempt-abort & multi-threaded
+    generation concurrency & Light re-prime retry & ECG >10s termination notice, CPU partial-write reverse rollback,
+    NFC NFA failure injection, Binder DeathRecipient workout cleanup, and live zero-wipe shell tests."""
+    import hashlib
+    import os
+    import shutil
+    import subprocess
+
+    gxx = shutil.which("g++")
+    assert gxx is not None
+
+    # ------------------------------------------------------------------
+    # 1. dccservice_stub: SemOpticalControlSet + computeNextSensorPollTimeoutMs + CAP_WAKE_ALARM
+    # ------------------------------------------------------------------
+    dcc_src = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    hw_start = dcc_src.index("// BEGIN GW_V046_HOST_TESTABLE_HARDWARE_STATE")
+    hw_end = dcc_src.index("// END GW_V046_HOST_TESTABLE_HARDWARE_STATE", hw_start) + len("// END GW_V046_HOST_TESTABLE_HARDWARE_STATE")
+    dcc_v46_harness = tmp_path / "test_v046_dcc_hw_state.cpp"
+    dcc_v46_harness.write_text(
+        "#include <algorithm>\n#include <cassert>\n#include <cstdint>\n#include <cstdio>\n"
+        "#include <fstream>\n#include <string>\n#include <vector>\n\n"
+        + dcc_src[hw_start:hw_end] + "\n\n"
+        "int main() {\n"
+        "    // 1a. SemSensor disable failure MUST keep actual==true & pendingDisable()==true (NO false-OFF!),\n"
+        "    //     back off exponentially, reconnect at streak>=2, and clear actual ONLY on confirmed disable!\n"
+        "    SemOpticalControlSet ctrl;\n"
+        "    ctrl.spo2.requested = true;\n"
+        "    ctrl.spo2.noteEnableResult(true);\n"
+        "    assert(ctrl.spo2.actual && !ctrl.spo2.pending() && ctrl.anyActualOn());\n"
+        "    ctrl.spo2.requested = false;\n"
+        "    assert(ctrl.spo2.pendingDisable() && ctrl.anyPendingDisable());\n"
+        "    int disCalls = 0, reconnCalls = 0;\n"
+        "    // Attempt 1 fails -> actual stays TRUE, next retry in 500ms, no reconnect yet\n"
+        "    bool ok1 = ctrl.reconcilePendingDisables(1000, 35, 57, 32,\n"
+        "        [&](int32_t) { ++disCalls; return false; },\n"
+        "        [&]() { ++reconnCalls; return true; });\n"
+        "    assert(!ok1 && disCalls == 1 && reconnCalls == 0);\n"
+        "    assert(ctrl.spo2.actual && ctrl.spo2.pendingDisable() && ctrl.spo2.disableFailStreak == 1u);\n"
+        "    assert(ctrl.nextDisableRetryWaitMs(1000) == 500LL);\n"
+        "    // Before backoff expires (t=1200ms): must NOT hammer IPC\n"
+        "    bool okEarly = ctrl.reconcilePendingDisables(1200, 35, 57, 32,\n"
+        "        [&](int32_t) { ++disCalls; return true; },\n"
+        "        [&]() { ++reconnCalls; return true; });\n"
+        "    assert(!okEarly && disCalls == 1);\n"
+        "    // Attempt 2 at t=1500ms: fails first -> streak>=2 triggers reconnect + immediate retry -> succeeds!\n"
+        "    bool failOnce = true;\n"
+        "    bool ok2 = ctrl.reconcilePendingDisables(1500, 35, 57, 32,\n"
+        "        [&](int32_t) { ++disCalls; if (failOnce) { failOnce = false; return false; } return true; },\n"
+        "        [&]() { ++reconnCalls; return true; });\n"
+        "    assert(ok2 && disCalls == 3 && reconnCalls == 1);\n"
+        "    assert(!ctrl.spo2.actual && !ctrl.anyPendingDisable() && !ctrl.anyActualOn());\n"
+        "    assert(ctrl.nextDisableRetryWaitMs(1500) == -1LL);\n\n"
+        "    // 1b. Exact deadline poll timeout: NO fixed 1000ms active polling for SpO2/HRV/Temp/bg probes;\n"
+        "    //     timerfd_settime failure (!bgTimerArmed) falls back cleanly to nextBgWaitMs!\n"
+        "    ActivePollDeadlineInput idle{};\n"
+        "    idle.nowMs = 10000; idle.hasWakeFd = true; idle.bgTimerArmed = true;\n"
+        "    assert(computeNextSensorPollTimeoutMs(idle) == -1);\n"
+        "    ActivePollDeadlineInput spo2Wait = idle;\n"
+        "    spo2Wait.earliestActiveDeadlineMs = 40000; // 30s left\n"
+        "    assert(computeNextSensorPollTimeoutMs(spo2Wait) == 30000);\n"
+        "    ActivePollDeadlineInput sportLive = idle;\n"
+        "    sportLive.sportActive = true; sportLive.sportLivePushActive = true;\n"
+        "    assert(computeNextSensorPollTimeoutMs(sportLive) == 1000);\n"
+        "    ActivePollDeadlineInput sportPaused = idle;\n"
+        "    sportPaused.sportActive = true; sportPaused.sportLivePushActive = false;\n"
+        "    assert(computeNextSensorPollTimeoutMs(sportPaused) == 15000);\n"
+        "    ActivePollDeadlineInput timerFallback = idle;\n"
+        "    timerFallback.bgTimerArmed = false; timerFallback.nextBgWaitMs = 180000;\n"
+        "    assert(computeNextSensorPollTimeoutMs(timerFallback) == 180000);\n"
+        "    ActivePollDeadlineInput retryWait = idle;\n"
+        "    retryWait.semDisableRetryWaitMs = 500;\n"
+        "    assert(computeNextSensorPollTimeoutMs(retryWait) == 500);\n\n"
+        "    // 1c. CAP_WAKE_ALARM bit 35 parser\n"
+        "    uint64_t eff = 0;\n"
+        "    assert(parseCapWakeAlarmFromProcStatus(\"CapEff:\\t0000000800000000\\n\", &eff) && eff == (1ULL << 35u));\n"
+        "    assert(!parseCapWakeAlarmFromProcStatus(\"CapEff:\\t00000000ffffffff\\n\", &eff));\n"
+        "    std::printf(\"[PASS] v0.4.6 DCC SemOpticalControlSet + exact poll deadline + CAP_WAKE_ALARM OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    dcc_v46_exe = tmp_path / "test_v046_dcc_hw_state"
+    rc = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror", str(dcc_v46_harness), "-o", str(dcc_v46_exe)], capture_output=True, text=True)
+    assert rc.returncode == 0, f"v0.4.6 dcc hw state test compile failed:\n{rc.stderr}"
+    run = subprocess.run([str(dcc_v46_exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.6 DCC SemOpticalControlSet + exact poll deadline + CAP_WAKE_ALARM OK" in run.stdout
+    for dcc_marker in (
+        "26. Verify v0.4.6",
+        "mSportOwnerBinder",
+        "mSportSessionId",
+        "mDispatchThread",
+        "kMaxPendingDispatches",
+        "opticalBlockedByPendingDisable",
+        "checkEffectiveCapWakeAlarm",
+        "bgTimerArmed",
+    ):
+        assert dcc_marker in dcc_src, f"Missing {dcc_marker} in dccservice_stub.cpp"
+    assert ".detach()" not in dcc_src[dcc_src.index("void scheduleDynamicResponseAsync"):dcc_src.index("void scheduleDynamicResponseAsync") + 2500], \
+        "scheduleDynamicResponseAsync must NOT spawn detached std::thread per message"
+
+    # ------------------------------------------------------------------
+    # 2. sensors21_bridge_service: HardwareStateReconciler fault injection + concurrency + Light retry + ECG notice
+    # ------------------------------------------------------------------
+    sens_src = (BRIDGES_DIR / "sensors_bridge" / "sensors21_bridge_service.cpp").read_text(encoding="utf-8")
+    sf_start = sens_src.index("// BEGIN GW_V044_HOST_TESTABLE_SENSOR_FILTER")
+    sf_end = sens_src.index("// END GW_V044_HOST_TESTABLE_SENSOR_FILTER", sf_start) + len("// END GW_V044_HOST_TESTABLE_SENSOR_FILTER")
+    lc_start = sens_src.index("// BEGIN GW_V045_HOST_TESTABLE_SENSOR_LIFECYCLE")
+    lc_end = sens_src.index("// END GW_V045_HOST_TESTABLE_SENSOR_LIFECYCLE", lc_start) + len("// END GW_V045_HOST_TESTABLE_SENSOR_LIFECYCLE")
+    rec_start = sens_src.index("// BEGIN GW_V046_HOST_TESTABLE_HW_RECONCILER")
+    rec_end = sens_src.index("// END GW_V046_HOST_TESTABLE_HW_RECONCILER", rec_start) + len("// END GW_V046_HOST_TESTABLE_HW_RECONCILER")
+    sens_v46_harness = tmp_path / "test_v046_sensors_reconciler.cpp"
+    sens_v46_harness.write_text(
+        "#include <algorithm>\n#include <atomic>\n#include <cassert>\n#include <chrono>\n"
+        "#include <cstdint>\n#include <cstdio>\n#include <cstring>\n#include <fcntl.h>\n"
+        "#include <functional>\n#include <map>\n#include <mutex>\n#include <string>\n"
+        "#include <thread>\n#include <unistd.h>\n#include <vector>\n\n"
+        "constexpr int32_t kSamsungEcgSensorType = 69669;\n"
+        "constexpr int32_t kVirtualOppoEcgHandle = 0x4f570001;\n"
+        "constexpr int32_t kVirtualOppoPpgG0Handle = 0x4f570002;\n"
+        "constexpr int32_t kVirtualOppoPpgIr0Handle = 0x4f570003;\n"
+        "constexpr int32_t kVirtualOppoPpgR0Handle = 0x4f570004;\n\n"
+        + sens_src[sf_start:sf_end] + "\n\n"
+        + sens_src[lc_start:lc_end] + "\n\n"
+        + sens_src[rec_start:rec_end] + "\n\n"
+        "int main() {\n"
+        "    BridgeHardwareHandles h{10, 11, 12, 13, 14, 15, 16};\n"
+        "    HardwareStateReconciler rec;\n"
+        "    BridgeDesiredHardware d{};\n"
+        "    d.hr = true; d.hrRaw = true; d.light = true;\n"
+        "    rec.updateDesired(h, d);\n\n"
+        "    // 2a. Backend unavailable: zero actual mutations, pending()==true, zero AFE notifications\n"
+        "    int afeCount = 0;\n"
+        "    assert(rec.reconcile([] { return false; }, [](int32_t, bool) { return 0; },\n"
+        "                         [&](bool) { ++afeCount; }, nullptr, nullptr) == HardwareStateReconciler::kErrBackendUnavailable);\n"
+        "    auto s0 = rec.snapshot();\n"
+        "    assert(!s0.hr.actual && s0.hr.pending() && !s0.hrRaw.actual && !s0.light.actual && afeCount == 0);\n\n"
+        "    // Bring backend up -> converges cleanly\n"
+        "    std::map<int32_t, bool> hw;\n"
+        "    auto normalAct = [&](int32_t handle, bool en) -> int32_t { hw[handle] = en; return 0; };\n"
+        "    assert(rec.reconcile([] { return true; }, normalAct, nullptr, nullptr, nullptr) == 0);\n"
+        "    assert(!rec.hasPending() && hw[h.hr] && hw[h.hrRaw] && hw[h.light]);\n\n"
+        "    // 2b. Request ECG while HR disable fails -> MUST ABORT immediately; ECG NEVER enabled; AFE notified OFF!\n"
+        "    d.hr = false; d.hrRaw = false; d.ecg = true;\n"
+        "    rec.updateDesired(h, d);\n"
+        "    bool lastAfe = true;\n"
+        "    int32_t rcPreemptHr = rec.reconcile(\n"
+        "        [] { return true; },\n"
+        "        [&](int32_t handle, bool en) -> int32_t {\n"
+        "            if (handle == h.hr && !en) return -5;\n"
+        "            hw[handle] = en;\n"
+        "            assert(!(hw[h.ecg] && (hw[h.hr] || hw[h.hrRaw])));\n"
+        "            return 0;\n"
+        "        },\n"
+        "        [&](bool a) { lastAfe = a; }, nullptr, nullptr);\n"
+        "    assert(rcPreemptHr == -5 && !hw[h.ecg] && hw[h.hr] && !lastAfe);\n"
+        "    assert(!rec.snapshot().ecg.actual && rec.snapshot().hr.actual && rec.snapshot().ecg.pendingEnable());\n\n"
+        "    // 2c. HR disable succeeds, HR_RAW disable fails -> MUST ABORT immediately; ECG NEVER enabled!\n"
+        "    int32_t rcPreemptRaw = rec.reconcile(\n"
+        "        [] { return true; },\n"
+        "        [&](int32_t handle, bool en) -> int32_t {\n"
+        "            if (handle == h.hrRaw && !en) return -6;\n"
+        "            hw[handle] = en;\n"
+        "            assert(!(hw[h.ecg] && (hw[h.hr] || hw[h.hrRaw])));\n"
+        "            return 0;\n"
+        "        },\n"
+        "        [&](bool a) { lastAfe = a; }, nullptr, nullptr);\n"
+        "    assert(rcPreemptRaw == -6 && !hw[h.ecg] && !hw[h.hr] && hw[h.hrRaw] && !lastAfe);\n\n"
+        "    // Now both HR & HR_RAW can disable -> ECG enables cleanly\n"
+        "    assert(rec.reconcile([] { return true; }, normalAct, [&](bool a) { lastAfe = a; }, nullptr, nullptr) == 0);\n"
+        "    assert(hw[h.ecg] && !hw[h.hr] && !hw[h.hrRaw] && lastAfe && !rec.hasPending());\n\n"
+        "    // 2d. Request HR while ECG disable fails -> MUST ABORT immediately; HR NEVER enabled while ECG is ON!\n"
+        "    d.ecg = false; d.hr = true;\n"
+        "    rec.updateDesired(h, d);\n"
+        "    int32_t rcEcgDisFail = rec.reconcile(\n"
+        "        [] { return true; },\n"
+        "        [&](int32_t handle, bool en) -> int32_t {\n"
+        "            if (handle == h.ecg && !en) return -7;\n"
+        "            hw[handle] = en;\n"
+        "            assert(!(hw[h.ecg] && (hw[h.hr] || hw[h.hrRaw])));\n"
+        "            return 0;\n"
+        "        },\n"
+        "        [&](bool a) { lastAfe = a; }, nullptr, nullptr);\n"
+        "    assert(rcEcgDisFail == -7 && hw[h.ecg] && !hw[h.hr] && lastAfe);\n"
+        "    assert(rec.snapshot().ecg.actual && !rec.snapshot().hr.actual);\n\n"
+        "    // Clean ECG disable -> HR restores\n"
+        "    assert(rec.reconcile([] { return true; }, normalAct, [&](bool a) { lastAfe = a; }, nullptr, nullptr) == 0);\n"
+        "    assert(!hw[h.ecg] && hw[h.hr] && !lastAfe && !rec.hasPending());\n\n"
+        "    // 2e. Light sensor re-prime fault injection: disable fail, transient 2x enable fail, persistent 3x fail\n"
+        "    assert(rec.reprimeLight([] { return true; }, [&](int32_t, bool en) { return en ? 0 : -8; }, nullptr) == -8);\n"
+        "    assert(rec.snapshot().light.actual); // disable failed -> actual stayed TRUE\n"
+        "    int enAttempts = 0;\n"
+        "    assert(rec.reprimeLight([] { return true; },\n"
+        "        [&](int32_t handle, bool en) -> int32_t {\n"
+        "            if (!en) { hw[handle] = false; return 0; }\n"
+        "            ++enAttempts;\n"
+        "            if (enAttempts < 3) return -9;\n"
+        "            hw[handle] = true; return 0;\n"
+        "        }, nullptr) == 0);\n"
+        "    assert(enAttempts == 3 && hw[h.light] && rec.snapshot().light.actual && !rec.snapshot().light.pending());\n"
+        "    // Persistent enable failure leaves light.actual==false & light.pendingEnable()==true -> healed by reconcile()\n"
+        "    assert(rec.reprimeLight([] { return true; },\n"
+        "        [&](int32_t handle, bool en) -> int32_t { if (!en) { hw[handle] = false; return 0; } return -10; }, nullptr) == -10);\n"
+        "    assert(!hw[h.light] && !rec.snapshot().light.actual && rec.snapshot().light.pendingEnable());\n"
+        "    assert(rec.reconcile([] { return true; }, normalAct, nullptr, nullptr, nullptr) == 0);\n"
+        "    assert(hw[h.light] && rec.snapshot().light.actual && !rec.hasPending());\n\n"
+        "    // 2f. Multi-threaded concurrency & rapid screen on/off stress (generation preemption + zero AFE overlap)\n"
+        "    std::mutex hwMtx;\n"
+        "    std::atomic<int> afeOverlapCount{0};\n"
+        "    auto concurrentAct = [&](int32_t handle, bool en) -> int32_t {\n"
+        "        std::lock_guard<std::mutex> lk(hwMtx);\n"
+        "        hw[handle] = en;\n"
+        "        if (hw[h.ecg] && (hw[h.hr] || hw[h.hrRaw])) afeOverlapCount.fetch_add(1);\n"
+        "        return 0;\n"
+        "    };\n"
+        "    auto shortSleep = [](uint32_t) { std::this_thread::sleep_for(std::chrono::microseconds(200)); };\n"
+        "    std::vector<std::thread> workers;\n"
+        "    for (int t = 0; t < 4; ++t) {\n"
+        "        workers.emplace_back([&, t]() {\n"
+        "            for (int iter = 0; iter < 30; ++iter) {\n"
+        "                BridgeDesiredHardware nd{};\n"
+        "                const int mode = (iter + t) % 4;\n"
+        "                nd.ecg = (mode == 1);\n"
+        "                nd.hr = (mode == 2);\n"
+        "                nd.hrRaw = (mode == 3);\n"
+        "                nd.rotVec = ((iter % 2) == 0);\n"
+        "                nd.light = ((iter % 3) != 0);\n"
+        "                rec.updateDesired(h, nd);\n"
+        "                (void)rec.reconcile([] { return true; }, concurrentAct, nullptr, nullptr, shortSleep);\n"
+        "            }\n"
+        "        });\n"
+        "    }\n"
+        "    for (auto& w : workers) w.join();\n"
+        "    // Final reconcile guarantees exact convergence with simulated hardware state!\n"
+        "    assert(rec.reconcile([] { return true; }, concurrentAct, nullptr, nullptr, nullptr) == 0);\n"
+        "    assert(afeOverlapCount.load() == 0);\n"
+        "    auto sFinal = rec.snapshot();\n"
+        "    assert(!sFinal.anyPending());\n"
+        "    assert(sFinal.ecg.actual == hw[h.ecg] && sFinal.hr.actual == hw[h.hr] &&\n"
+        "           sFinal.hrRaw.actual == hw[h.hrRaw] && sFinal.rotVec.actual == hw[h.rotVec] &&\n"
+        "           sFinal.light.actual == hw[h.light]);\n"
+        "    assert(!(hw[h.ecg] && (hw[h.hr] || hw[h.hrRaw])));\n\n"
+        "    // 2g. ECG >10s screen-off emits exactly one termination notice; <=10s brief blank emits zero!\n"
+        "    constexpr int64_t kSec = 1000000000LL;\n"
+        "    VirtualSensorLifecycle lc;\n"
+        "    lc.setEcgSubscribed(true, 10 * kSec, false);\n"
+        "    lc.evaluate(12 * kSec, true);  // brief screen off\n"
+        "    lc.evaluate(18 * kSec, false); // back on in 6s <= 10s -> resumes, NO termination notice\n"
+        "    assert(lc.ecgHwWanted() && !lc.consumePendingEcgTerminationNotice());\n"
+        "    lc.evaluate(20 * kSec, true);  // long screen off\n"
+        "    lc.evaluate(35 * kSec, false); // back on after 15s > 10s -> suspended + ONE termination notice\n"
+        "    assert(!lc.ecgHwWanted() && lc.consumePendingEcgTerminationNotice() && !lc.consumePendingEcgTerminationNotice());\n"
+        "    std::printf(\"[PASS] v0.4.6 HardwareStateReconciler fault-injection & concurrency OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    sens_v46_exe = tmp_path / "test_v046_sensors_reconciler"
+    rc = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror", str(sens_v46_harness), "-lpthread", "-o", str(sens_v46_exe)], capture_output=True, text=True)
+    assert rc.returncode == 0, f"v0.4.6 sensors reconciler test compile failed:\n{rc.stderr}"
+    run = subprocess.run([str(sens_v46_exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.6 HardwareStateReconciler fault-injection & concurrency OK" in run.stdout
+    assert "resetAllForReinit()" in sens_src
+    assert "emitSingleHidlEventFromPumpThread" in sens_src
+
+    # ------------------------------------------------------------------
+    # 3. composer_drm_bridge: CpuPowerProfileController partial write failure rollback & cache invalidation
+    # ------------------------------------------------------------------
+    comp_src = (BRIDGES_DIR / "composer_drm_bridge" / "composer_drm_bridge.cpp").read_text(encoding="utf-8")
+    cp_start = comp_src.index("// BEGIN GW_V045_HOST_TESTABLE_CPU_PROFILE")
+    cp_end = comp_src.index("// END GW_V045_HOST_TESTABLE_CPU_PROFILE", cp_start) + len("// END GW_V045_HOST_TESTABLE_CPU_PROFILE")
+    comp_v46_harness = tmp_path / "test_v046_cpu_rollback.cpp"
+    comp_v46_harness.write_text(
+        "#include <algorithm>\n#include <cassert>\n#include <cerrno>\n#include <cstdio>\n"
+        "#include <cstdlib>\n#include <fcntl.h>\n#include <fstream>\n#include <string>\n"
+        "#include <sys/stat.h>\n#include <unistd.h>\n#include <vector>\n\n"
+        + comp_src[cp_start:cp_end] + "\n\n"
+        "static void writeFile(const std::string& p, const std::string& s) {\n"
+        "    std::ofstream o(p, std::ios::out | std::ios::trunc); o << s << \"\\n\";\n"
+        "}\n"
+        "static std::string readFile(const std::string& p) {\n"
+        "    std::string out; assert(CpuPowerProfileController::readToken(p, &out)); return out;\n"
+        "}\n"
+        "int main(int argc, char** argv) {\n"
+        "    assert(argc == 2);\n"
+        "    const std::string dir = argv[1];\n"
+        "    CpuProfilePaths p;\n"
+        "    p.policy4ScalingMax = dir + \"/scaling_max_freq\";\n"
+        "    p.policy4CpuinfoMax = dir + \"/cpuinfo_max_freq\";\n"
+        "    p.policy4CpuinfoMin = dir + \"/cpuinfo_min_freq\";\n"
+        "    p.policy0RelatedCpus = dir + \"/related_cpus\";\n"
+        "    p.cpuPresent = dir + \"/present\";\n"
+        "    p.topAppCpus = dir + \"/top_app_cpus\";\n"
+        "    p.foregroundCpus = dir + \"/fg_cpus\";\n"
+        "    p.baselineCache = dir + \"/baseline_cache\";\n"
+        "    writeFile(p.policy4ScalingMax, \"1200000\");\n"
+        "    writeFile(p.policy4CpuinfoMax, \"1600000\");\n"
+        "    writeFile(p.policy4CpuinfoMin, \"400000\");\n"
+        "    writeFile(p.policy0RelatedCpus, \"0 1 2 3\");\n"
+        "    writeFile(p.cpuPresent, \"0-7\");\n"
+        "    writeFile(p.topAppCpus, \"0-7\");\n"
+        "    writeFile(p.foregroundCpus, \"0-5\");\n\n"
+        "    CpuPowerProfileController ctrl(p);\n"
+        "    // First establish displayOn == 1\n"
+        "    auto rInit = ctrl.apply(true);\n"
+        "    assert(rInit.ok && ctrl.lastAppliedDisplayOn() == 1 && !ctrl.anyNodePending());\n"
+        "    // Now make scaling_max_freq read-only so screen-off writes top-app & foreground FIRST, then FAILS!\n"
+        "    assert(chmod(p.policy4ScalingMax.c_str(), 0444) == 0);\n"
+        "    auto rPartial = ctrl.apply(false);\n"
+        "    assert(!rPartial.ok && rPartial.failedPath == p.policy4ScalingMax);\n"
+        "    assert(rPartial.rolledBack && rPartial.rollbackOk);\n"
+        "    // Cache MUST be invalidated (-1) AND cpusets MUST be rolled back to 0-7 / 0-5!\n"
+        "    assert(ctrl.lastAppliedDisplayOn() == -1);\n"
+        "    assert(readFile(p.topAppCpus) == \"0-7\" && readFile(p.foregroundCpus) == \"0-5\");\n"
+        "    assert(ctrl.policy4MaxState().pending());\n"
+        "    // Next screen-on apply(true) MUST NOT skip with skippedNoOp!\n"
+        "    assert(chmod(p.policy4ScalingMax.c_str(), 0644) == 0);\n"
+        "    auto rWake = ctrl.apply(true);\n"
+        "    assert(rWake.ok && !rWake.skippedNoOp && ctrl.lastAppliedDisplayOn() == 1 && !ctrl.anyNodePending());\n"
+        "    assert(readFile(p.policy4ScalingMax) == \"1200000\" && readFile(p.topAppCpus) == \"0-7\" && readFile(p.foregroundCpus) == \"0-5\");\n"
+        "    std::printf(\"[PASS] v0.4.6 CpuPowerProfileController partial-write rollback & cache invalidation OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    comp_v46_exe = tmp_path / "test_v046_cpu_rollback"
+    comp_v46_dir = tmp_path / "cpu_v46_sim"
+    comp_v46_dir.mkdir()
+    rc = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(comp_v46_harness), "-o", str(comp_v46_exe)], capture_output=True, text=True)
+    assert rc.returncode == 0, f"v0.4.6 cpu rollback test compile failed:\n{rc.stderr}"
+    run = subprocess.run([str(comp_v46_exe), str(comp_v46_dir)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.6 CpuPowerProfileController partial-write rollback & cache invalidation OK" in run.stdout
+    assert "bool sendSamsungPowerModeLocked(" in comp_src
+
+    # ------------------------------------------------------------------
+    # 4. nfc_nci_jni_bridge: fault injection for NFA_DisablePolling / NFA_EnablePolling / RF stop/start failures
+    # ------------------------------------------------------------------
+    nfc_inc = tmp_path / "nfc_v46_inc"
+    nfc_inc.mkdir()
+    (nfc_inc / "jni.h").write_text(
+        "#pragma once\n#include <cstdint>\n#include <cstddef>\n"
+        "typedef uint8_t jboolean; typedef int8_t jbyte; typedef int32_t jint; typedef int64_t jlong; typedef int32_t jsize;\n"
+        "#define JNI_FALSE 0\n#define JNI_TRUE 1\n#define JNI_OK 0\n#define JNI_ERR (-1)\n#define JNI_EDETACHED (-2)\n"
+        "#define JNI_VERSION_1_6 0x00010006\n#define JNIEXPORT\n#define JNICALL\n"
+        "struct _jobject {}; typedef _jobject* jobject; struct _jclass : _jobject {}; typedef _jclass* jclass;\n"
+        "struct _jstring : _jobject {}; typedef _jstring* jstring; struct _jarray : _jobject {}; typedef _jarray* jarray;\n"
+        "struct _jbyteArray : _jarray {}; typedef _jbyteArray* jbyteArray; struct _jintArray : _jarray {}; typedef _jintArray* jintArray;\n"
+        "struct _jobjectArray : _jarray {}; typedef _jobjectArray* jobjectArray;\n"
+        "typedef struct _jfieldID* jfieldID; typedef struct _jmethodID* jmethodID;\n"
+        "typedef struct { const char* name; const char* signature; void* fnPtr; } JNINativeMethod;\n"
+        "struct JNIEnv_; typedef JNIEnv_ JNIEnv; struct JavaVM_; typedef JavaVM_ JavaVM;\n"
+        "struct JNINativeInterface_ {\n"
+        "  jclass (*FindClass)(JNIEnv*, const char*); jint (*RegisterNatives)(JNIEnv*, jclass, const JNINativeMethod*, jint);\n"
+        "  jboolean (*ExceptionCheck)(JNIEnv*); void (*ExceptionClear)(JNIEnv*); void (*DeleteLocalRef)(JNIEnv*, jobject);\n"
+        "  jclass (*GetObjectClass)(JNIEnv*, jobject); jobject (*NewGlobalRef)(JNIEnv*, jobject); void (*DeleteGlobalRef)(JNIEnv*, jobject);\n"
+        "  jmethodID (*GetMethodID)(JNIEnv*, jclass, const char*, const char*); jfieldID (*GetFieldID)(JNIEnv*, jclass, const char*, const char*);\n"
+        "  jint (*GetIntField)(JNIEnv*, jobject, jfieldID); void (*SetIntField)(JNIEnv*, jobject, jfieldID, jint);\n"
+        "  jint (*GetArrayLength)(JNIEnv*, jarray); void (*GetByteArrayRegion)(JNIEnv*, jbyteArray, jsize, jsize, jbyte*);\n"
+        "  jbyteArray (*NewByteArray)(JNIEnv*, jsize); void (*SetByteArrayRegion)(JNIEnv*, jbyteArray, jsize, jsize, const jbyte*);\n"
+        "  jintArray (*NewIntArray)(JNIEnv*, jsize); void (*SetIntArrayRegion)(JNIEnv*, jintArray, jsize, jsize, const jint*);\n"
+        "  jobject (*NewObject)(JNIEnv*, jclass, jmethodID, ...); void (*CallVoidMethod)(JNIEnv*, jobject, jmethodID, ...);\n"
+        "  const char* (*GetStringUTFChars)(JNIEnv*, jstring, jboolean*); void (*ReleaseStringUTFChars)(JNIEnv*, jstring, const char*);\n"
+        "};\n"
+        "struct JNIEnv_ {\n"
+        "  const JNINativeInterface_* f;\n"
+        "  jclass FindClass(const char* n) { return f->FindClass(this, n); }\n"
+        "  jint RegisterNatives(jclass c, const JNINativeMethod* m, jint k) { return f->RegisterNatives(this, c, m, k); }\n"
+        "  jboolean ExceptionCheck() { return f->ExceptionCheck(this); } void ExceptionClear() { f->ExceptionClear(this); }\n"
+        "  void DeleteLocalRef(jobject o) { f->DeleteLocalRef(this, o); }\n"
+        "  jclass GetObjectClass(jobject o) { return f->GetObjectClass(this, o); }\n"
+        "  jobject NewGlobalRef(jobject o) { return f->NewGlobalRef(this, o); } void DeleteGlobalRef(jobject o) { f->DeleteGlobalRef(this, o); }\n"
+        "  jmethodID GetMethodID(jclass c, const char* n, const char* s) { return f->GetMethodID(this, c, n, s); }\n"
+        "  jfieldID GetFieldID(jclass c, const char* n, const char* s) { return f->GetFieldID(this, c, n, s); }\n"
+        "  jint GetIntField(jobject o, jfieldID id) { return f->GetIntField(this, o, id); }\n"
+        "  void SetIntField(jobject o, jfieldID id, jint v) { f->SetIntField(this, o, id, v); }\n"
+        "  void SetLongField(jobject, jfieldID, jlong) {}\n"
+        "  void SetObjectField(jobject, jfieldID, jobject) {}\n"
+        "  jint GetArrayLength(jarray a) { return f->GetArrayLength ? f->GetArrayLength(this, a) : 0; }\n"
+        "  void GetByteArrayRegion(jbyteArray a, jsize s, jsize l, jbyte* b) { if (f->GetByteArrayRegion) f->GetByteArrayRegion(this, a, s, l, b); }\n"
+        "  jbyteArray NewByteArray(jsize l) { return f->NewByteArray ? f->NewByteArray(this, l) : nullptr; }\n"
+        "  void SetByteArrayRegion(jbyteArray a, jsize s, jsize l, const jbyte* b) { if (f->SetByteArrayRegion) f->SetByteArrayRegion(this, a, s, l, b); }\n"
+        "  jintArray NewIntArray(jsize l) { return f->NewIntArray ? f->NewIntArray(this, l) : nullptr; }\n"
+        "  void SetIntArrayRegion(jintArray a, jsize s, jsize l, const jint* b) { if (f->SetIntArrayRegion) f->SetIntArrayRegion(this, a, s, l, b); }\n"
+        "  jobjectArray NewObjectArray(jsize, jclass, jobject) { return nullptr; }\n"
+        "  void SetObjectArrayElement(jobjectArray, jsize, jobject) {}\n"
+        "  jstring NewStringUTF(const char*) { return nullptr; }\n"
+        "  template<typename... A> jobject NewObject(jclass c, jmethodID m, A...) { return f->NewObject ? f->NewObject(this, c, m) : nullptr; }\n"
+        "  template<typename... A> void CallVoidMethod(jobject o, jmethodID m, A...) { if (f->CallVoidMethod) f->CallVoidMethod(this, o, m); }\n"
+        "  const char* GetStringUTFChars(jstring s, jboolean* c) { return f->GetStringUTFChars ? f->GetStringUTFChars(this, s, c) : \"\"; }\n"
+        "  void ReleaseStringUTFChars(jstring s, const char* c) { if (f->ReleaseStringUTFChars) f->ReleaseStringUTFChars(this, s, c); }\n"
+        "};\n"
+        "struct JNIInvokeInterface_ { jint (*GetEnv)(JavaVM*, void**, jint); jint (*AttachCurrentThread)(JavaVM*, void**, void*); jint (*DetachCurrentThread)(JavaVM*); };\n"
+        "struct JavaVM_ {\n"
+        "  const JNIInvokeInterface_* f;\n"
+        "  jint GetEnv(void** p, jint v) { return f->GetEnv(this, p, v); }\n"
+        "  jint AttachCurrentThread(void** p, void* a) { return f->AttachCurrentThread ? f->AttachCurrentThread(this, p, a) : JNI_OK; }\n"
+        "  jint DetachCurrentThread() { return f->DetachCurrentThread ? f->DetachCurrentThread(this) : JNI_OK; }\n"
+        "};\n"
+        "extern \"C\" jint JNI_OnLoad(JavaVM* vm, void* reserved);\n",
+        encoding="utf-8",
+    )
+    nfc_v46_driver = tmp_path / "test_v046_nfc_faults.cpp"
+    nfc_v46_driver.write_text(
+        "#include <jni.h>\n#include <cassert>\n#include <cstdint>\n#include <cstdio>\n#include <map>\n#include <string>\n#include <vector>\n"
+        "struct tHAL_NFC_ENTRY {}; struct tNFA_DM_CBACK_DATA { uint8_t status; };\n"
+        "struct tNFA_CONN_EVT_DATA { uint8_t status; }; struct tNFA_EE_CBACK_DATA { uint8_t status; }; struct tNFA_EE_INFO {};\n"
+        "using tNFA_DM_CBACK = void (*)(uint8_t, tNFA_DM_CBACK_DATA*);\n"
+        "using tNFA_CONN_CBACK = void (*)(uint8_t, tNFA_CONN_EVT_DATA*);\n"
+        "using tNFA_EE_CBACK = void (*)(uint8_t, tNFA_EE_CBACK_DATA*);\n"
+        "class NfcAdaptation { public: static NfcAdaptation& GetInstance(); void Initialize(); void Finalize(); tHAL_NFC_ENTRY* GetHalEntryFuncs(); void FactoryReset(); void DeviceShutdown(); };\n"
+        "static tHAL_NFC_ENTRY gHal{};\n"
+        "NfcAdaptation& NfcAdaptation::GetInstance() { static NfcAdaptation s; return s; }\n"
+        "void NfcAdaptation::Initialize() {} void NfcAdaptation::Finalize() {} tHAL_NFC_ENTRY* NfcAdaptation::GetHalEntryFuncs() { return &gHal; } void NfcAdaptation::FactoryReset() {} void NfcAdaptation::DeviceShutdown() {}\n"
+        "static tNFA_DM_CBACK gDmCb = nullptr; static tNFA_CONN_CBACK gConnCb = nullptr; static tNFA_EE_CBACK gEeCb = nullptr;\n"
+        "static std::vector<std::string> gLog;\n"
+        "static bool gFailDisablePoll = false, gFailEnablePoll = false, gFailStopRf = false, gFailStartRf = false;\n"
+        "void NFA_Init(tHAL_NFC_ENTRY*) {}\n"
+        "uint8_t NFA_Enable(tNFA_DM_CBACK dm, tNFA_CONN_CBACK cn) { gDmCb = dm; gConnCb = cn; if (dm) { tNFA_DM_CBACK_DATA d{0}; dm(0, &d); } return 0; }\n"
+        "uint8_t NFA_Disable(bool) { if (gDmCb) { tNFA_DM_CBACK_DATA d{0}; gDmCb(1, &d); } return 0; }\n"
+        "uint8_t NFA_SetConfig(uint8_t, uint8_t, uint8_t*) { return 0; } uint8_t NFA_GetConfig(uint8_t, uint8_t*) { return 0; }\n"
+        "uint8_t NFA_EeRegister(tNFA_EE_CBACK cb) { gEeCb = cb; return 0; } uint8_t NFA_EeDeregister(tNFA_EE_CBACK) { return 0; }\n"
+        "uint8_t NFA_EeGetInfo(uint8_t* n, tNFA_EE_INFO*) { if (n) *n = 0; return 0; }\n"
+        "uint8_t NFA_EeUpdateNow() { if (gEeCb) { tNFA_EE_CBACK_DATA d{0}; gEeCb(16, &d); } return 0; }\n"
+        "uint8_t NFA_EeAddAidRouting(uint16_t, uint8_t, uint8_t*, uint8_t, uint8_t) { return 0; }\n"
+        "uint8_t NFA_EeRemoveAidRouting(uint8_t, uint8_t*) { return 0; }\n"
+        "uint8_t NFA_EeSetDefaultTechRouting(uint16_t, uint16_t, uint16_t, uint16_t, uint16_t, uint16_t, uint16_t) { return 0; }\n"
+        "uint8_t NFA_EeClearDefaultTechRouting(uint16_t, uint16_t) { return 0; }\n"
+        "uint8_t NFA_EeSetDefaultProtoRouting(uint16_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t) { return 0; }\n"
+        "uint8_t NFA_EeClearDefaultProtoRouting(uint16_t, uint8_t) { return 0; }\n"
+        "uint8_t NFA_EnablePolling(uint16_t) { gLog.push_back(\"ENABLE_POLL\"); if (gFailEnablePoll) return 3; if (gConnCb) { tNFA_CONN_EVT_DATA d{0}; gConnCb(0, &d); } return 0; }\n"
+        "uint8_t NFA_DisablePolling() { gLog.push_back(\"DISABLE_POLL\"); if (gFailDisablePoll) return 3; if (gConnCb) { tNFA_CONN_EVT_DATA d{0}; gConnCb(1, &d); } return 0; }\n"
+        "uint8_t NFA_EnableListening() { return 0; } uint8_t NFA_DisableListening() { return 0; }\n"
+        "uint8_t NFA_StartRfDiscovery() { gLog.push_back(\"START_DISC\"); if (gFailStartRf) return 3; if (gConnCb) { tNFA_CONN_EVT_DATA d{0}; gConnCb(30, &d); } return 0; }\n"
+        "uint8_t NFA_StopRfDiscovery() { gLog.push_back(\"STOP_DISC\"); if (gFailStopRf) return 3; if (gConnCb) { tNFA_CONN_EVT_DATA d{0}; gConnCb(31, &d); } return 0; }\n"
+        "uint8_t NFA_Select(uint8_t, uint8_t, uint8_t) { return 0; } uint8_t NFA_Deactivate(bool) { return 0; }\n"
+        "uint8_t NFA_SendRawFrame(uint8_t*, uint16_t, uint16_t) { return 0; } uint8_t NFA_GetNCIVersion() { return 0x20; }\n"
+        "uint16_t NFA_GetAidTableSize() { return 1024; } uint16_t NFA_GetRemainingAidTableSize() { return 1024; }\n"
+        "uint8_t NFA_SetPowerSubStateForScreenState(uint8_t st) { gLog.push_back(\"PWR_\" + std::to_string(st)); return 0; }\n"
+        "uint8_t NFA_RwDetectNDef() { return 0; } uint8_t NFA_RwReadNDef() { return 0; } uint8_t NFA_RwWriteNDef(uint8_t*, uint32_t) { return 0; }\n"
+        "uint8_t NFA_RwPresenceCheck(uint8_t) { return 0; } uint8_t NFA_RwFormatTag() { return 0; } uint8_t NFA_RwSetTagReadOnly(bool) { return 0; }\n"
+        "uint8_t NFA_EeAddSystemCodeRouting(uint16_t, uint16_t, uint8_t) { return 0; } uint8_t NFA_EeRemoveSystemCodeRouting(uint16_t) { return 0; }\n"
+        "uint8_t NFA_EeAddT4tNfceeRouting(uint16_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t) { return 0; } uint8_t NFA_EeClearT4tNfceeRouting(uint16_t) { return 0; }\n"
+        "static std::map<std::string, std::map<std::string, void*>> gReg; static std::vector<std::string> gCls;\n"
+        "static jclass mFind(JNIEnv*, const char* n) { gCls.emplace_back(n); return reinterpret_cast<jclass>(static_cast<uintptr_t>(gCls.size())); }\n"
+        "static jint mReg(JNIEnv*, jclass c, const JNINativeMethod* m, jint n) { const auto& cn = gCls.at(reinterpret_cast<uintptr_t>(c) - 1u); for (jint i = 0; i < n; ++i) gReg[cn][std::string(m[i].name) + m[i].signature] = m[i].fnPtr; return JNI_OK; }\n"
+        "static jboolean mEx(JNIEnv*) { return JNI_FALSE; } static void mClr(JNIEnv*) {} static void mDel(JNIEnv*, jobject) {}\n"
+        "static jclass mCls(JNIEnv*, jobject) { return reinterpret_cast<jclass>(1); } static jobject mNewG(JNIEnv*, jobject o) { return o; }\n"
+        "static jmethodID mMid(JNIEnv*, jclass, const char*, const char*) { return reinterpret_cast<jmethodID>(1); }\n"
+        "static jfieldID mFid(JNIEnv*, jclass, const char*, const char*) { return reinterpret_cast<jfieldID>(1); }\n"
+        "static jint mGetI(JNIEnv*, jobject, jfieldID) { return 0; } static void mSetI(JNIEnv*, jobject, jfieldID, jint) {} static void mCall(JNIEnv*, jobject, jmethodID, ...) {}\n"
+        "static JNINativeInterface_ gEF{}; static JNIEnv_ gE{&gEF};\n"
+        "static jint mGetEnv(JavaVM*, void** p, jint) { *p = &gE; return JNI_OK; }\n"
+        "static JNIInvokeInterface_ gVF{mGetEnv, nullptr, nullptr}; static JavaVM_ gV{&gVF};\n"
+        "int main() {\n"
+        "    gEF.FindClass = mFind; gEF.RegisterNatives = mReg; gEF.ExceptionCheck = mEx; gEF.ExceptionClear = mClr;\n"
+        "    gEF.DeleteLocalRef = mDel; gEF.GetObjectClass = mCls; gEF.NewGlobalRef = mNewG; gEF.DeleteGlobalRef = mDel;\n"
+        "    gEF.GetMethodID = mMid; gEF.GetFieldID = mFid; gEF.GetIntField = mGetI; gEF.SetIntField = mSetI; gEF.CallVoidMethod = mCall;\n"
+        "    assert(JNI_OnLoad(&gV, nullptr) == JNI_VERSION_1_6);\n"
+        "    auto& mgr = gReg[\"com/android/nfc/dhimpl/NativeNfcManager\"];\n"
+        "    using InitFn = jboolean (*)(JNIEnv*, jobject);\n"
+        "    using EnDiscFn = void (*)(JNIEnv*, jobject, jint, jboolean, jboolean, jboolean, jboolean, jboolean);\n"
+        "    using DisDiscFn = void (*)(JNIEnv*, jobject);\n"
+        "    using ScrFn = void (*)(JNIEnv*, jobject, jint);\n"
+        "    assert(reinterpret_cast<InitFn>(mgr[\"doInitialize()Z\"])(&gE, nullptr) == JNI_TRUE);\n"
+        "    reinterpret_cast<EnDiscFn>(mgr[\"doEnableDiscovery(IZZZZZ)V\"])(&gE, nullptr, 0x0F, 0, 0, 1, 0, 0);\n"
+        "    // Fault A: NFA_DisablePolling fails on screen-off -> MUST NOT set pollingPausedForScreenOff=true!\n"
+        "    gFailDisablePoll = true; gLog.clear();\n"
+        "    reinterpret_cast<ScrFn>(mgr[\"doSetScreenState(I)V\"])(&gE, nullptr, 0x02);\n"
+        "    gFailDisablePoll = false; gLog.clear();\n"
+        "    reinterpret_cast<ScrFn>(mgr[\"doSetScreenState(I)V\"])(&gE, nullptr, 0x02);\n"
+        "    assert(gLog.size() == 4u && gLog[1] == \"DISABLE_POLL\");\n"
+        "    // Fault B: NFA_EnablePolling fails on screen-on -> MUST RETAIN pollingPausedForScreenOff=true for retry!\n"
+        "    gFailEnablePoll = true; gLog.clear();\n"
+        "    reinterpret_cast<ScrFn>(mgr[\"doSetScreenState(I)V\"])(&gE, nullptr, 0x08);\n"
+        "    assert(gLog.size() == 4u && gLog[2] == \"ENABLE_POLL\");\n"
+        "    gFailEnablePoll = false; gLog.clear();\n"
+        "    reinterpret_cast<ScrFn>(mgr[\"doSetScreenState(I)V\"])(&gE, nullptr, 0x08);\n"
+        "    assert(gLog.size() == 4u && gLog[2] == \"ENABLE_POLL\");\n"
+        "    // Fault C: Reader-only StopRfDiscovery fails on screen-off -> stays unpaused; StartRfDiscovery fails on screen-on -> retries!\n"
+        "    reinterpret_cast<DisDiscFn>(mgr[\"disableDiscovery()V\"])(&gE, nullptr);\n"
+        "    reinterpret_cast<EnDiscFn>(mgr[\"doEnableDiscovery(IZZZZZ)V\"])(&gE, nullptr, 0x0F, 0, 1, 0, 0, 0);\n"
+        "    gFailStopRf = true; gLog.clear();\n"
+        "    reinterpret_cast<ScrFn>(mgr[\"doSetScreenState(I)V\"])(&gE, nullptr, 0x02);\n"
+        "    gFailStopRf = false; gLog.clear();\n"
+        "    reinterpret_cast<ScrFn>(mgr[\"doSetScreenState(I)V\"])(&gE, nullptr, 0x02);\n"
+        "    assert(gLog.size() == 2u && gLog[0] == \"STOP_DISC\");\n"
+        "    gFailStartRf = true; gLog.clear();\n"
+        "    reinterpret_cast<ScrFn>(mgr[\"doSetScreenState(I)V\"])(&gE, nullptr, 0x08);\n"
+        "    assert(gLog.size() == 2u && gLog[1] == \"START_DISC\");\n"
+        "    gFailStartRf = false; gLog.clear();\n"
+        "    reinterpret_cast<ScrFn>(mgr[\"doSetScreenState(I)V\"])(&gE, nullptr, 0x08);\n"
+        "    assert(gLog.size() == 2u && gLog[1] == \"START_DISC\");\n"
+        "    std::printf(\"[PASS] v0.4.6 NFC NFA failure injection & retry state preservation OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    nfc_v46_exe = tmp_path / "test_v046_nfc_faults"
+    nfc_src_path = (BRIDGES_DIR / "nfc_bridge" / "nfc_nci_jni_bridge.cpp").resolve()
+    rc = subprocess.run(
+        [gxx, "-std=c++17", "-Wall", "-Wextra", "-Wno-unused-parameter", "-DGW_NFC_JNI_HOST_TEST",
+         f"-I{nfc_inc}", str(nfc_src_path), str(nfc_v46_driver), "-lpthread", "-o", str(nfc_v46_exe)],
+        capture_output=True, text=True,
+    )
+    assert rc.returncode == 0, f"v0.4.6 nfc fault test compile failed:\n{rc.stderr}"
+    run = subprocess.run([str(nfc_v46_exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.6 NFC NFA failure injection & retry state preservation OK" in run.stdout
+
+    # ------------------------------------------------------------------
+    # 5. Live shell execution fault-injection tests for BOTH apply_patch_a318_v045.sh & apply_patch_a318_v046.sh
+    # ------------------------------------------------------------------
+    patch_v45 = REPO_ROOT / "porting" / "oppo-watch-x3-cn" / "apply_patch_a318_v045.sh"
+    patch_v46 = REPO_ROOT / "porting" / "oppo-watch-x3-cn" / "apply_patch_a318_v046.sh"
+    for pscript in (patch_v45, patch_v46):
+        assert pscript.is_file() and os.access(pscript, os.X_OK), f"{pscript.name} must exist and be executable"
+        assert subprocess.run(["sh", "-n", str(pscript)], capture_output=True, text=True).returncode == 0
+
+    def run_patcher_scenario(
+        script_src: Path,
+        is_v46: bool,
+        gsi_status_mode: str,
+        enable_rc: int = 0,
+        post_enable_status: str = "enabled",
+        extra_args: list[str] | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+        sc_dir = tmp_path / f"sc_{script_src.stem}_{gsi_status_mode}_{enable_rc}_{post_enable_status}"
+        patch_dir = sc_dir / "patch"
+        sdcard_dir = sc_dir / "sdcard"
+        target_dir = sdcard_dir / ("oww261_a318_stage2_v0.4.5" if is_v46 else "oww261_a318_stage2_v0.4.4")
+        dsu_dir = sc_dir / "dsu"
+        tmp_dir = sc_dir / "tmp"
+        mock_bin = sc_dir / "mock_bin"
+        for d in (patch_dir, target_dir, dsu_dir, tmp_dir, mock_bin):
+            d.mkdir(parents=True, exist_ok=True)
+
+        script_copy = patch_dir / script_src.name
+        shutil.copy2(script_src, script_copy)
+
+        v_old_bytes = b"OLD_SYSTEM_IMAGE_PAYLOAD_V045" if is_v46 else b"OLD_SYSTEM_IMAGE_PAYLOAD_V044"
+        v_new_bytes = b"NEW_SYSTEM_IMAGE_PAYLOAD_V046" if is_v46 else b"NEW_SYSTEM_IMAGE_PAYLOAD_V045"
+        v_old_sha = hashlib.sha256(v_old_bytes).hexdigest()
+        v_new_sha = hashlib.sha256(v_new_bytes).hexdigest()
+        sext_bytes = b"SEXT_IMG"
+        prod_bytes = b"PROD_IMG"
+        sext_sha = hashlib.sha256(sext_bytes).hexdigest()
+        prod_sha = hashlib.sha256(prod_bytes).hexdigest()
+
+        (target_dir / "system.img").write_bytes(v_old_bytes)
+        (target_dir / "system_ext.img").write_bytes(sext_bytes)
+        (target_dir / "product.img").write_bytes(prod_bytes)
+        (target_dir / "dsu_install_on_watch.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        wipe_sentinel = sc_dir / "INSTALL_SH_CALLED"
+        (target_dir / "install.sh").write_text(
+            f"#!/bin/sh\ntouch '{wipe_sentinel}'\nexit 0\n", encoding="utf-8",
+        )
+        os.chmod(target_dir / "install.sh", 0o755)
+
+        if is_v46:
+            (patch_dir / "system_a318_v045_to_v046.bdp").write_bytes(v_new_bytes)
+            (patch_dir / "v046_release.env").write_text(
+                f'V045_SYS_SHA="{v_old_sha}"\n'
+                f'V046_SYS_SHA="{v_new_sha}"\n'
+                f'V045_SEXT_SHA="{sext_sha}"\n'
+                f'V045_PROD_SHA="{prod_sha}"\n',
+                encoding="utf-8",
+            )
+        else:
+            # v045 patcher uses hardcoded V044_SYS_SHA; place target already at V045_SYS_SHA to test DSU gates cleanly
+            (target_dir / "system.img").write_bytes(v_new_bytes)
+            (patch_dir / "system_a318_v044_to_v045.bdp").write_bytes(v_new_bytes)
+            (patch_dir / "v045_release.env").write_text(
+                f'V045_SYS_SHA="{v_new_sha}"\n'
+                f'V045_SEXT_SHA="{sext_sha}"\n'
+                f'V045_PROD_SHA="{prod_sha}"\n',
+                encoding="utf-8",
+            )
+
+        applier = patch_dir / "blkdelta_apply"
+        applier.write_text("#!/bin/sh\ncp \"$2\" \"$3\"\n", encoding="utf-8")
+        os.chmod(applier, 0o755)
+
+        gsi_log = sc_dir / "gsi_tool.log"
+        gsi_state = sc_dir / "gsi_enabled_flag"
+        mock_id = mock_bin / "id"
+        mock_id.write_text("#!/bin/sh\nif [ \"$1\" = \"-u\" ]; then echo 0; else echo root; fi\n", encoding="utf-8")
+        os.chmod(mock_id, 0o755)
+        mock_ge = mock_bin / "getenforce"
+        mock_ge.write_text("#!/bin/sh\necho Permissive\n", encoding="utf-8")
+        os.chmod(mock_ge, 0o755)
+        mock_df = mock_bin / "df"
+        mock_df.write_text("#!/bin/sh\necho 'Filesystem 1024-blocks Used Available Capacity Mounted'\necho '/dev/fake 9999999 1000000 8000000 10% /sdcard'\n", encoding="utf-8")
+        os.chmod(mock_df, 0o755)
+        mock_gsi = mock_bin / "gsi_tool"
+        mock_gsi.write_text(
+            "#!/bin/sh\n"
+            f"echo \"$*\" >> '{gsi_log}'\n"
+            "cmd=\"$1\"\n"
+            "case \"$cmd\" in\n"
+            "  status)\n"
+            f"    if [ -f '{gsi_state}' ]; then echo '{post_enable_status}'; exit 0; fi\n"
+            f"    case '{gsi_status_mode}' in\n"
+            "      fail) echo 'binder error' >&2; exit 1 ;;\n"
+            "      unknown) echo 'not running'; exit 0 ;;\n"
+            "      installed) echo 'installed'; exit 0 ;;\n"
+            "    esac\n"
+            "    ;;\n"
+            "  create-partition) cat >/dev/null; exit 0 ;;\n"
+            "  enable)\n"
+            f"    touch '{gsi_state}'\n"
+            f"    exit {enable_rc}\n"
+            "    ;;\n"
+            "  cancel|wipe) exit 0 ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        os.chmod(mock_gsi, 0o755)
+
+        env = os.environ.copy()
+        env["OWW_TEST_PATH_PREFIX"] = str(mock_bin)
+        env["OWW_DSU_INSTALL_DIR"] = str(dsu_dir)
+        env["OWW_SDCARD_ROOT"] = str(sdcard_dir)
+        env["OWW_TMP_ROOT"] = str(tmp_dir)
+        proc = subprocess.run(
+            ["sh", str(script_copy)] + (extra_args or []),
+            env=env, capture_output=True, text=True,
+        )
+        return proc, gsi_log, wipe_sentinel
+
+    for script_src, is_v46 in ((patch_v45, False), (patch_v46, True)):
+        # Case A: gsi_tool status fails -> MUST abort, NEVER wipe, NEVER call install.sh!
+        p_fail, log_fail, sent_fail = run_patcher_scenario(script_src, is_v46, "fail")
+        assert p_fail.returncode != 0, f"{script_src.name} must fail when gsi_tool status fails"
+        assert not sent_fail.exists(), f"{script_src.name} implicitly called install.sh (wipe risk!)"
+        assert "wipe" not in log_fail.read_text(encoding="utf-8")
+
+        # Case B: gsi_tool status unrecognized ("not running") without --wipe -> MUST abort, NEVER call install.sh!
+        p_unk, log_unk, sent_unk = run_patcher_scenario(script_src, is_v46, "unknown")
+        assert p_unk.returncode != 0, f"{script_src.name} must fail on unrecognized gsi_tool status without --wipe"
+        assert not sent_unk.exists(), f"{script_src.name} implicitly called install.sh on unknown status!"
+        assert "wipe" not in log_unk.read_text(encoding="utf-8")
+
+        # Case C: gsi_tool enable --single-boot exits non-zero -> MUST fail and NEVER print [SUCCESS]!
+        p_en_fail, _, sent_en = run_patcher_scenario(script_src, is_v46, "installed", enable_rc=1)
+        assert p_en_fail.returncode != 0 and "[SUCCESS]" not in p_en_fail.stdout
+        assert not sent_en.exists()
+
+        # Case D: gsi_tool enable returns 0, but final gsi_tool status still reports disabled -> MUST fail!
+        p_dis, _, sent_dis = run_patcher_scenario(script_src, is_v46, "installed", enable_rc=0, post_enable_status="disabled")
+        assert p_dis.returncode != 0 and "[SUCCESS]" not in p_dis.stdout
+        assert not sent_dis.exists()
+
+        # Case E: Clean zero-wipe upgrade succeeds, verifies final enabled status, never wipes or calls install.sh!
+        p_ok, log_ok, sent_ok = run_patcher_scenario(script_src, is_v46, "installed", enable_rc=0, post_enable_status="enabled")
+        assert p_ok.returncode == 0, f"{script_src.name} zero-wipe happy path failed:\n{p_ok.stdout}\n{p_ok.stderr}"
+        assert "[SUCCESS]" in p_ok.stdout
+        assert not sent_ok.exists()
+        log_txt = log_ok.read_text(encoding="utf-8")
+        assert "create-partition" in log_txt and "enable --single-boot" in log_txt and "wipe" not in log_txt

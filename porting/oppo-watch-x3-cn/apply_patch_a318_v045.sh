@@ -30,8 +30,12 @@
 # =============================================================================
 set -eu
 
-export PATH=/system/bin:/vendor/bin:/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:/sbin:/usr/bin:/bin
+export PATH="${OWW_TEST_PATH_PREFIX:+${OWW_TEST_PATH_PREFIX}:}/system/bin:/vendor/bin:/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:/sbin:/usr/bin:/bin"
 unset LD_LIBRARY_PATH
+
+DSU_INSTALL_DIR="${OWW_DSU_INSTALL_DIR:-/data/gsi/dsu}"
+SDCARD_ROOT="${OWW_SDCARD_ROOT:-/sdcard}"
+TMP_ROOT="${OWW_TMP_ROOT:-/data/local/tmp}"
 
 FORCE_WIPE=0
 for arg in "$@"; do
@@ -39,8 +43,8 @@ for arg in "$@"; do
         --wipe) FORCE_WIPE=1 ;;
         -h|--help)
             echo "Usage: sh $0 [--wipe]"
-            echo "  Default: preserves existing DSU userdata_gsi (only replaces system_gsi)."
-            echo "  --wipe : wipes existing DSU + userdata_gsi and runs fresh install.sh."
+            echo "  Default: strict ZERO-WIPE mode (requires confirmed existing DSU; never wipes userdata_gsi)."
+            echo "  --wipe : explicitly wipes existing DSU + userdata_gsi and runs clean install.sh."
             exit 0
             ;;
         *)
@@ -63,16 +67,31 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 # Never run inside an active DSU; user must run from stock SM-L705F One UI Watch.
-GSI_STAT="$(gsi_tool status 2>&1 || true)"
-echo "[INFO] Current gsi_tool status: ${GSI_STAT}"
+GSI_RC=0
+GSI_STAT="$(gsi_tool status 2>&1)" || GSI_RC=$?
+echo "[INFO] Current gsi_tool status (rc=${GSI_RC}): ${GSI_STAT}"
 if echo "$GSI_STAT" | grep -qi "running"; then
     echo "[ERROR] Currently booted inside DSU! Please reboot back to stock Samsung One UI Watch first." >&2
     exit 1
 fi
 
+# STRICT ZERO-WIPE GUARD: default mode MUST positively confirm an existing DSU before proceeding.
+# Never fall back to install.sh (--wipe-existing) when gsi_tool status fails or is unrecognized!
+HAS_EXISTING_DSU=0
+if [ "$GSI_RC" -eq 0 ] && echo "$GSI_STAT" | grep -qiE "installed|enabled|disabled" && [ -d "$DSU_INSTALL_DIR" ]; then
+    HAS_EXISTING_DSU=1
+fi
+if [ "$FORCE_WIPE" -eq 0 ] && [ "$HAS_EXISTING_DSU" -ne 1 ]; then
+    echo "[ERROR] Cannot positively confirm an existing DSU installation (gsi_tool rc=${GSI_RC}, dir=${DSU_INSTALL_DIR})." >&2
+    echo "[SAFE]  Refusing implicit wipe / install.sh fallback without explicit --wipe!" >&2
+    echo "[HINT]  If gsid returned a transient error, retry on stock One UI Watch." >&2
+    echo "[HINT]  Only if you intentionally want a clean wipe install, run: sh ${SELF_ABS} --wipe" >&2
+    exit 1
+fi
+
 PATCH_44_45="${SELF_DIR}/system_a318_v044_to_v045.bdp"
 APPLIER_SRC="${SELF_DIR}/blkdelta_apply"
-APPLIER_TMP="/data/local/tmp/oww_blkdelta_apply"
+APPLIER_TMP="${TMP_ROOT}/oww_blkdelta_apply"
 
 V044_SYS_SHA="6ff47e7668a59c7db10fceb43b4bea849464c5edeff90344da48715d7abb1729"
 V043_SEXT_SHA="bf693e97400011d63d6acf79769f67d0c2f4797d317e74920dd5b6a4e4d134bb"
@@ -112,19 +131,19 @@ fi
 # 1. Auto-discover existing X3 A.318 DSU directory on watch (also supports X2->X3 patched folders)
 TARGET_DIR=""
 for cand in \
-    /sdcard/oww261_a318_stage2_v0.4.5 \
-    /sdcard/Download/oww261_a318_stage2_v0.4.5 \
+    "${SDCARD_ROOT}/oww261_a318_stage2_v0.4.5" \
+    "${SDCARD_ROOT}/Download/oww261_a318_stage2_v0.4.5" \
     /storage/emulated/0/oww261_a318_stage2_v0.4.5 \
-    /sdcard/oww261_a318_stage2_v0.4.4 \
-    /sdcard/Download/oww261_a318_stage2_v0.4.4 \
+    "${SDCARD_ROOT}/oww261_a318_stage2_v0.4.4" \
+    "${SDCARD_ROOT}/Download/oww261_a318_stage2_v0.4.4" \
     /storage/emulated/0/oww261_a318_stage2_v0.4.4 \
-    /sdcard/oww261_a318_stage2_v0.4.3 \
-    /sdcard/Download/oww261_a318_stage2_v0.4.3 \
+    "${SDCARD_ROOT}/oww261_a318_stage2_v0.4.3" \
+    "${SDCARD_ROOT}/Download/oww261_a318_stage2_v0.4.3" \
     /storage/emulated/0/oww261_a318_stage2_v0.4.3 \
-    /sdcard/oww251_a319_stage2_v0.4.2 \
-    /sdcard/Download/oww251_a319_stage2_v0.4.2 \
-    /sdcard/oww251_a319_stage2_v0.3.1 \
-    /sdcard/Download/oww251_a319_stage2_v0.3.1 \
+    "${SDCARD_ROOT}/oww251_a319_stage2_v0.4.2" \
+    "${SDCARD_ROOT}/Download/oww251_a319_stage2_v0.4.2" \
+    "${SDCARD_ROOT}/oww251_a319_stage2_v0.3.1" \
+    "${SDCARD_ROOT}/Download/oww251_a319_stage2_v0.3.1" \
     /storage/emulated/0/oww251_a319_stage2_v0.3.1; do
     if [ -f "${cand}/system.img" ] && [ -f "${cand}/system_ext.img" ] && \
        [ -f "${cand}/product.img" ] && [ -f "${cand}/dsu_install_on_watch.sh" ]; then
@@ -134,7 +153,7 @@ for cand in \
 done
 
 if [ -z "$TARGET_DIR" ]; then
-    for cand in /sdcard/* /sdcard/Download/* /sdcard/*/*; do
+    for cand in "${SDCARD_ROOT}"/* "${SDCARD_ROOT}"/Download/* "${SDCARD_ROOT}"/*/*; do
         if [ -f "${cand}/system.img" ] && [ -f "${cand}/dsu_install_on_watch.sh" ] && \
            [ -f "${cand}/MANIFEST.env" ] && \
            grep -qE 'oww261-a318-stage2-v0\.4\.[345]' "${cand}/MANIFEST.env" 2>/dev/null; then
@@ -145,17 +164,13 @@ if [ -z "$TARGET_DIR" ]; then
 fi
 
 if [ -z "$TARGET_DIR" ]; then
-    echo "[ERROR] Cannot find existing oww261_a318_stage2 (v0.4.4) folder on /sdcard!" >&2
-    echo "        Please keep your extracted X3 v0.4.4 folder on /sdcard." >&2
+    echo "[ERROR] Cannot find existing oww261_a318_stage2 (v0.4.4) folder on ${SDCARD_ROOT}!" >&2
+    echo "        Please keep your extracted X3 v0.4.4 folder on ${SDCARD_ROOT}." >&2
     exit 1
 fi
 
-HAS_EXISTING_DSU=0
-if echo "$GSI_STAT" | grep -qiE "installed|enabled|disabled"; then
-    HAS_EXISTING_DSU=1
-fi
 KEEP_USERDATA=0
-if [ "$HAS_EXISTING_DSU" -eq 1 ] && [ "$FORCE_WIPE" -eq 0 ]; then
+if [ "$FORCE_WIPE" -eq 0 ]; then
     KEEP_USERDATA=1
 fi
 
@@ -164,10 +179,8 @@ echo " OPPO Watch X3 (OWW261 A.318) Patcher: v0.4.4 -> v0.4.5"
 echo " Target folder: ${TARGET_DIR}"
 if [ "$KEEP_USERDATA" -eq 1 ]; then
     echo " Install mode : ZERO-WIPE (keeps userdata_gsi: pairing/apps/settings intact!)"
-elif [ "$FORCE_WIPE" -eq 1 ]; then
-    echo " Install mode : CLEAN WIPE (--wipe requested; recreating userdata_gsi)"
 else
-    echo " Install mode : FRESH INSTALL (no existing DSU detected)"
+    echo " Install mode : EXPLICIT CLEAN WIPE (--wipe passed; recreating userdata_gsi)"
 fi
 echo "========================================================================"
 
@@ -209,7 +222,7 @@ fi
 for helper in reboot_to_dsu.sh skip_oobe.sh grab_hw_touch_logs.sh; do
     if [ -f "${SELF_DIR}/${helper}" ]; then
         cp -f "${SELF_DIR}/${helper}" "${TARGET_DIR}/${helper}" 2>/dev/null || true
-        cp -f "${SELF_DIR}/${helper}" "/sdcard/${helper}" 2>/dev/null || true
+        cp -f "${SELF_DIR}/${helper}" "${SDCARD_ROOT}/${helper}" 2>/dev/null || true
     fi
 done
 
@@ -286,7 +299,7 @@ fi
 echo ""
 echo "[PASS] system.img verified at OPPO Watch X3 A.318 v0.4.5!"
 
-# 4. Install into DSU: ZERO-WIPE in-place system_gsi replacement when existing DSU is present
+# 4. Install into DSU: ZERO-WIPE in-place system_gsi replacement by default
 if [ "$KEEP_USERDATA" -eq 1 ]; then
     echo "[INFO] Performing ZERO-WIPE in-place update of system_gsi (${SYS_BYTES} bytes)..."
     echo "[INFO] userdata_gsi, system_ext_gsi, and product_gsi will NOT be erased!"
@@ -312,25 +325,39 @@ if [ "$KEEP_USERDATA" -eq 1 ]; then
     fi
 
     if ! gsi_tool create-partition \
-            --install-dir /data/gsi/dsu/ \
+            --install-dir "${DSU_INSTALL_DIR}/" \
             --partition-name system \
             --size "$SYS_BYTES" < "${TARGET_DIR}/system.img"; then
         echo "" >&2
         echo "[ERROR] Zero-wipe system_gsi replacement failed (likely insufficient free /data space)!" >&2
-        echo "[SAFE]  Your userdata_gsi was NOT wiped! system.img on /sdcard is already patched to v0.4.5." >&2
-        echo "[HINT]  Option A (keep all data): free ~1.9 GiB on /sdcard and re-run this script." >&2
+        echo "[SAFE]  Your userdata_gsi was NOT wiped! system.img on ${SDCARD_ROOT} is already patched to v0.4.5." >&2
+        echo "[HINT]  Option A (keep all data): free ~1.9 GiB on ${SDCARD_ROOT} and re-run this script." >&2
         echo "[HINT]  Option B (clean wipe)   : run 'sh ${SELF_ABS} --wipe'." >&2
         exit 1
     fi
 
-    echo "[INFO] Confirming single-boot (one-shot) safety mode..."
-    gsi_tool enable --single-boot 2>/dev/null || true
+    echo "[INFO] Enabling single-boot (one-shot) safety mode..."
+    ENABLE_OUT=""
+    if ! ENABLE_OUT="$(gsi_tool enable --single-boot 2>&1)"; then
+        echo "[ERROR] gsi_tool enable --single-boot failed: ${ENABLE_OUT}" >&2
+        echo "[SAFE]  Your userdata_gsi was NOT wiped, but DSU is NOT enabled for next boot." >&2
+        echo "[HINT]  Run 'gsi_tool enable --single-boot' manually on stock One UI Watch before rebooting." >&2
+        exit 1
+    fi
+    FINAL_RC=0
+    FINAL_STAT="$(gsi_tool status 2>&1)" || FINAL_RC=$?
+    if [ "$FINAL_RC" -ne 0 ] || ! echo "$FINAL_STAT" | grep -qi "enabled" || echo "$FINAL_STAT" | grep -qi "disabled"; then
+        echo "[ERROR] Final gsi_tool status failed to confirm enabled (rc=${FINAL_RC}): ${FINAL_STAT}" >&2
+        echo "[SAFE]  Your userdata_gsi was NOT wiped, but DSU boot enablement could not be verified." >&2
+        exit 1
+    fi
+
     echo ""
     echo "========================================================================"
     echo "[SUCCESS] ZERO-WIPE update to OPPO Watch X3 A.318 v0.4.5 complete!"
     echo "          userdata_gsi (pairing, apps, watchfaces, settings) PRESERVED!"
     echo "Final gsi_tool status:"
-    gsi_tool status || true
+    echo "$FINAL_STAT"
     echo ""
     echo "NEXT STEPS:"
     echo "  1. Keep watch on charger (>= 50% battery) and run: reboot"
@@ -339,5 +366,10 @@ if [ "$KEEP_USERDATA" -eq 1 ]; then
     exit 0
 fi
 
-echo "[INFO] Running full X3 DSU install via ${TARGET_DIR}/install.sh ..."
+# Explicit --wipe gate: NEVER invoke install.sh (--wipe-existing) unless --wipe was explicitly passed!
+if [ "$FORCE_WIPE" -ne 1 ]; then
+    echo "[ERROR] Internal safety guard: refusing to run install.sh without explicit --wipe!" >&2
+    exit 1
+fi
+echo "[INFO] Running full X3 DSU install via ${TARGET_DIR}/install.sh (--wipe explicitly requested)..."
 /system/bin/sh "${TARGET_DIR}/install.sh"

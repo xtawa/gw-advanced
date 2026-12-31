@@ -667,6 +667,195 @@ static OpticalAfeAllocation evaluateOpticalAfeAllocation(const OpticalAfeInput& 
 }
 // END GW_V045_HOST_TESTABLE_AFE_ARBITER
 
+// BEGIN GW_V046_HOST_TESTABLE_HARDWARE_STATE
+// Explicit three-state hardware tracking (requested / actual / pending) so a failed
+// hardware enable/disable NEVER silently corrupts cached state or leaves optical LEDs stuck ON.
+struct HwChannelState {
+    bool requested = false;
+    bool actual = false;
+    uint32_t disableFailStreak = 0u;
+    int64_t nextDisableRetryMs = 0;
+
+    bool pending() const { return requested != actual; }
+    bool pendingDisable() const { return !requested && actual; }
+    bool pendingEnable() const { return requested && !actual; }
+
+    void noteDisableResult(bool ok, int64_t nowMs) {
+        if (ok) {
+            actual = false;
+            disableFailStreak = 0u;
+            nextDisableRetryMs = 0;
+        } else {
+            // Keep actual == true so reconciliation retries and optical mutual exclusion stays enforced!
+            if (disableFailStreak < 1000u) ++disableFailStreak;
+            const uint32_t shift = (disableFailStreak > 4u) ? 4u : (disableFailStreak - 1u);
+            const int64_t delayMs = std::min<int64_t>(5000LL, 500LL << shift);
+            nextDisableRetryMs = nowMs + delayMs;
+        }
+    }
+
+    void noteEnableResult(bool ok) {
+        if (ok) {
+            actual = true;
+            disableFailStreak = 0u;
+            nextDisableRetryMs = 0;
+        }
+    }
+};
+
+struct SemOpticalControlSet {
+    static constexpr uint32_t kReconnectThreshold = 2u;
+    static constexpr uint32_t kMaxDisableRetryWarn = 5u;
+
+    HwChannelState spo2{};
+    HwChannelState hrv{};
+    HwChannelState stress{};
+
+    bool anyActualOn() const {
+        return spo2.actual || hrv.actual || stress.actual;
+    }
+
+    bool anyPendingDisable() const {
+        return spo2.pendingDisable() || hrv.pendingDisable() || stress.pendingDisable();
+    }
+
+    int64_t nextDisableRetryWaitMs(int64_t nowMs) const {
+        int64_t earliest = -1;
+        auto consider = [&](const HwChannelState& ch) {
+            if (!ch.pendingDisable()) return;
+            const int64_t rem = (ch.nextDisableRetryMs > nowMs) ? (ch.nextDisableRetryMs - nowMs) : 50LL;
+            if (earliest < 0 || rem < earliest) earliest = rem;
+        };
+        consider(spo2);
+        consider(hrv);
+        consider(stress);
+        return earliest;
+    }
+
+    // Attempts disable for every SemSensor channel where (!requested && actual) and retry backoff elapsed.
+    // On repeated failures, triggers reconnectFn() and retries immediately once; NEVER clears `actual`
+    // unless disableFn returns true! Returns true iff zero SemSensor channels remain pendingDisable().
+    template <typename DisableFn, typename ReconnectFn>
+    bool reconcilePendingDisables(int64_t nowMs,
+                                  int32_t spo2Type, int32_t hrvType, int32_t stressType,
+                                  DisableFn&& disableFn, ReconnectFn&& reconnectFn) {
+        bool reconnectedThisPass = false;
+        auto handleOne = [&](HwChannelState& ch, int32_t semType) {
+            if (!ch.pendingDisable()) return;
+            if (ch.nextDisableRetryMs > 0 && nowMs < ch.nextDisableRetryMs) return;
+            bool ok = disableFn(semType);
+            if (!ok && !reconnectedThisPass && (ch.disableFailStreak + 1u) >= kReconnectThreshold) {
+                reconnectedThisPass = true;
+                if (reconnectFn()) {
+                    ok = disableFn(semType);
+                }
+            }
+            ch.noteDisableResult(ok, nowMs);
+        };
+        handleOne(spo2, spo2Type);
+        handleOne(hrv, hrvType);
+        handleOne(stress, stressType);
+        return !anyPendingDisable();
+    }
+};
+
+struct ActivePollDeadlineInput {
+    int64_t nowMs = 0;
+    bool hasWakeFd = true;
+    bool bgTimerArmed = true;
+    int64_t nextBgWaitMs = -1;
+    int64_t offbodyDebounceRemMs = -1;
+    int64_t afeCooldownRemMs = -1;
+    int64_t semDisableRetryWaitMs = -1;
+    bool sportActive = false;
+    bool sportLivePushActive = false;  // sportActive && !paused && !offWristPaused
+    int64_t sportOwnerCheckIntervalMs = 15000LL;
+    bool hrRealtimeNeeds1sWatch = false;  // foreground HR measure active (off-wrist warmup + 1s push)
+    int64_t earliestActiveDeadlineMs = 0; // earliest of HR/SpO2/HRV/Temp/Baro/Assessment/PreWarm/bgProbe deadlines
+};
+
+// Replaces fixed 1000ms active polling with exact earliest deadline calculation so background probes,
+// SpO2, HRV, SkinTemp, Barometer, and 60s Assessment sleep cleanly until data arrives or deadline hits.
+static int computeNextSensorPollTimeoutMs(const ActivePollDeadlineInput& in) {
+    int64_t best = in.hasWakeFd ? -1LL : 5000LL;
+    auto consider = [&](int64_t waitMs, int64_t floorMs) {
+        if (waitMs < 0) return;
+        const int64_t clamped = std::max<int64_t>(floorMs, waitMs);
+        if (best < 0 || clamped < best) best = clamped;
+    };
+
+    if (in.sportLivePushActive || in.hrRealtimeNeeds1sWatch) {
+        consider(1000LL, 100LL);
+    } else if (in.sportActive) {
+        consider(in.sportOwnerCheckIntervalMs, 1000LL);
+    }
+
+    if (in.earliestActiveDeadlineMs > 0) {
+        const int64_t rem = (in.earliestActiveDeadlineMs > in.nowMs)
+            ? (in.earliestActiveDeadlineMs - in.nowMs)
+            : 50LL;
+        consider(rem, 50LL);
+    }
+    if (in.offbodyDebounceRemMs >= 0) {
+        consider(in.offbodyDebounceRemMs, 20LL);
+    }
+    if (in.afeCooldownRemMs >= 0) {
+        consider(in.afeCooldownRemMs, 50LL);
+    }
+    if (in.semDisableRetryWaitMs >= 0) {
+        consider(in.semDisableRetryWaitMs, 50LL);
+    }
+    if (!in.bgTimerArmed && in.nextBgWaitMs > 0) {
+        consider(std::min<int64_t>(in.nextBgWaitMs, 3600000LL), 500LL);
+    }
+    if (best < 0) return -1;
+    if (best > 3600000LL) return 3600000;
+    return static_cast<int>(best);
+}
+
+// Parses Linux /proc/self/status "CapEff:\t<hex>" and checks CAP_WAKE_ALARM (bit 35).
+static bool parseCapWakeAlarmFromProcStatus(const std::string& statusText, uint64_t* capEffOut = nullptr) {
+    if (capEffOut) *capEffOut = 0ULL;
+    const size_t pos = statusText.find("CapEff:");
+    if (pos == std::string::npos) return false;
+    size_t i = pos + 7u;
+    while (i < statusText.size() && (statusText[i] == ' ' || statusText[i] == '\t')) ++i;
+    uint64_t val = 0ULL;
+    bool any = false;
+    while (i < statusText.size()) {
+        const char c = statusText[i++];
+        if (c >= '0' && c <= '9') {
+            val = (val << 4) | static_cast<uint64_t>(c - '0');
+            any = true;
+        } else if (c >= 'a' && c <= 'f') {
+            val = (val << 4) | static_cast<uint64_t>(10 + (c - 'a'));
+            any = true;
+        } else if (c >= 'A' && c <= 'F') {
+            val = (val << 4) | static_cast<uint64_t>(10 + (c - 'A'));
+            any = true;
+        } else {
+            break;
+        }
+    }
+    if (!any) return false;
+    if (capEffOut) *capEffOut = val;
+    constexpr uint64_t kCapWakeAlarmBit = (1ULL << 35u);
+    return (val & kCapWakeAlarmBit) != 0ULL;
+}
+
+static bool checkEffectiveCapWakeAlarm(uint64_t* capEffOut = nullptr) {
+    std::ifstream ifs("/proc/self/status");
+    if (!ifs.is_open()) return false;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (line.rfind("CapEff:", 0) == 0) {
+            return parseCapWakeAlarmFromProcStatus(line, capEffOut);
+        }
+    }
+    return false;
+}
+// END GW_V046_HOST_TESTABLE_HARDWARE_STATE
+
 // ============================================================================
 // Minimal zero-dependency Proto3 wire encoder / decoder
 // ============================================================================
@@ -1991,6 +2180,9 @@ public:
             if (status) mFn.statusDelete(status);
         }
         if (out) mFn.parcelDelete(out);
+        if (st != 0) {
+            invalidateServiceLocked();
+        }
         ALOGI("SemSensorClient: enable(client=0x%x type=%d cfg=%d cfgLen=%zu) -> %s (st=%d)",
               clientId, semType, withConfig ? 1 : 0, cfgBytesLen, ok ? "OK" : "FAIL", st);
         return ok;
@@ -1998,44 +2190,65 @@ public:
 
     bool disable(int32_t semType, int32_t clientId) {
         std::lock_guard<std::mutex> lk(mLock);
-        if (!mService || !mFn.loaded || !mFn.isAlive(mService)) {
-            if (!ensureConnectedLocked()) return false;
-        }
-        AParcel* in = nullptr;
-        AParcel* out = nullptr;
-        if (mFn.prepareTx(mService, &in) != 0) return false;
-        // SM-L705F ISemSensorServices::disable(int clientId, int sensorType)
-        mFn.writeInt32(in, clientId);
-        mFn.writeInt32(in, semType);
-        const int32_t st = mFn.transact(mService, 2u /*disable*/, &in, &out, 0u);
-        bool ok = false;
-        if (st == 0 && out) {
-            AStatus* status = nullptr;
-            if (mFn.readStatusHeader(out, &status) == 0 && status && mFn.statusIsOk(status)) {
-                ok = true;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!mService || !mFn.loaded || !mFn.isAlive(mService)) {
+                if (!ensureConnectedLocked()) return false;
             }
-            if (status) mFn.statusDelete(status);
+            AParcel* in = nullptr;
+            AParcel* out = nullptr;
+            if (mFn.prepareTx(mService, &in) != 0) {
+                invalidateServiceLocked();
+                continue;
+            }
+            // SM-L705F ISemSensorServices::disable(int clientId, int sensorType)
+            mFn.writeInt32(in, clientId);
+            mFn.writeInt32(in, semType);
+            const int32_t st = mFn.transact(mService, 2u /*disable*/, &in, &out, 0u);
+            bool ok = false;
+            if (st == 0 && out) {
+                AStatus* status = nullptr;
+                if (mFn.readStatusHeader(out, &status) == 0 && status && mFn.statusIsOk(status)) {
+                    ok = true;
+                }
+                if (status) mFn.statusDelete(status);
+            }
+            if (out) mFn.parcelDelete(out);
+            ALOGI("SemSensorClient: disable(client=0x%x type=%d attempt=%d) -> %s (st=%d)",
+                  clientId, semType, attempt + 1, ok ? "OK" : "FAIL", st);
+            if (ok) return true;
+            if (st != 0) {
+                // Dead binder / IPC failure: drop stale service proxy and retry once after reconnect.
+                invalidateServiceLocked();
+                continue;
+            }
+            return false;
         }
-        if (out) mFn.parcelDelete(out);
-        ALOGI("SemSensorClient: disable(client=0x%x type=%d) -> %s (st=%d)",
-              clientId, semType, ok ? "OK" : "FAIL", st);
-        return ok;
+        return false;
+    }
+
+    bool forceReconnect() {
+        std::lock_guard<std::mutex> lk(mLock);
+        invalidateServiceLocked();
+        return ensureConnectedLocked();
     }
 
     void shutdown() {
         std::lock_guard<std::mutex> lk(mLock);
-        if (mService && mFn.decStrong) {
-            mFn.decStrong(mService);
-            mService = nullptr;
-        }
+        invalidateServiceLocked();
         if (mCbBinder && mFn.decStrong) {
             mFn.decStrong(mCbBinder);
             mCbBinder = nullptr;
         }
-        mListenerRegistered = false;
     }
 
 private:
+    void invalidateServiceLocked() {
+        if (mService && mFn.decStrong) {
+            mFn.decStrong(mService);
+            mService = nullptr;
+        }
+        mListenerRegistered = false;
+    }
     using OnCreateFn = void* (*)(void*);
     using OnDestroyFn = void (*)(void*);
     using OnTransactFn = int32_t (*)(AIBinder*, uint32_t, const AParcel*, AParcel*);
@@ -2246,30 +2459,35 @@ class DccStubService final : public android::BBinder {
 public:
     DccStubService() : mDeathRecipient(new ListenerDeathRecipient(this)) {}
 
-    void addListener(const android::sp<android::IBinder>& cb, int32_t msgId) {
+    void addListener(const android::sp<android::IBinder>& cb, int32_t msgId, pid_t callerPid = 0) {
         if (!cb) return;
         bool added = false;
         size_t total = 0;
         {
             std::lock_guard<std::mutex> lock(mListenerLock);
-            for (const auto& existing : mListeners) {
-                if (existing == cb) {
+            for (auto& existing : mListeners) {
+                if (existing.binder == cb) {
+                    if (callerPid > 0) existing.pid = callerPid;
+                    if (msgId >= 0) existing.msgId = msgId;
                     return;
                 }
             }
             if (mListeners.size() >= kMaxListeners) {
                 ALOGW("Listener table full (%zu); dropping oldest listener", mListeners.size());
-                mListeners.front()->unlinkToDeath(mDeathRecipient);
+                if (mListeners.front().binder) {
+                    mListeners.front().binder->unlinkToDeath(mDeathRecipient);
+                }
                 mListeners.erase(mListeners.begin());
             }
-            mListeners.push_back(cb);
+            mListeners.push_back(ListenerEntry{cb, callerPid, msgId});
             added = true;
             total = mListeners.size();
         }
         if (added) {
             // linkToDeath returns INVALID_OPERATION on local BBinders (e.g. --self-test); ignore it.
             (void)cb->linkToDeath(mDeathRecipient);
-            ALOGI("Registered MCU listener %p (msgId=%d, total=%zu)", cb.get(), msgId, total);
+            ALOGI("Registered MCU listener %p (msgId=%d pid=%d total=%zu)",
+                  cb.get(), msgId, static_cast<int>(callerPid), total);
         }
     }
 
@@ -2279,25 +2497,32 @@ public:
         size_t remaining = 0;
         {
             std::lock_guard<std::mutex> lock(mListenerLock);
-            auto it = std::find(mListeners.begin(), mListeners.end(), cb);
-            if (it != mListeners.end()) {
-                mListeners.erase(it);
-                removed = true;
+            for (auto it = mListeners.begin(); it != mListeners.end(); ++it) {
+                if (it->binder == cb) {
+                    mListeners.erase(it);
+                    removed = true;
+                    break;
+                }
             }
             remaining = mListeners.size();
         }
         if (removed) {
             (void)cb->unlinkToDeath(mDeathRecipient);
             ALOGI("Removed MCU listener %p (%s, remaining=%zu)", cb.get(), reason, remaining);
+            bool stoppedSport = false;
+            {
+                std::lock_guard<std::mutex> lk(mSensorLock);
+                const bool isSportOwner = (mSportOwnerBinder && mSportOwnerBinder == cb);
+                if (isSportOwner || remaining == 0u) {
+                    const char* why = isSportOwner ? "sport_owner_binder_died"
+                                                   : (reason ? reason : "no_listeners");
+                    stoppedSport = endSportSessionLocked(why);
+                }
+            }
+            if (stoppedSport) {
+                wakeSensorLooper();
+            }
             if (remaining == 0u) {
-                bool stoppedSport = false;
-                {
-                    std::lock_guard<std::mutex> lk(mSensorLock);
-                    stoppedSport = endSportSessionLocked(reason ? reason : "no_listeners");
-                }
-                if (stoppedSport) {
-                    wakeSensorLooper();
-                }
                 abortActiveForegroundMeasurements(reason ? reason : "no_listeners", false, false);
             }
         }
@@ -2305,10 +2530,10 @@ public:
 
     bool waitForPendingDispatches(uint32_t timeoutMs) {
         std::unique_lock<std::mutex> lock(mDispatchLock);
-        return mDispatchCv.wait_for(
+        return mDispatchDoneCv.wait_for(
             lock,
             std::chrono::milliseconds(timeoutMs),
-            [this]() { return mPendingDispatches == 0; });
+            [this]() { return mDispatchQueue.empty() && !mDispatchInFlight; });
     }
 
     android::status_t onTransact(uint32_t code,
@@ -2484,7 +2709,7 @@ public:
                     int32_t msgId = -1;
                     if (data.readInt32(&msgId) == android::OK) {
                         android::sp<android::IBinder> cb = data.readStrongBinder();
-                        addListener(cb, msgId);
+                        addListener(cb, msgId, android::IPCThreadState::self()->getCallingPid());
                     }
                 } else {
                     ALOGW("registerCallback: interface mismatch");
@@ -2939,12 +3164,31 @@ public:
     static constexpr int64_t kSportMaxOffWristDurationMs = 30LL * 60LL * 1000LL;  // 30m abandoned off-wrist cap
     static constexpr int64_t kSportOwnerCheckIntervalMs = 10000LL;                // 10s owner PID check while active
 
+    android::sp<android::IBinder> lookupSportOwnerBinder(pid_t callerPid) {
+        std::lock_guard<std::mutex> lock(mListenerLock);
+        android::sp<android::IBinder> bySportMsg;
+        for (auto it = mListeners.rbegin(); it != mListeners.rend(); ++it) {
+            if (!it->binder) continue;
+            if (callerPid > 0 && it->pid == callerPid) {
+                return it->binder;
+            }
+            if (!bySportMsg && (it->msgId == kMcuMsgSportBeginReq ||
+                                it->msgId == kMcuMsgStartSportResp ||
+                                it->msgId == kMcuMsgSportStopResp ||
+                                it->msgId == kMcuMsgSportSensorData)) {
+                bySportMsg = it->binder;
+            }
+        }
+        return bySportMsg;
+    }
+
     bool endSportSessionLocked(const char* reason) {
         if (!mSportActive && mSportPreWarmDeadlineMs == 0) {
             return false;
         }
         const uint32_t oldType = mSportCurrentType;
         const pid_t oldPid = mSportOwnerPid;
+        const uint64_t oldSid = mSportSessionId;
         mSportActive = false;
         mSportPaused = false;
         mSportOffWristPaused = false;
@@ -2952,10 +3196,13 @@ public:
         mSportOffWristSinceMs = 0;
         mSportPreWarmDeadlineMs = 0;
         mSportOwnerPid = 0;
+        mSportOwnerBinder.clear();
+        mSportSessionId = 0u;
         mLastSportOwnerCheckMs = 0;
         mSensorConfigDirty = true;
-        ALOGW("SensorHubBridge: ended workout session (type=%u ownerPid=%d reason=%s)",
-              oldType, static_cast<int>(oldPid), reason ? reason : "unknown");
+        ALOGW("SensorHubBridge: ended workout session (type=%u sid=%llu ownerPid=%d reason=%s)",
+              oldType, static_cast<unsigned long long>(oldSid),
+              static_cast<int>(oldPid), reason ? reason : "unknown");
         return true;
     }
 
@@ -4470,6 +4717,7 @@ public:
                 (void)pbFindVarintField(payload.data(), payload.size(), 7u, &sessionId);
                 const pid_t selfPid = getpid();
                 const pid_t ownerPid = (callerPid > 0 && callerPid != selfPid) ? callerPid : 0;
+                android::sp<android::IBinder> ownerBinder = lookupSportOwnerBinder(ownerPid);
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
                     mSportActive = true;
@@ -4478,17 +4726,25 @@ public:
                     mSportOffWristPaused = (mHasOffbody && mOnWristState == 0u);
                     mSportOffWristSinceMs = mSportOffWristPaused ? nowMs : 0;
                     mSportOwnerPid = ownerPid;
+                    mSportOwnerBinder = ownerBinder;
                     mLastSportOwnerCheckMs = nowMs;
                     mSportCurrentType = static_cast<uint32_t>(sportType);
-                    if (sessionId != 0u) mSportSessionId = sessionId;
+                    if (sessionId != 0u) {
+                        mSportSessionId = sessionId;
+                    } else if (mSportSessionId == 0u) {
+                        mSportSessionId = static_cast<uint64_t>(nowSec) * 1000ULL +
+                                          static_cast<uint64_t>(mSportSessionSeq.fetch_add(1u, std::memory_order_relaxed) + 1u);
+                    }
                     mSportStartMs = nowMs;
                     mSportCaloriesAccum = 0.0;
                     mLastSportSensorPushMs = 0;
                     mSportPreWarmDeadlineMs = 0;
                     mSensorConfigDirty = true;
                 }
-                ALOGI("SensorHubBridge: SportBeginRequest(2179) sportType=%llu ownerPid=%d -> StartSportResponse(2182, SUCCESS)",
-                      static_cast<unsigned long long>(sportType), static_cast<int>(ownerPid));
+                ALOGI("SensorHubBridge: SportBeginRequest(2179) sportType=%llu sid=%llu ownerPid=%d binder=%p -> StartSportResponse(2182, SUCCESS)",
+                      static_cast<unsigned long long>(sportType),
+                      static_cast<unsigned long long>(sessionId),
+                      static_cast<int>(ownerPid), ownerBinder.get());
                 wakeSensorLooper();
                 std::vector<uint8_t> resp;
                 pbAppendUInt32(&resp, 1u, 0u /*START_SPORT_SUCCESS*/, true);
@@ -4498,26 +4754,44 @@ public:
             }
             case kMcuMsgSportControlReq: {  // 2181: Sports$SportControl (1=PAUSE, 2=RESUME, 3=SEG)
                 uint64_t actionType = 0;
+                uint64_t reqSessionId = 0;
                 (void)pbFindVarintField(payload.data(), payload.size(), 1u, &actionType);
+                (void)pbFindVarintField(payload.data(), payload.size(), 7u, &reqSessionId);
                 const pid_t selfPid = getpid();
+                android::sp<android::IBinder> ownerBinder =
+                    lookupSportOwnerBinder((callerPid > 0 && callerPid != selfPid) ? callerPid : 0);
+                bool staleSession = false;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
-                    if (callerPid > 0 && callerPid != selfPid) {
-                        mSportOwnerPid = callerPid;
-                        mLastSportOwnerCheckMs = nowMs;
+                    if (reqSessionId != 0u && mSportSessionId != 0u && reqSessionId != mSportSessionId) {
+                        staleSession = true;
+                    } else {
+                        if (callerPid > 0 && callerPid != selfPid) {
+                            mSportOwnerPid = callerPid;
+                            mLastSportOwnerCheckMs = nowMs;
+                        }
+                        if (ownerBinder && !mSportOwnerBinder) {
+                            mSportOwnerBinder = ownerBinder;
+                        }
+                        if (actionType == 1u /*SPORT_PAUSE*/) {
+                            mSportPaused = true;
+                            mSportPausedSinceMs = nowMs;
+                            mSensorConfigDirty = true;
+                        } else if (actionType == 2u /*SPORT_RESUME*/) {
+                            mSportPaused = false;
+                            mSportPausedSinceMs = 0;
+                            mSportOffWristPaused = (mHasOffbody && mOnWristState == 0u);
+                            mSportOffWristSinceMs = mSportOffWristPaused ? nowMs : 0;
+                            mLastSportSensorPushMs = nowMs;
+                            mSensorConfigDirty = true;
+                        }
                     }
-                    if (actionType == 1u /*SPORT_PAUSE*/) {
-                        mSportPaused = true;
-                        mSportPausedSinceMs = nowMs;
-                        mSensorConfigDirty = true;
-                    } else if (actionType == 2u /*SPORT_RESUME*/) {
-                        mSportPaused = false;
-                        mSportPausedSinceMs = 0;
-                        mSportOffWristPaused = (mHasOffbody && mOnWristState == 0u);
-                        mSportOffWristSinceMs = mSportOffWristPaused ? nowMs : 0;
-                        mLastSportSensorPushMs = nowMs;
-                        mSensorConfigDirty = true;
-                    }
+                }
+                if (staleSession) {
+                    ALOGW("SensorHubBridge: ignoring stale SportControl(2181) action=%llu reqSid=%llu",
+                          static_cast<unsigned long long>(actionType),
+                          static_cast<unsigned long long>(reqSessionId));
+                    return true;
                 }
                 ALOGI("SensorHubBridge: SportControl(2181) action=%llu -> paused=%d",
                       static_cast<unsigned long long>(actionType), (actionType == 1u) ? 1 : 0);
@@ -4526,21 +4800,35 @@ public:
             }
             case kMcuMsgSportStopReq: {  // 2189 -> 2190: Sports$SportStopRequest -> Sports$SportStopResponse
                 uint64_t stopReason = 0;
+                uint64_t reqSessionId = 0;
                 (void)pbFindVarintField(payload.data(), payload.size(), 5u, &stopReason);
+                (void)pbFindVarintField(payload.data(), payload.size(), 7u, &reqSessionId);
                 uint32_t dynCal = 0u;
+                bool staleSession = false;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
-                    mSportActive = false;
-                    mSportPaused = false;
-                    mSportOffWristPaused = false;
-                    mSportPausedSinceMs = 0;
-                    mSportOffWristSinceMs = 0;
-                    mSportOwnerPid = 0;
-                    mLastSportOwnerCheckMs = 0;
-                    mSportPreWarmDeadlineMs = 0;
-                    dynCal = static_cast<uint32_t>(std::lround(mSportCaloriesAccum));
-                    mSportCaloriesAccum = 0.0;
-                    mSensorConfigDirty = true;
+                    if (reqSessionId != 0u && mSportSessionId != 0u && reqSessionId != mSportSessionId) {
+                        staleSession = true;
+                    } else {
+                        mSportActive = false;
+                        mSportPaused = false;
+                        mSportOffWristPaused = false;
+                        mSportPausedSinceMs = 0;
+                        mSportOffWristSinceMs = 0;
+                        mSportOwnerPid = 0;
+                        mSportOwnerBinder.clear();
+                        mSportSessionId = 0u;
+                        mLastSportOwnerCheckMs = 0;
+                        mSportPreWarmDeadlineMs = 0;
+                        dynCal = static_cast<uint32_t>(std::lround(mSportCaloriesAccum));
+                        mSportCaloriesAccum = 0.0;
+                        mSensorConfigDirty = true;
+                    }
+                }
+                if (staleSession) {
+                    ALOGW("SensorHubBridge: ignoring stale SportStopRequest(2189) reqSid=%llu",
+                          static_cast<unsigned long long>(reqSessionId));
+                    return true;
                 }
                 ALOGI("SensorHubBridge: SportStopRequest(2189) reason=%llu cal=%u -> SportStopResponse(2190)",
                       static_cast<unsigned long long>(stopReason), dynCal);
@@ -5302,6 +5590,7 @@ public:
     }
 
     ~DccStubService() override {
+        stopDispatchWorker();
         {
             std::lock_guard<std::mutex> lock(mRingLock);
             for (int& fd : mPeerRing) {
@@ -5434,22 +5723,42 @@ private:
 #else
         constexpr int kTfdCancelOnSet = TFD_TIMER_CANCEL_ON_SET;
 #endif
+        uint64_t capEffMask = 0ULL;
+        const bool hasCapWakeAlarm = checkEffectiveCapWakeAlarm(&capEffMask);
         int bgTimerFd = timerfd_create(kClockBoottimeAlarm, TFD_NONBLOCK | TFD_CLOEXEC);
-        const bool bgTimerUsesAlarm = (bgTimerFd >= 0);
+        const int alarmCreateErr = (bgTimerFd < 0) ? errno : 0;
         if (bgTimerFd < 0) {
             bgTimerFd = timerfd_create(CLOCK_BOOTTIME, TFD_NONBLOCK | TFD_CLOEXEC);
+            ALOGW("SensorHubBridge: CLOCK_BOOTTIME_ALARM unavailable (errno=%d capWakeAlarm=%d capEff=0x%llx); degraded to %s (bgTimerFd=%d)",
+                  alarmCreateErr, hasCapWakeAlarm ? 1 : 0,
+                  static_cast<unsigned long long>(capEffMask),
+                  (bgTimerFd >= 0) ? "CLOCK_BOOTTIME" : "poll-fallback", bgTimerFd);
+        } else {
+            ALOGI("SensorHubBridge: bg timerfd=%d (clock=CLOCK_BOOTTIME_ALARM capWakeAlarm=%d capEff=0x%llx)",
+                  bgTimerFd, hasCapWakeAlarm ? 1 : 0, static_cast<unsigned long long>(capEffMask));
         }
-        ALOGI("SensorHubBridge: bg timerfd=%d (clock=%s)",
-              bgTimerFd, bgTimerUsesAlarm ? "CLOCK_BOOTTIME_ALARM" : (bgTimerFd >= 0 ? "CLOCK_BOOTTIME" : "none"));
 
         const int wallJumpFd = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK | TFD_CLOEXEC);
         auto armWallJumpWatcher = [&]() {
             if (wallJumpFd < 0) return;
             struct itimerspec its {};
             its.it_value.tv_sec = static_cast<time_t>(0x7fffffff);  // safe on 32-bit ARM32 time_t
-            (void)timerfd_settime(wallJumpFd, TFD_TIMER_ABSTIME | kTfdCancelOnSet, &its, nullptr);
+            if (timerfd_settime(wallJumpFd, TFD_TIMER_ABSTIME | kTfdCancelOnSet, &its, nullptr) != 0) {
+                ALOGW("SensorHubBridge: wallJumpFd timerfd_settime failed errno=%d", errno);
+            }
         };
         armWallJumpWatcher();
+
+        // Keep SemSensor optical hardware state OUTSIDE the SensorEventQueue reconnect loop so
+        // any pending SemSensor disable survives queue teardown and is guaranteed to retry until OFF.
+        SemOpticalControlSet semCtrl{};
+        auto semDisableFn = [&](int32_t semType) -> bool {
+            return mSemClient.disable(semType, kSemClientIdDcc);
+        };
+        auto semReconnectFn = [&]() -> bool {
+            ALOGW("SensorHubBridge: SemSensor disable failed repeatedly; forcing ISemSensorServices reconnect");
+            return mSemClient.forceReconnect();
+        };
 
         for (;;) {
             // Wait until system_server's SensorService has initialized SM-L705F sensors.
@@ -5548,11 +5857,17 @@ private:
                 continue;
             }
 
-            // Enable non-wakeup StepCounter once; Offbody, wrist gestures, and bio sensors are managed dynamically below.
-            bool enOffbody = false;
+            // Explicit three-state hardware tracking (requested / actual / pending) for SensorEventQueue channels.
+            HwChannelState stOffbody{};
+            HwChannelState stWristTilt{};
+            HwChannelState stWristDown{};
+            HwChannelState stHr{};
+            HwChannelState stBaro{};
+            HwChannelState stTemp{};
             if (sOffbody) {
+                stOffbody.requested = true;
                 android::status_t rc = queue->enableSensor(sOffbody);
-                enOffbody = (rc == android::OK);
+                stOffbody.noteEnableResult(rc == android::OK);
                 ALOGI("SensorHubBridge: enable(Offbody, wake=%d) rc=%d",
                       sOffbody->isWakeUpSensor() ? 1 : 0, rc);
             }
@@ -5560,15 +5875,6 @@ private:
                 android::status_t rc = queue->enableSensor(sStepCounter);
                 ALOGI("SensorHubBridge: enable(StepCounter) rc=%d", rc);
             }
-
-            bool enWristTilt = false;
-            bool enWristDown = false;
-            bool enHr = false;
-            bool enBaro = false;
-            bool enTemp = false;
-            bool enSpo2 = false;
-            bool enSemHrv = false;
-            bool enSemStress = false;
             bool enAssessmentLead = false;
 
             mSemClient.setCallback(&DccStubService::semSensorDataTrampoline, this);
@@ -5614,6 +5920,11 @@ private:
                 int64_t nextBgWaitMs = -1;
                 int64_t offbodyDebounceRemMs = -1;
                 bool waitAfeCooldown = false;
+                int64_t afeCooldownRemMs = -1;
+                int64_t earliestActiveDeadlineMs = 0;
+                bool sportActiveSnap = false;
+                bool sportLivePushSnap = false;
+                bool hrRealtimeSnap = false;
                 MeasurementTeardownNotifications screenOffTd;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
@@ -5839,6 +6150,32 @@ private:
                     reprimeOffbody = mReprimeOffbodyPending && wantOffbody;
                     mReprimeOffbodyPending = false;
                     mSensorConfigDirty = false;
+
+                    sportActiveSnap = mSportActive;
+                    sportLivePushSnap = mSportActive && !mSportPaused && !mSportOffWristPaused;
+                    hrRealtimeSnap = mHrMeasureActive;
+                    if (waitAfeCooldown && mLastAfeEcgOffMs > 0) {
+                        const int64_t readyAt = mLastAfeEcgOffMs + kAfeEcgCooldownMs;
+                        afeCooldownRemMs = (readyAt > nowMs) ? (readyAt - nowMs) : 50LL;
+                    }
+                    auto considerDeadline = [&](bool active, int64_t dl) {
+                        if (!active || dl <= 0) return;
+                        if (earliestActiveDeadlineMs == 0 || dl < earliestActiveDeadlineMs) {
+                            earliestActiveDeadlineMs = dl;
+                        }
+                    };
+                    considerDeadline(mHrMeasureActive, mHrMeasureDeadlineMs);
+                    considerDeadline(mHrOneShotPending, mHrOneShotDeadlineMs);
+                    considerDeadline(wantBaro, mBaroDeadlineMs);
+                    considerDeadline(mTempOneShotPending, mTempDeadlineMs);
+                    considerDeadline(mSpo2MeasureActive && !mSpo2DeferredForAfe, mSpo2MeasureDeadlineMs);
+                    considerDeadline(mHrvMeasureActive, mHrvMeasureDeadlineMs);
+                    considerDeadline(mAssessmentLeadWatchActive, mAssessmentLeadWatchDeadlineMs);
+                    considerDeadline(nowMs < mSportPreWarmDeadlineMs, mSportPreWarmDeadlineMs);
+                    considerDeadline(mBgHrProbeActive, mBgHrProbeDeadlineMs);
+                    considerDeadline(mBgTempProbeActive, mBgTempProbeDeadlineMs);
+                    considerDeadline(mBgStressProbeActive, mBgStressProbeDeadlineMs);
+                    considerDeadline(mBgSpo2ProbeActive, mBgSpo2ProbeDeadlineMs);
                 }
 
                 dispatchMeasurementTeardown(screenOffTd, nowSec);
@@ -5858,104 +6195,98 @@ private:
                         0);
                 }
 
-                // Phase 1: Disable all unneeded sensors FIRST so optical/AFE channels never overlap
-                // and every stopped sensor is guaranteed to release hardware before anything enables.
+                // Update requested state for every channel before executing hardware transitions.
+                stOffbody.requested = wantOffbody;
+                stWristTilt.requested = wantWristTilt;
+                stWristDown.requested = wantWristDown;
+                stHr.requested = wantHr;
+                stBaro.requested = wantBaro;
+                stTemp.requested = wantTemp;
+                semCtrl.spo2.requested = wantSpo2;
+                semCtrl.hrv.requested = wantHrv;
+                semCtrl.stress.requested = wantHrv;
+
+                // Phase 1: Disable all unneeded sensors FIRST with verified return codes.
+                // NEVER mark actual=false on disable failure!
                 bool queueDisableError = false;
-                if (sOffbody && !wantOffbody && enOffbody) {
-                    android::status_t rc = queue->disableSensor(sOffbody);
-                    if (rc == android::OK) {
-                        enOffbody = false;
-                    } else {
+                auto disableQueueSensor = [&](const android::Sensor* s, HwChannelState& st, const char* name) {
+                    if (!s || !st.pendingDisable()) return;
+                    const android::status_t rc = queue->disableSensor(s);
+                    st.noteDisableResult(rc == android::OK, nowMs);
+                    if (rc != android::OK) {
                         queueDisableError = true;
-                    }
-                    ALOGI("SensorHubBridge: Offbody hardware -> OFF (rc=%d)", rc);
-                }
-                if (sWristTilt && !wantWristTilt && enWristTilt) {
-                    (void)queue->disableSensor(sWristTilt);
-                    enWristTilt = false;
-                    ALOGI("SensorHubBridge: wrist_tilt_gesture -> OFF");
-                }
-                if (sWristDown && !wantWristDown && enWristDown) {
-                    (void)queue->disableSensor(sWristDown);
-                    enWristDown = false;
-                    ALOGI("SensorHubBridge: wrist_down (screen-on only) -> OFF");
-                }
-                if (sHeartRate && !wantHr && enHr) {
-                    android::status_t rc = queue->disableSensor(sHeartRate);
-                    if (rc == android::OK) {
-                        enHr = false;
+                        ALOGW("SensorHubBridge: %s hardware -> OFF FAILED (rc=%d, actual remains ON)", name, rc);
                     } else {
-                        queueDisableError = true;
+                        ALOGI("SensorHubBridge: %s hardware -> OFF (rc=%d)", name, rc);
                     }
-                    ALOGI("SensorHubBridge: HeartRate hardware -> OFF (rc=%d)", rc);
-                }
-                if (sBaro && !wantBaro && enBaro) {
-                    android::status_t rc = queue->disableSensor(sBaro);
-                    if (rc == android::OK) {
-                        enBaro = false;
+                };
+                disableQueueSensor(sOffbody, stOffbody, "Offbody");
+                disableQueueSensor(sWristTilt, stWristTilt, "wrist_tilt_gesture");
+                disableQueueSensor(sWristDown, stWristDown, "wrist_down");
+                disableQueueSensor(sHeartRate, stHr, "HeartRate");
+                disableQueueSensor(sBaro, stBaro, "Barometer");
+                disableQueueSensor(sSkinTemp, stTemp, "SkinTemp");
+
+                const bool hadPendingSemDisable = semCtrl.anyPendingDisable();
+                if (hadPendingSemDisable) {
+                    const bool allSemDisabled = semCtrl.reconcilePendingDisables(
+                        nowMs, kSemTypeSpo2Manual, kSemTypeHrVariability, kSemTypeStress,
+                        semDisableFn, semReconnectFn);
+                    if (allSemDisabled) {
+                        ALOGI("SensorHubBridge: SemSensor optical disable(s) confirmed OFF");
                     } else {
-                        queueDisableError = true;
+                        ALOGW("SensorHubBridge: SemSensor optical disable FAILED (spo2=%d[fail=%u] hrv=%d[fail=%u] stress=%d[fail=%u]); keeping actual=ON & blocking conflicting optical enables",
+                              semCtrl.spo2.actual ? 1 : 0, semCtrl.spo2.disableFailStreak,
+                              semCtrl.hrv.actual ? 1 : 0, semCtrl.hrv.disableFailStreak,
+                              semCtrl.stress.actual ? 1 : 0, semCtrl.stress.disableFailStreak);
                     }
-                    ALOGI("SensorHubBridge: Barometer hardware -> OFF (rc=%d)", rc);
-                }
-                if (sSkinTemp && !wantTemp && enTemp) {
-                    android::status_t rc = queue->disableSensor(sSkinTemp);
-                    if (rc == android::OK) {
-                        enTemp = false;
-                    } else {
-                        queueDisableError = true;
-                    }
-                    ALOGI("SensorHubBridge: SkinTemp hardware -> OFF (rc=%d)", rc);
-                }
-                if (!wantSpo2 && enSpo2) {
-                    (void)mSemClient.disable(kSemTypeSpo2Manual, kSemClientIdDcc);
-                    enSpo2 = false;
-                    ALOGI("SensorHubBridge: Samsung SPO2ManualSensor(35) -> OFF");
-                }
-                if (!wantHrv && (enSemHrv || enSemStress)) {
-                    if (enSemHrv) {
-                        (void)mSemClient.disable(kSemTypeHrVariability, kSemClientIdDcc);
-                        enSemHrv = false;
-                    }
-                    if (enSemStress) {
-                        (void)mSemClient.disable(kSemTypeStress, kSemClientIdDcc);
-                        enSemStress = false;
-                    }
-                    ALOGI("SensorHubBridge: Samsung HRV(57)+Stress(32) -> OFF");
                 }
                 if (queueDisableError) {
                     ALOGW("SensorHubBridge: SensorEventQueue disable failed; tearing down queue to guarantee hardware OFF");
                     break;
                 }
 
-                // Phase 2: Enable requested sensors (mutually exclusive optical paths) with backoff on bg failure.
+                // Phase 2: Enable requested sensors (mutually exclusive optical paths).
+                // Strict AFE guard: if ANY optical sensor still has pendingDisable() (actual==ON),
+                // block enabling ANY other optical sensor until disable is confirmed!
+                const bool opticalBlockedByPendingDisable =
+                    semCtrl.anyPendingDisable() || stHr.pendingDisable();
                 bool bgEnableFailed = false;
                 bool bgEnableSucceeded = false;
-                if (sOffbody && wantOffbody && !enOffbody) {
-                    android::status_t rc = queue->enableSensor(sOffbody);
-                    enOffbody = (rc == android::OK);
-                    ALOGI("SensorHubBridge: Offbody hardware -> %s (rc=%d)", enOffbody ? "ON" : "OFF", rc);
-                } else if (sOffbody && enOffbody && reprimeOffbody) {
-                    (void)queue->disableSensor(sOffbody);
-                    (void)queue->enableSensor(sOffbody);
+                if (sOffbody && stOffbody.pendingEnable()) {
+                    const android::status_t rc = queue->enableSensor(sOffbody);
+                    stOffbody.noteEnableResult(rc == android::OK);
+                    ALOGI("SensorHubBridge: Offbody hardware -> %s (rc=%d)", stOffbody.actual ? "ON" : "OFF", rc);
+                } else if (sOffbody && stOffbody.actual && reprimeOffbody) {
+                    const android::status_t drc = queue->disableSensor(sOffbody);
+                    if (drc != android::OK) {
+                        ALOGW("SensorHubBridge: Offbody reprime disable failed rc=%d; keeping actual=ON", drc);
+                    } else {
+                        stOffbody.noteDisableResult(true, nowMs);
+                        const android::status_t erc = queue->enableSensor(sOffbody);
+                        stOffbody.noteEnableResult(erc == android::OK);
+                        if (erc != android::OK) {
+                            ALOGW("SensorHubBridge: Offbody reprime re-enable failed rc=%d (actual=OFF, pending=1)", erc);
+                        }
+                    }
                 }
-                if (sWristTilt && wantWristTilt && !enWristTilt) {
-                    android::status_t rc = queue->enableSensor(sWristTilt);
-                    enWristTilt = (rc == android::OK);
-                    ALOGI("SensorHubBridge: wrist_tilt_gesture -> %s (rc=%d)", enWristTilt ? "ON" : "OFF", rc);
+                if (sWristTilt && stWristTilt.pendingEnable()) {
+                    const android::status_t rc = queue->enableSensor(sWristTilt);
+                    stWristTilt.noteEnableResult(rc == android::OK);
+                    ALOGI("SensorHubBridge: wrist_tilt_gesture -> %s (rc=%d)", stWristTilt.actual ? "ON" : "OFF", rc);
                 }
-                if (sWristDown && wantWristDown && !enWristDown) {
-                    android::status_t rc = queue->enableSensor(sWristDown);
-                    enWristDown = (rc == android::OK);
-                    ALOGI("SensorHubBridge: wrist_down (screen-on only) -> %s (rc=%d)", enWristDown ? "ON" : "OFF", rc);
+                if (sWristDown && stWristDown.pendingEnable()) {
+                    const android::status_t rc = queue->enableSensor(sWristDown);
+                    stWristDown.noteEnableResult(rc == android::OK);
+                    ALOGI("SensorHubBridge: wrist_down (screen-on only) -> %s (rc=%d)", stWristDown.actual ? "ON" : "OFF", rc);
                 }
-                if (sHeartRate && wantHr && !enHr) {
-                    android::status_t rc = queue->enableSensor(sHeartRate);
-                    enHr = (rc == android::OK);
-                    ALOGI("SensorHubBridge: HeartRate hardware -> %s (rc=%d)", enHr ? "ON" : "OFF", rc);
+                if (sHeartRate && stHr.pendingEnable() && !opticalBlockedByPendingDisable && !semCtrl.anyActualOn()) {
+                    const android::status_t rc = queue->enableSensor(sHeartRate);
+                    stHr.noteEnableResult(rc == android::OK);
+                    ALOGI("SensorHubBridge: HeartRate hardware -> %s (rc=%d)", stHr.actual ? "ON" : "OFF", rc);
                     std::lock_guard<std::mutex> lk(mSensorLock);
                     if (mBgHrProbeActive) {
-                        if (enHr) {
+                        if (stHr.actual) {
                             bgEnableSucceeded = true;
                         } else {
                             mBgHrProbeActive = false;
@@ -5964,21 +6295,24 @@ private:
                         }
                     }
                 }
-                if (sBaro && wantBaro && !enBaro) {
-                    android::status_t rc = queue->enableSensor(sBaro);
-                    if (rc == android::OK) {
-                        (void)queue->setEventRate(sBaro, 500000000LL /* 500ms = 2 Hz in ns */);
-                        enBaro = true;
+                if (sBaro && stBaro.pendingEnable()) {
+                    const android::status_t rc = queue->enableSensor(sBaro);
+                    stBaro.noteEnableResult(rc == android::OK);
+                    if (stBaro.actual) {
+                        const android::status_t rrc = queue->setEventRate(sBaro, 500000000LL /* 500ms = 2 Hz in ns */);
+                        if (rrc != android::OK) {
+                            ALOGW("SensorHubBridge: Barometer setEventRate(500ms) failed rc=%d", rrc);
+                        }
                     }
-                    ALOGI("SensorHubBridge: Barometer hardware -> %s (rc=%d)", enBaro ? "ON" : "OFF", rc);
+                    ALOGI("SensorHubBridge: Barometer hardware -> %s (rc=%d)", stBaro.actual ? "ON" : "OFF", rc);
                 }
-                if (sSkinTemp && wantTemp && !enTemp) {
-                    android::status_t rc = queue->enableSensor(sSkinTemp);
-                    enTemp = (rc == android::OK);
-                    ALOGI("SensorHubBridge: SkinTemp hardware -> %s (rc=%d)", enTemp ? "ON" : "OFF", rc);
+                if (sSkinTemp && stTemp.pendingEnable()) {
+                    const android::status_t rc = queue->enableSensor(sSkinTemp);
+                    stTemp.noteEnableResult(rc == android::OK);
+                    ALOGI("SensorHubBridge: SkinTemp hardware -> %s (rc=%d)", stTemp.actual ? "ON" : "OFF", rc);
                     std::lock_guard<std::mutex> lk(mSensorLock);
                     if (mBgTempProbeActive) {
-                        if (enTemp) {
+                        if (stTemp.actual) {
                             bgEnableSucceeded = true;
                         } else {
                             mBgTempProbeActive = false;
@@ -5987,12 +6321,14 @@ private:
                         }
                     }
                 }
-                if (wantSpo2 && !enSpo2) {
-                    enSpo2 = mSemClient.enable(kSemTypeSpo2Manual, kSemClientIdDcc, false);
-                    ALOGI("SensorHubBridge: Samsung SPO2ManualSensor(35) -> %s", enSpo2 ? "ON" : "OFF");
+                if (semCtrl.spo2.pendingEnable() && !opticalBlockedByPendingDisable &&
+                    !stHr.actual && !semCtrl.hrv.actual && !semCtrl.stress.actual) {
+                    const bool ok = mSemClient.enable(kSemTypeSpo2Manual, kSemClientIdDcc, false);
+                    semCtrl.spo2.noteEnableResult(ok);
+                    ALOGI("SensorHubBridge: Samsung SPO2ManualSensor(35) -> %s", semCtrl.spo2.actual ? "ON" : "OFF");
                     std::lock_guard<std::mutex> lk(mSensorLock);
                     if (mBgSpo2ProbeActive) {
-                        if (enSpo2) {
+                        if (semCtrl.spo2.actual) {
                             bgEnableSucceeded = true;
                         } else {
                             mBgSpo2ProbeActive = false;
@@ -6001,18 +6337,25 @@ private:
                         }
                     }
                 }
-                if (wantHrv && !enSemHrv && !enSemStress) {
-                    enSemHrv = mSemClient.enable(kSemTypeHrVariability, kSemClientIdDcc, false);
+                if (wantHrv && !opticalBlockedByPendingDisable && !stHr.actual && !semCtrl.spo2.actual &&
+                    (semCtrl.hrv.pendingEnable() || semCtrl.stress.pendingEnable())) {
+                    if (semCtrl.hrv.pendingEnable()) {
+                        semCtrl.hrv.noteEnableResult(
+                            mSemClient.enable(kSemTypeHrVariability, kSemClientIdDcc, false));
+                    }
                     // Verified from SM-L705F sensors.default.so StressSensor::startStress + StressHandler:
                     // SensorConfig.value = [0x00 /*SET_OPERATION_MODE*/, 0x00 /*MANUAL*/] (2 bytes).
-                    static constexpr uint8_t kStressManualCfg[2] = {0x00u, 0x00u};
-                    enSemStress = mSemClient.enable(kSemTypeStress, kSemClientIdDcc, true, 0, 0,
-                                                    kStressManualCfg, sizeof(kStressManualCfg));
+                    if (semCtrl.stress.pendingEnable()) {
+                        static constexpr uint8_t kStressManualCfg[2] = {0x00u, 0x00u};
+                        semCtrl.stress.noteEnableResult(
+                            mSemClient.enable(kSemTypeStress, kSemClientIdDcc, true, 0, 0,
+                                              kStressManualCfg, sizeof(kStressManualCfg)));
+                    }
                     ALOGI("SensorHubBridge: Samsung HRV(57)=%d Stress(32)=%d -> ON",
-                          enSemHrv ? 1 : 0, enSemStress ? 1 : 0);
+                          semCtrl.hrv.actual ? 1 : 0, semCtrl.stress.actual ? 1 : 0);
                     std::lock_guard<std::mutex> lk(mSensorLock);
                     if (mBgStressProbeActive) {
-                        if (enSemHrv || enSemStress) {
+                        if (semCtrl.hrv.actual || semCtrl.stress.actual) {
                             bgEnableSucceeded = true;
                         } else {
                             mBgStressProbeActive = false;
@@ -6037,44 +6380,41 @@ private:
                     }
                 }
                 enAssessmentLead = wantAssessmentLead;
+                (void)enAssessmentLead;
 
-                bool sportNeedsLivenessCheck = false;
-                {
-                    std::lock_guard<std::mutex> lk(mSensorLock);
-                    sportNeedsLivenessCheck = mSportActive;
-                }
-
-                // Arm CLOCK_BOOTTIME_ALARM/CLOCK_BOOTTIME timerfd for opt-in background health schedule
-                // (survives AP deep sleep accurately; disarmed when nextBgWaitMs <= 0 for zero idle wakeups).
+                // Arm CLOCK_BOOTTIME_ALARM/CLOCK_BOOTTIME timerfd and check return value;
+                // on timerfd_settime() failure, fall back immediately to poll() timeout so bg health never stalls!
+                bool bgTimerArmed = false;
                 if (bgTimerFd >= 0) {
                     struct itimerspec its {};
                     if (nextBgWaitMs > 0) {
                         its.it_value.tv_sec = static_cast<time_t>(nextBgWaitMs / 1000LL);
                         its.it_value.tv_nsec = static_cast<long>((nextBgWaitMs % 1000LL) * 1000000LL);
                     }
-                    (void)timerfd_settime(bgTimerFd, 0, &its, nullptr);
+                    if (timerfd_settime(bgTimerFd, 0, &its, nullptr) == 0) {
+                        bgTimerArmed = true;
+                    } else {
+                        ALOGW("SensorHubBridge: bgTimerFd timerfd_settime(wait=%lldms) failed errno=%d; falling back to poll()",
+                              static_cast<long long>(nextBgWaitMs), errno);
+                    }
                 }
 
-                // Zero idle wakeups when standby/overnight; exact sleep when a timer is active.
-                const bool anyTimed = enHr || enBaro || enTemp || enSpo2 || enSemHrv || enSemStress || enAssessmentLead;
-                int pollTimeoutMs = (wakeFd >= 0) ? -1 : 5000;
-                if (anyTimed) {
-                    pollTimeoutMs = 1000;
-                } else if (sportNeedsLivenessCheck) {
-                    pollTimeoutMs = static_cast<int>(kSportOwnerCheckIntervalMs);
-                }
-                if (offbodyDebounceRemMs > 0 &&
-                    (pollTimeoutMs < 0 || offbodyDebounceRemMs < pollTimeoutMs)) {
-                    pollTimeoutMs = static_cast<int>(std::max<int64_t>(20LL, offbodyDebounceRemMs));
-                }
-                if (waitAfeCooldown &&
-                    (pollTimeoutMs < 0 || kAfeEcgCooldownMs < pollTimeoutMs)) {
-                    pollTimeoutMs = static_cast<int>(kAfeEcgCooldownMs);
-                }
-                if (bgTimerFd < 0 && nextBgWaitMs > 0 &&
-                    (pollTimeoutMs < 0 || nextBgWaitMs < pollTimeoutMs)) {
-                    pollTimeoutMs = static_cast<int>(std::min<int64_t>(nextBgWaitMs, 3600000LL));
-                }
+                // Exact deadline-driven poll timeout: zero idle wakeups overnight and zero 1s polling spin
+                // during SpO2/HRV/SkinTemp/Baro/Assessment/bg probes (woken immediately by qfd/wakeFd/dispIfd).
+                ActivePollDeadlineInput pollIn{};
+                pollIn.nowMs = nowMs;
+                pollIn.hasWakeFd = (wakeFd >= 0);
+                pollIn.bgTimerArmed = bgTimerArmed;
+                pollIn.nextBgWaitMs = nextBgWaitMs;
+                pollIn.offbodyDebounceRemMs = offbodyDebounceRemMs;
+                pollIn.afeCooldownRemMs = afeCooldownRemMs;
+                pollIn.semDisableRetryWaitMs = semCtrl.nextDisableRetryWaitMs(nowMs);
+                pollIn.sportActive = sportActiveSnap;
+                pollIn.sportLivePushActive = sportLivePushSnap;
+                pollIn.sportOwnerCheckIntervalMs = kSportOwnerCheckIntervalMs;
+                pollIn.hrRealtimeNeeds1sWatch = hrRealtimeSnap;
+                pollIn.earliestActiveDeadlineMs = earliestActiveDeadlineMs;
+                const int pollTimeoutMs = computeNextSensorPollTimeoutMs(pollIn);
 
                 struct pollfd pfds[5];
                 nfds_t nfds = 0;
@@ -6148,10 +6488,25 @@ private:
                 }
             }
 
-            // Unconditionally disable all SemSensor subscriptions on queue tear-down so nothing ever stays stuck ON.
-            if (enSpo2) (void)mSemClient.disable(kSemTypeSpo2Manual, kSemClientIdDcc);
-            if (enSemHrv) (void)mSemClient.disable(kSemTypeHrVariability, kSemClientIdDcc);
-            if (enSemStress) (void)mSemClient.disable(kSemTypeStress, kSemClientIdDcc);
+            // Tear down all active SemSensor subscriptions with verified return codes & reconnect retry;
+            // any channel whose disable still fails stays actual=true in `semCtrl` across queue reconnect!
+            semCtrl.spo2.requested = false;
+            semCtrl.hrv.requested = false;
+            semCtrl.stress.requested = false;
+            for (int tdAttempt = 0; tdAttempt < 3 && semCtrl.anyPendingDisable(); ++tdAttempt) {
+                semCtrl.spo2.nextDisableRetryMs = 0;
+                semCtrl.hrv.nextDisableRetryMs = 0;
+                semCtrl.stress.nextDisableRetryMs = 0;
+                if (semCtrl.reconcilePendingDisables(
+                        monotonicMs(), kSemTypeSpo2Manual, kSemTypeHrVariability, kSemTypeStress,
+                        semDisableFn, semReconnectFn)) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            }
+            if (semCtrl.anyPendingDisable()) {
+                ALOGW("SensorHubBridge: SemSensor disable still pending after queue teardown; will keep retrying after reconnect");
+            }
             queue.clear();
             std::this_thread::sleep_for(std::chrono::seconds(2));
         }
@@ -6173,24 +6528,93 @@ private:
         scheduleDynamicResponseAsync(reqMsgId, respMsgId, std::move(buf), delayMs);
     }
 
-    void scheduleDynamicResponseAsync(int32_t reqMsgId, int32_t respMsgId,
-                                      std::vector<uint8_t> payload, uint32_t delayMs) {
+    struct PendingDispatch {
+        int64_t dueAtMs = 0;
+        uint64_t seq = 0u;
+        int32_t reqMsgId = 0;
+        int32_t respMsgId = 0;
+        std::vector<uint8_t> payload;
+    };
+
+    void ensureDispatchWorkerStartedLocked() {
+        if (mDispatchThread.joinable() || mDispatchStopping) return;
+        mDispatchThread = std::thread([this]() { dispatchWorkerLoop(); });
+    }
+
+    void stopDispatchWorker() {
+        std::thread t;
         {
             std::lock_guard<std::mutex> lock(mDispatchLock);
-            ++mPendingDispatches;
+            if (mDispatchStopping) return;
+            mDispatchStopping = true;
+            mDispatchQueue.clear();
+            t = std::move(mDispatchThread);
         }
-        android::sp<DccStubService> self(this);
-        std::thread([self, reqMsgId, respMsgId, data = std::move(payload), delayMs]() {
-            if (delayMs > 0) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+        mDispatchCv.notify_all();
+        mDispatchDoneCv.notify_all();
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+
+    void dispatchWorkerLoop() {
+        std::unique_lock<std::mutex> lock(mDispatchLock);
+        while (!mDispatchStopping) {
+            if (mDispatchQueue.empty()) {
+                mDispatchCv.wait(lock, [this]() {
+                    return mDispatchStopping || !mDispatchQueue.empty();
+                });
+                continue;
             }
-            self->deliverDynamicResponse(reqMsgId, respMsgId, data);
-            {
-                std::lock_guard<std::mutex> lock(self->mDispatchLock);
-                --self->mPendingDispatches;
+            const int64_t nowMs = monotonicMs();
+            auto earliestIt = mDispatchQueue.begin();
+            for (auto it = mDispatchQueue.begin(); it != mDispatchQueue.end(); ++it) {
+                if (it->dueAtMs < earliestIt->dueAtMs ||
+                    (it->dueAtMs == earliestIt->dueAtMs && it->seq < earliestIt->seq)) {
+                    earliestIt = it;
+                }
             }
-            self->mDispatchCv.notify_all();
-        }).detach();
+            if (earliestIt->dueAtMs > nowMs) {
+                const int64_t waitMs = earliestIt->dueAtMs - nowMs;
+                mDispatchCv.wait_for(lock, std::chrono::milliseconds(waitMs));
+                continue;
+            }
+            PendingDispatch item = std::move(*earliestIt);
+            mDispatchQueue.erase(earliestIt);
+            mDispatchInFlight = true;
+            lock.unlock();
+
+            deliverDynamicResponse(item.reqMsgId, item.respMsgId, item.payload);
+
+            lock.lock();
+            mDispatchInFlight = false;
+            if (mDispatchQueue.empty()) {
+                mDispatchDoneCv.notify_all();
+            }
+        }
+    }
+
+    void scheduleDynamicResponseAsync(int32_t reqMsgId, int32_t respMsgId,
+                                      std::vector<uint8_t> payload, uint32_t delayMs) {
+        static constexpr size_t kMaxPendingDispatches = 256u;
+        {
+            std::lock_guard<std::mutex> lock(mDispatchLock);
+            if (mDispatchStopping) return;
+            if (mDispatchQueue.size() >= kMaxPendingDispatches) {
+                ALOGW("Async MCU dispatch queue full (%zu); dropping oldest pending response %d -> %d",
+                      mDispatchQueue.size(), mDispatchQueue.front().reqMsgId, mDispatchQueue.front().respMsgId);
+                mDispatchQueue.pop_front();
+            }
+            PendingDispatch item{};
+            item.dueAtMs = monotonicMs() + static_cast<int64_t>(delayMs);
+            item.seq = ++mDispatchSeq;
+            item.reqMsgId = reqMsgId;
+            item.respMsgId = respMsgId;
+            item.payload = std::move(payload);
+            mDispatchQueue.push_back(std::move(item));
+            ensureDispatchWorkerStartedLocked();
+        }
+        mDispatchCv.notify_one();
     }
 
     void deliverDynamicResponse(int32_t reqMsgId, int32_t respMsgId,
@@ -6198,7 +6622,10 @@ private:
         std::vector<android::sp<android::IBinder>> targets;
         {
             std::lock_guard<std::mutex> lock(mListenerLock);
-            targets = mListeners;
+            targets.reserve(mListeners.size());
+            for (const auto& entry : mListeners) {
+                if (entry.binder) targets.push_back(entry.binder);
+            }
         }
         if (targets.empty()) {
             ALOGW("No MCU listeners registered for response %d -> %d", reqMsgId, respMsgId);
@@ -6233,8 +6660,14 @@ private:
     };
     unsigned mPeerIdx = 0;
 
+    struct ListenerEntry {
+        android::sp<android::IBinder> binder;
+        pid_t pid = 0;
+        int32_t msgId = -1;
+    };
+
     std::mutex mListenerLock;
-    std::vector<android::sp<android::IBinder>> mListeners;
+    std::vector<ListenerEntry> mListeners;
     android::sp<ListenerDeathRecipient> mDeathRecipient;
 
     std::atomic<uint32_t> mSendSeq{0};
@@ -6246,7 +6679,12 @@ private:
     std::string mAncsBtAddr;
     std::mutex mDispatchLock;
     std::condition_variable mDispatchCv;
-    size_t mPendingDispatches = 0;
+    std::condition_variable mDispatchDoneCv;
+    std::deque<PendingDispatch> mDispatchQueue;
+    uint64_t mDispatchSeq = 0u;
+    bool mDispatchInFlight = false;
+    bool mDispatchStopping = false;
+    std::thread mDispatchThread;
 
     // SensorHubBridge state
     std::atomic<int> mWakeEventFd{-1};
@@ -6425,6 +6863,7 @@ private:
     int64_t mSportPausedSinceMs = 0;
     int64_t mSportOffWristSinceMs = 0;
     pid_t mSportOwnerPid = 0;
+    android::sp<android::IBinder> mSportOwnerBinder;
     int64_t mLastSportOwnerCheckMs = 0;
     uint32_t mSportCurrentType = 0u;
     uint64_t mSportSessionId = 0u;
@@ -8406,7 +8845,110 @@ int runSelfTest() {
         wsvc->waitForPendingDispatches(500);
     }
 
-    std::printf("[PASS] oww251 dccservice_stub self-test: KSC(389/391), ANCS(7215/7216 3-field+MAC-preserve), GuideUnlock, WatchfaceIdle, OAF(DM 1095+health 7941/9907 16KB+sports+oobe), DetailFetchers(17/17), Sleep/DND(3329->3383/3407)+LiftWrist372Gate, SensorHubBridge(Offbody 405/407, Wrist 410/412, HR 2317/2318, SpO2 1547/1548+AFE4510S-Defer, HRV/Stress 1307..1318, ECGLead 3386, Baro/Alt 15105..15109, Steps 1795/1796, SkinTemp 15875..15881, OSA 17665..17672+2563/2564, HealthSwitch 16129/16130, PasswordSync 3347/3348, BmSwitch 28161..28164, Safety 17165, CombinedStats 7943/7944), Sports+AICoach(2153..2262+341), RebootHealthPersistV3+LowPowerOptIn+v044Teardown+v045AnomalyLifecycle OK\n");
+    // 26. Verify v0.4.6 SemSensor disable failure retention + reconnect retry, specific workout-owner
+    //     Binder death cleanup while other listeners remain alive, stale sessionId rejection,
+    //     exact deadline poll timeout (no 1s spin), timerfd fallback, and CAP_WAKE_ALARM parsing.
+    {
+        // 26a. SemSensor disable failure MUST keep actual=true & pendingDisable=true until disable succeeds!
+        SemOpticalControlSet ctrl{};
+        ctrl.spo2.requested = true;
+        ctrl.spo2.noteEnableResult(true);
+        ctrl.spo2.requested = false;
+        int disableCalls = 0;
+        int reconnectCalls = 0;
+        bool failDisable = true;
+        auto disFn = [&](int32_t) -> bool {
+            ++disableCalls;
+            return !failDisable;
+        };
+        auto recFn = [&]() -> bool {
+            ++reconnectCalls;
+            failDisable = false;  // reconnect recovers ISemSensorServices
+            return true;
+        };
+        // Attempt 1 at t=1000ms fails -> actual stays true, retry scheduled at +500ms
+        if (ctrl.reconcilePendingDisables(1000, kSemTypeSpo2Manual, kSemTypeHrVariability, kSemTypeStress, disFn, recFn) ||
+            !ctrl.spo2.actual || !ctrl.anyPendingDisable() || ctrl.nextDisableRetryWaitMs(1000) != 500LL ||
+            reconnectCalls != 0) {
+            std::fprintf(stderr, "[FAIL] v046 SemSensor disable failure falsely cleared actual or skipped backoff!\n");
+            return 1;
+        }
+        // Attempt 2 at t=1500ms fails first -> triggers reconnect -> retries immediately -> succeeds!
+        if (!ctrl.reconcilePendingDisables(1500, kSemTypeSpo2Manual, kSemTypeHrVariability, kSemTypeStress, disFn, recFn) ||
+            ctrl.spo2.actual || ctrl.anyPendingDisable() || reconnectCalls != 1 || disableCalls != 3) {
+            std::fprintf(stderr, "[FAIL] v046 SemSensor reconnect+retry failed (actual=%d rec=%d dis=%d)\n",
+                         ctrl.spo2.actual ? 1 : 0, reconnectCalls, disableCalls);
+            return 1;
+        }
+
+        // 26b. Workout owner Binder death stops workout EVEN WHEN system_server listener stays alive!
+        android::sp<DccStubService> wsvc2 = new DccStubService();
+        android::sp<FakeDataChangeListener> sysProxy = new FakeDataChangeListener();
+        android::sp<FakeDataChangeListener> sportApp = new FakeDataChangeListener();
+        wsvc2->addListener(sysProxy, -1, 1001);
+        wsvc2->addListener(sportApp, kMcuMsgSportBeginReq, 2002);
+        wsvc2->onHardwareSensorSample(kSensorTypeLowLatencyOffbody, 1.0f, 3, 0u, false);
+        std::vector<uint8_t> beginReq;
+        pbAppendUInt32(&beginReq, 2u, 1u, true);
+        pbAppendUInt64(&beginReq, 7u, 555666u, true);
+        if (!sendToSvc(wsvc2, kMcuMsgSportBeginReq, beginReq.data(), static_cast<int32_t>(beginReq.size())) ||
+            !wsvc2->isSportActiveSnapshot()) {
+            std::fprintf(stderr, "[FAIL] v046 workout begin with dual listeners failed\n");
+            return 1;
+        }
+        // Stale sessionId stop MUST be ignored while active session 555666 stays running.
+        std::vector<uint8_t> staleStop;
+        pbAppendUInt32(&staleStop, 5u, 1u, true);
+        pbAppendUInt64(&staleStop, 7u, 111222u, true);
+        (void)sendToSvc(wsvc2, kMcuMsgSportStopReq, staleStop.data(), static_cast<int32_t>(staleStop.size()));
+        if (!wsvc2->isSportActiveSnapshot()) {
+            std::fprintf(stderr, "[FAIL] v046 stale sessionId erroneously stopped active workout!\n");
+            return 1;
+        }
+        // Killing sportApp binder (while sysProxy remains registered!) MUST terminate workout immediately!
+        wsvc2->removeListener(sportApp, "binderDied");
+        if (wsvc2->isSportActiveSnapshot() || wsvc2->hasAnyActiveHardwareSensorWantedSnapshot()) {
+            std::fprintf(stderr, "[FAIL] v046 sport owner binderDied left workout running while proxy listener alive!\n");
+            return 1;
+        }
+        wsvc2->waitForPendingDispatches(500);
+
+        // 26c. Exact deadline poll timeout avoids 1s spin during SpO2/HRV/Assessment + timerfd failure fallback.
+        ActivePollDeadlineInput pi{};
+        pi.nowMs = 10000;
+        pi.hasWakeFd = true;
+        pi.bgTimerArmed = true;
+        pi.earliestActiveDeadlineMs = 55000;  // 45s SpO2 timeout
+        if (computeNextSensorPollTimeoutMs(pi) != 45000) {
+            std::fprintf(stderr, "[FAIL] v046 poll timeout spun instead of exact 45000ms deadline (got %d)\n",
+                         computeNextSensorPollTimeoutMs(pi));
+            return 1;
+        }
+        pi.earliestActiveDeadlineMs = 0;
+        pi.bgTimerArmed = false;
+        pi.nextBgWaitMs = 120000;
+        if (computeNextSensorPollTimeoutMs(pi) != 120000) {
+            std::fprintf(stderr, "[FAIL] v046 timerfd_settime failure fallback wrong (got %d)\n",
+                         computeNextSensorPollTimeoutMs(pi));
+            return 1;
+        }
+        pi.bgTimerArmed = true;
+        if (computeNextSensorPollTimeoutMs(pi) != -1) {
+            std::fprintf(stderr, "[FAIL] v046 idle poll timeout not -1 (got %d)\n",
+                         computeNextSensorPollTimeoutMs(pi));
+            return 1;
+        }
+
+        // 26d. CAP_WAKE_ALARM (bit 35) parser verification.
+        uint64_t mask = 0;
+        if (!parseCapWakeAlarmFromProcStatus("CapEff:\t0000000800000000\n", &mask) || mask != (1ULL << 35u) ||
+            parseCapWakeAlarmFromProcStatus("CapEff:\t00000007ffffffff\n", &mask)) {
+            std::fprintf(stderr, "[FAIL] v046 CAP_WAKE_ALARM status parser failed\n");
+            return 1;
+        }
+    }
+
+    std::printf("[PASS] oww251 dccservice_stub self-test: KSC(389/391), ANCS(7215/7216 3-field+MAC-preserve), GuideUnlock, WatchfaceIdle, OAF(DM 1095+health 7941/9907 16KB+sports+oobe), DetailFetchers(17/17), Sleep/DND(3329->3383/3407)+LiftWrist372Gate, SensorHubBridge(Offbody 405/407, Wrist 410/412, HR 2317/2318, SpO2 1547/1548+AFE4510S-Defer, HRV/Stress 1307..1318, ECGLead 3386, Baro/Alt 15105..15109, Steps 1795/1796, SkinTemp 15875..15881, OSA 17665..17672+2563/2564, HealthSwitch 16129/16130, PasswordSync 3347/3348, BmSwitch 28161..28164, Safety 17165, CombinedStats 7943/7944), Sports+AICoach(2153..2262+341), RebootHealthPersistV3+LowPowerOptIn+v044Teardown+v045AnomalyLifecycle+v046HwStateSafety OK\n");
     return 0;
 }
 

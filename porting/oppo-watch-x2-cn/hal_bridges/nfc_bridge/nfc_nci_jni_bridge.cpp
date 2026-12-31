@@ -1019,30 +1019,46 @@ jint mgr_getLfT3tMax(JNIEnv*, jobject) {
     return 16;
 }
 
-void stopRfDiscoveryIfNeeded() {
+bool stopRfDiscoveryIfNeeded() {
     bool started = false;
     {
         std::lock_guard<std::mutex> lk(gState.mtx);
         started = gState.rfDiscoveryStarted;
     }
-    if (started && NFA_StopRfDiscovery() == kNfaStatusOk) {
-        std::unique_lock<std::mutex> lk(gState.mtx);
-        gState.cv.wait_for(lk, std::chrono::milliseconds(600),
-                          [] { return !gState.rfDiscoveryStarted; });
+    if (!started) return true;
+    const uint8_t st = NFA_StopRfDiscovery();
+    if (st != kNfaStatusOk) {
+        ALOGW("NFA_StopRfDiscovery failed: st=0x%02x", st);
+        return false;
     }
+    std::unique_lock<std::mutex> lk(gState.mtx);
+    const bool stopped = gState.cv.wait_for(
+        lk, std::chrono::milliseconds(600), [] { return !gState.rfDiscoveryStarted; });
+    if (!stopped) {
+        ALOGW("NFA_StopRfDiscovery timed out waiting for RF_DISCOVERY_STOP_EVT");
+    }
+    return stopped;
 }
 
-void startRfDiscoveryIfNeeded() {
+bool startRfDiscoveryIfNeeded() {
     bool started = false;
     {
         std::lock_guard<std::mutex> lk(gState.mtx);
         started = gState.rfDiscoveryStarted;
     }
-    if (!started && NFA_StartRfDiscovery() == kNfaStatusOk) {
-        std::unique_lock<std::mutex> lk(gState.mtx);
-        gState.cv.wait_for(lk, std::chrono::milliseconds(600),
-                          [] { return gState.rfDiscoveryStarted; });
+    if (started) return true;
+    const uint8_t st = NFA_StartRfDiscovery();
+    if (st != kNfaStatusOk) {
+        ALOGW("NFA_StartRfDiscovery failed: st=0x%02x", st);
+        return false;
     }
+    std::unique_lock<std::mutex> lk(gState.mtx);
+    const bool ok = gState.cv.wait_for(
+        lk, std::chrono::milliseconds(600), [] { return gState.rfDiscoveryStarted; });
+    if (!ok) {
+        ALOGW("NFA_StartRfDiscovery timed out waiting for RF_DISCOVERY_START_EVT");
+    }
+    return ok;
 }
 
 void mgr_doEnableDiscovery(JNIEnv*, jobject, jint techMask, jboolean /*enableLowPower*/,
@@ -1061,30 +1077,46 @@ void mgr_doEnableDiscovery(JNIEnv*, jobject, jint techMask, jboolean /*enableLow
         gState.savedPollMask = pollMask;
     }
 
-    stopRfDiscoveryIfNeeded();
+    if (!stopRfDiscoveryIfNeeded()) {
+        ALOGW("mgr_doEnableDiscovery: stopRfDiscoveryIfNeeded failed before reconfiguring polling");
+    }
 
     if (pollMask != 0u) {
-        if (NFA_EnablePolling(pollMask) == kNfaStatusOk) {
+        const uint8_t st = NFA_EnablePolling(pollMask);
+        if (st == kNfaStatusOk) {
             std::unique_lock<std::mutex> lk(gState.mtx);
             gState.cv.wait_for(lk, std::chrono::milliseconds(500),
                               [] { return gState.pollingEnabled; });
+        } else {
+            ALOGW("mgr_doEnableDiscovery: NFA_EnablePolling(0x%04x) failed: st=0x%02x", pollMask, st);
         }
     } else {
-        if (NFA_DisablePolling() == kNfaStatusOk) {
+        const uint8_t st = NFA_DisablePolling();
+        if (st == kNfaStatusOk) {
             std::unique_lock<std::mutex> lk(gState.mtx);
             gState.cv.wait_for(lk, std::chrono::milliseconds(500),
                               [] { return !gState.pollingEnabled; });
+        } else {
+            ALOGW("mgr_doEnableDiscovery: NFA_DisablePolling() failed: st=0x%02x", st);
         }
     }
 
     if (enableReaderMode && !enableHostRouting) {
-        (void)NFA_DisableListening();
-        std::lock_guard<std::mutex> lk(gState.mtx);
-        gState.listeningEnabled = false;
+        const uint8_t st = NFA_DisableListening();
+        if (st == kNfaStatusOk) {
+            std::lock_guard<std::mutex> lk(gState.mtx);
+            gState.listeningEnabled = false;
+        } else {
+            ALOGW("mgr_doEnableDiscovery: NFA_DisableListening() failed: st=0x%02x", st);
+        }
     } else {
-        (void)NFA_EnableListening();
-        std::lock_guard<std::mutex> lk(gState.mtx);
-        gState.listeningEnabled = true;
+        const uint8_t st = NFA_EnableListening();
+        if (st == kNfaStatusOk) {
+            std::lock_guard<std::mutex> lk(gState.mtx);
+            gState.listeningEnabled = true;
+        } else {
+            ALOGW("mgr_doEnableDiscovery: NFA_EnableListening() failed: st=0x%02x", st);
+        }
     }
 
     bool dirty = false;
@@ -1098,7 +1130,9 @@ void mgr_doEnableDiscovery(JNIEnv*, jobject, jint techMask, jboolean /*enableLow
         gState.cv.wait_for(lk, std::chrono::milliseconds(600), [] { return gState.eeUpdateDone; });
     }
 
-    startRfDiscoveryIfNeeded();
+    if (!startRfDiscoveryIfNeeded()) {
+        ALOGW("mgr_doEnableDiscovery: startRfDiscoveryIfNeeded failed");
+    }
 }
 
 void mgr_doStartStopPolling(JNIEnv*, jobject, jboolean start) {
@@ -1107,7 +1141,7 @@ void mgr_doStartStopPolling(JNIEnv*, jobject, jboolean start) {
         if (!gState.nfcEnabled) return;
         gState.pollingPausedForScreenOff = false;
     }
-    stopRfDiscoveryIfNeeded();
+    (void)stopRfDiscoveryIfNeeded();
     if (start) {
         const uint16_t mask = static_cast<uint16_t>(
             kNfaTechMaskA | kNfaTechMaskB | kNfaTechMaskF | kNfaTechMaskV);
@@ -1115,23 +1149,29 @@ void mgr_doStartStopPolling(JNIEnv*, jobject, jboolean start) {
             std::lock_guard<std::mutex> lk(gState.mtx);
             gState.savedPollMask = mask;
         }
-        if (NFA_EnablePolling(mask) == kNfaStatusOk) {
+        const uint8_t st = NFA_EnablePolling(mask);
+        if (st == kNfaStatusOk) {
             std::unique_lock<std::mutex> lk(gState.mtx);
             gState.cv.wait_for(lk, std::chrono::milliseconds(500),
                               [] { return gState.pollingEnabled; });
+        } else {
+            ALOGW("mgr_doStartStopPolling(true): NFA_EnablePolling failed: st=0x%02x", st);
         }
     } else {
         {
             std::lock_guard<std::mutex> lk(gState.mtx);
             gState.savedPollMask = 0u;
         }
-        if (NFA_DisablePolling() == kNfaStatusOk) {
+        const uint8_t st = NFA_DisablePolling();
+        if (st == kNfaStatusOk) {
             std::unique_lock<std::mutex> lk(gState.mtx);
             gState.cv.wait_for(lk, std::chrono::milliseconds(500),
                               [] { return !gState.pollingEnabled; });
+        } else {
+            ALOGW("mgr_doStartStopPolling(false): NFA_DisablePolling failed: st=0x%02x", st);
         }
     }
-    startRfDiscoveryIfNeeded();
+    (void)startRfDiscoveryIfNeeded();
 }
 
 jboolean mgr_doCheckLlcp(JNIEnv*, jobject) { return JNI_FALSE; }
@@ -1148,7 +1188,7 @@ void mgr_disableDiscovery(JNIEnv*, jobject) {
         gState.rfDiscoveryPausedForScreenOff = false;
         gState.pollingPausedForScreenOff = false;
     }
-    stopRfDiscoveryIfNeeded();
+    (void)stopRfDiscoveryIfNeeded();
 }
 
 jboolean mgr_doSetTimeout(JNIEnv*, jobject, jint tech, jint timeout) {
@@ -1221,51 +1261,100 @@ void mgr_doSetScreenState(JNIEnv*, jobject, jint stateMask) {
         if (needDisablePollKeepListen) {
             // Card Emulation / HCE active: disable active 13.56 MHz polling (zero active RF TX drain)
             // while keeping passive Listen-only discovery active so transit/wallet tap works screen-off.
-            stopRfDiscoveryIfNeeded();
-            if (NFA_DisablePolling() == kNfaStatusOk) {
-                std::unique_lock<std::mutex> lk(gState.mtx);
-                gState.cv.wait_for(lk, std::chrono::milliseconds(500),
-                                  [] { return !gState.pollingEnabled; });
+            if (stopRfDiscoveryIfNeeded()) {
+                bool pollStopped = false;
+                const uint8_t disSt = NFA_DisablePolling();
+                if (disSt == kNfaStatusOk) {
+                    std::unique_lock<std::mutex> lk(gState.mtx);
+                    pollStopped = gState.cv.wait_for(
+                        lk, std::chrono::milliseconds(500), [] { return !gState.pollingEnabled; });
+                } else {
+                    ALOGW("mgr_doSetScreenState(off): NFA_DisablePolling failed: st=0x%02x", disSt);
+                }
+                if (pollStopped) {
+                    std::lock_guard<std::mutex> lk(gState.mtx);
+                    gState.pollingPausedForScreenOff = true;
+                } else {
+                    ALOGW("mgr_doSetScreenState(off): polling did not confirm OFF — keeping pollingPausedForScreenOff=false");
+                }
+                if (!startRfDiscoveryIfNeeded()) {
+                    ALOGW("mgr_doSetScreenState(off): passive Listen RF restart failed");
+                }
+            } else {
+                ALOGW("mgr_doSetScreenState(off): stopRfDiscoveryIfNeeded failed before DisablePolling");
             }
-            {
-                std::lock_guard<std::mutex> lk(gState.mtx);
-                gState.pollingPausedForScreenOff = true;
-            }
-            startRfDiscoveryIfNeeded();
         } else if (needFullStop) {
             // Reader-only / no card emulation listening: stop RF discovery completely.
-            stopRfDiscoveryIfNeeded();
-            std::lock_guard<std::mutex> lk(gState.mtx);
-            gState.rfDiscoveryPausedForScreenOff = true;
+            if (stopRfDiscoveryIfNeeded()) {
+                std::lock_guard<std::mutex> lk(gState.mtx);
+                gState.rfDiscoveryPausedForScreenOff = true;
+            } else {
+                ALOGW("mgr_doSetScreenState(off): full RF stop failed — keeping rfDiscoveryPausedForScreenOff=false");
+            }
         }
-        (void)NFA_SetPowerSubStateForScreenState(nciState);
+        const uint8_t pwrSt = NFA_SetPowerSubStateForScreenState(nciState);
+        if (pwrSt != kNfaStatusOk) {
+            ALOGW("mgr_doSetScreenState(off): NFA_SetPowerSubStateForScreenState(%u) failed: st=0x%02x",
+                  nciState, pwrSt);
+        }
     } else {
-        (void)NFA_SetPowerSubStateForScreenState(nciState);
+        const uint8_t pwrSt = NFA_SetPowerSubStateForScreenState(nciState);
+        if (pwrSt != kNfaStatusOk) {
+            ALOGW("mgr_doSetScreenState(on): NFA_SetPowerSubStateForScreenState(%u) failed: st=0x%02x",
+                  nciState, pwrSt);
+        }
         bool needResumeFull = false;
         bool needResumePoll = false;
         uint16_t restoreMask = 0u;
         {
             std::lock_guard<std::mutex> lk(gState.mtx);
             if (gState.pollingPausedForScreenOff) {
-                gState.pollingPausedForScreenOff = false;
-                needResumePoll = (gState.savedPollMask != 0u);
+                needResumePoll = true;
                 restoreMask = gState.savedPollMask;
             }
             if (gState.rfDiscoveryPausedForScreenOff) {
-                gState.rfDiscoveryPausedForScreenOff = false;
                 needResumeFull = true;
             }
         }
         if (needResumePoll) {
-            stopRfDiscoveryIfNeeded();
-            if (NFA_EnablePolling(restoreMask) == kNfaStatusOk) {
-                std::unique_lock<std::mutex> lk(gState.mtx);
-                gState.cv.wait_for(lk, std::chrono::milliseconds(500),
-                                  [] { return gState.pollingEnabled; });
+            if (restoreMask == 0u) {
+                std::lock_guard<std::mutex> lk(gState.mtx);
+                gState.pollingPausedForScreenOff = false;
+            } else if (stopRfDiscoveryIfNeeded()) {
+                bool pollResumed = false;
+                const uint8_t enSt = NFA_EnablePolling(restoreMask);
+                if (enSt == kNfaStatusOk) {
+                    std::unique_lock<std::mutex> lk(gState.mtx);
+                    pollResumed = gState.cv.wait_for(
+                        lk, std::chrono::milliseconds(500), [] { return gState.pollingEnabled; });
+                } else {
+                    ALOGW("mgr_doSetScreenState(on): NFA_EnablePolling(0x%04x) failed: st=0x%02x",
+                          restoreMask, enSt);
+                }
+                if (pollResumed) {
+                    std::lock_guard<std::mutex> lk(gState.mtx);
+                    gState.pollingPausedForScreenOff = false;
+                } else {
+                    ALOGW("mgr_doSetScreenState(on): polling resume unconfirmed — retaining pollingPausedForScreenOff=true for retry");
+                }
+                if (startRfDiscoveryIfNeeded()) {
+                    if (needResumeFull) {
+                        std::lock_guard<std::mutex> lk(gState.mtx);
+                        gState.rfDiscoveryPausedForScreenOff = false;
+                    }
+                } else {
+                    ALOGW("mgr_doSetScreenState(on): RF discovery restart failed after polling resume");
+                }
+            } else {
+                ALOGW("mgr_doSetScreenState(on): stopRfDiscoveryIfNeeded failed before EnablePolling — retaining paused flag");
             }
-            startRfDiscoveryIfNeeded();
         } else if (needResumeFull) {
-            startRfDiscoveryIfNeeded();
+            if (startRfDiscoveryIfNeeded()) {
+                std::lock_guard<std::mutex> lk(gState.mtx);
+                gState.rfDiscoveryPausedForScreenOff = false;
+            } else {
+                ALOGW("mgr_doSetScreenState(on): RF discovery resume failed — retaining rfDiscoveryPausedForScreenOff=true");
+            }
         }
     }
 }

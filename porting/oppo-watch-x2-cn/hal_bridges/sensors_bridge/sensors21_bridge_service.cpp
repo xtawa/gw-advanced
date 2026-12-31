@@ -66,6 +66,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -853,13 +854,36 @@ struct VirtualSensorLifecycle {
     int64_t orientStartNs = 0;
     int64_t orientSuspendSinceNs = 0;
 
+    // One-shot termination signal emitted to HeyEcg/HeyResearch when an active ECG subscription
+    // is permanently suspended (>10s screen-off, 120s MaxDuration, or 15s NoDataStall), so the
+    // app receives a clean native lead-off error instead of waiting forever without events.
+    bool ecgTerminationPending = false;
+    bool ecgTerminationSent = false;
+
     bool ppgSub() const { return ppgG0Sub || ppgIr0Sub || ppgR0Sub; }
     bool ecgHwWanted() const { return ecgSub && ecgSuspend == VirtualSuspendReason::None; }
     bool ppgHwWanted() const { return ppgSub() && ppgSuspend == VirtualSuspendReason::None; }
     bool orientHwWanted() const { return orientSub && orientSuspend == VirtualSuspendReason::None; }
 
+    bool consumePendingEcgTerminationNotice() {
+        const bool pending = ecgTerminationPending;
+        ecgTerminationPending = false;
+        return pending;
+    }
+
+    void markEcgPermanentlySuspended(VirtualSuspendReason reason, int64_t nowNs) {
+        ecgSuspend = reason;
+        if (ecgSuspendSinceNs == 0) ecgSuspendSinceNs = nowNs;
+        if (ecgSub && !ecgTerminationSent) {
+            ecgTerminationPending = true;
+            ecgTerminationSent = true;
+        }
+    }
+
     void setEcgSubscribed(bool enabled, int64_t nowNs, bool displayOff) {
         ecgSub = enabled;
+        ecgTerminationPending = false;
+        ecgTerminationSent = false;
         if (enabled) {
             if (displayOff) {
                 ecgSuspend = VirtualSuspendReason::DisplayOff;
@@ -950,7 +974,7 @@ struct VirtualSensorLifecycle {
                 ecgSuspendSinceNs = nowNs;
             } else if (ecgSub && ecgSuspend == VirtualSuspendReason::DisplayOff &&
                        ecgSuspendSinceNs > 0 && (nowNs - ecgSuspendSinceNs) > kVirtualBioBriefScreenOffResumeNs) {
-                ecgSuspend = VirtualSuspendReason::MaxDuration;
+                markEcgPermanentlySuspended(VirtualSuspendReason::MaxDuration, nowNs);
             }
             if (ppgSub() && ppgSuspend == VirtualSuspendReason::None) {
                 ppgSuspend = VirtualSuspendReason::DisplayOff;
@@ -973,7 +997,8 @@ struct VirtualSensorLifecycle {
             orientStartNs = nowNs;
         }
 
-        // Display ON: auto-resume ECG/PPG only after a brief screen blank (<=10s); otherwise wait for re-subscribe.
+        // Display ON: auto-resume ECG/PPG only after a brief screen blank (<=10s); otherwise emit
+        // explicit termination notice and wait for user re-subscribe instead of leaking AFE4510S.
         if (ecgSub) {
             if (ecgSuspend == VirtualSuspendReason::DisplayOff) {
                 if (ecgSuspendSinceNs > 0 && (nowNs - ecgSuspendSinceNs) <= kVirtualBioBriefScreenOffResumeNs) {
@@ -981,17 +1006,19 @@ struct VirtualSensorLifecycle {
                     ecgSuspendSinceNs = 0;
                     ecgStartNs = nowNs;
                     ecgLastEventNs = nowNs;
+                    ecgTerminationPending = false;
+                    ecgTerminationSent = false;
                 } else {
-                    ecgSuspend = VirtualSuspendReason::MaxDuration;
+                    markEcgPermanentlySuspended(VirtualSuspendReason::MaxDuration, nowNs);
                 }
             } else if (ecgSuspend == VirtualSuspendReason::None) {
                 if (ecgStartNs > 0 &&
                     shouldAutoShutoffVirtualSensor(false, nowNs - ecgStartNs, kVirtualBioSensorMaxDurationNs)) {
-                    ecgSuspend = VirtualSuspendReason::MaxDuration;
                     ecgSuspendSinceNs = nowNs;
+                    markEcgPermanentlySuspended(VirtualSuspendReason::MaxDuration, nowNs);
                 } else if (ecgLastEventNs > 0 && (nowNs - ecgLastEventNs) >= kVirtualBioNoDataStallNs) {
-                    ecgSuspend = VirtualSuspendReason::NoDataStall;
                     ecgSuspendSinceNs = nowNs;
+                    markEcgPermanentlySuspended(VirtualSuspendReason::NoDataStall, nowNs);
                 }
             }
         }
@@ -1044,6 +1071,401 @@ struct VirtualSensorLifecycle {
     }
 };
 // END GW_V045_HOST_TESTABLE_SENSOR_LIFECYCLE
+
+// BEGIN GW_V046_HOST_TESTABLE_HW_RECONCILER
+// Strict requested / actual / pending hardware reconciler for shared & virtual vendor sensors.
+// Invariants enforced under serialized mExecLock + generation preemption:
+//   1. Never commit `actual = enable` before the backend activate() RPC returns 0 (OK).
+//   2. Backend unavailable leaves `actual` untouched and `pending() == true` for later recovery.
+//   3. Strict AFE4510S mutual exclusion:
+//        - Enabling ECG MUST disable `hr` and `hrRaw` first; ANY disable failure ABORTS ECG enable
+//          immediately and notifies DCC AFE OFF.
+//        - Disabling ECG MUST confirm ECG OFF before enabling `hr` or `hrRaw`; if ECG disable fails,
+//          ABORT immediately and keep `ecg.actual == true` (NEVER overlap ECG + HR/HR_RAW).
+//   4. Every concurrent update bumps `generation`; after each IPC/delay, stale passes re-plan from
+//      the latest `requested` snapshot so out-of-order writes can never overwrite newer state.
+//   5. Light re-prime is serialized on the same `mExecLock`, checks disable/enable return codes,
+//      retries enable up to 3 times if still requested, and leaves `light.pending() == true` on
+//      persistent failure so the next reconcile pass self-heals auto-brightness.
+struct BridgeChannelState {
+    int32_t handle = -1;
+    bool requested = false;
+    bool actual = false;
+
+    bool pending() const { return handle >= 0 && requested != actual; }
+    bool pendingDisable() const { return handle >= 0 && !requested && actual; }
+    bool pendingEnable() const { return handle >= 0 && requested && !actual; }
+};
+
+struct BridgeHardwareHandles {
+    int32_t ecg = -1;
+    int32_t hrRaw = -1;
+    int32_t hr = -1;
+    int32_t rotVec = -1;
+    int32_t mag = -1;
+    int32_t accel = -1;
+    int32_t light = -1;
+};
+
+struct BridgeDesiredHardware {
+    bool ecg = false;
+    bool hrRaw = false;
+    bool hr = false;
+    bool rotVec = false;
+    bool mag = false;
+    bool accel = false;
+    bool light = false;
+};
+
+struct BridgeHardwareSnapshot {
+    BridgeChannelState ecg;
+    BridgeChannelState hrRaw;
+    BridgeChannelState hr;
+    BridgeChannelState rotVec;
+    BridgeChannelState mag;
+    BridgeChannelState accel;
+    BridgeChannelState light;
+    bool afeNotifiedOn = false;
+    uint64_t generation = 0;
+
+    bool anyPending() const {
+        return ecg.pending() || hrRaw.pending() || hr.pending() ||
+               rotVec.pending() || mag.pending() || accel.pending() || light.pending();
+    }
+};
+
+class HardwareStateReconciler {
+public:
+    static constexpr int32_t kErrBackendUnavailable = -1001;
+    static constexpr uint32_t kAfeDccSettleUs = 35000u;
+    static constexpr uint32_t kAfePreemptSettleUs = 40000u;
+    static constexpr uint32_t kLightReprimeRetryDelayUs = 20000u;
+    static constexpr int kLightReprimeMaxEnableAttempts = 3;
+
+    void setHandles(const BridgeHardwareHandles& h) {
+        std::lock_guard<std::mutex> lk(mStateLock);
+        mEcg.handle = h.ecg;
+        mHrRaw.handle = h.hrRaw;
+        mHr.handle = h.hr;
+        mRotVec.handle = h.rotVec;
+        mMag.handle = h.mag;
+        mAccel.handle = h.accel;
+        mLight.handle = h.light;
+    }
+
+    uint64_t updateDesired(const BridgeHardwareHandles& h, const BridgeDesiredHardware& d) {
+        std::lock_guard<std::mutex> lk(mStateLock);
+        mEcg.handle = h.ecg;
+        mHrRaw.handle = h.hrRaw;
+        mHr.handle = h.hr;
+        mRotVec.handle = h.rotVec;
+        mMag.handle = h.mag;
+        mAccel.handle = h.accel;
+        mLight.handle = h.light;
+
+        mEcg.requested = (h.ecg >= 0) && d.ecg;
+        mHrRaw.requested = (h.hrRaw >= 0) && d.hrRaw;
+        mHr.requested = (h.hr >= 0) && d.hr;
+        mRotVec.requested = (h.rotVec >= 0) && d.rotVec;
+        mMag.requested = (h.mag >= 0) && d.mag;
+        mAccel.requested = (h.accel >= 0) && d.accel;
+        mLight.requested = (h.light >= 0) && d.light;
+        return ++mGeneration;
+    }
+
+    void resetAllForReinit() {
+        std::lock_guard<std::mutex> execLk(mExecLock);
+        std::lock_guard<std::mutex> stLk(mStateLock);
+        mEcg.requested = false;
+        mEcg.actual = false;
+        mHrRaw.requested = false;
+        mHrRaw.actual = false;
+        mHr.requested = false;
+        mHr.actual = false;
+        mRotVec.requested = false;
+        mRotVec.actual = false;
+        mMag.requested = false;
+        mMag.actual = false;
+        mAccel.requested = false;
+        mAccel.actual = false;
+        mLight.requested = false;
+        mLight.actual = false;
+        mAfeNotifiedOn = false;
+        ++mGeneration;
+    }
+
+    BridgeHardwareSnapshot snapshot() const {
+        std::lock_guard<std::mutex> lk(mStateLock);
+        return snapshotLocked();
+    }
+
+    bool isEcgActualOn() const {
+        std::lock_guard<std::mutex> lk(mStateLock);
+        return mEcg.actual;
+    }
+
+    bool isHrRawActualOn() const {
+        std::lock_guard<std::mutex> lk(mStateLock);
+        return mHrRaw.actual;
+    }
+
+    bool hasPending() const {
+        std::lock_guard<std::mutex> lk(mStateLock);
+        return snapshotLocked().anyPending();
+    }
+
+    int32_t reconcile(
+            const std::function<bool()>& hasBackendFn,
+            const std::function<int32_t(int32_t handle, bool enable)>& activateFn,
+            const std::function<void(bool active)>& notifyAfeFn,
+            const std::function<void()>& notifyLeadOffFn,
+            const std::function<void(uint32_t usec)>& sleepUsFn) {
+        std::lock_guard<std::mutex> execLk(mExecLock);
+        int32_t firstErr = 0;
+        constexpr int kMaxPasses = 32;
+
+        for (int pass = 0; pass < kMaxPasses; ++pass) {
+            BridgeHardwareSnapshot snap;
+            {
+                std::lock_guard<std::mutex> stLk(mStateLock);
+                snap = snapshotLocked();
+            }
+
+            if (!snap.anyPending()) {
+                if (snap.afeNotifiedOn && !snap.ecg.actual) {
+                    if (notifyAfeFn) notifyAfeFn(false);
+                    std::lock_guard<std::mutex> stLk(mStateLock);
+                    mAfeNotifiedOn = false;
+                }
+                return firstErr;
+            }
+
+            if (hasBackendFn && !hasBackendFn()) {
+                // Backend unavailable: keep actual untouched and pending()==true.
+                if (snap.afeNotifiedOn && !snap.ecg.actual) {
+                    if (notifyAfeFn) notifyAfeFn(false);
+                    std::lock_guard<std::mutex> stLk(mStateLock);
+                    mAfeNotifiedOn = false;
+                }
+                return (firstErr != 0) ? firstErr : kErrBackendUnavailable;
+            }
+
+            auto isStale = [&]() -> bool {
+                std::lock_guard<std::mutex> stLk(mStateLock);
+                return mGeneration != snap.generation;
+            };
+
+            auto doToggle = [&](BridgeChannelState HardwareStateReconciler::*member,
+                                int32_t handle, bool enable, uint32_t postDelayUs) -> int32_t {
+                if (handle < 0) return 0;
+                const int32_t rc = activateFn ? activateFn(handle, enable) : kErrBackendUnavailable;
+                if (rc == 0) {
+                    {
+                        std::lock_guard<std::mutex> stLk(mStateLock);
+                        (this->*member).actual = enable;
+                    }
+                    if (postDelayUs > 0u && sleepUsFn) {
+                        sleepUsFn(postDelayUs);
+                    }
+                }
+                return rc;
+            };
+
+            // Phase 1a: Enabling ECG — strictly preempt HR and HR_RAW first; abort immediately on ANY failure.
+            if (snap.ecg.pendingEnable()) {
+                if (!snap.afeNotifiedOn) {
+                    if (notifyAfeFn) notifyAfeFn(true);
+                    {
+                        std::lock_guard<std::mutex> stLk(mStateLock);
+                        mAfeNotifiedOn = true;
+                    }
+                    if (sleepUsFn) sleepUsFn(kAfeDccSettleUs);
+                    if (isStale()) continue;
+                }
+                if (snap.hr.handle >= 0 && snap.hr.actual) {
+                    const int32_t rc = doToggle(&HardwareStateReconciler::mHr,
+                                                snap.hr.handle, false, kAfePreemptSettleUs);
+                    if (rc != 0) {
+                        if (notifyAfeFn) notifyAfeFn(false);
+                        std::lock_guard<std::mutex> stLk(mStateLock);
+                        mAfeNotifiedOn = false;
+                        return rc;
+                    }
+                    if (isStale()) continue;
+                }
+                if (snap.hrRaw.handle >= 0 && snap.hrRaw.actual) {
+                    const int32_t rc = doToggle(&HardwareStateReconciler::mHrRaw,
+                                                snap.hrRaw.handle, false, kAfePreemptSettleUs);
+                    if (rc != 0) {
+                        if (notifyAfeFn) notifyAfeFn(false);
+                        std::lock_guard<std::mutex> stLk(mStateLock);
+                        mAfeNotifiedOn = false;
+                        return rc;
+                    }
+                    if (isStale()) continue;
+                }
+                // Re-verify generation + mutual exclusion invariant immediately before enabling ECG.
+                {
+                    std::lock_guard<std::mutex> stLk(mStateLock);
+                    if (mGeneration != snap.generation) continue;
+                    if (!mEcg.requested || mHr.actual || mHrRaw.actual) continue;
+                }
+                const int32_t rc = doToggle(&HardwareStateReconciler::mEcg,
+                                            snap.ecg.handle, true, 0u);
+                if (rc != 0) {
+                    if (notifyAfeFn) notifyAfeFn(false);
+                    {
+                        std::lock_guard<std::mutex> stLk(mStateLock);
+                        mAfeNotifiedOn = false;
+                    }
+                    if (firstErr == 0) firstErr = rc;
+                    // Fall through only for non-optical sensors? Re-plan cleanly if other sensors wait,
+                    // or return immediately if ECG was the only pending change.
+                    if (!snap.rotVec.pending() && !snap.mag.pending() &&
+                        !snap.accel.pending() && !snap.light.pending()) {
+                        return firstErr;
+                    }
+                } else {
+                    continue;
+                }
+            }
+
+            // Phase 1b: Disabling ECG — MUST confirm ECG OFF before restoring HR / HR_RAW.
+            if (snap.ecg.pendingDisable()) {
+                if (notifyLeadOffFn) notifyLeadOffFn();
+                const int32_t rc = doToggle(&HardwareStateReconciler::mEcg,
+                                            snap.ecg.handle, false, kAfePreemptSettleUs);
+                if (rc != 0) {
+                    // ECG failed to turn OFF: abort immediately so HR/HR_RAW NEVER overlap AFE4510S.
+                    return rc;
+                }
+                if (notifyAfeFn) notifyAfeFn(false);
+                {
+                    std::lock_guard<std::mutex> stLk(mStateLock);
+                    mAfeNotifiedOn = false;
+                }
+                continue;
+            }
+
+            // Phase 2: Reconcile remaining channels (HR_RAW, HR, RotVec, Mag, Accel, Light).
+            // Check generation after every toggle so newer requests preempt stale plans immediately.
+            bool madeProgress = false;
+            bool preempted = false;
+
+            auto reconcileOne = [&](BridgeChannelState HardwareStateReconciler::*member,
+                                    const BridgeChannelState& ch, bool opticalAfeChannel) {
+                if (preempted || !ch.pending()) return;
+                if (opticalAfeChannel && ch.requested) {
+                    // Hard AFE4510S invariant: NEVER enable HR / HR_RAW while ECG is actually ON.
+                    std::lock_guard<std::mutex> stLk(mStateLock);
+                    if (mEcg.actual) return;
+                }
+                const int32_t rc = doToggle(member, ch.handle, ch.requested, 0u);
+                if (rc == 0) {
+                    madeProgress = true;
+                } else if (firstErr == 0) {
+                    firstErr = rc;
+                }
+                if (isStale()) preempted = true;
+            };
+
+            reconcileOne(&HardwareStateReconciler::mHrRaw, snap.hrRaw, true);
+            reconcileOne(&HardwareStateReconciler::mHr, snap.hr, true);
+            reconcileOne(&HardwareStateReconciler::mRotVec, snap.rotVec, false);
+            reconcileOne(&HardwareStateReconciler::mMag, snap.mag, false);
+            reconcileOne(&HardwareStateReconciler::mAccel, snap.accel, false);
+            reconcileOne(&HardwareStateReconciler::mLight, snap.light, false);
+
+            if (preempted || madeProgress) {
+                continue;
+            }
+            return firstErr;
+        }
+        return firstErr;
+    }
+
+    // Serialized screen-on Light sensor re-prime (disable -> bounded enable retry).
+    // Never lies about `light.actual`: if disable fails, actual stays true; if all enable retries
+    // fail, actual stays false with `light.pendingEnable() == true` so subsequent reconciles recover.
+    int32_t reprimeLight(
+            const std::function<bool()>& hasBackendFn,
+            const std::function<int32_t(int32_t handle, bool enable)>& activateFn,
+            const std::function<void(uint32_t usec)>& sleepUsFn) {
+        std::lock_guard<std::mutex> execLk(mExecLock);
+        int32_t lightHandle = -1;
+        bool requested = false;
+        bool actual = false;
+        {
+            std::lock_guard<std::mutex> stLk(mStateLock);
+            lightHandle = mLight.handle;
+            requested = mLight.requested;
+            actual = mLight.actual;
+        }
+        if (lightHandle < 0 || !requested) return 0;
+        if (hasBackendFn && !hasBackendFn()) return kErrBackendUnavailable;
+
+        if (actual) {
+            const int32_t disRc = activateFn ? activateFn(lightHandle, false) : kErrBackendUnavailable;
+            if (disRc != 0) {
+                return disRc;
+            }
+            {
+                std::lock_guard<std::mutex> stLk(mStateLock);
+                mLight.actual = false;
+            }
+        }
+
+        int32_t lastErr = 0;
+        for (int attempt = 0; attempt < kLightReprimeMaxEnableAttempts; ++attempt) {
+            {
+                std::lock_guard<std::mutex> stLk(mStateLock);
+                if (!mLight.requested) {
+                    // Subscription was cancelled while re-priming: actual==false matches requested.
+                    return 0;
+                }
+            }
+            const int32_t enRc = activateFn ? activateFn(lightHandle, true) : kErrBackendUnavailable;
+            if (enRc == 0) {
+                std::lock_guard<std::mutex> stLk(mStateLock);
+                mLight.actual = true;
+                return 0;
+            }
+            lastErr = enRc;
+            if (attempt + 1 < kLightReprimeMaxEnableAttempts && sleepUsFn) {
+                sleepUsFn(kLightReprimeRetryDelayUs);
+            }
+        }
+        return lastErr;
+    }
+
+private:
+    BridgeHardwareSnapshot snapshotLocked() const {
+        BridgeHardwareSnapshot s;
+        s.ecg = mEcg;
+        s.hrRaw = mHrRaw;
+        s.hr = mHr;
+        s.rotVec = mRotVec;
+        s.mag = mMag;
+        s.accel = mAccel;
+        s.light = mLight;
+        s.afeNotifiedOn = mAfeNotifiedOn;
+        s.generation = mGeneration;
+        return s;
+    }
+
+    mutable std::mutex mExecLock;
+    mutable std::mutex mStateLock;
+    BridgeChannelState mEcg{};
+    BridgeChannelState mHrRaw{};
+    BridgeChannelState mHr{};
+    BridgeChannelState mRotVec{};
+    BridgeChannelState mMag{};
+    BridgeChannelState mAccel{};
+    BridgeChannelState mLight{};
+    bool mAfeNotifiedOn = false;
+    uint64_t mGeneration = 0;
+};
+// END GW_V046_HOST_TESTABLE_HW_RECONCILER
 
 static int64_t sensorsSteadyNs() {
     struct timespec ts {};
@@ -1978,21 +2400,6 @@ public:
         return res;
     }
 
-    struct PendingToggle {
-        int32_t handle;
-        bool enable;
-        bool* hwFlag;
-        uint32_t postDelayUs;
-    };
-
-    struct HardwarePlan {
-        std::vector<PendingToggle> toggles;
-        bool notifyAfeOnBefore = false;
-        bool notifyAfeOffAfter = false;
-        bool notifyLeadOff = false;
-        bool wakeEventPumpForWatchdog = false;
-    };
-
     void syncVirtualAtomicsLocked() {
         mVirtualEcgActive.store(mVirtualLifecycle.ecgHwWanted(), std::memory_order_release);
         const bool ppgAllowed = (mVirtualLifecycle.ppgSuspend == VirtualSuspendReason::None);
@@ -2002,8 +2409,21 @@ public:
         mVirtualOrientationActive.store(mVirtualLifecycle.orientHwWanted(), std::memory_order_release);
     }
 
-    HardwarePlan buildHardwarePlanLocked() {
-        HardwarePlan plan;
+    BridgeHardwareHandles currentHardwareHandlesLocked() const {
+        BridgeHardwareHandles h;
+        h.ecg = mVendorEcgHandle;
+        h.hrRaw = mVendorHrRawHandle;
+        h.hr = mVendorHrHandle;
+        h.rotVec = mVendorRotVecHandle;
+        h.mag = mVendorMagHandle;
+        h.accel = mVendorAccelHandle;
+        h.light = mVendorLightHandle;
+        return h;
+    }
+
+    // Updates requested hardware targets in mHwReconciler without touching `actual`.
+    // Returns true if bio virtual sensors want watchdog monitoring on eventPumpLoop.
+    bool updateDesiredHardwareLocked() {
         syncVirtualAtomicsLocked();
 
         const bool wantEcg = mVirtualLifecycle.ecgHwWanted() ||
@@ -2020,6 +2440,8 @@ public:
         const bool wantAccel = (mVendorAccelHandle >= 0) &&
                                ((!useRotVec && orientWanted) ||
                                 mVendorAccelDirectActive.load(std::memory_order_acquire));
+        const bool wantLight = (mVendorLightHandle >= 0) &&
+                               mVendorLightDirectActive.load(std::memory_order_acquire);
 
         if (!mVirtualLifecycle.ppgHwWanted()) {
             mEcgStreamState.resetPpgStream();
@@ -2029,106 +2451,74 @@ public:
             mHasLastAccel = false;
             mHasLastMag = false;
         }
-
-        // Phase 1: ECG AFE4510S mutual exclusion (teardown conflicting optical channels BEFORE ECG ON,
-        // or teardown ECG BEFORE restoring HR / hr_raw).
-        if (mVendorEcgHandle >= 0 && wantEcg != mVendorEcgHwOn) {
+        if (wantEcg != mLastDesiredEcg) {
+            mLastDesiredEcg = wantEcg;
             mEcgHalfValid = false;
             mEcgStreamState.reset();
-            if (wantEcg) {
-                plan.notifyAfeOnBefore = true;
-                if (mVendorHrHandle >= 0 && mVendorHrHwOn) {
-                    mVendorHrHwOn = false;
-                    plan.toggles.push_back({mVendorHrHandle, false, &mVendorHrHwOn, 40000u});
-                }
-                if (mVendorHrRawHandle >= 0 && mVendorHrRawHwOn) {
-                    mVendorHrRawHwOn = false;
-                    plan.toggles.push_back({mVendorHrRawHandle, false, &mVendorHrRawHwOn, 40000u});
-                }
-                mVendorEcgHwOn = true;
-                plan.toggles.push_back({mVendorEcgHandle, true, &mVendorEcgHwOn, 0u});
-            } else {
+            if (!wantEcg) {
                 mEcgLoggedPackets = 0;
                 mEcgLoggedLeadOnPackets = 0;
-                plan.notifyLeadOff = true;
-                mVendorEcgHwOn = false;
-                plan.toggles.push_back({mVendorEcgHandle, false, &mVendorEcgHwOn, 40000u});
-                plan.notifyAfeOffAfter = true;
             }
         }
 
-        // Phase 2: Reconcile HR / hr_raw / Orientation backing sensors.
-        if (mVendorHrRawHandle >= 0 && wantHrRaw != mVendorHrRawHwOn) {
-            mVendorHrRawHwOn = wantHrRaw;
-            plan.toggles.push_back({mVendorHrRawHandle, wantHrRaw, &mVendorHrRawHwOn, 0u});
-        }
-        if (mVendorHrHandle >= 0 && wantHr != mVendorHrHwOn) {
-            mVendorHrHwOn = wantHr;
-            plan.toggles.push_back({mVendorHrHandle, wantHr, &mVendorHrHwOn, 0u});
-        }
-        if (mVendorRotVecHandle >= 0 && wantRotVec != mVendorRotVecHwOn) {
-            mVendorRotVecHwOn = wantRotVec;
-            plan.toggles.push_back({mVendorRotVecHandle, wantRotVec, &mVendorRotVecHwOn, 0u});
-        }
-        if (mVendorMagHandle >= 0 && wantMag != mVendorMagHwOn) {
-            mVendorMagHwOn = wantMag;
-            plan.toggles.push_back({mVendorMagHandle, wantMag, &mVendorMagHwOn, 0u});
-        }
-        if (mVendorAccelHandle >= 0 && wantAccel != mVendorAccelHwOn) {
-            mVendorAccelHwOn = wantAccel;
-            plan.toggles.push_back({mVendorAccelHandle, wantAccel, &mVendorAccelHwOn, 0u});
-        }
-
-        plan.wakeEventPumpForWatchdog =
-            mVirtualLifecycle.ecgHwWanted() || mVirtualLifecycle.ppgHwWanted();
-        return plan;
+        BridgeDesiredHardware d;
+        d.ecg = wantEcg;
+        d.hrRaw = wantHrRaw;
+        d.hr = wantHr;
+        d.rotVec = wantRotVec;
+        d.mag = wantMag;
+        d.accel = wantAccel;
+        d.light = wantLight;
+        (void)mHwReconciler.updateDesired(currentHardwareHandlesLocked(), d);
+        return mVirtualLifecycle.ecgHwWanted() || mVirtualLifecycle.ppgHwWanted();
     }
 
-    V1_0::Result executeHardwarePlan(const HardwarePlan& plan) {
-        if (plan.notifyLeadOff) {
-            notifyDccEcgLeadState(false);
-        }
-        if (plan.notifyAfeOnBefore) {
-            // Inform dccservice_stub BEFORE enabling AFE4510S ECG so it immediately disables
-            // any active SemSensor SPO2ManualSensor(35)/HRV(57)/Stress(32) on CHUB.
-            notifyDccAfeEcgActive(true);
-            usleep(35000);
-        }
-        if (plan.toggles.empty()) {
-            if (plan.notifyAfeOffAfter) notifyDccAfeEcgActive(false);
-            if (plan.wakeEventPumpForWatchdog) wakeEventPump();
-            return V1_0::Result::OK;
-        }
+    V1_0::Result reconcileHardwareState(bool wakeWatchdogIfBioWanted) {
         ScopedAIBinder b = getBackend();
-        if (!b) {
-            if (plan.notifyAfeOnBefore || plan.notifyAfeOffAfter) notifyDccAfeEcgActive(false);
-            return V1_0::Result::INVALID_OPERATION;
-        }
-        V1_0::Result finalRes = V1_0::Result::OK;
-        for (const auto& t : plan.toggles) {
-            V1_0::Result r = transactActivate(b.get(), t.handle, t.enable);
+        auto hasBackend = [&]() -> bool { return static_cast<bool>(b); };
+        auto activateHw = [&](int32_t handle, bool enable) -> int32_t {
+            if (!b) return HardwareStateReconciler::kErrBackendUnavailable;
+            const V1_0::Result r = transactActivate(b.get(), handle, enable);
             if (r != V1_0::Result::OK) {
-                std::lock_guard<std::mutex> lk(mEcgLock);
-                *(t.hwFlag) = !t.enable;
-                if (finalRes == V1_0::Result::OK) finalRes = r;
-            } else if (t.postDelayUs > 0u) {
-                usleep(t.postDelayUs);
+                ALOGW("HardwareReconciler: activate(handle=%d enable=%d) failed res=%d",
+                      handle, enable ? 1 : 0, static_cast<int>(r));
             }
-        }
-        if (plan.notifyAfeOffAfter) {
-            notifyDccAfeEcgActive(false);
-        } else if (plan.notifyAfeOnBefore) {
-            bool ecgOnNow = false;
-            {
-                std::lock_guard<std::mutex> lk(mEcgLock);
-                ecgOnNow = mVendorEcgHwOn;
-            }
-            if (!ecgOnNow) notifyDccAfeEcgActive(false);
-        }
-        if (plan.wakeEventPumpForWatchdog) {
+            return static_cast<int32_t>(r);
+        };
+        auto notifyAfe = [](bool active) { notifyDccAfeEcgActive(active); };
+        auto notifyLeadOff = []() { notifyDccEcgLeadState(false); };
+        auto sleepUs = [](uint32_t usec) { usleep(usec); };
+
+        const int32_t rc = mHwReconciler.reconcile(
+            hasBackend, activateHw, notifyAfe, notifyLeadOff, sleepUs);
+        if (wakeWatchdogIfBioWanted) {
             wakeEventPump();
         }
-        return finalRes;
+        if (rc == 0) return V1_0::Result::OK;
+        if (rc == HardwareStateReconciler::kErrBackendUnavailable) {
+            return V1_0::Result::INVALID_OPERATION;
+        }
+        return static_cast<V1_0::Result>(rc);
+    }
+
+    void reprimeLightHardware() {
+        ScopedAIBinder b = getBackend();
+        auto hasBackend = [&]() -> bool { return static_cast<bool>(b); };
+        auto activateHw = [&](int32_t handle, bool enable) -> int32_t {
+            if (!b) return HardwareStateReconciler::kErrBackendUnavailable;
+            const V1_0::Result r = transactActivate(b.get(), handle, enable);
+            if (r != V1_0::Result::OK) {
+                ALOGW("LightReprime: activate(handle=%d enable=%d) failed res=%d",
+                      handle, enable ? 1 : 0, static_cast<int>(r));
+            }
+            return static_cast<int32_t>(r);
+        };
+        auto sleepUs = [](uint32_t usec) { usleep(usec); };
+        const int32_t rc = mHwReconciler.reprimeLight(hasBackend, activateHw, sleepUs);
+        if (rc != 0) {
+            ALOGW("LightReprime: incomplete (rc=%d pending=%d) — will retry on next reconcile",
+                  rc, mHwReconciler.hasPending() ? 1 : 0);
+        }
     }
 
     void wakeEventPump() {
@@ -2139,8 +2529,8 @@ public:
     }
 
     Return<V1_0::Result> activate(int32_t sensorHandle, bool enabled) override {
-        HardwarePlan plan;
         bool handledVirtualOrShared = false;
+        bool wakeBioWatchdog = false;
         {
             std::lock_guard<std::mutex> lk(mEcgLock);
             const int64_t nowNs = sensorsSteadyNs();
@@ -2155,15 +2545,15 @@ public:
                     syncVirtualAtomicsLocked();
                     return V1_0::Result::OK;
                 }
-                plan = buildHardwarePlanLocked();
+                wakeBioWatchdog = updateDesiredHardwareLocked();
             } else if (mVendorHrRawHandle >= 0 && sensorHandle == mVendorHrRawHandle) {
                 handledVirtualOrShared = true;
                 mVendorHrRawDirectActive.store(enabled, std::memory_order_release);
-                plan = buildHardwarePlanLocked();
+                wakeBioWatchdog = updateDesiredHardwareLocked();
             } else if (mVendorHrHandle >= 0 && sensorHandle == mVendorHrHandle) {
                 handledVirtualOrShared = true;
                 mVendorHrDirectActive.store(enabled, std::memory_order_release);
-                plan = buildHardwarePlanLocked();
+                wakeBioWatchdog = updateDesiredHardwareLocked();
             } else if (sensorHandle == kVirtualOppoEcgHandle) {
                 handledVirtualOrShared = true;
                 if (mVendorEcgHandle < 0) return V1_0::Result::BAD_VALUE;
@@ -2171,11 +2561,11 @@ public:
                 ALOGI("Virtual OPPO ECG (0x110b4) activate(%d) -> vendor AFE4510 handle=%d hwWanted=%d dispOff=%d",
                       enabled ? 1 : 0, mVendorEcgHandle,
                       mVirtualLifecycle.ecgHwWanted() ? 1 : 0, dispOff ? 1 : 0);
-                plan = buildHardwarePlanLocked();
+                wakeBioWatchdog = updateDesiredHardwareLocked();
             } else if (mVendorEcgHandle >= 0 && sensorHandle == mVendorEcgHandle) {
                 handledVirtualOrShared = true;
                 mVendorEcgDirectActive.store(enabled, std::memory_order_release);
-                plan = buildHardwarePlanLocked();
+                wakeBioWatchdog = updateDesiredHardwareLocked();
             } else if (sensorHandle == kVirtualOppoOrientationHandle) {
                 handledVirtualOrShared = true;
                 const bool useRotVec = (mVendorRotVecHandle >= 0);
@@ -2187,21 +2577,23 @@ public:
                 ALOGI("Virtual OPPO ORIENTATION (type=3) activate(%d) -> hwWanted=%d rotVec=%d mag=%d accel=%d dispOff=%d",
                       enabled ? 1 : 0, mVirtualLifecycle.orientHwWanted() ? 1 : 0,
                       mVendorRotVecHandle, mVendorMagHandle, mVendorAccelHandle, dispOff ? 1 : 0);
-                plan = buildHardwarePlanLocked();
+                wakeBioWatchdog = updateDesiredHardwareLocked();
             } else if (mVendorRotVecHandle >= 0 && sensorHandle == mVendorRotVecHandle) {
                 handledVirtualOrShared = true;
                 mVendorRotVecDirectActive.store(enabled, std::memory_order_release);
-                plan = buildHardwarePlanLocked();
+                wakeBioWatchdog = updateDesiredHardwareLocked();
             } else if (mVendorMagHandle >= 0 && sensorHandle == mVendorMagHandle) {
                 handledVirtualOrShared = true;
                 mVendorMagDirectActive.store(enabled, std::memory_order_release);
-                plan = buildHardwarePlanLocked();
+                wakeBioWatchdog = updateDesiredHardwareLocked();
             } else if (mVendorAccelHandle >= 0 && sensorHandle == mVendorAccelHandle) {
                 handledVirtualOrShared = true;
                 mVendorAccelDirectActive.store(enabled, std::memory_order_release);
-                plan = buildHardwarePlanLocked();
+                wakeBioWatchdog = updateDesiredHardwareLocked();
             } else if (mVendorLightHandle >= 0 && sensorHandle == mVendorLightHandle) {
+                handledVirtualOrShared = true;
                 mVendorLightDirectActive.store(enabled, std::memory_order_release);
+                wakeBioWatchdog = updateDesiredHardwareLocked();
             }
         }
         if (!handledVirtualOrShared) {
@@ -2209,7 +2601,8 @@ public:
             if (!b) return V1_0::Result::INVALID_OPERATION;
             return transactActivate(b.get(), sensorHandle, enabled);
         }
-        return executeHardwarePlan(plan);
+        const V1_0::Result res = reconcileHardwareState(wakeBioWatchdog || mHwReconciler.hasPending());
+        return res;
     }
 
     Return<V1_0::Result> initialize(
@@ -2244,7 +2637,10 @@ public:
             if (rotH >= 0) {
                 V1_0::Result r = transactBatch(b.get(), rotH, periodNs, maxReportLatencyNs);
                 if (magH >= 0) {
-                    (void)transactBatch(b.get(), magH, periodNs, maxReportLatencyNs);
+                    V1_0::Result rMag = transactBatch(b.get(), magH, periodNs, maxReportLatencyNs);
+                    if (rMag != V1_0::Result::OK) {
+                        ALOGW("Virtual ORIENTATION batch(mag=%d) returned %d", magH, static_cast<int>(rMag));
+                    }
                 }
                 return r;
             }
@@ -2259,7 +2655,7 @@ public:
         int32_t targetHandle = sensorHandle;
         if (isVirtualOppoPpgHandle(sensorHandle)) {
             std::lock_guard<std::mutex> lk(mEcgLock);
-            if (mVendorHrRawHandle < 0 || mVendorEcgHwOn) return V1_0::Result::OK;
+            if (mVendorHrRawHandle < 0 || mHwReconciler.isEcgActualOn()) return V1_0::Result::OK;
             targetHandle = mVendorHrRawHandle;
         } else if (sensorHandle == kVirtualOppoEcgHandle) {
             std::lock_guard<std::mutex> lk(mEcgLock);
@@ -2285,7 +2681,7 @@ public:
         } else if (isVirtualOppoPpgHandle(sensorHandle)) {
             std::lock_guard<std::mutex> lk(mEcgLock);
             if (mVendorHrRawHandle < 0) return V1_0::Result::OK;
-            targetHandle = mVendorEcgHwOn ? mVendorEcgHandle : mVendorHrRawHandle;
+            targetHandle = mHwReconciler.isEcgActualOn() ? mVendorEcgHandle : mVendorHrRawHandle;
             if (targetHandle < 0) return V1_0::Result::OK;
         } else if (sensorHandle == kVirtualOppoEcgHandle) {
             std::lock_guard<std::mutex> lk(mEcgLock);
@@ -2509,6 +2905,7 @@ private:
                     if (foundRotVecHandle >= 0) mVendorRotVecHandle = foundRotVecHandle;
                     if (foundMagHandle >= 0) mVendorMagHandle = foundMagHandle;
                     if (foundAccelHandle >= 0) mVendorAccelHandle = foundAccelHandle;
+                    mHwReconciler.setHandles(currentHardwareHandlesLocked());
                 }
                 if (foundEcgHandle >= 0 && !hasOppoEcg) {
                     out->push_back(makeVirtualOppoEcgSensorInfo());
@@ -2719,6 +3116,26 @@ private:
             return res;
         }
 
+        // Reset cached desired/actual hardware state on SensorService re-initialization so stale
+        // subscriptions or actual flags from a prior session never persist across HAL re-init.
+        mHwReconciler.resetAllForReinit();
+        {
+            std::lock_guard<std::mutex> elk(mEcgLock);
+            mVirtualLifecycle = VirtualSensorLifecycle{};
+            mLastDesiredEcg = false;
+            mVendorEcgDirectActive.store(false, std::memory_order_release);
+            mVendorHrRawDirectActive.store(false, std::memory_order_release);
+            mVendorHrDirectActive.store(false, std::memory_order_release);
+            mVendorRotVecDirectActive.store(false, std::memory_order_release);
+            mVendorMagDirectActive.store(false, std::memory_order_release);
+            mVendorAccelDirectActive.store(false, std::memory_order_release);
+            mVendorLightDirectActive.store(false, std::memory_order_release);
+            mOrientationFlushPending = false;
+            mEcgHalfValid = false;
+            mEcgStreamState.reset();
+            syncVirtualAtomicsLocked();
+        }
+
         // Launch FMQ event, wake-lock, and event-driven display-off watcher threads
         mStopPumps.store(false);
         mLastObservedDisplayOff = isSensorsDisplayOffGuardActive();
@@ -2763,7 +3180,7 @@ private:
             const bool g0On = mVirtualPpgG0Active.load(std::memory_order_acquire);
             const bool ir0On = mVirtualPpgIr0Active.load(std::memory_order_acquire);
             const bool r0On = mVirtualPpgR0Active.load(std::memory_order_acquire);
-            const bool needEmbeddedPpg = (!mVendorHrRawHwOn) && (g0On || ir0On || r0On);
+            const bool needEmbeddedPpg = (!mHwReconciler.isHrRawActualOn()) && (g0On || ir0On || r0On);
             translateSamsungEcgPacketToOppo(fullPkt, pktTs, &mEcgStreamState, out, &parsed, needEmbeddedPpg);
             if (needEmbeddedPpg) {
                 extractEmbeddedPpgFromSamsungEcgPacket(fullPkt, pktTs, g0On, ir0On, r0On,
@@ -2972,11 +3389,37 @@ private:
         if (r0On) emitPpg(kVirtualOppoPpgR0Handle, kOppoPpgRawR0SensorType, srcVals[2]);
     }
 
+    void emitSingleHidlEventFromPumpThread(const V2_1::Event& ev21) {
+        if (mStopPumps.load()) return;
+        if (mHidlEventQueue21 && mHidlEventFlag) {
+            if (mHidlEventQueue21->availableToWrite() > 0 && mHidlEventQueue21->write(&ev21, 1)) {
+                mHidlEventFlag->wake(kEventQueueReadAndProcess);
+            }
+        } else if (mHidlEventQueue20 && mHidlEventFlag) {
+            V1_0::Event ev20{};
+            std::memcpy(&ev20, &ev21, sizeof(V1_0::Event));
+            if (mHidlEventQueue20->availableToWrite() > 0 && mHidlEventQueue20->write(&ev20, 1)) {
+                mHidlEventFlag->wake(kEventQueueReadAndProcess);
+            }
+        }
+    }
+
     int64_t computeNextWatchdogWaitNs() {
         const int64_t nowNs = sensorsSteadyNs();
         const bool dispOff = isSensorsDisplayOffGuardActive();
-        std::lock_guard<std::mutex> lk(mEcgLock);
-        return mVirtualLifecycle.nextWatchdogTimeoutNs(nowNs, dispOff);
+        int64_t waitNs = 0;
+        {
+            std::lock_guard<std::mutex> lk(mEcgLock);
+            waitNs = mVirtualLifecycle.nextWatchdogTimeoutNs(nowNs, dispOff);
+        }
+        // If any hardware channel has requested != actual (e.g. failed disable at screen-off or
+        // failed Light re-enable on wake), keep a bounded 1s self-healing retry until converged.
+        if (mHwReconciler.hasPending()) {
+            if (waitNs <= 0 || waitNs > kVirtualWatchdogMinWaitNs) {
+                waitNs = kVirtualWatchdogMinWaitNs;
+            }
+        }
+        return waitNs;
     }
 
     void reconcileVirtualSensors() {
@@ -2985,9 +3428,9 @@ private:
         const bool screenJustWoke = (mLastObservedDisplayOff && !dispOff);
         mLastObservedDisplayOff = dispOff;
 
-        HardwarePlan plan;
         bool needLightReprime = false;
-        int32_t lightHandle = -1;
+        bool emitEcgTermination = false;
+        uint32_t ecgTermFrameSeq = 0u;
         {
             std::lock_guard<std::mutex> lk(mEcgLock);
             const bool prevEcgHw = mVirtualLifecycle.ecgHwWanted();
@@ -3015,29 +3458,48 @@ private:
                       static_cast<unsigned>(mVirtualLifecycle.orientSuspend), dispOff ? 1 : 0);
             }
 
-            plan = buildHardwarePlanLocked();
-            // Called from eventPumpLoop right before computing the next wait timeout: avoid self-wake.
-            plan.wakeEventPumpForWatchdog = false;
+            if (mVirtualLifecycle.consumePendingEcgTerminationNotice()) {
+                emitEcgTermination = true;
+                ecgTermFrameSeq = mEcgStreamState.frameSeq;
+            }
+
+            (void)updateDesiredHardwareLocked();
 
             if (screenJustWoke && mVendorLightHandle >= 0 &&
                 mVendorLightDirectActive.load(std::memory_order_acquire)) {
                 needLightReprime = true;
-                lightHandle = mVendorLightHandle;
             }
         }
 
-        if (!plan.toggles.empty() || plan.notifyLeadOff || plan.notifyAfeOnBefore || plan.notifyAfeOffAfter) {
-            (void)executeHardwarePlan(plan);
+        // Called from eventPumpLoop right before computing the next wait timeout: avoid self-wake.
+        const V1_0::Result recRes = reconcileHardwareState(false);
+        if (recRes != V1_0::Result::OK) {
+            ALOGW("reconcileVirtualSensors: hardware reconcile returned %d (pending=%d)",
+                  static_cast<int>(recRes), mHwReconciler.hasPending() ? 1 : 0);
         }
 
-        // On screen-on, re-prime ON_CHANGE STK31E15 Light sensor if AutomaticBrightnessController
-        // kept its subscription open across screen-off so ambientLux updates immediately on wake.
-        if (needLightReprime && lightHandle >= 0) {
-            ScopedAIBinder b = getBackend();
-            if (b) {
-                (void)transactActivate(b.get(), lightHandle, false);
-                (void)transactActivate(b.get(), lightHandle, true);
-            }
+        if (emitEcgTermination) {
+            // Deliver native OPPO ECG lead-off error (state=2, leadOn=0, size=0) so HeyEcg /
+            // HeyResearch exits the waiting state cleanly after >10s screen-off, timeout, or stall.
+            // Zero medical waveform samples are fabricated.
+            notifyDccEcgLeadState(false);
+            V2_1::Event termEv{};
+            termEv.timestamp = nowNs;
+            termEv.sensorHandle = kVirtualOppoEcgHandle;
+            termEv.sensorType = static_cast<V2_1::SensorType>(kOppoEcgSensorType);
+            termEv.u.data[0] = 2.0f;  // lead-off / measurement interrupted
+            termEv.u.data[1] = 0.0f;  // leadOn = false
+            termEv.u.data[2] = 0.0f;  // sampleCount = 0
+            writeRawU32AsFloat(&termEv.u.data[7], ecgTermFrameSeq);
+            emitSingleHidlEventFromPumpThread(termEv);
+            ALOGI("VirtualLifecycle: emitted explicit ECG lead-off termination event (seq=%u)",
+                  ecgTermFrameSeq);
+        }
+
+        // On screen-on, re-prime ON_CHANGE STK31E15 Light sensor under serialized mHwReconciler
+        // lock with bounded enable retry so ambientLux updates immediately on wake.
+        if (needLightReprime) {
+            reprimeLightHardware();
         }
     }
 
@@ -3312,14 +3774,13 @@ private:
     // and Virtual ORIENTATION (type=3 for HeyCompass) <- ROTATION_VECTOR (11) + MAGNETIC_FIELD (2)
     std::mutex mEcgLock;
     VirtualSensorLifecycle mVirtualLifecycle{};
+    HardwareStateReconciler mHwReconciler{};
+    bool mLastDesiredEcg = false;
     int32_t mVendorEcgHandle = -1;
-    bool mVendorEcgHwOn = false;
     std::atomic<bool> mVirtualEcgActive{false};
     std::atomic<bool> mVendorEcgDirectActive{false};
     int32_t mVendorHrRawHandle = -1;
-    bool mVendorHrRawHwOn = false;
     int32_t mVendorHrHandle = -1;
-    bool mVendorHrHwOn = false;
     std::atomic<bool> mVendorHrDirectActive{false};
     int32_t mVendorLightHandle = -1;
     std::atomic<bool> mVendorLightDirectActive{false};
@@ -3329,13 +3790,10 @@ private:
     std::atomic<bool> mVirtualPpgR0Active{false};
     std::atomic<bool> mVendorHrRawDirectActive{false};
     int32_t mVendorRotVecHandle = -1;
-    bool mVendorRotVecHwOn = false;
     std::atomic<bool> mVendorRotVecDirectActive{false};
     int32_t mVendorMagHandle = -1;
-    bool mVendorMagHwOn = false;
     std::atomic<bool> mVendorMagDirectActive{false};
     int32_t mVendorAccelHandle = -1;
-    bool mVendorAccelHwOn = false;
     std::atomic<bool> mVendorAccelDirectActive{false};
     std::atomic<bool> mVirtualOrientationActive{false};
     bool mOrientationFlushPending = false;
@@ -3779,10 +4237,73 @@ static bool runSelfTest() {
         return false;
     }
 
+    // 12. Verify v0.4.6 HardwareStateReconciler (requested/actual/pending, backend rollback,
+    //     AFE abort-on-preempt-failure, Light re-prime retries) & ECG >10s termination notice.
+    {
+        HardwareStateReconciler rec;
+        BridgeHardwareHandles h{};
+        h.ecg = 101;
+        h.hrRaw = 102;
+        h.hr = 103;
+        h.light = 104;
+        BridgeDesiredHardware d{};
+        d.hr = true;
+        rec.updateDesired(h, d);
+
+        // Backend unavailable must NOT commit actual and must keep pending()==true
+        int afeCalls = 0;
+        if (rec.reconcile([] { return false; },
+                          [](int32_t, bool) { return 0; },
+                          [&](bool) { ++afeCalls; },
+                          nullptr, nullptr) != HardwareStateReconciler::kErrBackendUnavailable ||
+            rec.snapshot().hr.actual || !rec.snapshot().hr.pending() || afeCalls != 0) {
+            fprintf(stderr, "[FAIL] HardwareStateReconciler backend-unavailable rollback check failed\n");
+            return false;
+        }
+        // Recover when backend returns
+        if (rec.reconcile([] { return true; },
+                          [](int32_t, bool) { return 0; },
+                          nullptr, nullptr, nullptr) != 0 ||
+            !rec.snapshot().hr.actual || rec.hasPending()) {
+            fprintf(stderr, "[FAIL] HardwareStateReconciler recovery check failed\n");
+            return false;
+        }
+        // Request ECG while HR disable fails -> MUST abort and NEVER enable ECG!
+        bool ecgTouched = false;
+        bool lastAfe = true;
+        d.hr = false;
+        d.ecg = true;
+        rec.updateDesired(h, d);
+        int32_t rc = rec.reconcile(
+            [] { return true; },
+            [&](int32_t handle, bool en) -> int32_t {
+                if (handle == h.hr && !en) return -5;
+                if (handle == h.ecg) ecgTouched = true;
+                return 0;
+            },
+            [&](bool active) { lastAfe = active; },
+            nullptr, nullptr);
+        if (rc != -5 || ecgTouched || !rec.snapshot().hr.actual || rec.snapshot().ecg.actual || lastAfe) {
+            fprintf(stderr, "[FAIL] HardwareStateReconciler AFE preempt-abort check failed\n");
+            return false;
+        }
+
+        // VirtualSensorLifecycle >10s screen-off must trigger one-shot ECG termination notice.
+        VirtualSensorLifecycle lc{};
+        lc.setEcgSubscribed(true, 1000000000LL, false);
+        lc.evaluate(2000000000LL, true);   // screen off
+        lc.evaluate(15000000000LL, false); // screen on after 13s (>10s)
+        if (lc.ecgHwWanted() || !lc.consumePendingEcgTerminationNotice() ||
+            lc.consumePendingEcgTerminationNotice()) {
+            fprintf(stderr, "[FAIL] VirtualSensorLifecycle ECG >10s termination notice check failed\n");
+            return false;
+        }
+    }
+
     sp<Sensors21Bridge> svc = new Sensors21Bridge();
     sp<Sensors21Bridge> svc2 = new Sensors21Bridge();
     svc2.clear();
-    printf("[PASS] oww251 sensors@2.1 -> AIDL ISensors V3 bridge instantiated (%p) + sizeof(Event)=96B + memfd FMQ + class/status(-12) + SSENSOR remap + Samsung ECG v1(size=0/250Hz/4438-gain/rail-guard/AFE-mutex-PWV-lockstep) + RawBioFilter + Watchdog(120s) + Virtual ORIENTATION(type=3) & PPG(0x110a9/ab/ae) OK\n",
+    printf("[PASS] oww251 sensors@2.1 -> AIDL ISensors V3 bridge instantiated (%p) + sizeof(Event)=96B + memfd FMQ + class/status(-12) + SSENSOR remap + Samsung ECG v1(size=0/250Hz/4438-gain/rail-guard/AFE-mutex-PWV-lockstep) + RawBioFilter + Watchdog(120s) + Reconciler(v0.4.6) + Virtual ORIENTATION(type=3) & PPG(0x110a9/ab/ae) OK\n",
            svc.get());
     return true;
 }

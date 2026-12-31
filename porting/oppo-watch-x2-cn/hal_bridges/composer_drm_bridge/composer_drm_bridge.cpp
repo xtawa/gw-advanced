@@ -269,9 +269,19 @@ struct CpuProfileBaseline {
     }
 };
 
+struct CpuNodeState {
+    std::string requested;
+    std::string actual;
+    bool known = false;
+
+    bool pending() const { return !known || requested != actual; }
+};
+
 struct CpuProfileApplyResult {
     bool ok = false;
     bool skippedNoOp = false;
+    bool rolledBack = false;
+    bool rollbackOk = true;
     std::string failedPath;
     std::string wantedVal;
     std::string readbackVal;
@@ -530,17 +540,63 @@ public:
         persistBaseline();
     }
 
+    bool anyNodePending() const {
+        return mPolicy4MaxState.pending() || mTopAppState.pending() || mForegroundState.pending();
+    }
+
     CpuProfileApplyResult apply(bool displayOn) {
         CpuProfileApplyResult res{};
         const int want = displayOn ? 1 : 0;
-        if (mLastAppliedDisplayOn == want) {
+        if (mLastAppliedDisplayOn == want && !anyNodePending()) {
             res.ok = true;
             res.skippedNoOp = true;
             return res;
         }
         ensureBaselineInitialized();
 
-        auto applyStep = [&](const std::string& path, const std::string& val) -> bool {
+        // Update requested targets upfront (clearly separated from `actual`).
+        mPolicy4MaxState.requested = displayOn ? mBaseline.policy4ActiveMax : mBaseline.policy4IdleMin;
+        mTopAppState.requested = displayOn ? mBaseline.topAppCpus : mBaseline.screenOffCpus;
+        mForegroundState.requested = displayOn ? mBaseline.foregroundCpus : mBaseline.screenOffCpus;
+
+        struct AppliedStep {
+            std::string path;
+            std::string prevVal;
+            CpuNodeState* state;
+        };
+        std::vector<AppliedStep> doneSteps;
+        doneSteps.reserve(3);
+
+        auto rollbackOnFailure = [&]() {
+            // Invalidate cached state immediately so the next screen-on / retry NEVER skips!
+            mLastAppliedDisplayOn = -1;
+            if (doneSteps.empty()) return;
+            res.rolledBack = true;
+            res.rollbackOk = true;
+            for (auto it = doneSteps.rbegin(); it != doneSteps.rend(); ++it) {
+                if (it->prevVal.empty()) {
+                    res.rollbackOk = false;
+                    it->state->known = false;
+                    continue;
+                }
+                std::string rbBack;
+                int rbErr = 0;
+                if (writeAndVerify(it->path, it->prevVal, &rbBack, &rbErr)) {
+                    it->state->actual = rbBack;
+                    it->state->known = true;
+                } else {
+                    res.rollbackOk = false;
+                    it->state->actual = rbBack;
+                    it->state->known = !rbBack.empty();
+                }
+            }
+        };
+
+        auto applyStep = [&](const std::string& path, const std::string& val, CpuNodeState* st) -> bool {
+            std::string prevVal;
+            if (!readToken(path, &prevVal) && st->known) {
+                prevVal = st->actual;
+            }
             std::string rb;
             int err = 0;
             if (!writeAndVerify(path, val, &rb, &err)) {
@@ -549,21 +605,27 @@ public:
                 res.wantedVal = val;
                 res.readbackVal = rb;
                 res.errNo = err;
+                st->actual = rb;
+                st->known = !rb.empty();
+                rollbackOnFailure();
                 return false;
             }
+            st->actual = rb;
+            st->known = true;
+            doneSteps.push_back({path, prevVal, st});
             return true;
         };
 
         if (displayOn) {
             // Restore dynamically saved interactive cluster headroom & original cpusets BEFORE first frame.
-            if (!applyStep(mPaths.policy4ScalingMax, mBaseline.policy4ActiveMax)) return res;
-            if (!applyStep(mPaths.topAppCpus, mBaseline.topAppCpus)) return res;
-            if (!applyStep(mPaths.foregroundCpus, mBaseline.foregroundCpus)) return res;
+            if (!applyStep(mPaths.policy4ScalingMax, mBaseline.policy4ActiveMax, &mPolicy4MaxState)) return res;
+            if (!applyStep(mPaths.topAppCpus, mBaseline.topAppCpus, &mTopAppState)) return res;
+            if (!applyStep(mPaths.foregroundCpus, mBaseline.foregroundCpus, &mForegroundState)) return res;
         } else {
             // Screen OFF: confine top-app/foreground to LITTLE cores and clamp big core to cpuinfo_min_freq.
-            if (!applyStep(mPaths.topAppCpus, mBaseline.screenOffCpus)) return res;
-            if (!applyStep(mPaths.foregroundCpus, mBaseline.screenOffCpus)) return res;
-            if (!applyStep(mPaths.policy4ScalingMax, mBaseline.policy4IdleMin)) return res;
+            if (!applyStep(mPaths.topAppCpus, mBaseline.screenOffCpus, &mTopAppState)) return res;
+            if (!applyStep(mPaths.foregroundCpus, mBaseline.screenOffCpus, &mForegroundState)) return res;
+            if (!applyStep(mPaths.policy4ScalingMax, mBaseline.policy4IdleMin, &mPolicy4MaxState)) return res;
         }
 
         // ONLY update cached state after ALL sysfs writes + readbacks succeed!
@@ -574,10 +636,16 @@ public:
 
     int lastAppliedDisplayOn() const { return mLastAppliedDisplayOn; }
     const CpuProfileBaseline& baseline() const { return mBaseline; }
+    const CpuNodeState& policy4MaxState() const { return mPolicy4MaxState; }
+    const CpuNodeState& topAppState() const { return mTopAppState; }
+    const CpuNodeState& foregroundState() const { return mForegroundState; }
 
 private:
     CpuProfilePaths mPaths;
     CpuProfileBaseline mBaseline;
+    CpuNodeState mPolicy4MaxState;
+    CpuNodeState mTopAppState;
+    CpuNodeState mForegroundState;
     int mLastAppliedDisplayOn = -1;
 };
 // END GW_V045_HOST_TESTABLE_CPU_PROFILE
@@ -944,20 +1012,26 @@ public:
         }
     }
 
-    void sendSamsungPowerModeLocked(AIBinder* binder, int32_t mode, bool enabled) {
-        if (!binder) return;
+    bool sendSamsungPowerModeLocked(AIBinder* binder, int32_t mode, bool enabled) {
+        if (!binder) return false;
         AParcel* in = nullptr;
         AParcel* out = nullptr;
-        if (AIBinder_prepareTransaction(binder, &in) != STATUS_OK || !in) return;
+        if (AIBinder_prepareTransaction(binder, &in) != STATUS_OK || !in) return false;
         if (AParcel_writeInt32(in, mode) != STATUS_OK ||
             AParcel_writeBool(in, enabled) != STATUS_OK) {
             AParcel_delete(in);
-            return;
+            return false;
         }
         static constexpr transaction_code_t kTxPowerSetMode = FIRST_CALL_TRANSACTION + 0;
         static constexpr binder_flags_t kPowerFlagOneway = 0x01;
-        (void)AIBinder_transact(binder, kTxPowerSetMode, &in, &out, kPowerFlagOneway);
+        const binder_status_t st = AIBinder_transact(binder, kTxPowerSetMode, &in, &out, kPowerFlagOneway);
         if (out) AParcel_delete(out);
+        if (st != STATUS_OK) {
+            ALOGW("Power HAL setMode(mode=%d, enabled=%d) failed: status=%d",
+                  mode, enabled ? 1 : 0, static_cast<int>(st));
+            return false;
+        }
+        return true;
     }
 
     void notifySamsungPowerHalInteractiveLocked(bool interactive) {
@@ -986,19 +1060,29 @@ public:
         static constexpr int32_t kPowerModeLowPower = 1;
         static constexpr int32_t kPowerModeInteractive = 7;
         static constexpr int32_t kPowerModeDisplayInactive = 9;
-        sendSamsungPowerModeLocked(mPowerHalBinder, kPowerModeInteractive, interactive);
-        sendSamsungPowerModeLocked(mPowerHalBinder, kPowerModeDisplayInactive, !interactive);
-        sendSamsungPowerModeLocked(mPowerHalBinder, kPowerModeLowPower, !interactive);
-        mPowerHalLastInteractive = want;
+        const bool ok1 = sendSamsungPowerModeLocked(mPowerHalBinder, kPowerModeInteractive, interactive);
+        const bool ok2 = sendSamsungPowerModeLocked(mPowerHalBinder, kPowerModeDisplayInactive, !interactive);
+        const bool ok3 = sendSamsungPowerModeLocked(mPowerHalBinder, kPowerModeLowPower, !interactive);
+        if (ok1 && ok2 && ok3) {
+            mPowerHalLastInteractive = want;
+        } else {
+            // Do not cache partial/failed Power HAL state; drop stale binder so next transition reconnects.
+            mPowerHalLastInteractive = -1;
+            if (mPowerHalBinder) {
+                AIBinder_decStrong(mPowerHalBinder);
+                mPowerHalBinder = nullptr;
+            }
+        }
     }
 
     void applyScreenOffCpuProfileLocked(bool displayOn) {
         if (mSelfTestMock) return;
         const CpuProfileApplyResult res = mCpuProfile.apply(displayOn);
         if (!res.ok) {
-            ALOGW("CPU power profile (displayOn=%d) write failed: path=%s want=%s readback=%s errno=%d (%s)",
+            ALOGW("CPU power profile (displayOn=%d) write failed: path=%s want=%s readback=%s errno=%d (%s) rolledBack=%d rollbackOk=%d",
                   displayOn ? 1 : 0, res.failedPath.c_str(), res.wantedVal.c_str(),
-                  res.readbackVal.c_str(), res.errNo, strerror(res.errNo));
+                  res.readbackVal.c_str(), res.errNo, strerror(res.errNo),
+                  res.rolledBack ? 1 : 0, res.rollbackOk ? 1 : 0);
         }
     }
 
