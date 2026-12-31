@@ -6867,3 +6867,273 @@ def test_x3_v049_dcc_gwor_health_sync_perm_and_oaf_link(tmp_path: Path) -> None:
     assert "v049OafSyncPermAndLink" in dcc_src, "dccservice_stub.cpp --self-test must exercise Phase 5+6"
 
 
+def test_x3_oww261_a318_v050_power_charging_thermal_optimization(tmp_path: Path) -> None:
+    """Verify v0.5.0 power consumption, charging speed, and wide fail-safe charging thermal relaxation."""
+    import shutil
+    import subprocess
+    gxx = shutil.which("g++")
+    gcc = shutil.which("gcc")
+    assert gxx is not None and gcc is not None
+
+    # 1. Host C++17 unit test: thermal20_bridge_service unit normalization, zone classification,
+    #    broadly relaxed charging thresholds, and preserved hard shutdown safety ceilings.
+    therm_src = (BRIDGES_DIR / "thermal_bridge" / "thermal20_bridge_service.cpp").read_text(encoding="utf-8")
+    t_start = therm_src.index("// BEGIN GW_V050_HOST_TESTABLE_THERMAL")
+    t_end = therm_src.index("// END GW_V050_HOST_TESTABLE_THERMAL") + len("// END GW_V050_HOST_TESTABLE_THERMAL")
+    t_harness = tmp_path / "test_v050_thermal.cpp"
+    t_harness.write_text(
+        "#include <cassert>\n#include <cmath>\n#include <cstdint>\n#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#include <string>\n\n"
+        "enum class TemperatureType : int32_t { UNKNOWN = -1, CPU = 0, GPU = 1, BATTERY = 2, SKIN = 3, USB_PORT = 4, POWER_AMPLIFIER = 5 };\n"
+        "enum class ThrottlingSeverity : int32_t { NONE = 0, LIGHT = 1, MODERATE = 2, SEVERE = 3, CRITICAL = 4, EMERGENCY = 5, SHUTDOWN = 6 };\n\n"
+        + therm_src[t_start:t_end]
+        + "\n\nint main() {\n"
+        "    // Unit normalization: millideg-C, deci-deg-C (fixes old 380 -> 380 C SHUTDOWN bug), whole-deg-C\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(42500) - 42.5f) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(-5000) - (-5.0f)) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(380) - 38.0f) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(455) - 45.5f) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(39) - 39.0f) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(120) - 120.0f) < 0.01f);\n"
+        "    // Classification including Exynos W1000 zones + token boundary safety\n"
+        "    assert(classifyThermalZone(\"BIG\") == TemperatureType::CPU);\n"
+        "    assert(classifyThermalZone(\"LITTLE\") == TemperatureType::CPU);\n"
+        "    assert(classifyThermalZone(\"G3D\") == TemperatureType::GPU);\n"
+        "    assert(classifyThermalZone(\"battery\") == TemperatureType::BATTERY);\n"
+        "    assert(classifyThermalZone(\"blk_temp\") == TemperatureType::USB_PORT);\n"
+        "    assert(classifyThermalZone(\"wpc_coil\") == TemperatureType::USB_PORT);\n"
+        "    assert(classifyThermalZone(\"TZ_CP\") == TemperatureType::POWER_AMPLIFIER);\n"
+        "    assert(classifyThermalZone(\"PA_THERM\") == TemperatureType::POWER_AMPLIFIER);\n"
+        "    assert(classifyThermalZone(\"CAPACITOR\") == TemperatureType::SKIN);\n"
+        "    // Wide charging thermal relaxation with preserved hard safety shutdown ceilings\n"
+        "    assert(computeSeverity(TemperatureType::BATTERY, 45.9f) == ThrottlingSeverity::NONE);\n"
+        "    assert(computeSeverity(TemperatureType::BATTERY, 46.0f) == ThrottlingSeverity::LIGHT);\n"
+        "    assert(computeSeverity(TemperatureType::BATTERY, 50.0f) == ThrottlingSeverity::MODERATE);\n"
+        "    assert(computeSeverity(TemperatureType::BATTERY, 54.0f) == ThrottlingSeverity::SEVERE);\n"
+        "    assert(computeSeverity(TemperatureType::BATTERY, 62.0f) == ThrottlingSeverity::EMERGENCY);\n"
+        "    assert(computeSeverity(TemperatureType::BATTERY, 66.0f) == ThrottlingSeverity::SHUTDOWN);\n"
+        "    assert(computeSeverity(TemperatureType::USB_PORT, 47.5f) == ThrottlingSeverity::NONE);\n"
+        "    assert(computeSeverity(TemperatureType::USB_PORT, 68.0f) == ThrottlingSeverity::SHUTDOWN);\n"
+        "    assert(computeSeverity(TemperatureType::SKIN, 46.5f) == ThrottlingSeverity::NONE);\n"
+        "    assert(computeSeverity(TemperatureType::SKIN, 67.0f) == ThrottlingSeverity::SHUTDOWN);\n"
+        "    assert(computeSeverity(TemperatureType::CPU, 45.0f) == ThrottlingSeverity::NONE);\n"
+        "    assert(computeSeverity(TemperatureType::CPU, 86.0f) == ThrottlingSeverity::SEVERE);\n"
+        "    assert(computeSeverity(TemperatureType::CPU, 100.0f) == ThrottlingSeverity::SHUTDOWN);\n"
+        "    std::printf(\"[PASS] v0.5.0 thermal unit/classification/thresholds OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    t_exe = tmp_path / "test_v050_thermal"
+    rt = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(t_harness), "-o", str(t_exe)],
+                        capture_output=True, text=True)
+    assert rt.returncode == 0, f"v0.5.0 thermal test compile failed:\n{rt.stderr}"
+    assert "[PASS] v0.5.0 thermal unit/classification/thresholds OK" in subprocess.run([str(t_exe)], capture_output=True, text=True, check=True).stdout
+
+    # 2. Host C++17 unit test: health21_bridge_service ChargingThermalGovernor safety invariants,
+    #    hysteresis, fail-closed sensor errors, UeventPlugTracker dedup, and charging limit normalization.
+    health_src = (BRIDGES_DIR / "health_bridge" / "health21_bridge_service.cpp").read_text(encoding="utf-8")
+    h_start = health_src.index("// BEGIN GW_A319_HOST_TESTABLE_TELEMETRY")
+    h_end = health_src.index("// END GW_A319_HOST_TESTABLE_TELEMETRY") + len("// END GW_A319_HOST_TESTABLE_TELEMETRY")
+    h_harness = tmp_path / "test_v050_health_gov.cpp"
+    h_harness.write_text(
+        "#include <algorithm>\n#include <cassert>\n#include <cerrno>\n#include <climits>\n"
+        "#include <cstdint>\n#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#include <string>\n\n"
+        + health_src[h_start:h_end]
+        + "\n\nint main() {\n"
+        "    // Charging limits normalization\n"
+        "    assert(normalizeChargingCurrentLimitUa(680, true) == 680000);\n"
+        "    assert(normalizeChargingCurrentLimitUa(0, true) == 680000);\n"
+        "    assert(normalizeChargingCurrentLimitUa(0, false) == 500000);\n"
+        "    assert(normalizeChargingCurrentLimitUa(520000, true) == 520000);\n"
+        "    assert(normalizeChargingVoltageLimitUv(4750) == 4750000);\n"
+        "    assert(normalizeChargingVoltageLimitUv(0) == 5000000);\n"
+        "    assert(normalizeChargingVoltageLimitUv(5000000) == 5000000);\n\n"
+        "    // UeventPlugTracker: routine steady-state wpc ONLINE=1 ticks must NOT trigger plugChange!\n"
+        "    UeventPlugTracker pt;\n"
+        "    const char wpcOn[] = \"ACTION=change\\0SUBSYSTEM=power_supply\\0POWER_SUPPLY_NAME=wpc\\0POWER_SUPPLY_ONLINE=1\\0\";\n"
+        "    const char wpcOff[] = \"ACTION=change\\0SUBSYSTEM=power_supply\\0POWER_SUPPLY_NAME=wpc\\0POWER_SUPPLY_ONLINE=0\\0\";\n"
+        "    const char battTick[] = \"ACTION=change\\0SUBSYSTEM=power_supply\\0POWER_SUPPLY_NAME=battery\\0POWER_SUPPLY_CAPACITY=80\\0\";\n"
+        "    assert(pt.observeUevent(wpcOn, sizeof(wpcOn) - 1u));    // first plug-in -> immediate\n"
+        "    assert(!pt.observeUevent(wpcOn, sizeof(wpcOn) - 1u));   // repeated wpc tick -> coalesce/dedup!\n"
+        "    assert(!pt.observeUevent(wpcOn, sizeof(wpcOn) - 1u));\n"
+        "    assert(!pt.observeUevent(battTick, sizeof(battTick) - 1u));\n"
+        "    assert(pt.observeUevent(wpcOff, sizeof(wpcOff) - 1u));  // unplug -> immediate\n"
+        "    assert(!pt.observeUevent(wpcOff, sizeof(wpcOff) - 1u)); // repeated off -> dedup\n\n"
+        "    // ChargingThermalGovernor: closed-loop [40.5 C, 47.0 C) relaxation + hard safety floors\n"
+        "    ChargingThermalGovernor gov;\n"
+        "    // Normal & cold charging: never engage, zero extra watchdog wakeups\n"
+        "    assert(!gov.evaluate({true, true, 380, true, 390, 4200}));\n"
+        "    assert(gov.effectivePollTimeoutMs(60000) == 60000);\n"
+        "    assert(!gov.evaluate({true, true, 100, true, 120, 4100})); // cold JEITA untouched\n"
+        "    assert(!gov.evaluate({true, true, -50, true, -20, 4100})); // sub-zero JEITA untouched\n"
+        "    // Enter relaxed Warm band [40.5 C, 47.0 C)\n"
+        "    assert(gov.evaluate({true, true, 405, true, 430, 4300}));\n"
+        "    assert(gov.effectivePollTimeoutMs(60000) == 10000); // 10s safety watchdog active\n"
+        "    assert(gov.evaluate({true, true, 469, true, 479, 4430}));\n"
+        "    // Lower hysteresis: stays active at 40.0 C, disengages below 39.5 C\n"
+        "    assert(gov.evaluate({true, true, 400, true, 410, 4300}));\n"
+        "    assert(!gov.evaluate({true, true, 394, true, 400, 4300}));\n"
+        "    assert(gov.effectivePollTimeoutMs(60000) == 60000);\n"
+        "    // Re-engage, then hit hard batt ceiling 47.0 C -> immediate disengage + cooldown hysteresis 45.0 C\n"
+        "    assert(gov.evaluate({true, true, 430, true, 440, 4350}));\n"
+        "    assert(!gov.evaluate({true, true, 470, true, 460, 4350}));\n"
+        "    assert(gov.thermalTripped);\n"
+        "    assert(!gov.evaluate({true, true, 460, true, 450, 4350})); // still cooling\n"
+        "    assert(!gov.evaluate({true, true, 451, true, 450, 4350})); // still cooling\n"
+        "    assert(gov.evaluate({true, true, 450, true, 450, 4350}));  // cooled <= 45.0 C -> re-engage\n"
+        "    // Hard coil/blk_temp ceiling 48.0 C -> immediate disengage + cooldown <= 46.0 C\n"
+        "    assert(!gov.evaluate({true, true, 430, true, 480, 4350}));\n"
+        "    assert(!gov.evaluate({true, true, 430, true, 465, 4350}));\n"
+        "    assert(gov.evaluate({true, true, 430, true, 460, 4350}));\n"
+        "    // Missing blk_temp tightens battery cap to 46.0 C\n"
+        "    assert(gov.evaluate({true, true, 459, false, 0, 4350}));\n"
+        "    assert(!gov.evaluate({true, true, 460, false, 0, 4350}));\n"
+        "    // Unplug resets trip cleanly\n"
+        "    assert(!gov.evaluate({false, true, 460, true, 470, 4350}));\n"
+        "    assert(!gov.thermalTripped && !gov.relaxActive);\n"
+        "    // Fail-closed on OVP voltage >= 4480 mV, missing temp, or corrupt/implausible temp\n"
+        "    assert(!gov.evaluate({true, true, 430, true, 430, 4480}));\n"
+        "    assert(!gov.evaluate({true, true, 430, true, 430, 0}));\n"
+        "    assert(!gov.evaluate({true, false, 430, true, 430, 4200}));\n"
+        "    assert(!gov.evaluate({true, true, 950, true, 430, 4200}));\n"
+        "    assert(!gov.evaluate({true, true, 430, true, -300, 4200}));\n"
+        "    std::printf(\"[PASS] v0.5.0 ChargingThermalGovernor + UeventPlugTracker OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    h_exe = tmp_path / "test_v050_health_gov"
+    rh = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(h_harness), "-o", str(h_exe)],
+                        capture_output=True, text=True)
+    assert rh.returncode == 0, f"v0.5.0 health gov compile failed:\n{rh.stderr}"
+    assert "[PASS] v0.5.0 ChargingThermalGovernor + UeventPlugTracker OK" in subprocess.run([str(h_exe)], capture_output=True, text=True, check=True).stdout
+
+    # 3. Host C11 unit test: libbluetooth_shim.c display-off BLE adv downshift gating
+    bt_src = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
+    b_start = bt_src.index("/* BEGIN GW_A319_HOST_TESTABLE_BLE_ADV_PROFILE */")
+    b_end = bt_src.index("/* END GW_A319_HOST_TESTABLE_BLE_ADV_PROFILE */") + len("/* END GW_A319_HOST_TESTABLE_BLE_ADV_PROFILE */")
+    b_harness = tmp_path / "test_v050_ble_downshift.c"
+    b_harness.write_text(
+        "#include <assert.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n\n"
+        + bt_src[b_start:b_end]
+        + "\n\nint main(void) {\n"
+        "    assert(gw_should_downshift_ble_adv_on_display_off(1, 3, 0, 1, 1, 0u) == 1);\n"
+        "    assert(gw_should_downshift_ble_adv_on_display_off(0, 3, 0, 1, 1, 0u) == 0); // display ON\n"
+        "    assert(gw_should_downshift_ble_adv_on_display_off(1, 3, 1, 1, 1, 0u) == 0); // already low-power\n"
+        "    assert(gw_should_downshift_ble_adv_on_display_off(1, -1, 0, 1, 1, 0u) == 0); // no active adv\n"
+        "    assert(gw_should_downshift_ble_adv_on_display_off(1, 3, 0, 1, 1, 1u) == 0); // peer connected\n"
+        "    printf(\"[PASS] v0.5.0 BLE display-off adv downshift OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    b_exe = tmp_path / "test_v050_ble_downshift"
+    rb = subprocess.run([gcc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(b_harness), "-o", str(b_exe)],
+                        capture_output=True, text=True)
+    assert rb.returncode == 0, f"v0.5.0 BLE downshift compile failed:\n{rb.stderr}"
+    assert "[PASS] v0.5.0 BLE display-off adv downshift OK" in subprocess.run([str(b_exe)], capture_output=True, text=True, check=True).stdout
+
+    # 4. Host C++17 unit test: sensors21_bridge_service mAfeReleasePending isolates to 60s after 6 failures
+    sens_src = (BRIDGES_DIR / "sensors_bridge" / "sensors21_bridge_service.cpp").read_text(encoding="utf-8")
+    s_start = sens_src.index("// BEGIN GW_V046_HOST_TESTABLE_HW_RECONCILER")
+    s_end = sens_src.index("// END GW_V046_HOST_TESTABLE_HW_RECONCILER") + len("// END GW_V046_HOST_TESTABLE_HW_RECONCILER")
+    s_harness = tmp_path / "test_v050_afe_iso.cpp"
+    s_harness.write_text(
+        "#include <algorithm>\n#include <cassert>\n#include <cstdint>\n#include <cstdio>\n#include <functional>\n#include <mutex>\n\n"
+        + sens_src[s_start:s_end]
+        + "\n\nint main() {\n"
+        "    constexpr int64_t kMs = 1000000LL;\n"
+        "    HardwareStateReconciler rec;\n"
+        "    rec.resetAllForReinit(); // sets mAfeReleasePending=true\n"
+        "    int64_t t = 1000 * kMs;\n"
+        "    const int64_t expected[] = {500 * kMs, 1000 * kMs, 2000 * kMs, 4000 * kMs, 8000 * kMs, 60000 * kMs, 60000 * kMs};\n"
+        "    for (int i = 0; i < 7; ++i) {\n"
+        "        assert(rec.reconcile(t, [] { return true; }, [](int32_t, bool) { return 0; },\n"
+        "                             [](bool) { return false; }, nullptr, nullptr) == HardwareStateReconciler::kErrAfeComm);\n"
+        "        int64_t w = rec.nextRetryWaitNs(t);\n"
+        "        assert(w == expected[i]);\n"
+        "        t += w;\n"
+        "    }\n"
+        "    // Recovery still clears mAfeReleasePending cleanly once DCC returns\n"
+        "    assert(rec.reconcile(t, [] { return true; }, [](int32_t, bool) { return 0; },\n"
+        "                         [](bool) { return true; }, nullptr, nullptr) == 0);\n"
+        "    assert(!rec.hasPending());\n"
+        "    std::printf(\"[PASS] v0.5.0 sensors AFE release 60s isolation OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    s_exe = tmp_path / "test_v050_afe_iso"
+    rs = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(s_harness), "-o", str(s_exe)],
+                        capture_output=True, text=True)
+    assert rs.returncode == 0, f"v0.5.0 sensors AFE iso compile failed:\n{rs.stderr}"
+    assert "[PASS] v0.5.0 sensors AFE release 60s isolation OK" in subprocess.run([str(s_exe)], capture_output=True, text=True, check=True).stdout
+
+    # 5. Static & safety invariants across RC, preadapt config, diag script, and HAL bridges
+    x3_dir = REPO_ROOT / "porting" / "oppo-watch-x3-cn"
+    rc_x3 = (x3_dir / "overlay_files" / "gw_oww261_port_a318.rc").read_text(encoding="utf-8")
+    for req in (
+        "service common_dcs /system/bin/true",
+        "service bsp_kevent /system/bin/true",
+        "service iorapd /system/bin/true",
+        "chown system system /sys/class/power_supply/battery/batt_swelling_control",
+        "write /sys/class/power_supply/battery/batt_swelling_control 0",
+    ):
+        assert req in rc_x3, f"Missing {req} in gw_oww261_port_a318.rc"
+    assert "write /sys/class/power_supply/battery/batt_swelling_control 1" not in rc_x3, (
+        "RC must NEVER statically write batt_swelling_control 1; only closed-loop governor may toggle it"
+    )
+    assert not any(line.startswith("usb.config") for line in rc_x3.splitlines()), (
+        "Corrupted tail line in gw_oww261_port_a318.rc"
+    )
+
+    cfg_x3 = json.loads((x3_dir / "preadapt_config_a318.json").read_text(encoding="utf-8"))
+    for pfile in ("system/etc/prop.default", "system/build.prop"):
+        assert cfg_x3["partitions"]["system"]["prop_patches"][pfile]["set_keys"]["ro.iorapd.enable"] == "false"
+    sext_del = cfg_x3["partitions"]["system_ext"]["delete_paths"]
+    assert "etc/init/common_dcs.rc" in sext_del and "etc/init/self_init_bsp_kevent.rc" in sext_del
+
+    diag_path = OVERLAY_DIR / "gw_oww251_diag.sh"
+    assert subprocess.run(["sh", "-n", str(diag_path)], capture_output=True, text=True).returncode == 0
+    diag_txt = diag_path.read_text(encoding="utf-8")
+    for marker in (
+        "cmd settings put system enable_temp 0",
+        "cmd settings put system mcu_monitor_enable 0",
+        "OOBE_DONE_FLAG=",
+        "VIB_DONE_FLAG=",
+        "LAST_VIB_LEVEL=",
+        "iw dev wlan0 set power_save on",
+    ):
+        assert marker in diag_txt, f"Missing {marker} in gw_oww251_diag.sh"
+
+    nfc_src = (BRIDGES_DIR / "nfc_bridge" / "nfc12_bridge_service.cpp").read_text(encoding="utf-8")
+    close_blk = nfc_src[nfc_src.index("NfcStatus closeCommon("):nfc_src.index("NfcStatus simpleVoidCall(")]
+    assert "getExistingAidlNfc()" in close_blk and "getAidlNfc()" not in close_blk
+
+    wifi_src = (BRIDGES_DIR / "wifi_bridge" / "wifi14_bridge_service.cpp").read_text(encoding="utf-8")
+    ll_blk = wifi_src[
+        wifi_src.index("Return<void> enableLinkLayerStatsCollection("):wifi_src.index("Return<void> getLinkLayerStats(")
+    ]
+    assert "STA_TX_ENABLE_LL_STATS" not in ll_blk and "okStatus()" in ll_blk
+
+    comp_src = (BRIDGES_DIR / "composer_drm_bridge" / "composer_drm_bridge.cpp").read_text(encoding="utf-8")
+    assert "mCachedMaxBacklight" in comp_src and "mLastWrittenDisplayState" in comp_src
+    assert "kDmaBufFailThreshold" in comp_src and "kCpuFallbackRetryFrames" in comp_src
+    poff_blk = comp_src[comp_src.index("bool setPowerOff()"):comp_src.index("bool setPowerOn(")]
+    assert poff_blk.index("if (alreadyRequested && mPowerOffConfirmed) return true;") < poff_blk.rindex("writeDisplayStateSideEffects(false);")
+
+    dcc_src = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    assert "notifyBtShimDisplayState(true);" in dcc_src
+    assert "preOobeDispWatch" in dcc_src
+    assert "lastMonitorMs" in dcc_src
+    assert "stStep.requested = wantStepCounter;" in dcc_src
+    assert "'G', 'W', 'D', 'P'" in dcc_src and "(uint8_t)'G'" in bt_src and "(uint8_t)'P'" in bt_src
+    assert "resetSwellingControlAsyncSafe();" in health_src
+    assert "std::signal(SIGTERM, onTerminationSignal);" in health_src
+    assert "mDisplayOffCached" in sens_src and "mDisplayStateDirty" in sens_src
+    se_src = SELINUX_SCRIPT.read_text(encoding="utf-8")
+    assert "(allow gw_oww251_bridge sysfs_thermal (file (read open getattr)))" in se_src
+    assert "(allow gw_oww251_bridge sysfs_thermal (file (read write" not in se_src
+
+
+

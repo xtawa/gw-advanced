@@ -50,6 +50,24 @@ service vendor.samsung.hardware.hyper-default /system/bin/true
     oneshot
     seclabel u:r:gw_oww251_bridge:s0
 
+# Pre-empt unused/dead OWW261 / AOSP background daemons on SM-L705F DSU:
+# - common_dcs / bsp_kevent: OPLUS telemetry/kevent daemons (no OPLUS kernel/MCU event sources)
+# - iorapd: Android 11 trace-based I/O prefetcher (also disabled via ro.iorapd.enable=false)
+service common_dcs /system/bin/true
+    disabled
+    oneshot
+    seclabel u:r:gw_oww251_bridge:s0
+
+service bsp_kevent /system/bin/true
+    disabled
+    oneshot
+    seclabel u:r:gw_oww251_bridge:s0
+
+service iorapd /system/bin/true
+    disabled
+    oneshot
+    seclabel u:r:gw_oww251_bridge:s0
+
 # -----------------------------------------------------------------------------
 # 2. Stage-1 Native ARM32 HAL Bridges (Boot + Display)
 # -----------------------------------------------------------------------------
@@ -308,16 +326,6 @@ on property:sys.boot_completed=1
     setprop persist.adb.tcp.port 5555
     setprop service.adb.tcp.port 5555
     setprop persist.sys.usb.config adb
-    setprop sys.usb.config adb
-    start adbd
-
-# Galaxy Watch Ultra has no physical USB port; init.s5e5535.usb.rc stops adbd if
-# UsbDeviceManager resets sys.usb.config=none. Re-arm TCP :5555 ADB automatically.
-on property:sys.usb.config=none && property:persist.adb.tcp.port=5555
-    setprop service.adb.tcp.port 5555
-    setprop sys.usb.config adb
-    start adbd
-usb.config adb
     setprop sys.usb.config adb
     start adbd
 

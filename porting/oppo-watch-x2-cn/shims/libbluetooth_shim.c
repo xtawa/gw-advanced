@@ -2537,12 +2537,12 @@ static gw_bb15_adv_profile_t gw_choose_bb15_adv_profile(int display_off, int low
     return p;
 }
 
-static int gw_should_downshift_ble_adv_on_display_off(int display_off,
-                                                      int adv_id,
-                                                      int already_low_power,
-                                                      int bt_on,
-                                                      int shadow_ready,
-                                                      size_t live_conns) {
+static inline int gw_should_downshift_ble_adv_on_display_off(int display_off,
+                                                             int adv_id,
+                                                             int already_low_power,
+                                                             int bt_on,
+                                                             int shadow_ready,
+                                                             size_t live_conns) {
     return (display_off != 0 && adv_id >= 0 && !already_low_power &&
             bt_on != 0 && shadow_ready != 0 && live_conns == 0u) ? 1 : 0;
 }
@@ -3901,7 +3901,12 @@ static int send_ble_oaf_single_frame(uint8_t channel, int target_conn_id,
         static int s_cpp_alloc_resolved = 0;
         static cpp_operator_new_fn s_op_new = NULL;
         static cpp_operator_delete_fn s_op_del = NULL;
-        if (!s_cpp_alloc_resolved) {
+        cpp_operator_new_fn op_new = NULL;
+        cpp_operator_delete_fn op_del = NULL;
+        if (__atomic_load_n(&s_cpp_alloc_resolved, __ATOMIC_ACQUIRE)) {
+            op_new = s_op_new;
+            op_del = s_op_del;
+        } else {
             cpp_operator_new_fn fn_new = (cpp_operator_new_fn)dlsym(RTLD_DEFAULT, "_Znwj");
             if (!fn_new && aosp_handle) {
                 fn_new = (cpp_operator_new_fn)dlsym(aosp_handle, "_Znwj");
@@ -3910,12 +3915,18 @@ static int send_ble_oaf_single_frame(uint8_t channel, int target_conn_id,
             if (!fn_del && aosp_handle) {
                 fn_del = (cpp_operator_delete_fn)dlsym(aosp_handle, "_ZdlPv");
             }
-            s_op_new = fn_new;
-            s_op_del = fn_del;
-            s_cpp_alloc_resolved = 1;
+            pthread_mutex_lock(&g_shim_lock);
+            if (!__atomic_load_n(&s_cpp_alloc_resolved, __ATOMIC_RELAXED)) {
+                s_op_new = fn_new;
+                s_op_del = fn_del;
+                if ((fn_new && fn_del) || aosp_handle != NULL) {
+                    __atomic_store_n(&s_cpp_alloc_resolved, 1, __ATOMIC_RELEASE);
+                }
+            }
+            op_new = s_op_new;
+            op_del = s_op_del;
+            pthread_mutex_unlock(&g_shim_lock);
         }
-        cpp_operator_new_fn op_new = s_op_new;
-        cpp_operator_delete_fn op_del = s_op_del;
 
         int used_cpp_new = 0;
         uint8_t* buf = NULL;

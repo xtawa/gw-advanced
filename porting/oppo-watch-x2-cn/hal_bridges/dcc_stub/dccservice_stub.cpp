@@ -6368,25 +6368,25 @@ public:
         return false;
     }
 
-    static void notifyBtShimDisplayState(bool displayOff) {
-        int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-        if (fd < 0) return;
-        struct sockaddr_un addr{};
-        addr.sun_family = AF_UNIX;
-        const size_t nlen = std::strlen(kOafDmBridgeSocketName);
-        addr.sun_path[0] = '\0';
-        std::memcpy(addr.sun_path + 1, kOafDmBridgeSocketName, nlen);
-        const socklen_t alen = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + 1u + nlen);
-        const uint8_t pkt[5] = {'G', 'W', 'D', 'P', static_cast<uint8_t>(displayOff ? 1u : 0u)};
-        (void)sendto(fd, pkt, sizeof(pkt), MSG_NOSIGNAL, reinterpret_cast<const struct sockaddr*>(&addr), alen);
-        close(fd);
-    }
-
     void startWatchfaceIdleMonitor() {
         android::sp<DccStubService> self(this);
         std::thread([self]() {
             ALOGI("Started zero-idle-wakeup Watchface screen-off timeout monitor");
             DisplayOffWatcher dispWatch;
+
+            auto notifyBtShimDisplayState = [](bool displayOff) {
+                int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+                if (fd < 0) return;
+                struct sockaddr_un addr{};
+                addr.sun_family = AF_UNIX;
+                const size_t nlen = std::strlen(kOafDmBridgeSocketName);
+                addr.sun_path[0] = '\0';
+                std::memcpy(addr.sun_path + 1, kOafDmBridgeSocketName, nlen);
+                const socklen_t alen = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + 1u + nlen);
+                const uint8_t pkt[5] = {'G', 'W', 'D', 'P', static_cast<uint8_t>(displayOff ? 1u : 0u)};
+                (void)sendto(fd, pkt, sizeof(pkt), MSG_NOSIGNAL, reinterpret_cast<const struct sockaddr*>(&addr), alen);
+                close(fd);
+            };
 
             std::vector<int> inputFds;
             auto closeInputs = [&]() {
