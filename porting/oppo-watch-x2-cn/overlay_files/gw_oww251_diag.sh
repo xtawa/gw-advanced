@@ -403,7 +403,7 @@ ensure_watch_back_app() {
     [ -f "$BACK_APK" ] || { touch "$BACK_DONE_FLAG" 2>/dev/null || true; return 0; }
     mkdir "$BACK_LOCK_DIR" 2>/dev/null || return 0
     rc=1
-    want_ver="2"
+    want_ver="3"
     cur_ver="$(/system/bin/dumpsys package com.gwadvanced.watchback 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' || true)"
     if ! watch_bezel_version_ok "$cur_ver" "$want_ver"; then
         apk_sz="$(wc -c < "$BACK_APK" 2>/dev/null | tr -d ' ' || echo 0)"
@@ -737,6 +737,36 @@ ensure_watch_photo_picker_app() {
     return "$rc"
 }
 
+# X3 only. Run once after PackageManager is ready, outside the retry loops.
+# Respect an existing user install and later uninstalls. No root or runtime grants.
+configure_x3_tools() {
+    case "$(/system/bin/getprop ro.gw_port.donor)" in
+        oppo-watch-x3-cn-oww261-*) ;;
+        *) return 0 ;;
+    esac
+    [ "$(/system/bin/getprop sys.boot_completed)" = 1 ] || return 0
+    if [ "$(/system/bin/cmd settings get global gw_x3_font_v1)" != 1 ]; then
+        scale="$(/system/bin/cmd settings get system font_scale)" || return 1
+        case "$scale" in
+            1|1.0|1.00|null)
+                /system/bin/cmd settings put system font_scale 0.94 || return 1
+                [ "$(/system/bin/cmd settings get system font_scale)" = 0.94 ] || return 1 ;;
+            '') return 1 ;;
+        esac
+        /system/bin/cmd settings put global gw_x3_font_v1 1 || return 1
+    fi
+    apk=/system/etc/tools/NfcCardEmulator.apk
+    pkg=com.yuanwofei.cardemulator
+    [ -s "$apk" ] || return 0
+    [ "$(/system/bin/cmd settings get global gw_x3_nfc_card_v1)" != 1 ] || return 0
+    if ! /system/bin/cmd package path "$pkg" 2>/dev/null | grep -q '^package:'; then
+        size="$(wc -c < "$apk" | tr -d ' ')"
+        /system/bin/cmd package install -S "$size" < "$apk" >> "$LOG" 2>&1 || return 1
+        /system/bin/cmd package path "$pkg" | grep -q '^package:' || return 1
+    fi
+    /system/bin/cmd settings put global gw_x3_nfc_card_v1 1
+}
+
 ensure_watch_key_remap_app() {
     [ -f "$KEYREMAP_APP_DONE_FLAG" ] && return 0
     [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
@@ -748,7 +778,7 @@ ensure_watch_key_remap_app() {
     }
     mkdir "$KEYREMAP_APP_LOCK_DIR" 2>/dev/null || return 0
     rc=1
-    want_ver="1"
+    want_ver="2"
     cur_ver="$(/system/bin/dumpsys package com.gwadvanced.keyremap 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' || true)"
     if ! watch_bezel_version_ok "$cur_ver" "$want_ver"; then
         apk_sz="$(wc -c < "$KEYREMAP_APK" 2>/dev/null | tr -d ' ' || echo 0)"
@@ -944,6 +974,7 @@ for delay in 5 10 15 30 60; do
     ensure_watch_key_remap_app || true
     ensure_watch_minimal_mode_app || true
     sync_vibrator_intensity || true
+    configure_x3_tools || true
     start_auto_hw_touch_collector || true
     mirror_crashes_to_cache || true
     snapshot "T+${delay}s step"

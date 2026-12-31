@@ -22,7 +22,6 @@ public final class DaemonClient {
 
     public static final String[] BUILTIN_ACTIONS = {
             "DEFAULT",
-            "SIREN",
             "BACK",
             "HOME",
             "RECENTS",
@@ -35,7 +34,6 @@ public final class DaemonClient {
 
     public static final String[] BUILTIN_LABELS = {
             "系统默认 (不拦截)",
-            "86dB 紧急高分贝警报",
             "全局返回 (原生内核)",
             "返回表盘桌面 (Home)",
             "最近任务 (多任务)",
@@ -55,10 +53,10 @@ public final class DaemonClient {
         public String topLong = "DEFAULT";
         public String funcShort = "BACK";
         public String funcDouble = "DEFAULT";
-        public String funcLong = "SIREN";
+        public String funcLong = "NONE";
         public String actionShort = "FLASHLIGHT";
         public String actionDouble = "DEFAULT";
-        public String actionLong = "SIREN";
+        public String actionLong = "NONE";
         public int detectedAction = 0;
         public int lastCode = 0;
         public String lastDev = "none";
@@ -89,10 +87,10 @@ public final class DaemonClient {
                 s.topLong = strOr(f.get("top_long"), "DEFAULT");
                 s.funcShort = strOr(f.get("func_short"), "BACK");
                 s.funcDouble = strOr(f.get("func_double"), "DEFAULT");
-                s.funcLong = strOr(f.get("func_long"), "SIREN");
+                s.funcLong = strOr(f.get("func_long"), "NONE");
                 s.actionShort = strOr(f.get("action_short"), "FLASHLIGHT");
                 s.actionDouble = strOr(f.get("action_double"), "DEFAULT");
-                s.actionLong = strOr(f.get("action_long"), "SIREN");
+                s.actionLong = strOr(f.get("action_long"), "NONE");
                 s.detectedAction = parseIntOr(f.get("detected_action"), 0);
                 s.lastCode = parseIntOr(f.get("last_code"), 0);
                 s.lastDev = strOr(f.get("last_dev"), "none");

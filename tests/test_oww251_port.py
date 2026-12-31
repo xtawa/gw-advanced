@@ -3109,13 +3109,13 @@ def test_x3_oww261_a318_port_invariants_and_host_bt_units(tmp_path: Path) -> Non
         assert sk["ro.oppo.salemode.state"] == "3"
         assert sk["ro.adb.secure"] == "0"
         assert sk["ro.gw_port.donor"] == "oppo-watch-x3-cn-oww261-11-a.318"
-        assert sk["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.7"
-        assert sk["ro.gw_port.patch"] == "v0.4.7"
+        assert sk["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.8"
+        assert sk["ro.gw_port.patch"] == "v0.4.8"
 
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.sf.lcd_density"] == "320"
-    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.7"
-    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.7"
+    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.8"
+    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.8"
 
     # No leaked X2 identity strings in donor metadata or prop_patches
     for part in cfg["partitions"].values():
@@ -3180,13 +3180,13 @@ def test_x3_oww261_a318_port_invariants_and_host_bt_units(tmp_path: Path) -> Non
     assert "preadapt_config_a318.json" in build_sh
     assert "gw_oww261_port_a318.rc" in build_sh
     assert "DONOR=oppo-watch-x3-cn-oww261-11-a.318" in build_sh
-    assert "VERSION=oww261-a318-stage2-v0.4.7" in build_sh
+    assert "VERSION=oww261-a318-stage2-v0.4.8" in build_sh
     assert "WatchPhotoPicker.apk" in build_sh
     assert "WatchKeyRemap.apk" in build_sh
     assert "WatchMinimalMode.apk" in build_sh
     assert "reserve_libs" in build_sh
     install_sh = install_sh_path.read_text(encoding="utf-8")
-    assert "/sdcard/oww261_a318_stage2_v0.4.7" in install_sh
+    assert "/sdcard/oww261_a318_stage2_v0.4.8" in install_sh
     assert "/sdcard/oww261_a318_stage2_v0.4.6" in install_sh
     assert "/sdcard/oww261_a318_stage2_v0.4.5" in install_sh
     assert "/sdcard/oww261_a318_stage2_v0.4.4" in install_sh
@@ -3403,7 +3403,7 @@ def test_x3_oww261_a318_v043_all_fixes_and_host_units(tmp_path: Path) -> None:
     ):
         assert sym in sens_cpp, f"Missing {sym} in sensors21_bridge_service.cpp"
 
-    # 5. Live host C++17 compile + --self-test execution of gw_bezel_daemon v3 (Touch v3, RightArc->360, CtrlPanel/WatchFace horiz, EdgeBack, KeyRemap/Siren)
+    # 5. Live host C++17 compile + --self-test execution of gw_bezel_daemon v3 (Touch v3, RightArc->360, CtrlPanel/WatchFace horiz, EdgeBack, KeyRemap/GridZoom)
     gxx = shutil.which("g++")
     assert gxx is not None
     (tmp_path / "log").mkdir(exist_ok=True)
@@ -3430,13 +3430,13 @@ def test_x3_oww261_a318_v043_all_fixes_and_host_units(tmp_path: Path) -> None:
     r_bz_run = subprocess.run([str(bezel_exe), "--self-test"], capture_output=True, text=True, check=True)
     assert "[PASS] gw_bezel_daemon" in r_bz_run.stdout
     assert "RightArc->360" in r_bz_run.stdout
-    assert "KeyRemap/Siren" in r_bz_run.stdout
+    assert "KeyRemap/GridZoom" in r_bz_run.stdout
 
     # 6. Pure-source companion apps exist with ZERO binary blobs committed
     banned_suffixes = {".so", ".apk", ".img", ".zip", ".bin", ".o", ".a", ".pem", ".jks", ".dex", ".png"}
     for app_dir_name, req_files in (
         ("watch_photo_picker", ["AndroidManifest.xml", "build_apk.sh", "src/com/gwadvanced/photopicker/PhotoPickerActivity.java", "src/com/gwadvanced/photopicker/PhotoContentProvider.java"]),
-        ("watch_key_siren", ["AndroidManifest.xml", "build_apk.sh", "src/com/gwadvanced/keyremap/SirenService.java", "src/com/gwadvanced/keyremap/SirenActivity.java", "src/com/gwadvanced/keyremap/MainActivity.java"]),
+        ("watch_key_siren", ["AndroidManifest.xml", "build_apk.sh", "src/com/gwadvanced/keyremap/DaemonClient.java", "src/com/gwadvanced/keyremap/MainActivity.java"]),
         ("watch_minimal_mode", ["AndroidManifest.xml", "build_apk.sh", "src/com/gwadvanced/minimalmode/MinimalClockActivity.java", "src/com/gwadvanced/minimalmode/PowerStateController.java"]),
     ):
         app_dir = PORT_DIR / "apps" / app_dir_name
@@ -4740,6 +4740,7 @@ def test_x3_oww261_a318_v046_fault_injection_and_safety(tmp_path: Path) -> None:
         "                         [&](bool) { ++afeCount; return true; }, nullptr, nullptr) == HardwareStateReconciler::kErrBackendUnavailable);\n"
         "    auto s0 = rec.snapshot();\n"
         "    assert(!s0.hr.actual && s0.hr.pending() && !s0.hrRaw.actual && !s0.light.actual && afeCount == 0);\n\n"
+        "    nowNs += HardwareStateReconciler::kRetryBaseBackoffNs;\n"
         "    // Bring backend up -> converges cleanly\n"
         "    std::map<int32_t, bool> hw;\n"
         "    auto normalAct = [&](int32_t handle, bool en) -> int32_t { hw[handle] = en; return 0; };\n"
@@ -5655,6 +5656,7 @@ def test_x3_oww261_a318_v047_cross_process_afe_rollback_and_dsu_parser(tmp_path:
         (x3_dir / "apply_patch_a318_v045.sh", "v045", "V044_SYS_SHA", "V045_SYS_SHA", "system_a318_v044_to_v045.bdp", "v045_release.env"),
         (x3_dir / "apply_patch_a318_v046.sh", "v046", "V045_SYS_SHA", "V046_SYS_SHA", "system_a318_v045_to_v046.bdp", "v046_release.env"),
         (x3_dir / "apply_patch_a318_v047.sh", "v047", "V046_SYS_SHA", "V047_SYS_SHA", "system_a318_v046_to_v047.bdp", "v047_release.env"),
+        (x3_dir / "apply_patch_a318_v048.sh", "v048", "V047_SYS_SHA", "V048_SYS_SHA", "system_a318_v047_to_v048.bdp", "v048_release.env"),
     ]
     for ppath, *_ in patchers:
         assert ppath.is_file() and os.access(ppath, os.X_OK), f"{ppath} missing or not executable"
@@ -5815,3 +5817,138 @@ def test_x3_oww261_a318_v047_cross_process_afe_rollback_and_dsu_parser(tmp_path:
         assert f"stop {preserved}" not in rc_txt
     for unsafe_node in ("batt_temp", "chg_temp", "wpc_temp", "charge_control_limit"):
         assert f"write /sys/class/power_supply/battery/{unsafe_node}" not in rc_txt
+
+
+def test_x3_v048_backend_gate_and_afe_restart(tmp_path: Path) -> None:
+    """Run the production reconciler with a deterministic clock and an independent DCC state."""
+    import subprocess
+
+    src = (PORT_DIR / "hal_bridges/sensors_bridge/sensors21_bridge_service.cpp").read_text()
+    body = src[src.index("// BEGIN GW_V046_HOST_TESTABLE_HW_RECONCILER"):
+               src.index("// END GW_V046_HOST_TESTABLE_HW_RECONCILER")]
+    unit = tmp_path / "restart.cpp"
+    unit.write_text("""
+#include <algorithm>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+""" + body + r"""
+int main() {
+    using Rec = HardwareStateReconciler;
+    constexpr int64_t ms = 1000000LL;
+    BridgeHardwareHandles h{101,102,103,104,105,106,107};
+    Rec rec;
+    BridgeDesiredHardware d{};
+    d.mag = d.light = true;
+    rec.updateDesired(h,d);
+    int probes = 0;
+    auto unavailable = [&] { ++probes; return false; };
+    int64_t t = 1000 * ms;
+    for (int wait : {500,1000,2000,4000,8000,60000}) {
+        int before = probes;
+        assert(rec.reconcile(t, unavailable, nullptr, nullptr, nullptr, nullptr) == Rec::kErrBackendUnavailable);
+        assert(rec.nextRetryWaitNs(t) == wait*ms);
+        for (int i = 1; i <= 8; ++i) {
+            (void)rec.reconcile(t+10*i*ms, unavailable, nullptr, nullptr, nullptr, nullptr);
+            (void)rec.reprimeLight(t+10*i*ms, unavailable, nullptr, nullptr);
+        }
+        assert(probes == before + 1);
+        assert(rec.nextRetryWaitNs(t+80*ms) == (wait-80)*ms);
+        t += wait*ms;
+    }
+    auto ready = [] { return true; };
+    auto toggle = [](int32_t, bool) { return 0; };
+    assert(rec.reconcile(t, ready, toggle, nullptr, nullptr, nullptr) == 0);
+    assert(!rec.hasPending());
+    bool remote = false;
+    int releases = 0;
+    auto ack = [&](bool on) {
+        if (!on && ++releases == 1) return false;
+        remote = on;
+        return true;
+    };
+    d.ecg = true;
+    rec.updateDesired(h,d);
+    assert(rec.reconcile(t, ready, toggle, ack, nullptr, nullptr) == 0);
+    assert(remote && rec.isEcgActualOn());
+    rec.resetAllForReinit();
+    assert(!rec.isEcgActualOn() && rec.hasPending());
+    assert(rec.reconcile(t, unavailable, toggle, ack, nullptr, nullptr) == Rec::kErrAfeComm);
+    assert(remote && rec.nextRetryWaitNs(t) == 500*ms);
+    assert(rec.reconcile(t+500*ms, unavailable, toggle, ack, nullptr, nullptr) == 0);
+    assert(!remote && releases == 2 && !rec.hasPending());
+    // A new process has no local memory of the previous owner's grant.
+    Rec fresh;
+    remote = true;
+    fresh.resetAllForReinit();
+    assert(fresh.reconcile(t, unavailable, toggle, ack, nullptr, nullptr) == 0);
+    assert(!remote && !fresh.hasPending());
+}
+""")
+    exe = tmp_path / "restart"
+    subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-pthread",
+                    str(unit), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True, timeout=10)
+
+
+def test_x3_v048_spo2_ui_and_tools(tmp_path: Path) -> None:
+    import subprocess
+
+    dcc = (BRIDGES_DIR / "dcc_stub/dccservice_stub.cpp").read_text()
+    packet = dcc[dcc.index("struct ParsedSamsungSpo2 {"):dcc.index("struct ParsedSamsungHrv {")]
+    start = dcc.index("    bool refreshSpo2UiLocked(")
+    end = dcc.index("\n    }", dcc.index("    uint32_t uiWristStatusLocked()", start)) + 6
+    source = tmp_path / "wrist.cpp"
+    source.write_text("""
+#include <cassert>
+#include <cstdint>
+#include <cstddef>
+""" + packet + """
+struct State {
+    bool mHasOffbody = false, mSpo2MeasureActive = false;
+    bool mSpo2DeferredForAfe = false, mSpo2UiRefreshed = false;
+    int64_t mSpo2MeasureStartMs = 20, mLastOffbodyOffMs = 10;
+    uint32_t mOnWristState = 0;
+""" + dcc[start:end] + """
+};
+int main() {
+    State s;
+    uint8_t frame[28] = {};
+    auto update = [&] { return s.refreshSpo2UiLocked(parseSamsungSpo2ManualPacket(frame, 28)); };
+    assert(!s.uiWristStatusLocked() && !update());
+    s.mSpo2MeasureActive = true;
+    assert(s.uiWristStatusLocked() && update() && !update());
+    s.mSpo2UiRefreshed = false;
+    s.mHasOffbody = true;
+    assert(!s.uiWristStatusLocked() && !update());  // WAIT with a prior OFF
+    frame[25] = 1; frame[5] = 1;
+    assert(!update());  // invalid accuracy
+    frame[5] = 0;
+    s.mSpo2DeferredForAfe = true;
+    assert(!update() && !s.uiWristStatusLocked());
+    s.mSpo2DeferredForAfe = false;
+    s.mLastOffbodyOffMs = 21;
+    assert(!update());  // fresh removal always wins
+    s.mLastOffbodyOffMs = 10;
+    assert(update() && s.uiWristStatusLocked() && !update());
+    assert(!s.mOnWristState);  // UI refresh never starts background probes
+    s.mSpo2MeasureActive = false;
+    assert(!s.uiWristStatusLocked() && !update());
+}
+""")
+    exe = tmp_path / "wrist"
+    subprocess.run(["g++", "-std=c++17", str(source), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+
+    x3 = PORT_DIR.parent / "oppo-watch-x3-cn"
+    cfg = json.loads((x3 / "preadapt_config_a318.json").read_text())
+    assert any(f["path"] == "system/etc/tools/NfcCardEmulator.apk"
+               for f in cfg["partitions"]["system"]["add_files"])
+    key = PORT_DIR / "apps/watch_key_siren"
+    manifest = (key / "AndroidManifest.xml").read_text()
+    assert ".SirenActivity" not in manifest and ".SirenService" not in manifest
+    assert ".FlashlightActivity" in manifest and 'versionCode="2"' in manifest
+    assert '"SIREN"' not in (key / "src/com/gwadvanced/keyremap/DaemonClient.java").read_text()
+    assert "quick_center_show" in (PORT_DIR / "apps/watch_back_key/src/com/gwadvanced/watchback/BackAccessibilityService.java").read_text()

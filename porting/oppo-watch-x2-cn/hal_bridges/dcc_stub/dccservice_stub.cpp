@@ -1403,9 +1403,7 @@ ParsedHealthSwitchUpdate parseHealthSwitchMcuSet(const uint8_t* data, size_t len
 
 // SpO2$Spo2MeasureResponse (msgId 1548):
 //   1=altitude_, 2=spo2_, 3=value_, 4=reliability_, 5=status_, 6=debug_
-// Verified against A.319 HeyHealthService Li1/b:
-//   status: 0=STATUS_NORMAL (requires reliability>=1 && spo2>=1), 1=MEASURING,
-//           3=NO_WEAR_WARNING, 6=TIMEOUT_WARNING.
+// HeyOxygen UI: 0=result, 1=motion, 2=wear, 3=signal retry, 4=timeout.
 std::vector<uint8_t> encodeSpo2MeasureRespProto(int32_t altitudeM,
                                                 uint32_t spo2Pct,
                                                 uint32_t reliability,
@@ -3377,6 +3375,9 @@ public:
             std::lock_guard<std::mutex> lk(mSensorLock);
             mOffbodyPendingZeroDeadlineMs = 0;
             if (newState == 0u) {
+                // The cached state may already be OFF while a fresh READY
+                // packet has refreshed the foreground UI. Revoke that hint too.
+                if (mSpo2MeasureActive && mSpo2UiRefreshed) changed = true;
                 mLastOffbodyOffMs = nowMs;
                 mOnWristSinceMs = 0;
                 // Cancel any background probes AND advance their last-run timestamps so re-placing
@@ -3454,7 +3455,7 @@ public:
                     bool armTimer = false;
                     {
                         std::lock_guard<std::mutex> lk(mSensorLock);
-                        if (!mHasOffbody || mOnWristState != 0u) {
+                        if (!mHasOffbody || mOnWristState != 0u || mSpo2MeasureActive) {
                             if (mOffbodyPendingZeroDeadlineMs == 0) {
                                 mOffbodyPendingZeroDeadlineMs = nowMs + kOffbodyZeroDebounceMs;
                                 armTimer = true;
@@ -3923,6 +3924,7 @@ public:
             bool bgActive = false;
             bool emitResp = false;
             bool stopHardware = false;
+            bool refreshWear = false;
             bool pushOsaData = false;
             std::vector<uint8_t> osaProto;
             uint32_t emitSpo2 = 0u;
@@ -3930,7 +3932,10 @@ public:
             uint32_t emitStatus = 0u;
             {
                 std::lock_guard<std::mutex> lk(mSensorLock);
-                fgActive = mSpo2MeasureActive;
+                fgActive = mSpo2MeasureActive && !mSpo2DeferredForAfe;
+                // Refresh once when the fragment is listening. An old OFF sample
+                // can be superseded only by READY after START, never by WAIT.
+                refreshWear = refreshSpo2UiLocked(p);
                 bgActive = mBgSpo2ProbeActive;
                 if (mHasBaro) altM = mCurAlt.altitudeM;
                 if (!fgActive && !bgActive) return;
@@ -4038,10 +4043,14 @@ public:
                     if (!inWarmup && (nowMs - mLastSpo2ProgressMs) >= kSpo2ReminderMinIntervalMs) {
                         mLastSpo2ProgressMs = nowMs;
                         emitResp = true;
-                        emitStatus = 2u;  // Loose wear / low signal quality ONLY after AGC warmup
+                        emitStatus = uiWristStatusLocked() == 1u ? 3u : 2u;
                     }
                 }
                 // p.isMeasuring (flag 0 WAIT / flag 1 READY): stay quiet on 1548 while LED acquires!
+            }
+            if (refreshWear) {
+                scheduleDynamicResponseAsync(kMcuMsgOwStatusReq, kMcuMsgOwStatusResp,
+                                             encodeSimpleStatusProto(1u), 0);
             }
             if (stopHardware) {
                 wakeSensorLooper();
@@ -4318,10 +4327,10 @@ public:
                 uint32_t st = 1u;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
-                    st = mOnWristState;
+                    st = uiWristStatusLocked();
                 }
                 scheduleDynamicResponseAsync(msgId, kMcuMsgOwStatusResp,
-                                             encodeSimpleStatusProto(st), kDefaultResponseDelayMs);
+                                             encodeSimpleStatusProto(st), 0);
                 return true;
             }
             case kMcuMsgLiftWristSwitchReq: {  // 411 -> 412
@@ -4366,7 +4375,6 @@ public:
                 int32_t freshAltM = 0;
                 {
                     std::lock_guard<std::mutex> lk(mSensorLock);
-                    onWrist = (!mHasOffbody || mOnWristState == 1u) ? 1u : 0u;
                     if (sw != 0u && (displayOff || bgPeriodicReq)) {
                         ALOGI("SensorHubBridge: ignored background/screen-off SpO2 request (displayOff=%d interval=%llu)",
                               displayOff ? 1 : 0, static_cast<unsigned long long>(intervalVal));
@@ -4401,6 +4409,7 @@ public:
                                 // Serialize cleanly: hold SpO2 until 60s Checkup ECG finishes + kAfeEcgCooldownMs settle.
                                 deferredForAfe = true;
                                 if (!mSpo2MeasureActive) {
+                                    mSpo2UiRefreshed = false;
                                     mSpo2MeasureStartMs = nowMs;
                                     mSpo2MeasureDeadlineMs = nowMs + kSpo2MeasureMaxDurationMs + 75000LL;
                                 }
@@ -4411,6 +4420,7 @@ public:
                             }
                         } else {
                             if (!mSpo2MeasureActive) {
+                                mSpo2UiRefreshed = false;
                                 mSpo2MeasureStartMs = nowMs;
                                 mSpo2MeasureDeadlineMs = nowMs + kSpo2MeasureMaxDurationMs;
                             }
@@ -4430,6 +4440,7 @@ public:
                         mSensorConfigDirty = true;
                         wake = true;
                     }
+                    onWrist = uiWristStatusLocked();
                 }
                 if (wake) {
                     ALOGI("SensorHubBridge: SpO2 manual measure -> %s (onWrist=%u interval=%llu afeDeferred=%d freshCache=%d)",
@@ -4441,7 +4452,7 @@ public:
                     scheduleDynamicResponseAsync(kMcuMsgSpo2MeasureReq, kMcuMsgSpo2MeasureResp,
                                                  encodeSpo2MeasureRespProto(freshAltM, freshSpo2Pct, 2u, 0u),
                                                  kDefaultResponseDelayMs);
-                } else if (start && onWrist == 1u) {
+                } else if (start && !deferredForAfe && onWrist == 1u) {
                     // Refresh on-wrist state (407=1) so HeyOxygen hides tvMeasureNoWearTip ("请佩戴手表").
                     // NEVER emit 1548 status=1 here: in A.319 HeyOxygen SpO2MeasureFragment, status=1 is
                     // MOTION REMINDER ("请保持静止") which overlays tvMeasuringTip on top of tvMeasureNoWearTip!
@@ -5276,21 +5287,21 @@ public:
             std::lock_guard<std::mutex> lk(mSensorLock);
             mSensorLoopRunning = loopRunning;
             mOpticalHwActualOn = opticalActualOn;
-            if (!loopRunning) {
-                mAfeReconciledGen = mAfeRequestGen;
-            }
+            if (loopRunning) mAfeReconciledGen = mAfeRequestGen;
         }
-        mAfeSyncCv.notify_all();
     }
 
-    uint8_t onAfeEcgActiveEvent(bool active, uint32_t waitTimeoutMs = 350u) {
+    uint8_t onAfeEcgActiveEvent(bool active) {
         const int64_t nowMs = monotonicMs();
         bool changed = false;
         uint64_t reqGen = 0u;
         bool loopRunning = false;
         {
             std::lock_guard<std::mutex> lk(mSensorLock);
-            reqGen = ++mAfeRequestGen;
+            // Retries of ON refer to the same ownership transition. Only a new
+            // transition invalidates an already completed sensor-loop pass.
+            if (mBridgeAfeEcgActive != active) ++mAfeRequestGen;
+            reqGen = mAfeRequestGen;
             loopRunning = mSensorLoopRunning;
             if (mBridgeAfeEcgActive != active) {
                 mBridgeAfeEcgActive = active;
@@ -5320,26 +5331,11 @@ public:
         if (!active) {
             return kDccAfeAckOk;
         }
-        // Strict bidirectional AFE ACK: NEVER return OK until SensorHubBridge positively confirms
-        // ALL optical hardware (SpO2 / HRV / Stress / HeartRate) actual state is OFF.
-        std::unique_lock<std::mutex> lk(mSensorLock);
-        if (mSensorLoopRunning) {
-            mAfeSyncCv.wait_for(lk, std::chrono::milliseconds(waitTimeoutMs), [&]() {
-                return !mSensorLoopRunning || mAfeReconciledGen >= reqGen;
-            });
-            const bool reconciled = (mAfeReconciledGen >= reqGen);
-            if (mOpticalHwActualOn || (!reconciled && mSensorLoopRunning)) {
-                ALOGW("SensorHubBridge: AFE4510S ECG ON -> ACK BUSY (reqGen=%llu reconciledGen=%llu opticalActualOn=%d loopRunning=%d)",
-                      static_cast<unsigned long long>(reqGen),
-                      static_cast<unsigned long long>(mAfeReconciledGen),
-                      mOpticalHwActualOn ? 1 : 0,
-                      mSensorLoopRunning ? 1 : 0);
-                return kDccAfeAckBusy;
-            }
-            return kDccAfeAckOk;
-        }
-        if (mOpticalHwActualOn) {
-            ALOGW("SensorHubBridge: AFE4510S ECG ON -> ACK BUSY (sensor loop offline, opticalActualOn=1)");
+        // Never wait in the socket listener for SensorService to call back into
+        // the HAL. BUSY keeps ECG off until the sensor loop confirms this generation.
+        std::lock_guard<std::mutex> lk(mSensorLock);
+        if (!mSensorLoopRunning || !mBridgeAfeEcgActive || mAfeRequestGen != reqGen ||
+            mAfeReconciledGen != reqGen || mOpticalHwActualOn) {
             return kDccAfeAckBusy;
         }
         return kDccAfeAckOk;
@@ -5590,7 +5586,7 @@ public:
                     if (hasSeq && peerLen > static_cast<socklen_t>(offsetof(sockaddr_un, sun_path))) {
                         uint8_t ackPkt[10];
                         buildDccEventAckPacket(evType, ackStatus, evSeq, ackPkt);
-                        ssize_t snt = sendto(fd, ackPkt, sizeof(ackPkt), MSG_NOSIGNAL,
+                        ssize_t snt = sendto(fd, ackPkt, sizeof(ackPkt), MSG_NOSIGNAL | MSG_DONTWAIT,
                                              reinterpret_cast<const sockaddr*>(&peer), peerLen);
                         if (snt != static_cast<ssize_t>(sizeof(ackPkt))) {
                             ALOGW("DCC event listener AFE ACK sendto() failed (seq=%u status=%u snt=%zd errno=%d)",
@@ -6222,6 +6218,8 @@ private:
                     if (mSpo2MeasureActive && mSpo2DeferredForAfe) {
                         if (afeFree && !mAssessmentLeadWatchActive) {
                             mSpo2DeferredForAfe = false;
+                            mReprimeOffbodyPending = true;
+                            mSpo2UiRefreshed = false;
                             mSpo2MeasureStartMs = nowMs;
                             mSpo2MeasureDeadlineMs = nowMs + kSpo2MeasureMaxDurationMs;
                             ALOGI("SensorHubBridge: AFE4510S ECG idle; releasing deferred SpO2 measure");
@@ -6444,7 +6442,6 @@ private:
                         mAfeReconciledGen = afeReqGenSnap;
                     }
                 }
-                mAfeSyncCv.notify_all();
                 if (queueDisableError) {
                     ALOGW("SensorHubBridge: SensorEventQueue disable failed; tearing down queue to guarantee hardware OFF");
                     break;
@@ -6721,7 +6718,6 @@ private:
                 mSensorLoopRunning = false;
                 mOpticalHwActualOn = semCtrl.anyActualOn();
             }
-            mAfeSyncCv.notify_all();
             std::this_thread::sleep_for(std::chrono::seconds(2));
         }
     }
@@ -6972,6 +6968,24 @@ private:
     bool mSpo2MeasureActive = false;
     bool mSpo2DeferredForAfe = false;
     bool mSpo2GotResult = false;
+    bool mSpo2UiRefreshed = false;
+
+    // Match the START hint during acquisition only. A confirmed removal tears
+    // down the session under this same lock. Never change background wear state.
+    bool refreshSpo2UiLocked(const ParsedSamsungSpo2& p) {
+        if (!mSpo2MeasureActive || mSpo2DeferredForAfe || mSpo2UiRefreshed ||
+            !p.isMeasuring || p.accuracy != 0) return false;
+        if (uiWristStatusLocked() == 0u &&
+            (p.flag != 1 || mSpo2MeasureStartMs <= mLastOffbodyOffMs)) return false;
+        mSpo2UiRefreshed = true;
+        return true;
+    }
+
+    uint32_t uiWristStatusLocked() const {
+        if (mSpo2MeasureActive && !mSpo2DeferredForAfe &&
+            (!mHasOffbody || mSpo2UiRefreshed)) return 1u;
+        return mOnWristState;
+    }
     int64_t mSpo2MeasureStartMs = 0;
     int64_t mSpo2MeasureDeadlineMs = 0;
     int64_t mLastSpo2ProgressMs = 0;
@@ -6999,7 +7013,6 @@ private:
     int mLiveEcgLeadOn = -1;
     bool mBridgeAfeEcgActive = false;
     int64_t mLastAfeEcgOffMs = 0;
-    std::condition_variable mAfeSyncCv;
     uint64_t mAfeRequestGen = 0u;
     uint64_t mAfeReconciledGen = 0u;
     bool mOpticalHwActualOn = false;
@@ -9193,13 +9206,18 @@ int runSelfTest() {
         }
         android::sp<DccStubService> asvc = new DccStubService();
         asvc->setOpticalHwStateForTest(/*loopRunning=*/false, /*opticalActualOn=*/true);
-        if (asvc->onAfeEcgActiveEvent(true, 50u) != kDccAfeAckBusy) {
+        if (asvc->onAfeEcgActiveEvent(true) != kDccAfeAckBusy) {
             std::fprintf(stderr, "[FAIL] v047 AFE ON did not return BUSY when opticalActualOn=1!\n");
             return 1;
         }
         asvc->setOpticalHwStateForTest(/*loopRunning=*/false, /*opticalActualOn=*/false);
-        if (asvc->onAfeEcgActiveEvent(true, 50u) != kDccAfeAckOk ||
-            asvc->onAfeEcgActiveEvent(false, 50u) != kDccAfeAckOk) {
+        if (asvc->onAfeEcgActiveEvent(true) != kDccAfeAckBusy) {
+            std::fprintf(stderr, "[FAIL] granted ECG while the optical worker was offline\n");
+            return 1;
+        }
+        asvc->setOpticalHwStateForTest(/*loopRunning=*/true, /*opticalActualOn=*/false);
+        if (asvc->onAfeEcgActiveEvent(true) != kDccAfeAckOk ||
+            asvc->onAfeEcgActiveEvent(false) != kDccAfeAckOk) {
             std::fprintf(stderr, "[FAIL] v047 AFE ON/OFF did not return OK once optical confirmed OFF!\n");
             return 1;
         }
