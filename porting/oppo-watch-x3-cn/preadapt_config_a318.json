@@ -954,7 +954,8 @@
             "wifi.supplicant_scan_interval": "180",
             "vendor.perf.iop_v3.enable": "false",
             "ro.vendor.qti.sys.fw.use_trim_settings": "false",
-            "persist.sys.oplus.StatsUpload": "false"
+            "persist.sys.oplus.StatsUpload": "false",
+            "ro.iorapd.enable": "false"
           }
         },
         "system/build.prop": {
@@ -1075,7 +1076,8 @@
             "wifi.supplicant_scan_interval": "180",
             "vendor.perf.iop_v3.enable": "false",
             "ro.vendor.qti.sys.fw.use_trim_settings": "false",
-            "persist.sys.oplus.StatsUpload": "false"
+            "persist.sys.oplus.StatsUpload": "false",
+            "ro.iorapd.enable": "false"
           }
         }
       }
@@ -1085,6 +1087,8 @@
       "delete_paths": [
         "etc/init/init.qti.bt.logger.rc",
         "etc/init/perfservice.rc",
+        "etc/init/common_dcs.rc",
+        "etc/init/self_init_bsp_kevent.rc",
         "priv-app/qcrilmsgtunnel",
         "app/QtiTelephonyService"
       ],

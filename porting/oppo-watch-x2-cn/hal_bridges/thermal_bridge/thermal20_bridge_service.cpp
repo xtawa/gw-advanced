@@ -64,11 +64,34 @@ static bool readLong(const std::string& path, long* out) {
     return true;
 }
 
+// BEGIN GW_V050_HOST_TESTABLE_THERMAL
+struct ThermalThresholds {
+    float light;
+    float moderate;
+    float severe;
+    float critical;
+    float emergency;
+    float shutdown;
+};
+
 static std::string toUpper(std::string s) {
     for (char& c : s) {
         if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
     }
     return s;
+}
+
+static bool hasToken(const std::string& upper, const char* tok) {
+    const size_t tlen = std::strlen(tok);
+    size_t pos = 0;
+    while ((pos = upper.find(tok, pos)) != std::string::npos) {
+        const bool leftOk = (pos == 0) || !(upper[pos - 1] >= 'A' && upper[pos - 1] <= 'Z');
+        const size_t end = pos + tlen;
+        const bool rightOk = (end == upper.size()) || !(upper[end] >= 'A' && upper[end] <= 'Z');
+        if (leftOk && rightOk) return true;
+        pos += 1;
+    }
+    return false;
 }
 
 static TemperatureType classifyThermalZone(const std::string& raw_name) {
@@ -80,26 +103,59 @@ static TemperatureType classifyThermalZone(const std::string& raw_name) {
         u.find("CL1") != std::string::npos) {
         return TemperatureType::CPU;
     }
-    if (u.find("USB") != std::string::npos || u.find("WPC") != std::string::npos) return TemperatureType::USB_PORT;
-    if (u.find("PA") != std::string::npos || u.find("MODEM") != std::string::npos) return TemperatureType::POWER_AMPLIFIER;
+    if (u.find("USB") != std::string::npos || u.find("WPC") != std::string::npos ||
+        u.find("BLK") != std::string::npos || u.find("COIL") != std::string::npos ||
+        u.find("CHG") != std::string::npos) {
+        return TemperatureType::USB_PORT;
+    }
+    if (u.find("MODEM") != std::string::npos || hasToken(u, "PA") || hasToken(u, "CP")) {
+        return TemperatureType::POWER_AMPLIFIER;
+    }
     return TemperatureType::SKIN;
 }
 
+/* Normalize Linux thermal_zone temp values safely:
+ * - |raw| >= 1000: standard Linux millidegrees C (e.g. 42500 -> 42.5 C)
+ * - 120 < |raw| < 1000: vendor/Samsung deci-degrees C (e.g. 380 -> 38.0 C, NOT 380.0 C!)
+ * - |raw| <= 120: whole degrees C (e.g. 39 -> 39.0 C) */
+static float normalizeThermalZoneTempC(long raw_temp) {
+    const long mag = std::labs(raw_temp);
+    if (mag >= 1000L) return static_cast<float>(raw_temp) / 1000.0f;
+    if (mag > 120L) return static_cast<float>(raw_temp) / 10.0f;
+    return static_cast<float>(raw_temp);
+}
+
+/* Broadly relaxed charging/skin thermal thresholds for SM-L705F wireless charging
+ * while preserving hard Li-ion and silicon emergency/shutdown safety ceilings.
+ * Hardware PMIC (s2mpw05), wireless receiver (cps4019 48 C / forced-ept 49 C),
+ * sec-battery (50 C overheat), and Android BatteryService (68 C) remain intact. */
+static ThermalThresholds getThermalThresholds(TemperatureType type) {
+    switch (type) {
+        case TemperatureType::CPU:
+        case TemperatureType::GPU:
+            return ThermalThresholds{75.0f, 80.0f, 85.0f, 92.0f, 96.0f, 100.0f};
+        case TemperatureType::BATTERY:
+            return ThermalThresholds{46.0f, 50.0f, 54.0f, 58.0f, 62.0f, 66.0f};
+        case TemperatureType::USB_PORT:
+            return ThermalThresholds{48.0f, 52.0f, 56.0f, 60.0f, 64.0f, 68.0f};
+        case TemperatureType::SKIN:
+        case TemperatureType::POWER_AMPLIFIER:
+        default:
+            return ThermalThresholds{47.0f, 51.0f, 55.0f, 59.0f, 63.0f, 67.0f};
+    }
+}
+
 static ThrottlingSeverity computeSeverity(TemperatureType type, float temp_c) {
-    float severe = (type == TemperatureType::CPU || type == TemperatureType::GPU) ? 85.0f : 48.0f;
-    float light = severe - 12.0f;
-    float moderate = severe - 6.0f;
-    float critical = severe + 6.0f;
-    float emergency = severe + 10.0f;
-    float shutdown = severe + 14.0f;
-    if (temp_c >= shutdown) return ThrottlingSeverity::SHUTDOWN;
-    if (temp_c >= emergency) return ThrottlingSeverity::EMERGENCY;
-    if (temp_c >= critical) return ThrottlingSeverity::CRITICAL;
-    if (temp_c >= severe) return ThrottlingSeverity::SEVERE;
-    if (temp_c >= moderate) return ThrottlingSeverity::MODERATE;
-    if (temp_c >= light) return ThrottlingSeverity::LIGHT;
+    const ThermalThresholds th = getThermalThresholds(type);
+    if (temp_c >= th.shutdown) return ThrottlingSeverity::SHUTDOWN;
+    if (temp_c >= th.emergency) return ThrottlingSeverity::EMERGENCY;
+    if (temp_c >= th.critical) return ThrottlingSeverity::CRITICAL;
+    if (temp_c >= th.severe) return ThrottlingSeverity::SEVERE;
+    if (temp_c >= th.moderate) return ThrottlingSeverity::MODERATE;
+    if (temp_c >= th.light) return ThrottlingSeverity::LIGHT;
     return ThrottlingSeverity::NONE;
 }
+// END GW_V050_HOST_TESTABLE_THERMAL
 
 static std::vector<Temperature> readAllTemperatures() {
     std::vector<Temperature> out;
@@ -113,7 +169,7 @@ static std::vector<Temperature> readAllTemperatures() {
             std::string ztype;
             long raw_temp = 0;
             if (!readLine(base + "/type", &ztype) || !readLong(base + "/temp", &raw_temp)) continue;
-            float temp_c = (std::abs(raw_temp) > 1000) ? (raw_temp / 1000.0f) : static_cast<float>(raw_temp);
+            float temp_c = normalizeThermalZoneTempC(raw_temp);
             Temperature t{};
             t.type = classifyThermalZone(ztype);
             t.name = ztype;
@@ -172,13 +228,14 @@ public:
         std::vector<android::hardware::thermal::V1_0::Temperature> v1;
         v1.reserve(cur.size());
         for (const auto& t : cur) {
+            const ThermalThresholds th = getThermalThresholds(t.type);
             android::hardware::thermal::V1_0::Temperature o{};
             o.type = static_cast<android::hardware::thermal::V1_0::TemperatureType>(t.type);
             o.name = t.name;
             o.currentValue = t.value;
-            o.throttlingThreshold = (t.type == TemperatureType::CPU || t.type == TemperatureType::GPU) ? 85.0f : 48.0f;
-            o.shutdownThreshold = o.throttlingThreshold + 14.0f;
-            o.vrThrottlingThreshold = o.throttlingThreshold;
+            o.throttlingThreshold = th.severe;
+            o.shutdownThreshold = th.shutdown;
+            o.vrThrottlingThreshold = th.severe;
             v1.push_back(o);
         }
         ThermalStatus st{ThermalStatusCode::SUCCESS, ""};
@@ -226,18 +283,18 @@ public:
             TemperatureThreshold th{};
             th.type = t.type;
             th.name = t.name;
-            float severe = (t.type == TemperatureType::CPU || t.type == TemperatureType::GPU) ? 85.0f : 48.0f;
+            const ThermalThresholds lim = getThermalThresholds(t.type);
             for (size_t i = 0; i < th.coldThrottlingThresholds.size(); i++) {
                 th.coldThrottlingThresholds[i] = NAN;
             }
             th.hotThrottlingThresholds[static_cast<size_t>(ThrottlingSeverity::NONE)] = NAN;
-            th.hotThrottlingThresholds[static_cast<size_t>(ThrottlingSeverity::LIGHT)] = severe - 12.0f;
-            th.hotThrottlingThresholds[static_cast<size_t>(ThrottlingSeverity::MODERATE)] = severe - 6.0f;
-            th.hotThrottlingThresholds[static_cast<size_t>(ThrottlingSeverity::SEVERE)] = severe;
-            th.hotThrottlingThresholds[static_cast<size_t>(ThrottlingSeverity::CRITICAL)] = severe + 6.0f;
-            th.hotThrottlingThresholds[static_cast<size_t>(ThrottlingSeverity::EMERGENCY)] = severe + 10.0f;
-            th.hotThrottlingThresholds[static_cast<size_t>(ThrottlingSeverity::SHUTDOWN)] = severe + 14.0f;
-            th.vrThrottlingThreshold = severe;
+            th.hotThrottlingThresholds[static_cast<size_t>(ThrottlingSeverity::LIGHT)] = lim.light;
+            th.hotThrottlingThresholds[static_cast<size_t>(ThrottlingSeverity::MODERATE)] = lim.moderate;
+            th.hotThrottlingThresholds[static_cast<size_t>(ThrottlingSeverity::SEVERE)] = lim.severe;
+            th.hotThrottlingThresholds[static_cast<size_t>(ThrottlingSeverity::CRITICAL)] = lim.critical;
+            th.hotThrottlingThresholds[static_cast<size_t>(ThrottlingSeverity::EMERGENCY)] = lim.emergency;
+            th.hotThrottlingThresholds[static_cast<size_t>(ThrottlingSeverity::SHUTDOWN)] = lim.shutdown;
+            th.vrThrottlingThreshold = lim.severe;
             out.push_back(th);
         }
         ThermalStatus st{ThermalStatusCode::SUCCESS, ""};
@@ -301,13 +358,21 @@ int main(int argc, char** argv) {
         if (classifyThermalZone("BIG") != TemperatureType::CPU ||
             classifyThermalZone("G3D") != TemperatureType::GPU ||
             classifyThermalZone("battery") != TemperatureType::BATTERY ||
+            classifyThermalZone("blk_temp") != TemperatureType::USB_PORT ||
+            classifyThermalZone("TZ_CP") != TemperatureType::POWER_AMPLIFIER ||
+            std::fabs(normalizeThermalZoneTempC(42500) - 42.5f) > 0.01f ||
+            std::fabs(normalizeThermalZoneTempC(380) - 38.0f) > 0.01f ||
+            std::fabs(normalizeThermalZoneTempC(39) - 39.0f) > 0.01f ||
             computeSeverity(TemperatureType::CPU, 45.0f) != ThrottlingSeverity::NONE ||
-            computeSeverity(TemperatureType::CPU, 86.0f) != ThrottlingSeverity::SEVERE) {
+            computeSeverity(TemperatureType::CPU, 86.0f) != ThrottlingSeverity::SEVERE ||
+            computeSeverity(TemperatureType::BATTERY, 45.0f) != ThrottlingSeverity::NONE ||
+            computeSeverity(TemperatureType::BATTERY, 46.5f) != ThrottlingSeverity::LIGHT ||
+            computeSeverity(TemperatureType::BATTERY, 66.0f) != ThrottlingSeverity::SHUTDOWN) {
             std::fprintf(stderr, "[FAIL] thermal classification/severity self-test failed\n");
             return 1;
         }
         sp<IThermal> svc = new Thermal20Bridge();
-        std::printf("[PASS] oww251 thermal@2.0 sysfs bridge instantiated (%p) + zone/severity logic OK\n",
+        std::printf("[PASS] oww251 thermal@2.0 sysfs bridge instantiated (%p) + relaxed-charging/unit-safe zone/severity logic OK\n",
                     svc.get());
         return 0;
     }

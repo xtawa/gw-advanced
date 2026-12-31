@@ -500,6 +500,13 @@ ensure_bt_doze_keepalive() {
     # Disable BES2700 nighttime DeepinSleepManager (23:00-05:30 default) which acquires
     # *DeepinSleepManager* wakelock and attempts nonexistent /proc/switch/lcd MCU handoff.
     /system/bin/cmd settings put system device_deep_sleep 0 >/dev/null 2>&1 || true
+    # Disable X3 WatchTempController (reads nonexistent sdm-skin-therm-usr -> falls back to
+    # wrong/denied thermal_zone10 -> triggers false 41-47 C brightness clamp, turnOffModem(),
+    # 3s shutdown, and 60s SkinLowTempStrategy exact-idle wake alarms) and BES2700 McuRecoveryMonitor
+    # (acquires 20-min wakelock + 5s setExact alarms probing missing oplus,sensor-hub/reset).
+    # Real hardware protection remains in kernel sec-battery/sb-temp/cps4019 + thermal@2.0 + BatteryService.
+    /system/bin/cmd settings put system enable_temp 0 >/dev/null 2>&1 || true
+    /system/bin/cmd settings put system mcu_monitor_enable 0 >/dev/null 2>&1 || true
     # Disable dock Dream/screensaver & charger stay-on so screen always sleeps cleanly day & night.
     /system/bin/cmd settings put secure screensaver_enabled 0 >/dev/null 2>&1 || true
     /system/bin/cmd settings put secure screensaver_activate_on_dock 0 >/dev/null 2>&1 || true

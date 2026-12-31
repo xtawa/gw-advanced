@@ -22,6 +22,7 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <csignal>
 #include <cstdlib>
 #include <linux/netlink.h>
 #include <poll.h>
@@ -66,12 +67,23 @@ static bool readSysfsString(const char* path, std::string* out) {
     return !out->empty();
 }
 
-static int readSysfsInt(const char* path, int fallback) {
+static bool readSysfsIntOk(const char* path, int* out) {
     std::string s;
-    if (!readSysfsString(path, &s)) return fallback;
+    if (!readSysfsString(path, &s)) return false;
     char* end = nullptr;
+    errno = 0;
     long v = std::strtol(s.c_str(), &end, 10);
-    return (end && end != s.c_str()) ? static_cast<int>(v) : fallback;
+    if (errno == ERANGE || !end || end == s.c_str() || *end != '\0' ||
+        v < INT_MIN || v > INT_MAX) {
+        return false;
+    }
+    if (out) *out = static_cast<int>(v);
+    return true;
+}
+
+static int readSysfsInt(const char* path, int fallback) {
+    int v = fallback;
+    return readSysfsIntOk(path, &v) ? v : fallback;
 }
 
 // BEGIN GW_A319_HOST_TESTABLE_TELEMETRY
@@ -252,6 +264,168 @@ static bool healthTelemetryMateriallyChanged(const HealthSnapshotSummary& prev,
     const int64_t heartbeatMs = screenOff ? 600000LL : 120000LL;  // 10 min screen-off, 2 min screen-on
     return elapsedMs >= heartbeatMs;
 }
+
+static int32_t normalizeChargingCurrentLimitUa(int rawVal, bool wirelessOnline) {
+    if (rawVal <= 0) return wirelessOnline ? 680000 : 500000;
+    if (rawVal <= 10000) return static_cast<int32_t>(rawVal) * 1000;  // mA -> uA
+    return static_cast<int32_t>(rawVal);
+}
+
+static int32_t normalizeChargingVoltageLimitUv(int rawVal) {
+    if (rawVal <= 0) return 5000000;
+    if (rawVal <= 20000) return static_cast<int32_t>(rawVal) * 1000;  // mV -> uV
+    return static_cast<int32_t>(rawVal);
+}
+
+/* Tracks actual charger plug online state transitions across power_supply uevents so
+ * routine wireless/battery telemetry ticks coalesce and deduplicate instead of bypassing
+ * coalescing and waking system_server every tick. */
+struct UeventPlugTracker {
+    uint32_t knownMask = 0u;
+    uint32_t onlineMask = 0u;
+
+    static int supplySlot(const char* name) {
+        if (!name) return -1;
+        if (std::strcmp(name, "ac") == 0) return 0;
+        if (std::strcmp(name, "usb") == 0) return 1;
+        if (std::strcmp(name, "wireless") == 0) return 2;
+        if (std::strcmp(name, "wpc") == 0) return 3;
+        return -1;
+    }
+
+    bool observeUevent(const char* data, size_t len) {
+        if (!data || !len || data[len - 1] != '\0') return false;
+        bool addOrRemove = false;
+        int slot = -1;
+        int onlineVal = -1;
+        for (size_t off = 0; off < len;) {
+            const char* f = data + off;
+            const size_t flen = std::strlen(f);
+            if (std::strcmp(f, "ACTION=add") == 0 || std::strcmp(f, "ACTION=remove") == 0) {
+                addOrRemove = true;
+            } else if (std::strncmp(f, "POWER_SUPPLY_NAME=", 18) == 0) {
+                slot = supplySlot(f + 18);
+            } else if (std::strncmp(f, "POWER_SUPPLY_ONLINE=", 20) == 0) {
+                char* endp = nullptr;
+                long v = std::strtol(f + 20, &endp, 10);
+                if (endp && endp != (f + 20)) onlineVal = (v != 0) ? 1 : 0;
+            }
+            off += flen + 1;
+        }
+        if (slot < 0) return false;
+        const uint32_t bit = 1u << static_cast<unsigned>(slot);
+        if (addOrRemove) {
+            knownMask &= ~bit;
+            onlineMask &= ~bit;
+            return true;
+        }
+        if (onlineVal < 0) return false;
+        const bool wasKnown = (knownMask & bit) != 0u;
+        const bool prevOn = (onlineMask & bit) != 0u;
+        const bool nowOn = (onlineVal != 0);
+        knownMask |= bit;
+        if (nowOn) onlineMask |= bit;
+        else onlineMask &= ~bit;
+        if (!wasKnown) return nowOn;
+        return prevOn != nowOn;
+    }
+};
+
+struct ChargingThermalSample {
+    bool activelyCharging = false;
+    bool battTempValid = false;
+    int battTempDeciC = 0;
+    bool blkTempValid = false;
+    int blkTempDeciC = 0;
+    int voltageMv = 0;
+};
+
+/* Closed-loop, fail-closed charging thermal relaxation controller for SM-L705F sec-battery.ko.
+ *
+ * Disassembly of stock L705FXXS3BZF4 sec-battery.ko (sec_bat_thermal_check @ .text+0xbe4)
+ * proves that writing "1" to /sys/class/power_supply/battery/batt_swelling_control clears
+ * ONLY VOTER_SWELLING (19) (which otherwise trips at 42.0 C to drop float voltage from
+ * 4430 mV -> 4270 mV and assert WPC-PHM), while leaving VOTER_VBAT_OVP (27), VOTER_SYSOVLO (20),
+ * VOTER_FULL_CHARGE (22), sb-step (step-watch7), sb-temp forced-ept (49 C), cps4019
+ * tx-off-high-temp (48 C), and s2mpw05 PMIC hardware protection intact.
+ *
+ * Safety invariants:
+ * - Only engages while actively CHARGING in [40.5 C, 47.0 C) (never touches cold JEITA <= 18 C).
+ * - Disengages immediately (writes "0") at batt_temp >= 47.0 C (3.0 C below kernel 50.0 C
+ *   wireless_warm_overheat_thresh), blk_temp >= 48.0 C (1.0 C below forced-ept 49.0 C),
+ *   voltage >= 4480 mV, unplug/FULL, or any missing/corrupt temperature reading.
+ * - Tightens batt ceiling to 46.0 C when blk_temp cannot be read.
+ * - Applies 2.0 C cooldown hysteresis (45.0 C batt / 46.0 C blk) after any high-temp trip.
+ * - Caps poller watchdog to 10 s ONLY while actively engaged (zero extra wakeups when idle). */
+struct ChargingThermalGovernor {
+    static constexpr int kEngageBattTempDeciC = 405;        // 40.5 C
+    static constexpr int kDisengageLowBattTempDeciC = 395;  // 39.5 C (lower hysteresis)
+    static constexpr int kMaxSafeBattTempDeciC = 470;       // 47.0 C (hard ceiling; kernel overheat = 50.0 C)
+    static constexpr int kMaxSafeBattTempNoBlkDeciC = 460;  // 46.0 C (when blk_temp unavailable)
+    static constexpr int kReengageBattTempDeciC = 450;      // 45.0 C (2.0 C cooldown hysteresis)
+    static constexpr int kMaxSafeBlkTempDeciC = 480;        // 48.0 C (forced-ept = 49.0 C, tx-off = 48.0 C)
+    static constexpr int kReengageBlkTempDeciC = 460;       // 46.0 C (2.0 C cooldown hysteresis)
+    static constexpr int kMaxSafeVoltageMv = 4480;          // 50 mV above 4430 mV float voltage
+    static constexpr int kMinPlausibleTempDeciC = -200;     // -20.0 C
+    static constexpr int kMaxPlausibleTempDeciC = 900;      //  90.0 C
+    static constexpr int kActiveWatchdogMs = 10000;         // 10 s check while relaxed
+
+    bool relaxActive = false;
+    bool thermalTripped = false;
+
+    static bool isPlausibleTemp(int deciC) {
+        return deciC >= kMinPlausibleTempDeciC && deciC <= kMaxPlausibleTempDeciC;
+    }
+
+    bool evaluate(const ChargingThermalSample& s) {
+        if (!s.activelyCharging) {
+            relaxActive = false;
+            thermalTripped = false;
+            return false;
+        }
+        if (!s.battTempValid || !isPlausibleTemp(s.battTempDeciC) ||
+            s.voltageMv <= 0 || s.voltageMv >= kMaxSafeVoltageMv) {
+            relaxActive = false;
+            return false;
+        }
+        if (s.blkTempValid && !isPlausibleTemp(s.blkTempDeciC)) {
+            relaxActive = false;
+            return false;
+        }
+        const int battCeiling = s.blkTempValid ? kMaxSafeBattTempDeciC : kMaxSafeBattTempNoBlkDeciC;
+        if (s.battTempDeciC >= battCeiling ||
+            (s.blkTempValid && s.blkTempDeciC >= kMaxSafeBlkTempDeciC)) {
+            thermalTripped = true;
+            relaxActive = false;
+            return false;
+        }
+        if (thermalTripped) {
+            const bool battCooled = (s.battTempDeciC <= kReengageBattTempDeciC);
+            const bool blkCooled = (!s.blkTempValid || s.blkTempDeciC <= kReengageBlkTempDeciC);
+            if (!battCooled || !blkCooled) {
+                relaxActive = false;
+                return false;
+            }
+            thermalTripped = false;
+        }
+        if (relaxActive) {
+            if (s.battTempDeciC < kDisengageLowBattTempDeciC) {
+                relaxActive = false;
+            }
+        } else {
+            if (s.battTempDeciC >= kEngageBattTempDeciC) {
+                relaxActive = true;
+            }
+        }
+        return relaxActive;
+    }
+
+    int effectivePollTimeoutMs(int baseTimeoutMs) const {
+        if (!relaxActive) return baseTimeoutMs;
+        if (baseTimeoutMs < 0) return kActiveWatchdogMs;
+        return std::min(baseTimeoutMs, kActiveWatchdogMs);
+    }
+};
 // END GW_A319_HOST_TESTABLE_TELEMETRY
 
 static std::string readStockProperty(const char* key) {
@@ -351,7 +525,60 @@ static int openPowerSupplyUevents() {
     return fd;
 }
 
-static bool drainPowerSupplyUevents(int fd, bool* overflowOut = nullptr, bool* plugChangeOut = nullptr) {
+static constexpr const char* kSwellingControlPath =
+    "/sys/class/power_supply/battery/batt_swelling_control";
+
+static void resetSwellingControlAsyncSafe() {
+    int fd = open(kSwellingControlPath, O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        const char zero = '0';
+        ssize_t n = write(fd, &zero, 1);
+        (void)n;
+        close(fd);
+    }
+}
+
+static void onTerminationSignal(int sig) {
+    resetSwellingControlAsyncSafe();
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+}
+
+static bool writeSwellingControl(bool relax) {
+    int fd = open(kSwellingControlPath, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    const char val = relax ? '1' : '0';
+    ssize_t n = write(fd, &val, 1);
+    close(fd);
+    return n == 1;
+}
+
+static ChargingThermalSample readChargingThermalSampleFromSysfs() {
+    ChargingThermalSample s{};
+    int ac_online = readSysfsInt("/sys/class/power_supply/ac/online", 0);
+    int usb_online = readSysfsInt("/sys/class/power_supply/usb/online", 0);
+    int wireless_online = readSysfsInt("/sys/class/power_supply/wireless/online", 0);
+    int wpc_online = readSysfsInt("/sys/class/power_supply/wpc/online", 0);
+    int wc_status = readSysfsInt("/sys/class/power_supply/battery/wc_status", 0);
+    std::string status_str;
+    readSysfsString("/sys/class/power_supply/battery/status", &status_str);
+    const bool chargingStatus = (status_str == "Charging");
+    const bool online = (ac_online != 0) || (usb_online != 0) ||
+                        (wireless_online != 0) || (wc_status != 0) ||
+                        (wpc_online != 0 && chargingStatus);
+    s.activelyCharging = online && chargingStatus;
+    s.battTempValid = readSysfsIntOk("/sys/class/power_supply/battery/temp", &s.battTempDeciC);
+    s.blkTempValid = readSysfsIntOk("/sys/class/power_supply/battery/blk_temp", &s.blkTempDeciC) ||
+                     readSysfsIntOk("/sys/devices/virtual/sec/sec-blk-thermistor/temperature", &s.blkTempDeciC);
+    int v_uv = 0;
+    if (readSysfsIntOk("/sys/class/power_supply/battery/voltage_now", &v_uv) && v_uv > 0) {
+        s.voltageMv = (v_uv > 20000) ? (v_uv / 1000) : v_uv;
+    }
+    return s;
+}
+
+static bool drainPowerSupplyUevents(int fd, UeventPlugTracker* plugTracker = nullptr,
+                                    bool* overflowOut = nullptr, bool* plugChangeOut = nullptr) {
     bool changed = false;
     if (overflowOut) *overflowOut = false;
     if (plugChangeOut) *plugChangeOut = false;
@@ -374,19 +601,9 @@ static bool drainPowerSupplyUevents(int fd, bool* overflowOut = nullptr, bool* p
             src.nl_family == AF_NETLINK && src.nl_pid == 0 &&
             isPowerSupplyUevent(data, static_cast<size_t>(n))) {
             changed = true;
-            if (plugChangeOut) {
-                for (size_t off = 0; off < static_cast<size_t>(n);) {
-                    const size_t flen = std::strlen(data + off);
-                    if (std::strncmp(data + off, "POWER_SUPPLY_ONLINE=", 20) == 0 ||
-                        std::strncmp(data + off, "POWER_SUPPLY_NAME=wpc", 21) == 0 ||
-                        std::strncmp(data + off, "POWER_SUPPLY_NAME=wireless", 26) == 0 ||
-                        std::strncmp(data + off, "POWER_SUPPLY_NAME=usb", 21) == 0 ||
-                        std::strncmp(data + off, "POWER_SUPPLY_NAME=ac", 20) == 0) {
-                        *plugChangeOut = true;
-                        break;
-                    }
-                    off += flen + 1;
-                }
+            if (plugChangeOut && plugTracker &&
+                plugTracker->observeUevent(data, static_cast<size_t>(n))) {
+                *plugChangeOut = true;
             }
         }
     }
@@ -436,8 +653,18 @@ static HealthInfo readHealthInfoFromSysfs() {
     const bool chargingOrFull = (status == BatteryStatus::CHARGING || status == BatteryStatus::FULL);
     legacy.chargerWirelessOnline =
         (wireless_online != 0) || (wc_status != 0) || (wpc_online != 0 && chargingOrFull);
-    legacy.maxChargingCurrent = 500000;
-    legacy.maxChargingVoltage = 5000000;
+    int rawCurMax = 0;
+    if (!readSysfsIntOk("/sys/class/power_supply/battery/current_max", &rawCurMax) || rawCurMax <= 0) {
+        (void)readSysfsIntOk("/sys/class/power_supply/battery/constant_charge_current_max", &rawCurMax);
+    }
+    int rawVoltMax = 0;
+    if (!readSysfsIntOk("/sys/class/power_supply/battery/voltage_max", &rawVoltMax) || rawVoltMax <= 0) {
+        if (legacy.chargerWirelessOnline) {
+            (void)readSysfsIntOk("/sys/class/power_supply/battery/wc_vout", &rawVoltMax);
+        }
+    }
+    legacy.maxChargingCurrent = normalizeChargingCurrentLimitUa(rawCurMax, legacy.chargerWirelessOnline);
+    legacy.maxChargingVoltage = normalizeChargingVoltageLimitUv(rawVoltMax);
     legacy.batteryStatus = status;
     legacy.batteryHealth = BatteryHealth::GOOD;
     legacy.batteryPresent = true;
@@ -751,12 +978,22 @@ int main(int argc, char** argv) {
         sched.event(3000);
         sched.updated(3250);
         if (sched.timeoutMs(3250, true) != 300000) return 1;
+        ChargingThermalGovernor gov;
+        ChargingThermalSample warm{true, true, 435, true, 440, 4200};
+        if (!gov.evaluate(warm) || gov.effectivePollTimeoutMs(60000) != 10000) return 1;
+        ChargingThermalSample hot{true, true, 470, true, 440, 4200};
+        if (gov.evaluate(hot) || gov.effectivePollTimeoutMs(60000) != 60000) return 1;
         sp<HealthBridge> svc = new HealthBridge();
         auto info = readHealthInfoFromSysfs();
-        std::printf("[PASS] oww251 health@2.1 bridge instantiated (%p), fallback_level=%d%% (uevent-300s-dedup+wake-refresh+stall-guard OK)\n",
+        std::printf("[PASS] oww251 health@2.1 bridge instantiated (%p), fallback_level=%d%% (uevent-300s-dedup+wake-refresh+stall-guard+thermal-gov OK)\n",
                     svc.get(), info.legacy.legacy.batteryLevel);
         return 0;
     }
+
+    // Fail-safe reset before serving: never inherit a stale batt_swelling_control=1 across restart.
+    resetSwellingControlAsyncSafe();
+    std::signal(SIGTERM, onTerminationSignal);
+    std::signal(SIGINT, onTerminationSignal);
 
     ALOGI("Starting OWW251 HIDL health@2.1 sysfs bridge for SM-L705F");
     android::hardware::configureRpcThreadpool(2, true);
@@ -766,16 +1003,49 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Event-triggered update of read-only telemetry with burst coalescing, material-change
-    // deduplication, instant screen-on / charger plug refresh, and uevent silent-stall recovery.
+    // Event-triggered telemetry with burst coalescing, material-change deduplication,
+    // instant screen-on / plug-transition refresh, uevent silent-stall recovery, and
+    // closed-loop fail-safe charging thermal relaxation (batt_swelling_control).
     std::thread poller([service]() {
         int fd = openPowerSupplyUevents();
+        int64_t lastNetlinkRetryMs = steadyMs();
         if (fd >= 0) ALOGI("power_supply notifications: uevent+poll+display-watch");
         else ALOGI("power_supply notifications: poll-only+display-watch errno=%d", errno);
         HealthDisplayOffWatcher dispWatch;
         HealthUpdateSchedule schedule(steadyMs());
+        UeventPlugTracker plugTracker;
+        ChargingThermalGovernor thermalGov;
+        bool appliedRelax = false;
+        int64_t lastThermalEvalMs = 0;
+
+        auto syncChargingThermal = [&](int64_t nowMs) {
+            lastThermalEvalMs = nowMs;
+            const ChargingThermalSample sample = readChargingThermalSampleFromSysfs();
+            const bool wantRelax = thermalGov.evaluate(sample);
+            if (wantRelax != appliedRelax) {
+                if (writeSwellingControl(wantRelax)) {
+                    appliedRelax = wantRelax;
+                    ALOGI("ChargingThermalGovernor: batt_swelling_control -> %d (chg=%d batt=%d/%d blk=%d/%d v=%dmV trip=%d)",
+                          appliedRelax ? 1 : 0, sample.activelyCharging ? 1 : 0,
+                          sample.battTempValid ? 1 : 0, sample.battTempDeciC,
+                          sample.blkTempValid ? 1 : 0, sample.blkTempDeciC,
+                          sample.voltageMv, thermalGov.thermalTripped ? 1 : 0);
+                } else {
+                    ALOGW("ChargingThermalGovernor: failed writing batt_swelling_control=%d errno=%d (%s)",
+                          wantRelax ? 1 : 0, errno, strerror(errno));
+                    if (wantRelax) {
+                        // Do not assume relaxation took effect if sysfs write failed.
+                        thermalGov.relaxActive = false;
+                    }
+                    // If disengaging (1 -> 0) failed, keep appliedRelax=true so next cycle retries 0.
+                }
+            }
+        };
+
         bool lastScreenOff = readDisplayOffFlag();
-        bool isCharging = service->updateIfChanged(steadyMs(), lastScreenOff, true /* force */);
+        const int64_t initMs = steadyMs();
+        bool isCharging = service->updateIfChanged(initMs, lastScreenOff, true /* force */);
+        syncChargingThermal(initMs);
         schedule.setMode(fd >= 0, isCharging);
         bool sawUeventSinceLastUpdate = false;
         while (true) {
@@ -789,21 +1059,39 @@ int main(int argc, char** argv) {
             const int dispSlot = (dispFd >= 0) ? static_cast<int>(nfds++) : -1;
             if (dispSlot >= 0) pfds[dispSlot] = pollfd{dispFd, POLLIN, 0};
 
-            int ret = poll(nfds > 0 ? pfds : nullptr, nfds,
-                           schedule.timeoutMs(steadyMs(), screenOff));
+            const int64_t prePollMs = steadyMs();
+            int waitMs = schedule.timeoutMs(prePollMs, screenOff);
+            if (thermalGov.relaxActive || appliedRelax) {
+                waitMs = thermalGov.effectivePollTimeoutMs(waitMs);
+                if (lastThermalEvalMs > 0) {
+                    int64_t rem = (lastThermalEvalMs + ChargingThermalGovernor::kActiveWatchdogMs) - prePollMs;
+                    if (rem < 0) rem = 0;
+                    if (rem < waitMs) waitMs = static_cast<int>(rem);
+                }
+            }
+
+            int ret = poll(nfds > 0 ? pfds : nullptr, nfds, waitMs);
             const int64_t nowMs = steadyMs();
             bool forceRefresh = false;
 
-            if (ueventSlot >= 0 && ((ret < 0 && errno != EINTR) ||
+            if (fd < 0 && (nowMs - lastNetlinkRetryMs) >= 60000LL) {
+                lastNetlinkRetryMs = nowMs;
+                fd = openPowerSupplyUevents();
+                if (fd >= 0) {
+                    ALOGI("power_supply netlink uevents re-opened cleanly");
+                    schedule.setMode(true, isCharging);
+                }
+            } else if (ueventSlot >= 0 && ((ret < 0 && errno != EINTR) ||
                 (ret > 0 && (pfds[ueventSlot].revents & (POLLERR | POLLHUP | POLLNVAL))))) {
                 ALOGW("power_supply uevents unavailable; attempting reopen / 15s fallback");
                 close(fd);
                 fd = openPowerSupplyUevents();
+                lastNetlinkRetryMs = nowMs;
                 schedule.setMode(fd >= 0, isCharging);
             } else if (ueventSlot >= 0 && ret > 0 && (pfds[ueventSlot].revents & POLLIN)) {
                 bool overflow = false;
                 bool plugEvent = false;
-                if (drainPowerSupplyUevents(fd, &overflow, &plugEvent)) {
+                if (drainPowerSupplyUevents(fd, &plugTracker, &overflow, &plugEvent)) {
                     sawUeventSinceLastUpdate = true;
                     if (plugEvent || overflow) {
                         schedule.forceImmediate(nowMs);
@@ -829,14 +1117,19 @@ int main(int argc, char** argv) {
             if (schedule.timeoutMs(nowMs, curScreenOff) == 0) {
                 bool coreChanged = false;
                 isCharging = service->updateIfChanged(nowMs, curScreenOff, forceRefresh, &coreChanged);
+                syncChargingThermal(nowMs);
                 if (schedule.noteFallbackObservedChange(coreChanged, sawUeventSinceLastUpdate)) {
                     ALOGW("power_supply uevents silently stalled (2+ missed changes); reopening netlink & using 15s fallback");
                     if (fd >= 0) close(fd);
                     fd = openPowerSupplyUevents();
+                    lastNetlinkRetryMs = nowMs;
                 }
                 sawUeventSinceLastUpdate = false;
                 schedule.setMode(fd >= 0, isCharging);
                 schedule.updated(nowMs);
+            } else if ((thermalGov.relaxActive || appliedRelax) &&
+                       (nowMs - lastThermalEvalMs) >= ChargingThermalGovernor::kActiveWatchdogMs) {
+                syncChargingThermal(nowMs);
             }
         }
     });
