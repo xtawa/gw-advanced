@@ -732,7 +732,6 @@ constexpr double kOppoEcgCountsPerMv = 1000.0 / kOppoEcgUvPerLsb;
 // so libecgprocess.so latches settled baseline and libpwvLib.so starts with live Green PPG lockstep.
 constexpr int64_t kEcgStartupRailRawThreshold = 950000LL;
 constexpr uint32_t kEcgMaxStartupGuardPackets = 25u;
-constexpr uint32_t kPpgMaxStalePackets = 3u;
 
 // BEGIN GW_V047_HOST_TESTABLE_AFE_HANDSHAKE
 static constexpr const char* kDccEventsSocketName = "gw_oww251_dcc_events";
@@ -2176,6 +2175,7 @@ static V1_0::SensorStatus headingAccuracyRadToSensorStatus(float headingAccRad) 
 }
 
 struct SamsungEcgStreamState {
+    static constexpr uint32_t kPpgMaxStalePackets = 3u;
     bool leadOnEstablished = false;
     bool carryValid = false;
     float carrySample = 0.0f;
@@ -2187,6 +2187,9 @@ struct SamsungEcgStreamState {
     uint32_t lastBatchStartFrame = 0;
     size_t lastEmittedSamples = 0;
     bool ppgCarryValid = false;
+    bool ppgCarryValidG = false;
+    bool ppgCarryValidIr = false;
+    bool ppgCarryValidR = false;
     float ppgCarryG = 0.0f;
     float ppgCarryIr = 0.0f;
     float ppgCarryR = 0.0f;
@@ -2213,6 +2216,9 @@ struct SamsungEcgStreamState {
         lastBatchStartFrame = 0;
         lastEmittedSamples = 0;
         ppgCarryValid = false;
+        ppgCarryValidG = false;
+        ppgCarryValidIr = false;
+        ppgCarryValidR = false;
         ppgCarryG = 0.0f;
         ppgCarryIr = 0.0f;
         ppgCarryR = 0.0f;
@@ -2442,7 +2448,6 @@ static void extractEmbeddedPpgFromSamsungEcgPacket(const uint8_t pkt[128],
                                                    bool r0On,
                                                    SamsungEcgStreamState* state,
                                                    std::vector<V2_1::Event>* out) {
-    static constexpr uint32_t kLocalPpgMaxStalePackets = 3u;
     if (!pkt || !state || !out) return;
     if (!g0On && !ir0On && !r0On) return;
     if (!state->leadOnEstablished || state->lastEmittedSamples == 0u) return;
@@ -2481,7 +2486,7 @@ static void extractEmbeddedPpgFromSamsungEcgPacket(const uint8_t pkt[128],
             *lastVal = *outB;
             return true;
         }
-        if (*hasValid && *staleCnt < kLocalPpgMaxStalePackets) {
+        if (*hasValid && *staleCnt < SamsungEcgStreamState::kPpgMaxStalePackets) {
             ++(*staleCnt);
             *outA = *lastVal;
             *outB = *lastVal;
@@ -2507,11 +2512,19 @@ static void extractEmbeddedPpgFromSamsungEcgPacket(const uint8_t pkt[128],
                                     &state->ppgLastR, &rA, &rB, &rTwo);
     state->ppgHasValidWord = gOk || irOk || rOk;
     if (!state->ppgHasValidWord) {
-        // Strictly never fabricate PPG vitals or hold flatline past kLocalPpgMaxStalePackets.
+        // Strictly never fabricate PPG vitals or hold flatline/carry past kPpgMaxStalePackets.
         state->ppgHasPrev = false;
         state->ppgHasPrevG = false;
         state->ppgHasPrevIr = false;
         state->ppgHasPrevR = false;
+        state->ppgCarryValid = false;
+        state->ppgCarryValidG = false;
+        state->ppgCarryValidIr = false;
+        state->ppgCarryValidR = false;
+        state->ppgCarryG = 0.0f;
+        state->ppgCarryIr = 0.0f;
+        state->ppgCarryR = 0.0f;
+        state->ppgCarryTsNs = 0;
         return;
     }
 
@@ -2551,17 +2564,28 @@ static void extractEmbeddedPpgFromSamsungEcgPacket(const uint8_t pkt[128],
     state->ppgHasPrev = state->ppgHasPrevG || state->ppgHasPrevIr || state->ppgHasPrevR;
 
     float streamG[6], streamIr[6], streamR[6];
+    bool streamGValid[6], streamIrValid[6], streamRValid[6];
     int64_t streamTs[6];
     size_t total = 0u;
     if (state->ppgCarryValid) {
-        streamG[total] = state->ppgCarryG;
-        streamIr[total] = state->ppgCarryIr;
-        streamR[total] = state->ppgCarryR;
+        // Drop dead channel's carry immediately so partial dropout never leaks stale carry.
+        streamGValid[total] = gOk && state->ppgCarryValidG;
+        streamIrValid[total] = irOk && state->ppgCarryValidIr;
+        streamRValid[total] = rOk && state->ppgCarryValidR;
+        streamG[total] = streamGValid[total] ? state->ppgCarryG : 0.0f;
+        streamIr[total] = streamIrValid[total] ? state->ppgCarryIr : 0.0f;
+        streamR[total] = streamRValid[total] ? state->ppgCarryR : 0.0f;
         streamTs[total] = state->ppgCarryTsNs;
         ++total;
         state->ppgCarryValid = false;
+        state->ppgCarryValidG = false;
+        state->ppgCarryValidIr = false;
+        state->ppgCarryValidR = false;
     }
     for (size_t j = 0; j < 5u; ++j) {
+        streamGValid[total] = gOk;
+        streamIrValid[total] = irOk;
+        streamRValid[total] = rOk;
         streamG[total] = g5[j];
         streamIr[total] = ir5[j];
         streamR[total] = r5[j];
@@ -2587,16 +2611,19 @@ static void extractEmbeddedPpgFromSamsungEcgPacket(const uint8_t pkt[128],
 
     for (size_t k = 0; k < emitCount; ++k) {
         const uint32_t frameIdx = state->lastBatchStartFrame + static_cast<uint32_t>(k);
-        if (g0On) emitSample(kVirtualOppoPpgG0Handle, kOppoPpgRawG0SensorType, streamTs[k], streamG[k], frameIdx);
-        if (ir0On) emitSample(kVirtualOppoPpgIr0Handle, kOppoPpgRawIr0SensorType, streamTs[k], streamIr[k], frameIdx);
-        if (r0On) emitSample(kVirtualOppoPpgR0Handle, kOppoPpgRawR0SensorType, streamTs[k], streamR[k], frameIdx);
+        if (g0On && streamGValid[k]) emitSample(kVirtualOppoPpgG0Handle, kOppoPpgRawG0SensorType, streamTs[k], streamG[k], frameIdx);
+        if (ir0On && streamIrValid[k]) emitSample(kVirtualOppoPpgIr0Handle, kOppoPpgRawIr0SensorType, streamTs[k], streamIr[k], frameIdx);
+        if (r0On && streamRValid[k]) emitSample(kVirtualOppoPpgR0Handle, kOppoPpgRawR0SensorType, streamTs[k], streamR[k], frameIdx);
     }
 
     if (emitCount < total) {
         state->ppgCarryValid = true;
-        state->ppgCarryG = streamG[emitCount];
-        state->ppgCarryIr = streamIr[emitCount];
-        state->ppgCarryR = streamR[emitCount];
+        state->ppgCarryValidG = streamGValid[emitCount];
+        state->ppgCarryValidIr = streamIrValid[emitCount];
+        state->ppgCarryValidR = streamRValid[emitCount];
+        state->ppgCarryG = streamGValid[emitCount] ? streamG[emitCount] : 0.0f;
+        state->ppgCarryIr = streamIrValid[emitCount] ? streamIr[emitCount] : 0.0f;
+        state->ppgCarryR = streamRValid[emitCount] ? streamR[emitCount] : 0.0f;
         state->ppgCarryTsNs = streamTs[emitCount];
     }
 }

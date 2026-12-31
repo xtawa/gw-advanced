@@ -6084,20 +6084,25 @@ def test_x3_v049_pwv_embedded_ppg_samsung_v1_layout(tmp_path: Path) -> None:
         "    // Packet 2 interpolates 200000 -> 201000 in 5 uniform steps (+200/step): 200200, 200400, 200600, 200800, 201000\n"
         "    assert(gVals[4] == 200000.0f && gVals[5] == 200200.0f && gVals[6] == 200400.0f &&\n"
         "           gVals[7] == 200600.0f && gVals[8] == 200800.0f && gVals[9] == 201000.0f);\n\n"
-        "    // 3. Zero cross-channel bleed: IR0 present (500000) but G0==0 must NOT copy IR0 into G0!\n"
+        "    // 3. Zero cross-channel bleed & zero 0.0f DC-collapse injection: IR0 present (500000) but G0==0\n"
+        "    //    must suppress G0 events completely while emitting IR0 cleanly!\n"
         "    st.reset(); st.frameSeq = 0u; evs.clear();\n"
         "    makeEcgPkt(pkt, 1, 500000, 0, 0, 501000, 0, 0);\n"
         "    translateSamsungEcgPacketToOppo(pkt, 3000000000LL, &st, &evs, nullptr, false);\n"
         "    extractEmbeddedPpgFromSamsungEcgPacket(pkt, 3000000000LL, true, true, false, &st, &evs);\n"
+        "    size_t g0DeadCnt = 0u, ir0LiveCnt = 0u;\n"
         "    for (const auto& e : evs) {\n"
-        "        if (e.sensorHandle == kVirtualOppoPpgG0Handle) assert(e.u.data[1] == 0.0f);\n"
-        "    }\n\n"
-        "    // 4. Bounded stale hold: after >3 consecutive zero-G0 packets, must NOT keep holding stale G0 forever!\n"
+        "        if (e.sensorHandle == kVirtualOppoPpgG0Handle) ++g0DeadCnt;\n"
+        "        if (e.sensorHandle == kVirtualOppoPpgIr0Handle) { ++ir0LiveCnt; assert(e.u.data[1] >= 500000.0f); }\n"
+        "    }\n"
+        "    assert(g0DeadCnt == 0u && ir0LiveCnt > 0u);\n\n"
+        "    // 4. Bounded stale hold + full-dropout carry reset: after >3 zero packets, stop holding AND clear carry!\n"
         "    st.reset(); st.frameSeq = 0u;\n"
         "    makeEcgPkt(pkt, 1, 500000, 0, 300000, 501000, 0, 301000);\n"
         "    evs.clear();\n"
         "    translateSamsungEcgPacketToOppo(pkt, 4000000000LL, &st, &evs, nullptr, true);\n"
         "    extractEmbeddedPpgFromSamsungEcgPacket(pkt, 4000000000LL, true, true, false, &st, &evs);\n"
+        "    assert(st.ppgCarryValid);  // 5 samples produced, 4 emitted -> 1 carry sample saved\n"
         "    int staleZeroPkts = 0;\n"
         "    size_t gEventsOnPkt5 = 0;\n"
         "    for (int k = 1; k <= 5; ++k) {\n"
@@ -6111,7 +6116,26 @@ def test_x3_v049_pwv_embedded_ppg_samsung_v1_layout(tmp_path: Path) -> None:
         "        if (k == 5) gEventsOnPkt5 = gCnt;\n"
         "        ++staleZeroPkts;\n"
         "    }\n"
-        "    assert(staleZeroPkts == 5 && gEventsOnPkt5 == 0u);\n"
+        "    assert(staleZeroPkts == 5 && gEventsOnPkt5 == 0u && !st.ppgCarryValid);\n\n"
+        "    // 5. Partial-channel dropout (G0 dead >3 pkts while IR0 stays alive): ZERO G0 events emitted (never 0.0f)!\n"
+        "    st.reset(); st.frameSeq = 0u;\n"
+        "    makeEcgPkt(pkt, 1, 500000, 0, 300000, 501000, 0, 301000);\n"
+        "    evs.clear();\n"
+        "    translateSamsungEcgPacketToOppo(pkt, 5000000000LL, &st, &evs, nullptr, true);\n"
+        "    extractEmbeddedPpgFromSamsungEcgPacket(pkt, 5000000000LL, true, true, false, &st, &evs);\n"
+        "    for (int k = 1; k <= 5; ++k) {\n"
+        "        makeEcgPkt(pkt, 1, 500000 + k * 100, 0, 0, 500050 + k * 100, 0, 0);\n"
+        "        evs.clear();\n"
+        "        translateSamsungEcgPacketToOppo(pkt, 5000000000LL + k * 20000000LL, &st, &evs, nullptr, true);\n"
+        "        extractEmbeddedPpgFromSamsungEcgPacket(pkt, 5000000000LL + k * 20000000LL, true, true, false, &st, &evs);\n"
+        "        size_t gCnt = 0u, irCnt = 0u;\n"
+        "        for (const auto& e : evs) {\n"
+        "            if (e.sensorHandle == kVirtualOppoPpgG0Handle) { ++gCnt; assert(e.u.data[1] > 0.0f); }\n"
+        "            if (e.sensorHandle == kVirtualOppoPpgIr0Handle) ++irCnt;\n"
+        "        }\n"
+        "        assert(irCnt > 0u);\n"
+        "        if (k >= 4) assert(gCnt == 0u);\n"
+        "    }\n"
         "    std::printf(\"[PASS] v0.4.9 PWV Samsung v1 G0/IR0 layout + uniform 250Hz interp + bounded stale OK\\n\");\n"
         "    return 0;\n"
         "}\n",
@@ -6255,8 +6279,8 @@ def test_x3_v049_checkup_spo2_afe_scheduling() -> None:
         "Deferred SpO2 release must depend on afeFree (hardware ECG off + cooldown), not !mAssessmentLeadWatchActive"
     )
     # 2. Mid-flight preemption extends deadline + deferred release precedes timeout + considers deferred deadline
-    assert "kSpo2CheckupCacheFreshMs" in dcc_src, (
-        "dccservice_stub.cpp must define kSpo2CheckupCacheFreshMs (45-min real SpO2 cache window)"
+    assert "kSpo2CheckupCacheFreshMs = 900000" in dcc_src, (
+        "dccservice_stub.cpp must define kSpo2CheckupCacheFreshMs = 900000 (15-min real SpO2 cache window)"
     )
     assert "isRecentRealSpo2AvailableLocked(" in dcc_src, (
         "dccservice_stub.cpp must check both monotonic and persisted wall-clock real SpO2 freshness"
@@ -6265,9 +6289,12 @@ def test_x3_v049_checkup_spo2_afe_scheduling() -> None:
     assert "mOpticalTransitionInFlight" in dcc_src, (
         "dccservice_stub.cpp must track mOpticalTransitionInFlight for race-free cold-start GWAK OK"
     )
-    # 4. Post-ECG one-shot real SpO2 refresh when deferred checkup SpO2 is cancelled before result
+    # 4. Post-ECG one-shot real SpO2 refresh uses dedicated state independent of bgAllowed
     assert "mSpo2PostEcgRefreshPending" in dcc_src, (
         "dccservice_stub.cpp must arm one-shot post-ECG real SpO2 refresh after deferred checkup cancellation"
+    )
+    assert "mSpo2PostEcgRefreshActive" in dcc_src, (
+        "dccservice_stub.cpp must run post-ECG SpO2 refresh via dedicated mSpo2PostEcgRefreshActive independent of bgAllowed"
     )
     # 5. considerDeadline must cover deferred SpO2 as well
     assert "considerDeadline(mSpo2MeasureActive && !mSpo2DeferredForAfe," not in dcc_src, (
@@ -6374,7 +6401,12 @@ def test_x3_v049_health_protocols_and_four_rings(tmp_path: Path) -> None:
         "    const uint32_t decPct = ((f3Bytes[0] >> 3) & 0x1fu) + 69u;\n"
         "    const uint32_t decRel = f3Bytes[0] & 0x3u;\n"
         "    assert(spStart + minOff * 60u + decSec == 1700000025u);\n"
-        "    assert(decPct == 97u && decRel >= 2u);\n\n"
+        "    assert(decPct == 97u && decRel >= 2u);\n"
+        "    // P2-17: all-invalid SpO2 samples must omit f2(startTime)/f3(endTime)\n"
+        "    std::vector<Spo2HistoryItem> badSpo2 = {{1700000025u, 50u}, {1700000145u, 120u}};\n"
+        "    auto badPkt = encodeSpo2DetailPacketProto(badSpo2, 0u);\n"
+        "    uint64_t badStart = 0;\n"
+        "    assert(!pbFindVarintField(badPkt.data(), badPkt.size(), 2u, &badStart));\n\n"
         "    // 3. HeartRate$HeartRateItem (2305->2306): offset in SECONDS (M1/a.java:484)\n"
         "    std::vector<HrHistoryItem> hrs = {{1700000000u, 68u, 3u}, {1700000125u, 74u, 3u}};\n"
         "    auto hrPkt = encodeHrDetailPacketProto(hrs);\n"
@@ -6476,11 +6508,30 @@ def test_x3_v049_bt_ancs_dm_work_mode_and_oaf_shim(tmp_path: Path) -> None:
     assert "notify_dcc_oaf_link_state(" in rf_body, "RFCOMM proxy must notify OAF_LINK state"
     assert "notify_dcc_ancs_state(" not in rf_body, "RFCOMM proxy must NEVER emit fake iOS ANCS state on Android"
 
-    # shim_gatts_delete_service must also clear g_aa15_oobe_session_id
+    # shim_gatts_delete_service must also clear g_aa15_oobe_session_id and g_oaf_pending_q
     del_idx = bt_src.index("static int shim_gatts_delete_service(")
     del_end = bt_src.index("static int shim_gatts_send_indication(", del_idx)
     del_body = bt_src[del_idx:del_end]
     assert "g_aa15_oobe_session_id = 0" in del_body, "shim_gatts_delete_service must clear g_aa15_oobe_session_id"
+    assert "gw_oaf_pending_q_clear(&g_oaf_pending_q)" in del_body, "shim_gatts_delete_service must clear g_oaf_pending_q"
+
+    # P0-1: dispatch_gatts_req_write must NEVER call send_ble_oaf_single_frame synchronously on Fluoride thread
+    wr_idx = bt_src.index("static void dispatch_gatts_req_write(")
+    wr_end = bt_src.index("static void shim_gatts_req_write_char_cb(", wr_idx)
+    wr_body = bt_src[wr_idx:wr_end]
+    assert "send_ble_oaf_single_frame(" not in wr_body, (
+        "dispatch_gatts_req_write must offload AA15 DM_WORK_MODE(35) to dm_work_mode_reply_thread"
+    )
+    assert "aa_task->is_aa15 = 1;" in wr_body, "AA15 DM_WORK_MODE(35) must dispatch via dm_task worker"
+    # P0-2: disconnect/teardown paths must clear g_oaf_pending_q
+    assert "gw_oaf_pending_q_clear(&g_oaf_pending_q)" in conn_cb_body
+    assert "gw_oaf_pending_q_clear(&g_oaf_pending_q)" in rf_body
+    # P1-6: RFCOMM bridge TX must verify tx_alive && tx_gen == rf_gen under tx_lock
+    assert "rf_proxy->tx_alive && rf_proxy->tx_gen == rf_gen" in bt_src
+    # P1-12: shadow RFCOMM retry counter resets upon recovery
+    assert "mux->shadow_retry_count = 0u;" in bt_src
+    # P2-14: channel-open worker coalesces opened_mask into g_oaf_pending_open_mask
+    assert "g_oaf_pending_open_mask |= opened_mask;" in bt_src
 
     (tmp_path / "android").mkdir()
     (tmp_path / "sys").mkdir()
@@ -6663,7 +6714,26 @@ int main(void) {{
     assert(gw_oaf_pending_q_pop_channel(&q, GW_OAF_BRIDGE_CHAN_DM, 1000LL + GW_OAF_PENDING_Q_TTL_MS + 100LL,
                                         &pop_cmd, &pop_buf, &pop_len) == 0);
     assert(q.count == 0u);
+
+    // P1-13: Same-channel eviction preserves DM control frames under a heavy HEALTH burst!
+    uint8_t dm_byte = 0x5Au;
+    assert(gw_oaf_pending_q_push(&q, GW_OAF_BRIDGE_CHAN_DM, 142u, &dm_byte, 1u, 5000LL) == 1);
+    for (uint8_t i = 0; i < 24u; ++i) {{
+        assert(gw_oaf_pending_q_push(&q, GW_OAF_BRIDGE_CHAN_HEALTH, (uint8_t)(10u + i), &i, 1u, 5001LL + i) == 1);
+    }}
+    assert(q.count == GW_OAF_PENDING_Q_CAP);
+    assert(gw_oaf_pending_q_pop_channel(&q, GW_OAF_BRIDGE_CHAN_DM, 6000LL, &pop_cmd, &pop_buf, &pop_len) == 1);
+    assert(pop_cmd == 142u && pop_len == 1u && pop_buf != NULL && pop_buf[0] == 0x5Au);
+    free(pop_buf);
     gw_oaf_pending_q_clear(&q);
+
+    // P0-2: reset_bb15_shadow_locked clears g_oaf_pending_q + g_oaf_pending_open_mask when !g_rfcomm_ancs_active
+    g_rfcomm_ancs_active = 0;
+    assert(gw_oaf_pending_q_push(&g_oaf_pending_q, GW_OAF_BRIDGE_CHAN_HEALTH, 218u, &dm_byte, 1u, 7000LL) == 1);
+    g_oaf_pending_open_mask = 0x03u;
+    assert(g_oaf_pending_q.count == 1u);
+    reset_bb15_shadow_locked();
+    assert(g_oaf_pending_q.count == 0u && g_oaf_pending_open_mask == 0u);
 
     printf("[PASS] v0.4.9 BT_OAF_SHIM_PHASE5_6 OK\\n");
     return 0;

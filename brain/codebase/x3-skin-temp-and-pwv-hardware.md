@@ -13,4 +13,4 @@
 
 ## 60s Checkup SpO2 & AFE4510S Exclusivity
 - Single shared AFE4510S forbids overlapping ECG `69669` with optical SemSensors, **but** `mAssessmentLeadWatchActive` (`1553`) is NOT hardware ECG — only `mBridgeAfeEcgActive` (`GWEV type=3`) holds AFE4510S.
-- Extend `mSpo2MeasureDeadlineMs` on mid-flight ECG preemption; serve real persisted SpO2 cache up to 45 min (`2700s`); never emit premature `1548 status=1`.
+- Extend `mSpo2MeasureDeadlineMs` on mid-flight ECG preemption; serve real persisted SpO2 cache up to 15 min (`900s`); run post-ECG one-shot refresh via `mSpo2PostEcgRefreshActive` (independent of `bgAllowed`); never emit premature `1548 status=1`.

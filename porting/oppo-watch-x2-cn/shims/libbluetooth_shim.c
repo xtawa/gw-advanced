@@ -438,6 +438,9 @@ typedef struct {
     int lock_inited;
     int in_use;
     int alive;
+    int tx_alive;
+    uint64_t gen;
+    uint64_t tx_gen;
     int is_bb15;
     int has_connect_sig;
     int bt_fd;
@@ -455,6 +458,7 @@ typedef struct {
 
 static gw_rfcomm_oaf_proxy_t g_rfcomm_proxy_pool[GW_MAX_RFCOMM_PROXIES];
 static gw_rfcomm_oaf_proxy_t* g_rfcomm_proxies[GW_MAX_RFCOMM_PROXIES];
+static uint64_t g_rfcomm_proxy_gen = 0u;
 static int g_rfcomm_ancs_active = 0;
 static uint8_t g_rfcomm_bt_bda[6];
 static int g_rfcomm_has_bt = 0;
@@ -640,13 +644,14 @@ typedef struct {
 
 static gw_oaf_pending_queue_t g_oaf_pending_q;
 static int g_oaf_flush_workers = 0;
+static uint8_t g_oaf_pending_open_mask = 0u;
 
 static void load_aosp_backend_once(void);
 static void reset_bb15_shadow_locked(void);
 static void notify_dcc_ancs_state(int connected);
 static void notify_dcc_oaf_link_state(int connected, int is_rfcomm);
-static void send_oaf_inbound_to_dcc(uint8_t channel, uint8_t cmd_id,
-                                    const uint8_t* payload, size_t payload_len);
+static int send_oaf_inbound_to_dcc(uint8_t channel, uint8_t cmd_id,
+                                   const uint8_t* payload, size_t payload_len);
 static void spawn_oaf_channel_open_worker(uint8_t opened_mask);
 static int is_coloros17_multilink_dm(void);
 static void ensure_dm_bridge_started(void);
@@ -1874,16 +1879,16 @@ static void notify_dcc_oaf_link_state(int connected, int is_rfcomm) {
     notify_dcc_event_v2(GW_DCC_EVENT_TYPE_OAF_LINK, val, "OAF_LINK");
 }
 
-static void send_oaf_inbound_to_dcc(uint8_t channel, uint8_t cmd_id,
-                                    const uint8_t* payload, size_t payload_len) {
+static int send_oaf_inbound_to_dcc(uint8_t channel, uint8_t cmd_id,
+                                   const uint8_t* payload, size_t payload_len) {
     if (channel > GW_OAF_BRIDGE_CHAN_OOBE || payload_len > GW_OAF_INBOUND_REQ_MAX_PAYLOAD ||
         (payload_len > 0u && !payload)) {
-        return;
+        return -1;
     }
     int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         ALOGW("GWOR inbound socket() failed errno=%d", errno);
-        return;
+        return -1;
     }
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
@@ -1912,10 +1917,11 @@ static void send_oaf_inbound_to_dcc(uint8_t channel, uint8_t cmd_id,
     if (rc < 0) {
         ALOGW("GWOR inbound sendto(@%s, ch=%u, cmd=%u, len=%zu) failed errno=%d",
               GW_DCC_EVENTS_SOCK_NAME, (unsigned)channel, (unsigned)cmd_id, payload_len, saved_err);
-    } else {
-        ALOGI("Forwarded phone->MCU GWOR (ch=%u, cmd=%u, len=%zu) to @%s",
-              (unsigned)channel, (unsigned)cmd_id, payload_len, GW_DCC_EVENTS_SOCK_NAME);
+        return -1;
     }
+    ALOGI("Forwarded phone->MCU GWOR (ch=%u, cmd=%u, len=%zu) to @%s",
+          (unsigned)channel, (unsigned)cmd_id, payload_len, GW_DCC_EVENTS_SOCK_NAME);
+    return 0;
 }
 
 /*
@@ -2072,8 +2078,26 @@ static int gw_oaf_pending_q_push(gw_oaf_pending_queue_t* q, uint8_t channel, uin
         memcpy(copy, payload, payload_len);
     }
     if (q->count >= GW_OAF_PENDING_Q_CAP) {
-        free(q->items[0].payload);
-        memmove(&q->items[0], &q->items[1], (GW_OAF_PENDING_Q_CAP - 1u) * sizeof(q->items[0]));
+        unsigned same_ch_count = 0u;
+        unsigned evict_idx = 0u;
+        int found_same_ch = 0;
+        for (unsigned i = 0u; i < q->count && i < GW_OAF_PENDING_Q_CAP; ++i) {
+            if (q->items[i].in_use && q->items[i].channel == channel) {
+                if (!found_same_ch) {
+                    evict_idx = i;
+                    found_same_ch = 1;
+                }
+                same_ch_count++;
+            }
+        }
+        if (!found_same_ch || same_ch_count < 4u) {
+            evict_idx = 0u;
+        }
+        free(q->items[evict_idx].payload);
+        if (evict_idx + 1u < GW_OAF_PENDING_Q_CAP) {
+            memmove(&q->items[evict_idx], &q->items[evict_idx + 1u],
+                    (GW_OAF_PENDING_Q_CAP - evict_idx - 1u) * sizeof(q->items[0]));
+        }
         q->count = GW_OAF_PENDING_Q_CAP - 1u;
     }
     gw_oaf_pending_item_t* it = &q->items[q->count++];
@@ -2864,6 +2888,10 @@ static void reset_bb15_shadow_locked(void) {
     clear_bb15_oaf_state_locked(-1);
     g_bb15_conn_gen++;
     gatts_ind_q_clear_locked();
+    if (!g_rfcomm_ancs_active) {
+        gw_oaf_pending_q_clear(&g_oaf_pending_q);
+        g_oaf_pending_open_mask = 0u;
+    }
 }
 
 static void conn_set_handed_off_locked(int conn_id, int handed_off) {
@@ -3221,6 +3249,10 @@ static void shim_gatts_connection_cb(int conn_id, int server_if, int connected, 
                 notify_ancs_off = 1;
             }
         }
+        if (aa15_live_conn_count_locked() == 0u && !g_rfcomm_ancs_active) {
+            gw_oaf_pending_q_clear(&g_oaf_pending_q);
+            g_oaf_pending_open_mask = 0u;
+        }
         if (was_bb15 || was_handed_off || g_dm_session_conn_id == conn_id) {
             if (g_dm_session_conn_id == conn_id) {
                 g_dm_session_id = 0;
@@ -3529,6 +3561,7 @@ static void shim_gatts_req_read_desc_cb(int conn_id, int trans_id, const void* b
 
 typedef struct {
     int conn_id;
+    int is_aa15;
     uint32_t gen;
     int delay_ms;
     uint32_t req_f2;
@@ -3687,10 +3720,11 @@ static int rfcomm_write_all(int fd, const uint8_t* buf, size_t len) {
 
 static int lookup_rfcomm_channel_locked(uint8_t channel,
                                         gw_rfcomm_oaf_proxy_t** out_proxy,
-                                        uint16_t* out_sess) {
+                                        uint16_t* out_sess,
+                                        uint64_t* out_gen) {
     for (unsigned i = 0; i < GW_MAX_RFCOMM_PROXIES; ++i) {
         gw_rfcomm_oaf_proxy_t* p = g_rfcomm_proxies[i];
-        if (!p || !p->in_use || !p->alive || p->bt_fd < 0) {
+        if (!p || !p->in_use || !p->alive) {
             continue;
         }
         uint16_t sess = 0u;
@@ -3706,6 +3740,9 @@ static int lookup_rfcomm_channel_locked(uint8_t channel,
         if (sess != 0u) {
             *out_proxy = p;
             *out_sess = sess;
+            if (out_gen) {
+                *out_gen = p->gen;
+            }
             return 1;
         }
     }
@@ -3939,9 +3976,12 @@ static int send_ble_oaf_single_frame(uint8_t channel, int target_conn_id,
                     }
                     clear_bb15_oaf_state_locked(target_conn_id);
                     g_bb15_conn_gen++;
-                    if (aa15_live_conn_count_locked() == 0u && !g_rfcomm_ancs_active &&
-                        g_bt_state_on && g_bb15_shadow_ready && g_has_bdaddr) {
-                        stale_restart_adv = 1;
+                    if (aa15_live_conn_count_locked() == 0u && !g_rfcomm_ancs_active) {
+                        gw_oaf_pending_q_clear(&g_oaf_pending_q);
+                        g_oaf_pending_open_mask = 0u;
+                        if (g_bt_state_on && g_bb15_shadow_ready && g_has_bdaddr) {
+                            stale_restart_adv = 1;
+                        }
                     }
                 }
                 pthread_mutex_unlock(&g_shim_lock);
@@ -3990,8 +4030,9 @@ static int send_oaf_dm_bridged_frame_ex(uint8_t channel, uint8_t cmd_id,
     /* 1. Prefer live Classic BT RFCOMM OAF session (Android HeyTap Health primary transport). */
     gw_rfcomm_oaf_proxy_t* rf_proxy = NULL;
     uint16_t rf_sess = 0u;
+    uint64_t rf_gen = 0u;
     pthread_mutex_lock(&g_shim_lock);
-    (void)lookup_rfcomm_channel_locked(channel, &rf_proxy, &rf_sess);
+    (void)lookup_rfcomm_channel_locked(channel, &rf_proxy, &rf_sess, &rf_gen);
     pthread_mutex_unlock(&g_shim_lock);
 
     if (rf_proxy != NULL && rf_sess != 0u) {
@@ -4010,7 +4051,7 @@ static int send_oaf_dm_bridged_frame_ex(uint8_t channel, uint8_t cmd_id,
         int rf_stale = 0;
         int64_t tx_now_ms = gw_monotonic_ms_now();
         pthread_mutex_lock(&rf_proxy->tx_lock);
-        if (rf_proxy->alive && rf_proxy->bt_fd >= 0) {
+        if (rf_proxy->tx_alive && rf_proxy->tx_gen == rf_gen && rf_proxy->bt_fd >= 0) {
             wrc = rfcomm_write_all(rf_proxy->bt_fd, frame, frame_len);
             rf_stale = gw_bt_link_on_tx(&rf_proxy->link_health, tx_now_ms, wrc == 0);
             if (rf_stale && rf_proxy->bt_fd >= 0) {
@@ -4117,41 +4158,61 @@ static int send_oaf_dm_bridged_frame(uint8_t channel, uint8_t cmd_id,
 }
 
 static void* oaf_channel_open_worker_thread(void* arg) {
-    uint8_t mask = (uint8_t)(uintptr_t)arg;
-    /* Brief settle delay so peer finishes SC RSP handling before draining queued TX frames. */
-    usleep(250000);
-    int64_t now_ms = gw_monotonic_ms_now();
-    for (uint8_t ch = 0u; ch <= GW_OAF_BRIDGE_CHAN_OOBE; ++ch) {
-        if ((mask & (uint8_t)(1u << ch)) == 0u) {
-            continue;
-        }
-        for (unsigned k = 0u; k < GW_OAF_PENDING_Q_CAP; ++k) {
-            uint8_t cmd_id = 0u;
-            uint8_t* payload = NULL;
-            size_t payload_len = 0u;
-            int got = 0;
-            pthread_mutex_lock(&g_shim_lock);
-            got = gw_oaf_pending_q_pop_channel(&g_oaf_pending_q, ch, now_ms,
-                                               &cmd_id, &payload, &payload_len);
-            pthread_mutex_unlock(&g_shim_lock);
-            if (!got) {
-                break;
+    (void)arg;
+    for (;;) {
+        /* Brief settle delay so peer finishes SC RSP handling before draining queued TX frames. */
+        usleep(250000);
+        uint8_t mask = 0u;
+        pthread_mutex_lock(&g_shim_lock);
+        mask = g_oaf_pending_open_mask;
+        g_oaf_pending_open_mask = 0u;
+        if (mask == 0u) {
+            if (g_oaf_flush_workers > 0) {
+                g_oaf_flush_workers--;
             }
-            (void)send_oaf_dm_bridged_frame_ex(ch, cmd_id, payload, payload_len, 0);
-            free(payload);
+            pthread_mutex_unlock(&g_shim_lock);
+            break;
         }
-        /* Proactively query phone app permissions (cmd 142) once wear:devicemanager opens. */
-        if (ch == GW_OAF_BRIDGE_CHAN_DM) {
-            (void)send_oaf_dm_bridged_frame_ex(GW_OAF_BRIDGE_CHAN_DM,
-                                               (uint8_t)GW_OAF_DM_CMD_REQ_APP_PERM,
-                                               NULL, 0u, 0);
+        pthread_mutex_unlock(&g_shim_lock);
+
+        int64_t now_ms = gw_monotonic_ms_now();
+        for (uint8_t ch = 0u; ch <= GW_OAF_BRIDGE_CHAN_OOBE; ++ch) {
+            if ((mask & (uint8_t)(1u << ch)) == 0u) {
+                continue;
+            }
+            for (unsigned k = 0u; k < GW_OAF_PENDING_Q_CAP; ++k) {
+                uint8_t cmd_id = 0u;
+                uint8_t* payload = NULL;
+                size_t payload_len = 0u;
+                int got = 0;
+                pthread_mutex_lock(&g_shim_lock);
+                got = gw_oaf_pending_q_pop_channel(&g_oaf_pending_q, ch, now_ms,
+                                                   &cmd_id, &payload, &payload_len);
+                pthread_mutex_unlock(&g_shim_lock);
+                if (!got) {
+                    break;
+                }
+                (void)send_oaf_dm_bridged_frame_ex(ch, cmd_id, payload, payload_len, 0);
+                free(payload);
+            }
+            /* Proactively query phone app permissions (cmd 142) once wear:devicemanager opens. */
+            if (ch == GW_OAF_BRIDGE_CHAN_DM) {
+                (void)send_oaf_dm_bridged_frame_ex(GW_OAF_BRIDGE_CHAN_DM,
+                                                   (uint8_t)GW_OAF_DM_CMD_REQ_APP_PERM,
+                                                   NULL, 0u, 0);
+            }
         }
+
+        pthread_mutex_lock(&g_shim_lock);
+        if (g_oaf_pending_open_mask == 0u) {
+            if (g_oaf_flush_workers > 0) {
+                g_oaf_flush_workers--;
+            }
+            pthread_mutex_unlock(&g_shim_lock);
+            break;
+        }
+        pthread_mutex_unlock(&g_shim_lock);
     }
-    pthread_mutex_lock(&g_shim_lock);
-    if (g_oaf_flush_workers > 0) {
-        g_oaf_flush_workers--;
-    }
-    pthread_mutex_unlock(&g_shim_lock);
     return NULL;
 }
 
@@ -4161,8 +4222,9 @@ static void spawn_oaf_channel_open_worker(uint8_t opened_mask) {
     }
     int can_spawn = 0;
     pthread_mutex_lock(&g_shim_lock);
-    if (g_oaf_flush_workers < GW_MAX_OAF_FLUSH_WORKERS) {
-        g_oaf_flush_workers++;
+    g_oaf_pending_open_mask |= opened_mask;
+    if (g_oaf_flush_workers == 0) {
+        g_oaf_flush_workers = 1;
         can_spawn = 1;
     }
     pthread_mutex_unlock(&g_shim_lock);
@@ -4173,8 +4235,7 @@ static void spawn_oaf_channel_open_worker(uint8_t opened_mask) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    int prc = pthread_create(&tid, &attr, oaf_channel_open_worker_thread,
-                             (void*)(uintptr_t)opened_mask);
+    int prc = pthread_create(&tid, &attr, oaf_channel_open_worker_thread, NULL);
     pthread_attr_destroy(&attr);
     if (prc != 0) {
         pthread_mutex_lock(&g_shim_lock);
@@ -4297,6 +4358,27 @@ static void* dm_work_mode_reply_thread(void* arg) {
     if (slices < 1) {
         slices = 1;
     }
+    if (task->is_aa15) {
+        for (int i = 0; i < slices; ++i) {
+            usleep(10000);
+            pthread_mutex_lock(&g_shim_lock);
+            int alive = (g_aa15_server_if >= 0 &&
+                         g_aa15_dm_conn_id == task->conn_id &&
+                         g_aa15_dm_session_id == task->session_id);
+            pthread_mutex_unlock(&g_shim_lock);
+            if (!alive) {
+                goto done;
+            }
+        }
+        (void)send_ble_oaf_single_frame(GW_OAF_BRIDGE_CHAN_DM, task->conn_id,
+                                        task->session_id, 0,
+                                        (uint8_t)GW_OAF_DM_CMD_WORK_MODE,
+                                        task->frame, task->frame_len,
+                                        task->frame_len >= 10u ? task->frame_len - 10u : 0u,
+                                        0u, 1u);
+        goto done;
+    }
+
     /* Wait in 10 ms slices so active bursts finish first, aborting if connection resets. */
     for (int i = 0; i < slices; ++i) {
         usleep(10000);
@@ -4590,10 +4672,6 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
     uint8_t gwor_cmd = 0u;
     size_t gwor_len = 0u;
     uint8_t gwor_buf[544];
-    int aa15_wm_valid = 0;
-    uint16_t aa15_wm_sess = 0u;
-    uint8_t aa15_wm_frame[64];
-    size_t aa15_wm_len = 0u;
 
     pthread_mutex_lock(&g_shim_lock);
     if (g_orig_gatts_cb_valid) {
@@ -4724,11 +4802,37 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
                     if (has_dm && dm_cmd == (uint8_t)GW_OAF_DM_CMD_WORK_MODE) {
                         gw_dm_work_mode_req_t wm_req;
                         if (parse_dm_work_mode_req(dm_pl, dm_plen, &wm_req)) {
-                            aa15_wm_len = build_dm_work_mode_reply_v2(
-                                aa15_wm_frame, g_aa15_dm_session_id, &wm_req);
-                            if (aa15_wm_len > 0u) {
-                                aa15_wm_valid = 1;
-                                aa15_wm_sess = g_aa15_dm_session_id;
+                            if (g_dm_wm_active_workers < GW_MAX_DM_WM_WORKERS && dm_task == NULL) {
+                                gw_dm_reply_task_t* aa_task =
+                                    (gw_dm_reply_task_t*)calloc(1u, sizeof(*aa_task));
+                                if (aa_task != NULL) {
+                                    size_t rlen = build_dm_work_mode_reply_v2(
+                                        aa_task->frame, g_aa15_dm_session_id, &wm_req);
+                                    if (rlen > 0u) {
+                                        g_dm_wm_resp_seq++;
+                                        aa_task->conn_id = conn_id;
+                                        aa_task->is_aa15 = 1;
+                                        aa_task->delay_ms = 20;
+                                        aa_task->req_f2 = wm_req.req_f2;
+                                        aa_task->resp_seq = g_dm_wm_resp_seq;
+                                        aa_task->session_id = g_aa15_dm_session_id;
+                                        aa_task->frame_len = rlen;
+                                        snprintf(aa_task->tag, sizeof(aa_task->tag),
+                                                 "AA15 DM_WORK_MODE(35) sess=%u seq=%u",
+                                                 (unsigned)aa_task->session_id,
+                                                 (unsigned)aa_task->resp_seq);
+                                        g_dm_wm_active_workers++;
+                                        dm_task = aa_task;
+                                        swallow_aa15 = 1;
+                                        orig_send_rsp = g_orig_gatts_send_response;
+                                        handled_dm = 1;
+                                    } else {
+                                        free(aa_task);
+                                    }
+                                }
+                            } else {
+                                ALOGW("AA15 DM_WORK_MODE(35) worker busy (%d); dropping reply",
+                                      g_dm_wm_active_workers);
                                 swallow_aa15 = 1;
                                 orig_send_rsp = g_orig_gatts_send_response;
                                 handled_dm = 1;
@@ -4843,13 +4947,7 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
         spawn_oaf_channel_open_worker(opened_mask);
     }
     if (gwor_valid) {
-        send_oaf_inbound_to_dcc(gwor_chan, gwor_cmd, gwor_len > 0u ? gwor_buf : NULL, gwor_len);
-    }
-    if (aa15_wm_valid) {
-        (void)send_ble_oaf_single_frame(GW_OAF_BRIDGE_CHAN_DM, conn_id, aa15_wm_sess, 0,
-                                        (uint8_t)GW_OAF_DM_CMD_WORK_MODE,
-                                        aa15_wm_frame, aa15_wm_len,
-                                        aa15_wm_len >= 10u ? aa15_wm_len - 10u : 0u, 0u, 1u);
+        (void)send_oaf_inbound_to_dcc(gwor_chan, gwor_cmd, gwor_len > 0u ? gwor_buf : NULL, gwor_len);
     }
 
     if (swallow_bb15 || swallow_aa15) {
@@ -4874,7 +4972,9 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
                 }
             }
         }
-        ALOGI("Isolated post-handoff 0000bb15 write (conn_id=%d, hdl=%d, need_rsp=%d, dm35=%d, len=%zu, hex=%s)",
+        ALOGI("%s (conn_id=%d, hdl=%d, need_rsp=%d, dm35=%d, len=%zu, hex=%s)",
+              swallow_bb15 ? "Isolated post-handoff 0000bb15 write"
+                           : "Intercepted 0000aa15 MCU write",
               conn_id, attr_handle, need_rsp, dm_task != NULL, vlen, hex);
     } else {
         if (handoff_to_aa15 && orig_cb) {
@@ -5303,6 +5403,10 @@ static int shim_gatts_delete_service(int server_if, int service_handle) {
         clear_bb15_oaf_state_locked(-1);
         g_bb15_conn_gen++;
         gatts_ind_q_clear_locked();
+        if (!g_rfcomm_ancs_active) {
+            gw_oaf_pending_q_clear(&g_oaf_pending_q);
+            g_oaf_pending_open_mask = 0u;
+        }
     }
     pthread_mutex_unlock(&g_shim_lock);
 
@@ -5758,7 +5862,7 @@ static int maybe_handle_rfcomm_dm_work_mode(gw_rfcomm_oaf_proxy_t* p,
     }
     int wrc = -1;
     pthread_mutex_lock(&p->tx_lock);
-    if (p->alive && p->bt_fd >= 0) {
+    if (p->tx_alive && p->bt_fd >= 0) {
         wrc = rfcomm_write_all(p->bt_fd, reply, rlen);
     }
     pthread_mutex_unlock(&p->tx_lock);
@@ -6055,7 +6159,7 @@ static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
                     int wrc = 0;
                     int64_t tx_now_ms = gw_monotonic_ms_now();
                     pthread_mutex_lock(&p->tx_lock);
-                    wrc = (p->alive && p->bt_fd >= 0)
+                    wrc = (p->tx_alive && p->bt_fd >= 0)
                         ? rfcomm_write_all(p->bt_fd, tx_buf, total_frame)
                         : -1;
                     (void)gw_bt_link_on_tx(&p->link_health, tx_now_ms, wrc == 0);
@@ -6092,13 +6196,18 @@ cleanup: {
     p->health_session_id = 0u;
     p->sports_session_id = 0u;
     p->oobe_session_id = 0u;
-    if (g_rfcomm_ancs_active && !any_rfcomm_proxy_alive_locked()) {
+    int any_rf_alive = any_rfcomm_proxy_alive_locked();
+    if (g_rfcomm_ancs_active && !any_rf_alive) {
         g_rfcomm_ancs_active = 0;
         g_rfcomm_has_bt = 0;
         memset(g_rfcomm_bt_bda, 0, sizeof(g_rfcomm_bt_bda));
         if (g_aa15_ancs_conn_id < 0) {
             notify_link_off = 1;
         }
+    }
+    if (!any_rf_alive && g_aa15_ancs_conn_id < 0 && aa15_live_conn_count_locked() == 0u) {
+        gw_oaf_pending_q_clear(&g_oaf_pending_q);
+        g_oaf_pending_open_mask = 0u;
     }
     if (notify_link_off && g_bt_state_on && g_bb15_shadow_ready && g_has_bdaddr &&
         aa15_live_conn_count_locked() == 0u) {
@@ -6108,6 +6217,7 @@ cleanup: {
 
     int bfd = -1;
     pthread_mutex_lock(&p->tx_lock);
+    p->tx_alive = 0;
     bfd = p->bt_fd;
     p->bt_fd = -1;
     pthread_mutex_unlock(&p->tx_lock);
@@ -6140,6 +6250,7 @@ cleanup: {
 static int spawn_oaf_rfcomm_stream_proxy(int bt_fd, int app_fd, int is_bb15,
                                          int has_connect_sig, const uint8_t* peer_bda) {
     gw_rfcomm_oaf_proxy_t* slot = NULL;
+    uint64_t new_gen = 0u;
     int64_t now_ms = gw_monotonic_ms_now();
     pthread_mutex_lock(&g_shim_lock);
     for (unsigned i = 0; i < GW_MAX_RFCOMM_PROXIES; ++i) {
@@ -6151,18 +6262,18 @@ static int spawn_oaf_rfcomm_stream_proxy(int bt_fd, int app_fd, int is_bb15,
         }
         if (!cand->in_use) {
             slot = cand;
+            new_gen = ++g_rfcomm_proxy_gen;
             slot->in_use = 1;
-            slot->alive = 1;
+            slot->alive = 0;
+            slot->gen = new_gen;
             slot->is_bb15 = is_bb15;
             slot->has_connect_sig = has_connect_sig;
-            slot->bt_fd = bt_fd;
             slot->app_fd = app_fd;
             slot->dm_session_id = 0u;
             slot->health_session_id = 0u;
             slot->sports_session_id = 0u;
             slot->oobe_session_id = 0u;
             slot->dm_wm_seq = 0u;
-            gw_bt_link_health_reset(&slot->link_health, now_ms);
             if (peer_bda) {
                 memcpy(slot->bt_bda, peer_bda, 6u);
                 slot->has_bt_bda = 1;
@@ -6180,6 +6291,17 @@ static int spawn_oaf_rfcomm_stream_proxy(int bt_fd, int app_fd, int is_bb15,
         return -1;
     }
 
+    pthread_mutex_lock(&slot->tx_lock);
+    slot->bt_fd = bt_fd;
+    slot->tx_gen = new_gen;
+    slot->tx_alive = 1;
+    gw_bt_link_health_reset(&slot->link_health, now_ms);
+    pthread_mutex_unlock(&slot->tx_lock);
+
+    pthread_mutex_lock(&g_shim_lock);
+    slot->alive = 1;
+    pthread_mutex_unlock(&g_shim_lock);
+
     ensure_dm_bridge_started();
 
     pthread_t tid;
@@ -6192,7 +6314,12 @@ static int spawn_oaf_rfcomm_stream_proxy(int bt_fd, int app_fd, int is_bb15,
         ALOGE("RFCOMM OAF stream proxy pthread_create failed rc=%d", prc);
         pthread_mutex_lock(&g_shim_lock);
         slot->alive = 0;
+        pthread_mutex_unlock(&g_shim_lock);
+        pthread_mutex_lock(&slot->tx_lock);
+        slot->tx_alive = 0;
         slot->bt_fd = -1;
+        pthread_mutex_unlock(&slot->tx_lock);
+        pthread_mutex_lock(&g_shim_lock);
         slot->app_fd = -1;
         slot->in_use = 0;
         pthread_mutex_unlock(&g_shim_lock);
@@ -6229,7 +6356,8 @@ static int try_spawn_shadow_bb15_rfcomm_listener(btsock_listen_fn orig_fn, int t
         return -1;
     }
     uint8_t bb_chan_bytes[4];
-    if (rfcomm_read_exact(tmp_bb_fd, bb_chan_bytes, 4u, 3000) != 0) {
+    const int read_to_ms = (attempt > 0u) ? 500 : 3000;
+    if (rfcomm_read_exact(tmp_bb_fd, bb_chan_bytes, 4u, read_to_ms) != 0) {
         ALOGW("Shadow OAF RFCOMM listener a49ebb15 failed reading 4B channel (attempt=%u, fd=%d)",
               attempt, tmp_bb_fd);
         close(tmp_bb_fd);
@@ -6390,6 +6518,7 @@ static void* oaf_rfcomm_accept_mux_thread(void* arg) {
                     mux->btsock_flags, mux->calling_uid, mux->shadow_retry_count);
                 if (new_fd >= 0) {
                     mux->shadow_bb_fd = new_fd;
+                    mux->shadow_retry_count = 0u;
                     mux->next_shadow_retry_ms = 0;
                 } else {
                     mux->next_shadow_retry_ms = gw_monotonic_ms_now() + 2000LL;
