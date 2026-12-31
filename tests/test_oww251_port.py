@@ -3109,13 +3109,13 @@ def test_x3_oww261_a318_port_invariants_and_host_bt_units(tmp_path: Path) -> Non
         assert sk["ro.oppo.salemode.state"] == "3"
         assert sk["ro.adb.secure"] == "0"
         assert sk["ro.gw_port.donor"] == "oppo-watch-x3-cn-oww261-11-a.318"
-        assert sk["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.3"
-        assert sk["ro.gw_port.patch"] == "v0.4.3"
+        assert sk["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.4"
+        assert sk["ro.gw_port.patch"] == "v0.4.4"
 
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.sf.lcd_density"] == "320"
-    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.3"
-    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.3"
+    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.4"
+    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.4"
 
     # No leaked X2 identity strings in donor metadata or prop_patches
     for part in cfg["partitions"].values():
@@ -3180,12 +3180,13 @@ def test_x3_oww261_a318_port_invariants_and_host_bt_units(tmp_path: Path) -> Non
     assert "preadapt_config_a318.json" in build_sh
     assert "gw_oww261_port_a318.rc" in build_sh
     assert "DONOR=oppo-watch-x3-cn-oww261-11-a.318" in build_sh
-    assert "VERSION=oww261-a318-stage2-v0.4.3" in build_sh
+    assert "VERSION=oww261-a318-stage2-v0.4.4" in build_sh
     assert "WatchPhotoPicker.apk" in build_sh
     assert "WatchKeyRemap.apk" in build_sh
     assert "WatchMinimalMode.apk" in build_sh
     assert "reserve_libs" in build_sh
     install_sh = install_sh_path.read_text(encoding="utf-8")
+    assert "/sdcard/oww261_a318_stage2_v0.4.4" in install_sh
     assert "/sdcard/oww261_a318_stage2_v0.4.3" in install_sh
     assert "dsu_install_on_watch.sh" in install_sh
 
@@ -3443,3 +3444,757 @@ def test_x3_oww261_a318_v043_all_fixes_and_host_units(tmp_path: Path) -> None:
             if p.is_file():
                 assert p.suffix.lower() not in banned_suffixes, f"Binary committed in {app_dir_name}: {p}"
 
+
+def test_x3_oww261_a318_v044_overnight_power_and_sensor_gating(tmp_path: Path) -> None:
+    """Verify v0.4.4 overnight battery optimizations & strict opt-in/auto-stop sensor gating via live host C++/C tests."""
+    import shutil
+    import subprocess
+
+    gxx = shutil.which("g++")
+    gcc = shutil.which("gcc")
+    assert gxx is not None and gcc is not None
+
+    # 1. Host C++17 execution test of DisplayOffWatcher (real Linux inotify O_TRUNC toggle) + evaluateBgSensorSchedule()
+    dcc_path = BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp"
+    dcc_src = dcc_path.read_text(encoding="utf-8")
+    watcher_start = dcc_src.index("static constexpr const char* kDisplayOffGuardPath")
+    sched_end = dcc_src.index("// END GW_A319_HOST_TESTABLE_BG_SCHEDULER") + len("// END GW_A319_HOST_TESTABLE_BG_SCHEDULER")
+    dcc_slice = dcc_src[watcher_start:sched_end]
+
+    dcc_harness = tmp_path / "test_v044_dcc_power.cpp"
+    dcc_harness.write_text(
+        "#include <algorithm>\n#include <atomic>\n#include <cassert>\n#include <cstdint>\n#include <cstdio>\n"
+        "#include <cstdlib>\n#include <cstring>\n#include <dlfcn.h>\n#include <fstream>\n#include <string>\n"
+        "#include <fcntl.h>\n#include <poll.h>\n#include <sys/inotify.h>\n#include <unistd.h>\n\n"
+        + dcc_slice
+        + "\n\nint main() {\n"
+        "    // 1a. DisplayOffWatcher must survive creation, repeated O_TRUNC in-place writes, and unlink/recreate,\n"
+        "    //     dropping the /dev directory watch immediately once the direct file watch attaches.\n"
+        "    const std::string guardPath = \"" + str(tmp_path / "display_off_guard") + "\";\n"
+        "    unlink(guardPath.c_str());\n"
+        "    DisplayOffWatcher watcher(guardPath.c_str());\n"
+        "    assert(watcher.fd() >= 0);\n"
+        "    assert(!watcher.hasFileWatch() && watcher.hasDirWatch());\n"
+        "    auto writeGuard = [&](const char* v) {\n"
+        "        std::ofstream ofs(guardPath, std::ios::trunc);\n"
+        "        assert(ofs.good());\n"
+        "        ofs << v;\n"
+        "        ofs.flush();\n"
+        "    };\n"
+        "    auto waitEvent = [&]() -> bool {\n"
+        "        struct pollfd pfd{watcher.fd(), POLLIN, 0};\n"
+        "        return poll(&pfd, 1, 500) > 0 && (pfd.revents & POLLIN) != 0;\n"
+        "    };\n"
+        "    // Create guard file -> directory watch triggers, switches to direct file watch & drops dir watch.\n"
+        "    writeGuard(\"1\\n\");\n"
+        "    assert(waitEvent());\n"
+        "    assert(watcher.drainAndRefresh());\n"
+        "    assert(watcher.hasFileWatch() && !watcher.hasDirWatch());\n"
+        "    // In-place O_TRUNC write (0\\n then 1\\n) MUST fire every single time!\n"
+        "    writeGuard(\"0\\n\");\n"
+        "    assert(waitEvent());\n"
+        "    assert(watcher.drainAndRefresh());\n"
+        "    writeGuard(\"1\\n\");\n"
+        "    assert(waitEvent());\n"
+        "    assert(watcher.drainAndRefresh());\n"
+        "    // Unlink + recreate recovery\n"
+        "    unlink(guardPath.c_str());\n"
+        "    assert(waitEvent());\n"
+        "    assert(watcher.drainAndRefresh());\n"
+        "    assert(!watcher.hasFileWatch() && watcher.hasDirWatch());\n"
+        "    writeGuard(\"0\\n\");\n"
+        "    assert(waitEvent());\n"
+        "    assert(watcher.drainAndRefresh());\n"
+        "    assert(watcher.hasFileWatch() && !watcher.hasDirWatch());\n"
+        "    unlink(guardPath.c_str());\n\n"
+        "    // Native UX: isBgHealthProbesAllowed() defaults true (respects native 16129 switches, all default OFF)\n"
+        "    // and supports global opt-out via persist.gw.bg_health_probes=0.\n"
+        "    assert(isBgHealthProbesAllowed());\n"
+        "    setenv(kPropBgHealthProbes, \"0\", 1);\n"
+        "    assert(!isBgHealthProbesAllowed());\n"
+        "    unsetenv(kPropBgHealthProbes);\n"
+        "    assert(isBgHealthProbesAllowed());\n\n"
+        "    // 1b. evaluateBgSensorSchedule(): default all-OFF -> zero probes, infinite sleep (nextWaitMs == -1).\n"
+        "    BgSensorScheduleInput base{};\n"
+        "    base.bootStartMs = 1000;\n"
+        "    base.nowMs = 500000;\n"
+        "    base.hasOffbody = true;\n"
+        "    base.onWristState = 1u;\n"
+        "    base.onWristSinceMs = 100000;\n"
+        "    base.hasSkinTempSensor = true;\n"
+        "    base.hasHrSensor = true;\n"
+        "    auto outDef = evaluateBgSensorSchedule(base);\n"
+        "    assert(outDef.startProbe == BgProbeKind::None);\n"
+        "    assert(outDef.nextWaitMs == -1);\n\n"
+        "    // 1c. Brief hand touch (< 60s dwell) even with ALL 4 switches enabled -> ZERO probes!\n"
+        "    BgSensorScheduleInput brief = base;\n"
+        "    brief.bgHrEnabled = true; brief.bgTempEnabled = true;\n"
+        "    brief.bgStressEnabled = true; brief.bgSpo2Enabled = true;\n"
+        "    brief.onWristSinceMs = brief.nowMs - 5000;  // hand placed for only 5s\n"
+        "    auto outBrief = evaluateBgSensorSchedule(brief);\n"
+        "    assert(outBrief.startProbe == BgProbeKind::None);\n"
+        "    assert(outBrief.nextWaitMs >= 50000 && outBrief.nextWaitMs <= 60000);\n\n"
+        "    // 1d. Off-wrist or missing offbody confirmation -> ZERO probes & infinite sleep!\n"
+        "    BgSensorScheduleInput off = brief;\n"
+        "    off.onWristState = 0u;\n"
+        "    auto outOff = evaluateBgSensorSchedule(off);\n"
+        "    assert(outOff.startProbe == BgProbeKind::None && outOff.nextWaitMs == -1);\n"
+        "    BgSensorScheduleInput noOb = brief;\n"
+        "    noOb.hasOffbody = false;\n"
+        "    auto outNoOb = evaluateBgSensorSchedule(noOb);\n"
+        "    assert(outNoOb.startProbe == BgProbeKind::None && outNoOb.nextWaitMs == -1);\n\n"
+        "    // 1e. Sustained wear (>=60s) with all switches opted in -> strictly ONE probe at a time + optical stagger!\n"
+        "    BgSensorScheduleInput worn = brief;\n"
+        "    worn.onWristSinceMs = worn.nowMs - 120000;\n"
+        "    auto out1 = evaluateBgSensorSchedule(worn);\n"
+        "    assert(out1.startProbe == BgProbeKind::Temp);\n"
+        "    worn.lastBgTempMs = worn.nowMs;\n"
+        "    auto out2 = evaluateBgSensorSchedule(worn);\n"
+        "    assert(out2.startProbe == BgProbeKind::Hr);\n"
+        "    // After HR finishes, 2-min optical stagger prevents Stress/SpO2 from firing back-to-back!\n"
+        "    worn.lastBgHrMs = worn.nowMs;\n"
+        "    worn.lastBgOpticalDoneMs = worn.nowMs;\n"
+        "    auto outStagger = evaluateBgSensorSchedule(worn);\n"
+        "    assert(outStagger.startProbe == BgProbeKind::None);\n"
+        "    assert(outStagger.nextWaitMs >= kBgOpticalStaggerMs - 1000);\n\n"
+        "    // 1f. Nighttime screen-off pauses Stress probe (no unnecessary overnight HRV LEDs)!\n"
+        "    BgSensorScheduleInput night = base;\n"
+        "    night.bgStressEnabled = true;\n"
+        "    night.displayOff = true;\n"
+        "    night.nightOrSleep = true;\n"
+        "    auto outNight = evaluateBgSensorSchedule(night);\n"
+        "    assert(outNight.startProbe == BgProbeKind::None);\n"
+        "    assert(outNight.nextWaitMs == 1800000LL);\n\n"
+        "    // 1g. Foreground/ECG busy blocks ALL background probes.\n"
+        "    BgSensorScheduleInput busy = worn;\n"
+        "    busy.lastBgOpticalDoneMs = 0;\n"
+        "    busy.fgBusy = true;\n"
+        "    assert(evaluateBgSensorSchedule(busy).startProbe == BgProbeKind::None);\n"
+        "    std::printf(\"[PASS] v0.4.4 DisplayOffWatcher + evaluateBgSensorSchedule OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    dcc_exe = tmp_path / "test_v044_dcc_power"
+    r1 = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(dcc_harness), "-ldl", "-o", str(dcc_exe)], capture_output=True, text=True)
+    assert r1.returncode == 0, f"dcc power host test compile failed:\n{r1.stderr}"
+    r1_run = subprocess.run([str(dcc_exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.4 DisplayOffWatcher + evaluateBgSensorSchedule OK" in r1_run.stdout
+
+    # 2. Host C++17 execution test of health21_bridge_service HealthUpdateSchedule (15s/60s/300s) + dedup
+    health_src = (BRIDGES_DIR / "health_bridge" / "health21_bridge_service.cpp").read_text(encoding="utf-8")
+    h_start = health_src.index("// BEGIN GW_A319_HOST_TESTABLE_TELEMETRY")
+    h_end = health_src.index("// END GW_A319_HOST_TESTABLE_TELEMETRY") + len("// END GW_A319_HOST_TESTABLE_TELEMETRY")
+    h_slice = health_src[h_start:h_end]
+    h_harness = tmp_path / "test_v044_health_sched.cpp"
+    h_harness.write_text(
+        "#include <algorithm>\n#include <cassert>\n#include <cerrno>\n#include <climits>\n"
+        "#include <cstdint>\n#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#include <string>\n\n"
+        + h_slice
+        + "\n\nint main() {\n"
+        "    HealthUpdateSchedule sched(10000);\n"
+        "    assert(HealthUpdateSchedule::kPollOnlyFallbackMs == 15000);\n"
+        "    assert(HealthUpdateSchedule::kFallbackMs == 60000);\n"
+        "    assert(HealthUpdateSchedule::kScreenOffFallbackMs == 300000);\n"
+        "    sched.setMode(false, false);\n"
+        "    assert(sched.timeoutMs(10000, true) == 15000);   // poll-only fallback when netlink unavailable\n"
+        "    sched.setMode(true, true);\n"
+        "    assert(sched.timeoutMs(10000, true) == 60000);   // charging keeps 60s cadence even screen-off\n"
+        "    sched.setMode(true, false);\n"
+        "    assert(sched.timeoutMs(10000, false) == 60000);  // screen-on discharging: 60s\n"
+        "    assert(sched.timeoutMs(10000, true) == 300000);  // screen-off discharging: 5m\n"
+        "    sched.event(10050);\n"
+        "    assert(sched.timeoutMs(10050, true) == 200);     // uevent wakes immediately after 250ms coalesce\n"
+        "    sched.updated(10250);\n"
+        "    assert(sched.timeoutMs(10250, true) == 300000);\n\n"
+        "    HealthSnapshotSummary a{};\n"
+        "    a.valid = true; a.batteryLevel = 88; a.batteryStatus = 3; a.batteryHealth = 2;\n"
+        "    a.batteryVoltage = 4100; a.batteryTemperature = 280; a.batteryChargeCounter = 450000;\n"
+        "    HealthSnapshotSummary b = a;\n"
+        "    assert(healthTelemetryMateriallyChanged(HealthSnapshotSummary{}, a, 0, true));  // first publish\n"
+        "    assert(!healthTelemetryMateriallyChanged(a, b, 300000, true));  // unchanged at 5m screen-off -> skip IPC!\n"
+        "    assert(healthTelemetryMateriallyChanged(a, b, 600000, true));   // 10m screen-off heartbeat -> publish\n"
+        "    assert(healthTelemetryMateriallyChanged(a, b, 120000, false));  // 2m screen-on heartbeat -> publish\n"
+        "    b.batteryLevel = 87;\n"
+        "    assert(healthTelemetryMateriallyChanged(a, b, 1000, true));     // level drop -> immediate publish\n"
+        "    b = a; b.chargerWirelessOnline = true;\n"
+        "    assert(healthTelemetryMateriallyChanged(a, b, 1000, true));     // wireless puck -> immediate publish\n"
+        "    b = a; b.batteryTemperature = 285;\n"
+        "    assert(healthTelemetryMateriallyChanged(a, b, 1000, true));     // +0.5C -> publish\n"
+        "    std::printf(\"[PASS] v0.4.4 HealthUpdateSchedule + dedup OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    h_exe = tmp_path / "test_v044_health_sched"
+    r2 = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(h_harness), "-o", str(h_exe)], capture_output=True, text=True)
+    assert r2.returncode == 0, f"health schedule host test compile failed:\n{r2.stderr}"
+    r2_run = subprocess.run([str(h_exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.4 HealthUpdateSchedule + dedup OK" in r2_run.stdout
+
+    # 3. Host C11 execution test of libbluetooth_shim.c two-phase low-power BLE advertising profile
+    bt_src = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
+    b_start = bt_src.index("/* BEGIN GW_A319_HOST_TESTABLE_BLE_ADV_PROFILE */")
+    b_end = bt_src.index("/* END GW_A319_HOST_TESTABLE_BLE_ADV_PROFILE */") + len("/* END GW_A319_HOST_TESTABLE_BLE_ADV_PROFILE */")
+    b_slice = bt_src[b_start:b_end]
+    b_harness = tmp_path / "test_v044_ble_adv.c"
+    b_harness.write_text(
+        "#include <assert.h>\n#include <stdint.h>\n#include <stdio.h>\n\n"
+        + b_slice
+        + "\n\nint main(void) {\n"
+        "    gw_bb15_adv_profile_t fast = gw_choose_bb15_adv_profile(0, 0);\n"
+        "    assert(!fast.is_low_power && fast.min_interval == 160u && fast.max_interval == 210u && fast.tx_power == 1 && fast.duration_10ms == 6000u);\n"
+        "    gw_bb15_adv_profile_t after_to = gw_choose_bb15_adv_profile(0, 1);\n"
+        "    assert(after_to.is_low_power && after_to.min_interval == 1600u && after_to.max_interval == 1680u && after_to.tx_power == -7 && after_to.duration_10ms == 0u);\n"
+        "    gw_bb15_adv_profile_t scr_off = gw_choose_bb15_adv_profile(1, 0);\n"
+        "    assert(scr_off.is_low_power && scr_off.min_interval == 1600u && scr_off.tx_power == -7 && scr_off.duration_10ms == 0u);\n"
+        "    printf(\"[PASS] v0.4.4 BLE two-phase adv profile OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    b_exe = tmp_path / "test_v044_ble_adv"
+    r3 = subprocess.run([gcc, "-std=c11", "-Wall", "-Wextra", "-Werror", str(b_harness), "-o", str(b_exe)], capture_output=True, text=True)
+    assert r3.returncode == 0, f"ble adv host test compile failed:\n{r3.stderr}"
+    r3_run = subprocess.run([str(b_exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.4 BLE two-phase adv profile OK" in r3_run.stdout
+
+    # 4. Host C++17 execution test of nfc_nci_jni_bridge.cpp screen-off RF discovery pause & resume
+    nfc_inc = tmp_path / "nfc_v044_inc"
+    (nfc_inc / "log").mkdir(parents=True, exist_ok=True)
+    (nfc_inc / "log" / "log.h").write_text(
+        "#pragma once\n#define ALOGV(...) do {} while (0)\n#define ALOGD(...) do {} while (0)\n"
+        "#define ALOGI(...) do {} while (0)\n#define ALOGW(...) do {} while (0)\n#define ALOGE(...) do {} while (0)\n",
+        encoding="utf-8",
+    )
+    (nfc_inc / "jni.h").write_text(
+        "#pragma once\n#include <cstdint>\n#include <cstddef>\n"
+        "typedef uint8_t jboolean; typedef int8_t jbyte; typedef int32_t jint; typedef int64_t jlong; typedef int32_t jsize;\n"
+        "#define JNI_FALSE 0\n#define JNI_TRUE 1\n#define JNI_OK 0\n#define JNI_ERR (-1)\n#define JNI_EDETACHED (-2)\n"
+        "#define JNI_VERSION_1_6 0x00010006\n#define JNIEXPORT\n#define JNICALL\n"
+        "struct _jobject {}; typedef _jobject* jobject; struct _jclass : _jobject {}; typedef _jclass* jclass;\n"
+        "struct _jstring : _jobject {}; typedef _jstring* jstring; struct _jarray : _jobject {}; typedef _jarray* jarray;\n"
+        "struct _jbyteArray : _jarray {}; typedef _jbyteArray* jbyteArray; struct _jintArray : _jarray {}; typedef _jintArray* jintArray;\n"
+        "struct _jobjectArray : _jarray {}; typedef _jobjectArray* jobjectArray;\n"
+        "typedef struct _jfieldID* jfieldID; typedef struct _jmethodID* jmethodID;\n"
+        "typedef struct { const char* name; const char* signature; void* fnPtr; } JNINativeMethod;\n"
+        "struct JNIEnv_; typedef JNIEnv_ JNIEnv; struct JavaVM_; typedef JavaVM_ JavaVM;\n"
+        "struct JNINativeInterface_ {\n"
+        "  jclass (*FindClass)(JNIEnv*, const char*); jint (*RegisterNatives)(JNIEnv*, jclass, const JNINativeMethod*, jint);\n"
+        "  jboolean (*ExceptionCheck)(JNIEnv*); void (*ExceptionClear)(JNIEnv*); void (*DeleteLocalRef)(JNIEnv*, jobject);\n"
+        "  jclass (*GetObjectClass)(JNIEnv*, jobject); jobject (*NewGlobalRef)(JNIEnv*, jobject); void (*DeleteGlobalRef)(JNIEnv*, jobject);\n"
+        "  jmethodID (*GetMethodID)(JNIEnv*, jclass, const char*, const char*); jfieldID (*GetFieldID)(JNIEnv*, jclass, const char*, const char*);\n"
+        "  jint (*GetIntField)(JNIEnv*, jobject, jfieldID); void (*SetIntField)(JNIEnv*, jobject, jfieldID, jint);\n"
+        "  jint (*GetArrayLength)(JNIEnv*, jarray); void (*GetByteArrayRegion)(JNIEnv*, jbyteArray, jsize, jsize, jbyte*);\n"
+        "  jbyteArray (*NewByteArray)(JNIEnv*, jsize); void (*SetByteArrayRegion)(JNIEnv*, jbyteArray, jsize, jsize, const jbyte*);\n"
+        "  jintArray (*NewIntArray)(JNIEnv*, jsize); void (*SetIntArrayRegion)(JNIEnv*, jintArray, jsize, jsize, const jint*);\n"
+        "  jobject (*NewObject)(JNIEnv*, jclass, jmethodID, ...); void (*CallVoidMethod)(JNIEnv*, jobject, jmethodID, ...);\n"
+        "  const char* (*GetStringUTFChars)(JNIEnv*, jstring, jboolean*); void (*ReleaseStringUTFChars)(JNIEnv*, jstring, const char*);\n"
+        "};\n"
+        "struct JNIEnv_ {\n"
+        "  const JNINativeInterface_* f;\n"
+        "  jclass FindClass(const char* n) { return f->FindClass(this, n); }\n"
+        "  jint RegisterNatives(jclass c, const JNINativeMethod* m, jint k) { return f->RegisterNatives(this, c, m, k); }\n"
+        "  jboolean ExceptionCheck() { return f->ExceptionCheck(this); } void ExceptionClear() { f->ExceptionClear(this); }\n"
+        "  void DeleteLocalRef(jobject o) { f->DeleteLocalRef(this, o); }\n"
+        "  jclass GetObjectClass(jobject o) { return f->GetObjectClass(this, o); }\n"
+        "  jobject NewGlobalRef(jobject o) { return f->NewGlobalRef(this, o); } void DeleteGlobalRef(jobject o) { f->DeleteGlobalRef(this, o); }\n"
+        "  jmethodID GetMethodID(jclass c, const char* n, const char* s) { return f->GetMethodID(this, c, n, s); }\n"
+        "  jfieldID GetFieldID(jclass c, const char* n, const char* s) { return f->GetFieldID(this, c, n, s); }\n"
+        "  jint GetIntField(jobject o, jfieldID id) { return f->GetIntField(this, o, id); }\n"
+        "  void SetIntField(jobject o, jfieldID id, jint v) { f->SetIntField(this, o, id, v); }\n"
+        "  void SetLongField(jobject, jfieldID, jlong) {}\n"
+        "  void SetObjectField(jobject, jfieldID, jobject) {}\n"
+        "  jint GetArrayLength(jarray a) { return f->GetArrayLength ? f->GetArrayLength(this, a) : 0; }\n"
+        "  void GetByteArrayRegion(jbyteArray a, jsize s, jsize l, jbyte* b) { if (f->GetByteArrayRegion) f->GetByteArrayRegion(this, a, s, l, b); }\n"
+        "  jbyteArray NewByteArray(jsize l) { return f->NewByteArray ? f->NewByteArray(this, l) : nullptr; }\n"
+        "  void SetByteArrayRegion(jbyteArray a, jsize s, jsize l, const jbyte* b) { if (f->SetByteArrayRegion) f->SetByteArrayRegion(this, a, s, l, b); }\n"
+        "  jintArray NewIntArray(jsize l) { return f->NewIntArray ? f->NewIntArray(this, l) : nullptr; }\n"
+        "  void SetIntArrayRegion(jintArray a, jsize s, jsize l, const jint* b) { if (f->SetIntArrayRegion) f->SetIntArrayRegion(this, a, s, l, b); }\n"
+        "  jobjectArray NewObjectArray(jsize, jclass, jobject) { return nullptr; }\n"
+        "  void SetObjectArrayElement(jobjectArray, jsize, jobject) {}\n"
+        "  jstring NewStringUTF(const char*) { return nullptr; }\n"
+        "  template<typename... A> jobject NewObject(jclass c, jmethodID m, A...) { return f->NewObject ? f->NewObject(this, c, m) : nullptr; }\n"
+        "  template<typename... A> void CallVoidMethod(jobject o, jmethodID m, A...) { if (f->CallVoidMethod) f->CallVoidMethod(this, o, m); }\n"
+        "  const char* GetStringUTFChars(jstring s, jboolean* c) { return f->GetStringUTFChars ? f->GetStringUTFChars(this, s, c) : \"\"; }\n"
+        "  void ReleaseStringUTFChars(jstring s, const char* c) { if (f->ReleaseStringUTFChars) f->ReleaseStringUTFChars(this, s, c); }\n"
+        "};\n"
+        "struct JNIInvokeInterface_ { jint (*GetEnv)(JavaVM*, void**, jint); jint (*AttachCurrentThread)(JavaVM*, void**, void*); jint (*DetachCurrentThread)(JavaVM*); };\n"
+        "struct JavaVM_ {\n"
+        "  const JNIInvokeInterface_* f;\n"
+        "  jint GetEnv(void** p, jint v) { return f->GetEnv(this, p, v); }\n"
+        "  jint AttachCurrentThread(void** p, void* a) { return f->AttachCurrentThread ? f->AttachCurrentThread(this, p, a) : JNI_OK; }\n"
+        "  jint DetachCurrentThread() { return f->DetachCurrentThread ? f->DetachCurrentThread(this) : JNI_OK; }\n"
+        "};\n"
+        "extern \"C\" jint JNI_OnLoad(JavaVM* vm, void* reserved);\n",
+        encoding="utf-8",
+    )
+    nfc_driver = tmp_path / "test_v044_nfc_screen.cpp"
+    nfc_driver.write_text(
+        "#include <jni.h>\n#include <cassert>\n#include <cstdint>\n#include <cstdio>\n#include <map>\n#include <string>\n#include <vector>\n"
+        "struct tHAL_NFC_ENTRY {}; struct tNFA_DM_CBACK_DATA { uint8_t status; }; struct tNFA_CONN_EVT_DATA { uint8_t status; }; struct tNFA_EE_CBACK_DATA { uint8_t status; }; struct tNFA_EE_INFO {};\n"
+        "typedef void (*tNFA_DM_CBACK)(uint8_t, tNFA_DM_CBACK_DATA*);\n"
+        "typedef void (*tNFA_CONN_CBACK)(uint8_t, tNFA_CONN_EVT_DATA*);\n"
+        "typedef void (*tNFA_EE_CBACK)(uint8_t, tNFA_EE_CBACK_DATA*);\n"
+        "class NfcAdaptation { public: static NfcAdaptation& GetInstance(); void Initialize(); void Finalize(); tHAL_NFC_ENTRY* GetHalEntryFuncs(); void FactoryReset(); void DeviceShutdown(); };\n"
+        "static tHAL_NFC_ENTRY gHal{};\n"
+        "NfcAdaptation& NfcAdaptation::GetInstance() { static NfcAdaptation a; return a; }\n"
+        "void NfcAdaptation::Initialize() {} void NfcAdaptation::Finalize() {} tHAL_NFC_ENTRY* NfcAdaptation::GetHalEntryFuncs() { return &gHal; } void NfcAdaptation::FactoryReset() {} void NfcAdaptation::DeviceShutdown() {}\n"
+        "static tNFA_DM_CBACK gDmCb = nullptr; static tNFA_CONN_CBACK gConnCb = nullptr; static tNFA_EE_CBACK gEeCb = nullptr;\n"
+        "static std::vector<std::string> gLog;\n"
+        "void NFA_Init(tHAL_NFC_ENTRY*) {}\n"
+        "uint8_t NFA_Enable(tNFA_DM_CBACK dm, tNFA_CONN_CBACK conn) { gDmCb = dm; gConnCb = conn; tNFA_DM_CBACK_DATA d{0}; dm(0, &d); return 0; }\n"
+        "uint8_t NFA_Disable(bool) { if (gDmCb) { tNFA_DM_CBACK_DATA d{0}; gDmCb(1, &d); } return 0; }\n"
+        "uint8_t NFA_EeRegister(tNFA_EE_CBACK cb) { gEeCb = cb; tNFA_EE_CBACK_DATA d{0}; cb(2, &d); return 0; }\n"
+        "uint8_t NFA_EeDeregister(tNFA_EE_CBACK) { return 0; }\n"
+        "uint8_t NFA_EeGetInfo(uint8_t* n, tNFA_EE_INFO*) { if (n) *n = 0; return 0; }\n"
+        "uint8_t NFA_EeUpdateNow() { if (gEeCb) { tNFA_EE_CBACK_DATA d{0}; gEeCb(16, &d); } return 0; }\n"
+        "uint8_t NFA_EeAddAidRouting(uint16_t, uint8_t, uint8_t*, uint8_t, uint8_t) { return 0; }\n"
+        "uint8_t NFA_EeRemoveAidRouting(uint8_t, uint8_t*) { return 0; }\n"
+        "uint8_t NFA_EeSetDefaultTechRouting(uint16_t, uint16_t, uint16_t, uint16_t, uint16_t, uint16_t, uint16_t) { return 0; }\n"
+        "uint8_t NFA_EeClearDefaultTechRouting(uint16_t, uint16_t) { return 0; }\n"
+        "uint8_t NFA_EeSetDefaultProtoRouting(uint16_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t) { return 0; }\n"
+        "uint8_t NFA_EeClearDefaultProtoRouting(uint16_t, uint8_t) { return 0; }\n"
+        "uint8_t NFA_EnablePolling(uint16_t) { if (gConnCb) { tNFA_CONN_EVT_DATA d{0}; gConnCb(0, &d); } return 0; }\n"
+        "uint8_t NFA_DisablePolling() { if (gConnCb) { tNFA_CONN_EVT_DATA d{0}; gConnCb(1, &d); } return 0; }\n"
+        "uint8_t NFA_EnableListening() { return 0; } uint8_t NFA_DisableListening() { return 0; }\n"
+        "uint8_t NFA_StartRfDiscovery() { gLog.push_back(\"START_DISC\"); if (gConnCb) { tNFA_CONN_EVT_DATA d{0}; gConnCb(30, &d); } return 0; }\n"
+        "uint8_t NFA_StopRfDiscovery() { gLog.push_back(\"STOP_DISC\"); if (gConnCb) { tNFA_CONN_EVT_DATA d{0}; gConnCb(31, &d); } return 0; }\n"
+        "uint8_t NFA_Select(uint8_t, uint8_t, uint8_t) { return 0; } uint8_t NFA_Deactivate(bool) { return 0; }\n"
+        "uint8_t NFA_SendRawFrame(uint8_t*, uint16_t, uint16_t) { return 0; } uint8_t NFA_GetNCIVersion() { return 0x20; }\n"
+        "uint16_t NFA_GetAidTableSize() { return 1024; } uint16_t NFA_GetRemainingAidTableSize() { return 1024; }\n"
+        "uint8_t NFA_SetPowerSubStateForScreenState(uint8_t st) { gLog.push_back(\"PWR_\" + std::to_string(st)); return 0; }\n"
+        "uint8_t NFA_RwDetectNDef() { return 0; } uint8_t NFA_RwReadNDef() { return 0; } uint8_t NFA_RwWriteNDef(uint8_t*, uint32_t) { return 0; }\n"
+        "uint8_t NFA_RwPresenceCheck(uint8_t) { return 0; } uint8_t NFA_RwFormatTag() { return 0; } uint8_t NFA_RwSetTagReadOnly(bool) { return 0; }\n"
+        "uint8_t NFA_EeAddSystemCodeRouting(uint16_t, uint16_t, uint8_t) { return 0; } uint8_t NFA_EeRemoveSystemCodeRouting(uint16_t) { return 0; }\n"
+        "uint8_t NFA_EeAddT4tNfceeRouting(uint16_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t) { return 0; } uint8_t NFA_EeClearT4tNfceeRouting(uint16_t) { return 0; }\n"
+        "static std::map<std::string, std::map<std::string, void*>> gReg; static std::vector<std::string> gCls;\n"
+        "static jclass mFind(JNIEnv*, const char* n) { gCls.emplace_back(n); return reinterpret_cast<jclass>(static_cast<uintptr_t>(gCls.size())); }\n"
+        "static jint mReg(JNIEnv*, jclass c, const JNINativeMethod* m, jint n) { const auto& cn = gCls.at(reinterpret_cast<uintptr_t>(c) - 1u); for (jint i = 0; i < n; ++i) gReg[cn][std::string(m[i].name) + m[i].signature] = m[i].fnPtr; return JNI_OK; }\n"
+        "static jboolean mEx(JNIEnv*) { return JNI_FALSE; } static void mClr(JNIEnv*) {} static void mDel(JNIEnv*, jobject) {}\n"
+        "static jclass mCls(JNIEnv*, jobject) { return reinterpret_cast<jclass>(1); } static jobject mNewG(JNIEnv*, jobject o) { return o; }\n"
+        "static jmethodID mMid(JNIEnv*, jclass, const char*, const char*) { return reinterpret_cast<jmethodID>(1); }\n"
+        "static jfieldID mFid(JNIEnv*, jclass, const char*, const char*) { return reinterpret_cast<jfieldID>(1); }\n"
+        "static jint mGetI(JNIEnv*, jobject, jfieldID) { return 0; } static void mSetI(JNIEnv*, jobject, jfieldID, jint) {} static void mCall(JNIEnv*, jobject, jmethodID, ...) {}\n"
+        "static JNINativeInterface_ gEF{}; static JNIEnv_ gE{&gEF};\n"
+        "static jint mGetEnv(JavaVM*, void** p, jint) { *p = &gE; return JNI_OK; }\n"
+        "static JNIInvokeInterface_ gVF{mGetEnv, nullptr, nullptr}; static JavaVM_ gV{&gVF};\n"
+        "int main() {\n"
+        "    gEF.FindClass = mFind; gEF.RegisterNatives = mReg; gEF.ExceptionCheck = mEx; gEF.ExceptionClear = mClr;\n"
+        "    gEF.DeleteLocalRef = mDel; gEF.GetObjectClass = mCls; gEF.NewGlobalRef = mNewG; gEF.DeleteGlobalRef = mDel;\n"
+        "    gEF.GetMethodID = mMid; gEF.GetFieldID = mFid; gEF.GetIntField = mGetI; gEF.SetIntField = mSetI; gEF.CallVoidMethod = mCall;\n"
+        "    assert(JNI_OnLoad(&gV, nullptr) == JNI_VERSION_1_6);\n"
+        "    auto& mgr = gReg[\"com/android/nfc/dhimpl/NativeNfcManager\"];\n"
+        "    using InitFn = jboolean (*)(JNIEnv*, jobject);\n"
+        "    using EnDiscFn = void (*)(JNIEnv*, jobject, jint, jboolean, jboolean, jboolean, jboolean, jboolean);\n"
+        "    using ScrFn = void (*)(JNIEnv*, jobject, jint);\n"
+        "    assert(reinterpret_cast<InitFn>(mgr[\"doInitialize()Z\"])(&gE, nullptr) == JNI_TRUE);\n"
+        "    reinterpret_cast<EnDiscFn>(mgr[\"doEnableDiscovery(IZZZZZ)V\"])(&gE, nullptr, 0x0F, 0, 0, 1, 0, 0);\n"
+        "    gLog.clear();\n"
+        "    // Screen OFF_LOCKED (0x02) must STOP RF discovery BEFORE setting power sub-state 3!\n"
+        "    reinterpret_cast<ScrFn>(mgr[\"doSetScreenState(I)V\"])(&gE, nullptr, 0x02);\n"
+        "    assert(gLog.size() == 2u && gLog[0] == \"STOP_DISC\" && gLog[1] == \"PWR_3\");\n"
+        "    gLog.clear();\n"
+        "    // Screen ON_UNLOCKED (0x08) must set power sub-state 0 BEFORE restarting RF discovery!\n"
+        "    reinterpret_cast<ScrFn>(mgr[\"doSetScreenState(I)V\"])(&gE, nullptr, 0x08);\n"
+        "    assert(gLog.size() == 2u && gLog[0] == \"PWR_0\" && gLog[1] == \"START_DISC\");\n"
+        "    std::printf(\"[PASS] v0.4.4 NFC screen-off RF discovery pause/resume OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    nfc_exe = tmp_path / "test_v044_nfc_screen"
+    nfc_src_path = (BRIDGES_DIR / "nfc_bridge" / "nfc_nci_jni_bridge.cpp").resolve()
+    r4 = subprocess.run(
+        [gxx, "-std=c++17", "-Wall", "-Wextra", "-Wno-unused-parameter", "-DGW_NFC_JNI_HOST_TEST",
+         f"-I{nfc_inc}", str(nfc_src_path), str(nfc_driver), "-lpthread", "-o", str(nfc_exe)],
+        capture_output=True, text=True,
+    )
+    assert r4.returncode == 0, f"nfc screen-off host test compile failed:\n{r4.stderr}"
+    r4_run = subprocess.run([str(nfc_exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.4 NFC screen-off RF discovery pause/resume OK" in r4_run.stdout
+
+    # 5. Host C++17 execution test of sensors21_bridge_service:
+    #    - internal Samsung bio raw sensor filter + 120s/300s virtual watchdog
+    #    - 60s Checkup ECG + PPG/PWV 250 Hz lockstep simulation verified against exact X3 HeyResearch PwvDataBuilder.q/s/t/n
+    sens_src = (BRIDGES_DIR / "sensors_bridge" / "sensors21_bridge_service.cpp").read_text(encoding="utf-8")
+    sf_start = sens_src.index("// BEGIN GW_V044_HOST_TESTABLE_SENSOR_FILTER")
+    sf_end = sens_src.index("// END GW_V044_HOST_TESTABLE_SENSOR_FILTER", sf_start) + len("// END GW_V044_HOST_TESTABLE_SENSOR_FILTER")
+    sf_src = sens_src[sf_start:sf_end]
+    pwv_start = sens_src.index("struct SamsungEcgStreamState {")
+    pwv_end = sens_src.index("static void convertHidlEventToAidl(", pwv_start)
+    pwv_src = sens_src[pwv_start:pwv_end]
+
+    sens_harness = tmp_path / "test_v044_sensors_pwv.cpp"
+    sens_harness.write_text(
+        "#include <cassert>\n#include <cmath>\n#include <cstdint>\n#include <cstdio>\n"
+        "#include <cstring>\n#include <fcntl.h>\n#include <string>\n#include <unistd.h>\n#include <vector>\n\n"
+        "namespace V2_1 {\n"
+        "enum class SensorType : int32_t {};\n"
+        "struct EventPayload { float data[16]; };\n"
+        "struct Event { int64_t timestamp = 0; int32_t sensorHandle = 0; SensorType sensorType{}; EventPayload u{}; };\n"
+        "}\n"
+        "constexpr int32_t kSamsungEcgSensorType = 69669;\n"
+        "constexpr int32_t kOppoEcgSensorType = 69812;\n"
+        "constexpr int32_t kOppoPpgRawG0SensorType = 69801;\n"
+        "constexpr int32_t kOppoPpgRawIr0SensorType = 69803;\n"
+        "constexpr int32_t kOppoPpgRawR0SensorType = 69806;\n"
+        "constexpr int32_t kVirtualOppoEcgHandle = 0x4f570001;\n"
+        "constexpr int32_t kVirtualOppoPpgG0Handle = 0x4f570002;\n"
+        "constexpr int32_t kVirtualOppoPpgIr0Handle = 0x4f570003;\n"
+        "constexpr int32_t kVirtualOppoPpgR0Handle = 0x4f570004;\n"
+        "constexpr double kSamsungEcgMvPerLsb = 0.000266142;\n"
+        "constexpr double kOppoEcgUvPerLsb = 0.21457672119 * 1.05;\n"
+        "constexpr double kOppoEcgCountsPerMv = 1000.0 / kOppoEcgUvPerLsb;\n"
+        "constexpr int64_t kEcgStartupRailRawThreshold = 950000LL;\n"
+        "constexpr uint32_t kEcgMaxStartupGuardPackets = 10u;\n"
+        "static inline void writeRawU32AsFloat(float* dst, uint32_t val) { std::memcpy(dst, &val, sizeof(uint32_t)); }\n"
+        "static inline uint32_t readRawU32FromFloat(float f) { uint32_t u = 0; std::memcpy(&u, &f, sizeof(u)); return u; }\n"
+        "static inline int32_t readLeInt32(const uint8_t* p) {\n"
+        "    uint32_t u = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |\n"
+        "                 (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);\n"
+        "    return static_cast<int32_t>(u);\n"
+        "}\n"
+        "static void writeLe32(uint8_t* p, int32_t v) {\n"
+        "    uint32_t u = static_cast<uint32_t>(v);\n"
+        "    p[0] = static_cast<uint8_t>(u & 0xFFu); p[1] = static_cast<uint8_t>((u >> 8) & 0xFFu);\n"
+        "    p[2] = static_cast<uint8_t>((u >> 16) & 0xFFu); p[3] = static_cast<uint8_t>((u >> 24) & 0xFFu);\n"
+        "}\n\n"
+        + sf_src + "\n\n"
+        + pwv_src + "\n\n"
+        "int main() {\n"
+        "    // 5a. Bio raw sensor filter + 120s/300s virtual watchdog\n"
+        "    assert(isInternalSamsungBioRawSensor(69669, \"com.samsung.sensor.ecg\"));\n"
+        "    assert(isInternalSamsungBioRawSensor(65590, \"com.samsung.sensor.hr_raw\"));\n"
+        "    assert(isInternalSamsungBioRawSensor(65591, \"com.samsung.sensor.ppg\"));\n"
+        "    assert(isInternalSamsungBioRawSensor(65592, \"com.samsung.sensor.bia\"));\n"
+        "    assert(isInternalSamsungBioRawSensor(65593, \"com.samsung.sensor.eda\"));\n"
+        "    assert(isInternalSamsungBioRawSensor(65594, \"com.samsung.sensor.mfm\"));\n"
+        "    assert(!isInternalSamsungBioRawSensor(21, \"android.sensor.heart_rate\"));\n"
+        "    assert(!isInternalSamsungBioRawSensor(34, \"android.sensor.low_latency_offbody_detect\"));\n"
+        "    assert(!isInternalSamsungBioRawSensor(69686, \"com.samsung.sensor.skin_temp\"));\n"
+        "    assert(shouldAutoShutoffVirtualSensor(true, 1000LL, kVirtualBioSensorMaxDurationNs));\n"
+        "    assert(!shouldAutoShutoffVirtualSensor(false, 95LL * 1000000000LL, kVirtualBioSensorMaxDurationNs));\n"
+        "    assert(shouldAutoShutoffVirtualSensor(false, 121LL * 1000000000LL, kVirtualBioSensorMaxDurationNs));\n\n"
+        "    // 5b. 60s Checkup ECG + PPG/PWV 250 Hz lockstep verified against X3 HeyResearch PwvDataBuilder.q/s/t/n\n"
+        "    SamsungEcgStreamState st;\n"
+        "    std::vector<V2_1::Event> evs;\n"
+        "    uint8_t pkt[128] = {};\n"
+        "    // Lead-off packet: ZERO PPG emitted\n"
+        "    pkt[58] = 1; writeLe32(pkt + 64, 500000);\n"
+        "    translateSamsungEcgPacketToOppo(pkt, 1000000000LL, &st, &evs);\n"
+        "    extractEmbeddedPpgFromSamsungEcgPacket(pkt, 1000000000LL, true, true, true, &st, &evs);\n"
+        "    assert(evs.size() == 1u && evs[0].sensorHandle == kVirtualOppoEcgHandle);\n"
+        "    // Lead-on packet with all-zero PPG words: ZERO fabricated PPG emitted\n"
+        "    evs.clear(); std::memset(pkt, 0, sizeof(pkt));\n"
+        "    pkt[58] = 0; pkt[61] = 1; writeLe32(pkt + 116, 1000);\n"
+        "    for (int i = 0; i < 10; ++i) writeLe32(pkt + 16 + i * 4, 1000 + i * 50);\n"
+        "    translateSamsungEcgPacketToOppo(pkt, 2000000000LL, &st, &evs);\n"
+        "    extractEmbeddedPpgFromSamsungEcgPacket(pkt, 2000000000LL, true, true, false, &st, &evs);\n"
+        "    for (const auto& e : evs) assert(e.sensorHandle == kVirtualOppoEcgHandle);\n\n"
+        "    // Fresh session with real non-zero embedded PPG words across 2 packets (10 synchronized 250 Hz samples)\n"
+        "    st.reset(); st.frameSeq = 0u;\n"
+        "    std::vector<uint32_t> ecgFrames, g0Frames, ir0Frames;\n"
+        "    bool pwvLeadOn = false;\n"
+        "    auto feedPacket = [&](int64_t tsNs, int32_t g0, int32_t ir0, int32_t g1, int32_t ir1) {\n"
+        "        std::memset(pkt, 0, sizeof(pkt));\n"
+        "        pkt[58] = 0; pkt[61] = 1; writeLe32(pkt + 116, 1000);\n"
+        "        for (int i = 0; i < 10; ++i) writeLe32(pkt + 16 + i * 4, 1000 + (i + 1) * 40);\n"
+        "        writeLe32(pkt + 64, g0); writeLe32(pkt + 68, ir0);\n"
+        "        writeLe32(pkt + 76, g1); writeLe32(pkt + 80, ir1);\n"
+        "        evs.clear();\n"
+        "        translateSamsungEcgPacketToOppo(pkt, tsNs, &st, &evs);\n"
+        "        extractEmbeddedPpgFromSamsungEcgPacket(pkt, tsNs, true, true, false, &st, &evs);\n"
+        "        for (const auto& e : evs) {\n"
+        "            if (e.sensorHandle == kVirtualOppoEcgHandle) {\n"
+        "                if (!pwvLeadOn && e.u.data[1] == 1.0f) { pwvLeadOn = true; continue; }\n"
+        "                const int sz = static_cast<int>(e.u.data[2]);\n"
+        "                const uint32_t fr = readRawU32FromFloat(e.u.data[7]);\n"
+        "                for (int k = 0; k < sz; ++k) ecgFrames.push_back(fr + static_cast<uint32_t>(k));\n"
+        "            } else if (e.sensorHandle == kVirtualOppoPpgG0Handle && pwvLeadOn) {\n"
+        "                // Exact PwvDataBuilder.s(): skips values[0], reads pd1..pd4 in values[1..4], frame at values[11]\n"
+        "                assert(e.u.data[1] > 0.0f && e.u.data[1] <= 8388607.0f);\n"
+        "                assert(e.u.data[5] == 4.0f);\n"
+        "                g0Frames.push_back(readRawU32FromFloat(e.u.data[11]));\n"
+        "            } else if (e.sensorHandle == kVirtualOppoPpgIr0Handle && pwvLeadOn) {\n"
+        "                // Exact PwvDataBuilder.t(): skip = (int)values[5], skips skip floats + 1 int, then reads frame!\n"
+        "                const int skip = static_cast<int>(e.u.data[5]);\n"
+        "                assert(skip == 4);\n"
+        "                const int frameIdxSlot = 6 + skip + 1;\n"
+        "                assert(frameIdxSlot == 11);\n"
+        "                assert(e.u.data[1] > 0.0f && e.u.data[1] <= 8388607.0f);\n"
+        "                ir0Frames.push_back(readRawU32FromFloat(e.u.data[frameIdxSlot]));\n"
+        "            }\n"
+        "        }\n"
+        "    };\n"
+        "    feedPacket(3000000000LL, 410000, 520000, 412000, 522000);\n"
+        "    feedPacket(3020000000LL, 414000, 524000, 416000, 526000);\n"
+        "    assert(pwvLeadOn && ecgFrames.size() == 10u && g0Frames.size() == 10u && ir0Frames.size() == 10u);\n"
+        "    for (size_t i = 0; i < 10u; ++i) {\n"
+        "        assert(ecgFrames[i] == static_cast<uint32_t>(i));\n"
+        "        assert(g0Frames[i] == ecgFrames[i] && ir0Frames[i] == ecgFrames[i]);\n"
+        "    }\n"
+        "    std::printf(\"[PASS] v0.4.4 sensors21 bio-filter + 60s-Checkup PWV 250Hz lockstep OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    sens_exe = tmp_path / "test_v044_sensors_pwv"
+    r5 = subprocess.run(
+        [gxx, "-std=c++17", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror", str(sens_harness), "-o", str(sens_exe)],
+        capture_output=True, text=True,
+    )
+    assert r5.returncode == 0, f"sensors21 pwv host test compile failed:\n{r5.stderr}"
+    r5_run = subprocess.run([str(sens_exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.4 sensors21 bio-filter + 60s-Checkup PWV 250Hz lockstep OK" in r5_run.stdout
+
+    # 6. Compile & execute the FULL dccservice_stub.cpp --self-test (all 24 suites) on host Linux
+    inc = tmp_path / "dcc_host_inc"
+    for sub in ("android", "binder", "log", "utils"):
+        (inc / sub).mkdir(parents=True, exist_ok=True)
+    (inc / "log" / "log.h").write_text(
+        "#pragma once\n#define ALOGV(...) do {} while (0)\n#define ALOGD(...) do {} while (0)\n"
+        "#define ALOGI(...) do {} while (0)\n#define ALOGW(...) do {} while (0)\n#define ALOGE(...) do {} while (0)\n",
+        encoding="utf-8",
+    )
+    (inc / "android" / "sensor.h").write_text(
+        "#pragma once\n#include <stdint.h>\n"
+        "enum { ASENSOR_STATUS_NO_CONTACT = -1, ASENSOR_STATUS_UNRELIABLE = 0, ASENSOR_STATUS_ACCURACY_HIGH = 3 };\n"
+        "typedef struct ASensorHeartRateEvent { float bpm; int8_t status; } ASensorHeartRateEvent;\n"
+        "typedef struct ASensorEvent {\n"
+        "    int32_t version; int32_t sensor; int32_t type; int32_t reserved0; int64_t timestamp;\n"
+        "    union { float data[16]; float pressure; ASensorHeartRateEvent heart_rate; struct { uint64_t step_counter; } u64; };\n"
+        "    uint32_t flags; int32_t reserved1[3];\n"
+        "} ASensorEvent;\n",
+        encoding="utf-8",
+    )
+    (inc / "utils" / "RefBase.h").write_text(
+        "#pragma once\n#include <atomic>\n#include <cstddef>\n#include <cstdint>\n"
+        "namespace android {\n"
+        "using status_t = int32_t;\n"
+        "constexpr status_t OK = 0, NO_ERROR = 0, BAD_VALUE = -22, DEAD_OBJECT = -32, INVALID_OPERATION = -38;\n"
+        "class RefBase {\npublic:\n"
+        "    RefBase() : mRefs(0) {}\n    virtual ~RefBase() = default;\n"
+        "    void incStrong(const void*) const { mRefs.fetch_add(1, std::memory_order_relaxed); }\n"
+        "    void decStrong(const void*) const { if (mRefs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this; }\n"
+        "private:\n    mutable std::atomic<int32_t> mRefs;\n};\n"
+        "template <typename T> class sp {\npublic:\n"
+        "    sp() : mPtr(nullptr) {}\n    sp(std::nullptr_t) : mPtr(nullptr) {}\n"
+        "    sp(T* p) : mPtr(p) { if (mPtr) mPtr->incStrong(this); }\n"
+        "    sp(const sp& o) : mPtr(o.mPtr) { if (mPtr) mPtr->incStrong(this); }\n"
+        "    template <typename U> sp(const sp<U>& o) : mPtr(o.get()) { if (mPtr) mPtr->incStrong(this); }\n"
+        "    sp(sp&& o) noexcept : mPtr(o.mPtr) { o.mPtr = nullptr; }\n"
+        "    ~sp() { if (mPtr) mPtr->decStrong(this); }\n"
+        "    sp& operator=(const sp& o) { if (this != &o) { T* old = mPtr; mPtr = o.mPtr; if (mPtr) mPtr->incStrong(this); if (old) old->decStrong(this); } return *this; }\n"
+        "    void clear() { if (mPtr) { T* old = mPtr; mPtr = nullptr; old->decStrong(this); } }\n"
+        "    T* get() const { return mPtr; }\n    T* operator->() const { return mPtr; }\n    T& operator*() const { return *mPtr; }\n"
+        "    explicit operator bool() const { return mPtr != nullptr; }\n"
+        "    bool operator==(const sp& o) const { return mPtr == o.mPtr; }\n    bool operator!=(const sp& o) const { return mPtr != o.mPtr; }\n"
+        "private:\n    T* mPtr;\n};\n"
+        "template <typename T> class wp {\npublic:\n"
+        "    wp() : mPtr(nullptr) {}\n    wp(const sp<T>& o) : mPtr(o.get()) {}\n"
+        "    template <typename U> wp(const sp<U>& o) : mPtr(o.get()) {}\n    wp(T* p) : mPtr(p) {}\n"
+        "    sp<T> promote() const { return sp<T>(mPtr); }\n"
+        "private:\n    T* mPtr;\n};\n}\n",
+        encoding="utf-8",
+    )
+    (inc / "utils" / "String8.h").write_text(
+        "#pragma once\n#include <string>\nnamespace android {\nclass String8 {\npublic:\n"
+        "    String8() = default;\n    explicit String8(const char* s) : mS(s ? s : \"\") {}\n"
+        "    const char* c_str() const { return mS.c_str(); }\nprivate:\n    std::string mS;\n};\n}\n",
+        encoding="utf-8",
+    )
+    (inc / "utils" / "String16.h").write_text(
+        "#pragma once\n#include <string>\nnamespace android {\nclass String16 {\npublic:\n"
+        "    String16() = default;\n    explicit String16(const char* s) : mS(s ? s : \"\") {}\n"
+        "    const std::string& str() const { return mS; }\n    size_t size() const { return mS.size(); }\n"
+        "    bool operator==(const String16& o) const { return mS == o.mS; }\nprivate:\n    std::string mS;\n};\n}\n",
+        encoding="utf-8",
+    )
+    (inc / "binder" / "Parcel.h").write_text(
+        "#pragma once\n#include <cstring>\n#include <string>\n#include <unistd.h>\n#include <vector>\n"
+        "#include <utils/RefBase.h>\n#include <utils/String16.h>\nnamespace android {\nclass IBinder;\n"
+        "class Parcel {\npublic:\n"
+        "    void setDataPosition(size_t p) const { mPos = p; }\n"
+        "    size_t dataAvail() const { return (mPos <= mBuf.size()) ? (mBuf.size() - mPos) : 0u; }\n"
+        "    status_t writeInt32(int32_t v) { append(&v, sizeof(v)); return OK; }\n"
+        "    status_t read(void* out, size_t n) const { return consume(out, n); }\n"
+        "    status_t readInt32(int32_t* out) const { return consume(out, sizeof(*out)); }\n"
+        "    status_t writeInt64(int64_t v) { append(&v, sizeof(v)); return OK; }\n"
+        "    status_t writeNoException() { return writeInt32(0); }\n"
+        "    int32_t readExceptionCode() const { int32_t c = -1; return readInt32(&c) == OK ? c : -1; }\n"
+        "    status_t writeString16(const String16& s) { int32_t n = static_cast<int32_t>(s.str().size()); writeInt32(n); if (n > 0) append(s.str().data(), static_cast<size_t>(n)); return OK; }\n"
+        "    status_t writeInterfaceToken(const String16& s) { return writeString16(s); }\n"
+        "    bool enforceInterface(const String16& want) const { int32_t n = -1; if (readInt32(&n) != OK || n < 0 || static_cast<size_t>(n) > dataAvail()) return false; std::string got(reinterpret_cast<const char*>(mBuf.data() + mPos), static_cast<size_t>(n)); mPos += static_cast<size_t>(n); return got == want.str(); }\n"
+        "    status_t writeByteArray(size_t len, const uint8_t* data) { writeInt32(static_cast<int32_t>(len)); if (len > 0 && data) append(data, len); return OK; }\n"
+        "    const void* readInplace(size_t len) const { if (len > dataAvail()) return nullptr; const void* p = mBuf.data() + mPos; mPos += len; return p; }\n"
+        "    status_t writeStrongBinder(const sp<IBinder>& b);\n    sp<IBinder> readStrongBinder() const;\n"
+        "    status_t writeDupFileDescriptor(int fd) { return writeInt32(dup(fd)); }\nprivate:\n"
+        "    void append(const void* p, size_t n) { const auto* b = static_cast<const uint8_t*>(p); if (mPos == mBuf.size()) { mBuf.insert(mBuf.end(), b, b + n); mPos += n; } else { if (mPos + n > mBuf.size()) mBuf.resize(mPos + n); std::memcpy(mBuf.data() + mPos, b, n); mPos += n; } }\n"
+        "    status_t consume(void* out, size_t n) const { if (n > dataAvail()) return BAD_VALUE; std::memcpy(out, mBuf.data() + mPos, n); mPos += n; return OK; }\n"
+        "    std::vector<uint8_t> mBuf;\n    mutable size_t mPos = 0;\n};\n}\n",
+        encoding="utf-8",
+    )
+    (inc / "binder" / "IBinder.h").write_text(
+        "#pragma once\n#include <binder/Parcel.h>\nnamespace android {\n"
+        "class IBinder : public virtual RefBase {\npublic:\n"
+        "    enum { FIRST_CALL_TRANSACTION = 1, INTERFACE_TRANSACTION = 0x5f4e5446, FLAG_ONEWAY = 1 };\n"
+        "    class DeathRecipient : public virtual RefBase { public: virtual void binderDied(const wp<IBinder>& who) = 0; };\n"
+        "    virtual status_t transact(uint32_t code, const Parcel& data, Parcel* reply, uint32_t flags = 0) = 0;\n"
+        "    virtual status_t linkToDeath(const sp<DeathRecipient>&, void* = nullptr, uint32_t = 0) { return INVALID_OPERATION; }\n"
+        "    virtual status_t unlinkToDeath(const wp<DeathRecipient>&, void* = nullptr, uint32_t = 0, wp<DeathRecipient>* = nullptr) { return OK; }\n};\n"
+        "inline status_t Parcel::writeStrongBinder(const sp<IBinder>& b) { uintptr_t raw = reinterpret_cast<uintptr_t>(b.get()); if (b) b->incStrong(nullptr); return writeInt64(static_cast<int64_t>(raw)); }\n"
+        "inline sp<IBinder> Parcel::readStrongBinder() const { int64_t raw = 0; if (consume(&raw, sizeof(raw)) != OK || raw == 0) return nullptr; return sp<IBinder>(reinterpret_cast<IBinder*>(static_cast<uintptr_t>(raw))); }\n}\n",
+        encoding="utf-8",
+    )
+    (inc / "binder" / "Binder.h").write_text(
+        "#pragma once\n#include <binder/IBinder.h>\nnamespace android {\n"
+        "class BBinder : public IBinder {\npublic:\n"
+        "    status_t transact(uint32_t code, const Parcel& data, Parcel* reply, uint32_t flags = 0) override { return onTransact(code, data, reply, flags); }\n"
+        "    virtual status_t onTransact(uint32_t code, const Parcel& data, Parcel* reply, uint32_t flags = 0) { (void)code; (void)data; (void)reply; (void)flags; return OK; }\n};\n}\n",
+        encoding="utf-8",
+    )
+    (inc / "binder" / "IServiceManager.h").write_text(
+        "#pragma once\n#include <binder/IBinder.h>\nnamespace android {\n"
+        "class IServiceManager : public virtual RefBase {\npublic:\n"
+        "    sp<IBinder> checkService(const String16&) const { return nullptr; }\n"
+        "    status_t addService(const String16&, const sp<IBinder>&, bool = false, int = 0) { return OK; }\n"
+        "    enum { DUMP_FLAG_PRIORITY_DEFAULT = 0 };\n};\n"
+        "inline sp<IServiceManager> defaultServiceManager() { return nullptr; }\n}\n",
+        encoding="utf-8",
+    )
+    (inc / "binder" / "ProcessState.h").write_text(
+        "#pragma once\n#include <utils/RefBase.h>\nnamespace android {\n"
+        "class ProcessState : public virtual RefBase {\npublic:\n"
+        "    static sp<ProcessState> self() { return new ProcessState(); }\n"
+        "    void setThreadPoolMaxThreadCount(size_t) {}\n    void startThreadPool() {}\n};\n}\n",
+        encoding="utf-8",
+    )
+    (inc / "binder" / "IPCThreadState.h").write_text(
+        "#pragma once\nnamespace android {\nclass IPCThreadState {\npublic:\n"
+        "    static IPCThreadState* self() { static IPCThreadState s; return &s; }\n"
+        "    void joinThreadPool(bool = true) {}\n};\n}\n",
+        encoding="utf-8",
+    )
+    sensor_stubs = tmp_path / "host_libsensor_stubs.cpp"
+    sensor_stubs.write_text(
+        "#include <utils/RefBase.h>\n#include <utils/String8.h>\n#include <utils/String16.h>\n#include <android/sensor.h>\n"
+        "struct ASensorEventQueue { void* looper; bool requestAdditionalInfo; };\nnamespace android {\n"
+        "class Sensor { public: const String8& getName() const; int32_t getType() const; bool isWakeUpSensor() const; };\n"
+        "class SensorEventQueue : public ASensorEventQueue, public RefBase { public: virtual ~SensorEventQueue(); int getFd() const; ssize_t read(ASensorEvent*, size_t); void sendAck(const ASensorEvent*, int); status_t enableSensor(Sensor const*) const; status_t disableSensor(Sensor const*) const; status_t setEventRate(Sensor const*, int64_t) const; };\n"
+        "class SensorManager { public: static SensorManager& getInstanceForPackage(const String16&); ssize_t getSensorList(Sensor const* const**); sp<SensorEventQueue> createEventQueue(String8, int); };\n"
+        "const String8& Sensor::getName() const { static String8 s(\"stub\"); return s; }\n"
+        "int32_t Sensor::getType() const { return 0; }\nbool Sensor::isWakeUpSensor() const { return false; }\n"
+        "SensorEventQueue::~SensorEventQueue() = default;\nint SensorEventQueue::getFd() const { return -1; }\n"
+        "ssize_t SensorEventQueue::read(ASensorEvent*, size_t) { return 0; }\nvoid SensorEventQueue::sendAck(const ASensorEvent*, int) {}\n"
+        "status_t SensorEventQueue::enableSensor(Sensor const*) const { return 0; }\n"
+        "status_t SensorEventQueue::disableSensor(Sensor const*) const { return 0; }\n"
+        "status_t SensorEventQueue::setEventRate(Sensor const*, int64_t) const { return 0; }\n"
+        "SensorManager& SensorManager::getInstanceForPackage(const String16&) { static SensorManager m; return m; }\n"
+        "ssize_t SensorManager::getSensorList(Sensor const* const** list) { static const Sensor* e = nullptr; *list = &e; return 0; }\n"
+        "sp<SensorEventQueue> SensorManager::createEventQueue(String8, int) { return nullptr; }\n}\n",
+        encoding="utf-8",
+    )
+    dcc_full_exe = tmp_path / "dccservice_stub_host"
+    r6 = subprocess.run(
+        [gxx, "-std=c++17", "-Wall", "-Wextra", "-O2", f"-I{inc}", str(dcc_path), str(sensor_stubs), "-lpthread", "-ldl", "-o", str(dcc_full_exe)],
+        capture_output=True, text=True,
+    )
+    assert r6.returncode == 0, f"Full dccservice_stub.cpp host compile failed:\n{r6.stderr}"
+    r6_run = subprocess.run([str(dcc_full_exe), "--self-test"], capture_output=True, text=True, check=True)
+    assert "[PASS] oww251 dccservice_stub self-test:" in r6_run.stdout
+
+    # 7. Static + shell syntax verification across dcc, sensors, health, composer, bezel, SELinux, nfc conf, diag.sh, X3 rc/json, and grab_hw_touch_logs.sh
+    assert "uint32_t mOnWristState = 0u;" in dcc_src
+    for sw in (
+        "bool mBgHrEnabled = false;",
+        "bool mBgTempEnabled = false;",
+        "bool mBgStressEnabled = false;",
+        "bool mBgSpo2Enabled = false;",
+        "kAssessmentLeadWatchMaxMs = 95000",
+        "stopForegroundMeasurementsLocked",
+        "abortActiveForegroundMeasurements",
+        "applyConfirmedOffbodyState",
+        "if (!sOffbody || !wake) sOffbody = s;",
+        "wantWristDown = wantWristTilt && !displayOff;",
+    ):
+        assert sw in dcc_src, f"Expected v0.4.4 invariant {sw} in dccservice_stub.cpp"
+    assert "hdr.version >= 3u" in dcc_src
+    assert "bool enSemHrv = false;" in dcc_src and "bool enSemStress = false;" in dcc_src
+    assert "ensureConnectedLocked()" in dcc_src[dcc_src.index("bool disable("):dcc_src.index("bool disable(") + 450]
+    for readonly_case in ("case kMcuMsgHrStatsReq:", "case kMcuMsgCombinedStatsReq:", "case kMcuMsgTempDetailReq:"):
+        c_idx = dcc_src.index(readonly_case)
+        c_end = dcc_src.index("return true;", c_idx)
+        c_blk = dcc_src[c_idx:c_end]
+        assert "mHrOneShotPending = true" not in c_blk
+        assert "mTempOneShotPending = true" not in c_blk
+
+    assert "readCurrentProfileUncached" in health_src
+    assert "isInternalSamsungBioRawSensor" in sens_src
+    assert "mVendorHrHandle" in sens_src
+    assert "ev.u.data[5] = 4.0f;" in sens_src
+
+    se_py = SELINUX_SCRIPT.read_text(encoding="utf-8")
+    assert "(allow hal_sensors_default sysfs_ski_display_writable (file (read open getattr)))" in se_py
+    assert "(allow hal_sensors_default sysfs_ski_display_readable (dir (search read open getattr)))" in se_py
+
+    nfc_conf = (OVERLAY_DIR / "libnfc-nci.conf").read_text(encoding="utf-8")
+    assert "SCREEN_OFF_POWER_STATE=0" in nfc_conf
+    assert "SCREEN_OFF_POWER_STATE=1" not in nfc_conf
+
+    comp_src = (BRIDGES_DIR / "composer_drm_bridge" / "composer_drm_bridge.cpp").read_text(encoding="utf-8")
+    assert "applyScreenOffCpuProfileLocked(displayOn);" in comp_src
+    assert "/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq" in comp_src
+    assert "/dev/cpuset/top-app/cpus" in comp_src
+
+    bezel_src = (BRIDGES_DIR / "bezel_daemon" / "gw_bezel_daemon.cpp").read_text(encoding="utf-8")
+    assert "int displayDirWd = -1;" in bezel_src
+    assert "inotify_rm_watch(inotifyFd, displayDirWd)" in bezel_src
+
+    diag_path = OVERLAY_DIR / "gw_oww251_diag.sh"
+    diag_txt = diag_path.read_text(encoding="utf-8")
+    assert subprocess.run(["sh", "-n", str(diag_path)], capture_output=True, text=True).returncode == 0
+    for must_have in (
+        "/data/system/.gw_nfc_initial_enabled",
+        'deviceidle whitelist "-${pkg}"',
+        "wifi_scan_always_enabled 0",
+        "ble_scan_always_enabled 0",
+        "device_idle_constants",
+        "light_after_inactive_to=45000",
+        "motion_inactive_to=0",
+        "pm grant com.heytap.wearable.healthassessment android.permission.BODY_SENSORS",
+        "pm grant com.heytap.wearable.research android.permission.BODY_SENSORS",
+        "pm grant com.heytap.wearable.ecg android.permission.BODY_SENSORS",
+        "sleep 1800",
+    ):
+        assert must_have in diag_txt, f"Missing {must_have} in gw_oww251_diag.sh"
+    # Native UX & future-OTA cleanliness invariants: no hardcoded third-party app bans or global A-GPS disable
+    assert "+com.gwadvanced.logrecorder" not in diag_txt
+    assert "+com.gwadvanced.keyremap" not in diag_txt
+    assert "tv.danmaku.bili" not in diag_txt
+    assert "assisted_gps_enabled 0" not in diag_txt
+    assert "network_recommendations_enabled 0" not in diag_txt
+
+    x3_rc = (REPO_ROOT / "porting" / "oppo-watch-x3-cn" / "overlay_files" / "gw_oww261_port_a318.rc").read_text(encoding="utf-8")
+    for svc in ("vendor.health-samsung", "vendor.secure_element_hal_service", "DM-daemon", "vendor.samsung.hardware.hyper-default"):
+        assert f"service {svc} /system/bin/true" in x3_rc
+        assert f"stop {svc}" in x3_rc
+    for keep_svc in ("ril-daemon", "cpboot-daemon"):
+        assert f"service {keep_svc}" not in x3_rc and f"stop {keep_svc}" not in x3_rc
+    assert 'write /proc/sys/kernel/printk "3 4 1 3"' in x3_rc
+    assert "persist.sys.oplus.StatsUpload false" in x3_rc
+    assert "restart adbd" not in x3_rc
+
+    x3_cfg = json.loads((REPO_ROOT / "porting" / "oppo-watch-x3-cn" / "preadapt_config_a318.json").read_text(encoding="utf-8"))
+    for prop_path in ("system/etc/prop.default", "system/build.prop"):
+        sk = x3_cfg["partitions"]["system"]["prop_patches"][prop_path]["set_keys"]
+        assert sk["wifi.supplicant_scan_interval"] == "180"
+        assert sk["vendor.perf.iop_v3.enable"] == "false"
+        assert sk["ro.vendor.qti.sys.fw.use_trim_settings"] == "false"
+        assert sk["persist.sys.oplus.StatsUpload"] == "false"
+
+    grab_path = PORT_DIR / "scripts" / "grab_hw_touch_logs.sh"
+    grab_txt = grab_path.read_text(encoding="utf-8")
+    assert subprocess.run(["sh", "-n", str(grab_path)], capture_output=True, text=True).returncode == 0
+    for diag_cmd in ("dumpsys deviceidle", "dumpsys batterystats --charged", "dumpsys alarm", "dumpsys sensorservice", "wakeup_sources"):
+        assert diag_cmd in grab_txt

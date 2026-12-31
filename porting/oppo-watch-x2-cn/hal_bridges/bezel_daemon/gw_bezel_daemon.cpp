@@ -3299,13 +3299,37 @@ int main(int argc, char** argv) {
     int sspHotkeyFd = -1;
     bool sspHotkeyGrabbed = false;
 
-    // Zero-CPU inotify watch for /dev/.oww251_display_off transitions
+    // Zero-CPU inotify watch for /dev/.oww251_display_off transitions.
+    // Watch /dev (IN_CREATE|IN_MOVED_TO) ONLY while the file does not exist yet
+    // (boot race before composer_drm_bridge creates it), then immediately remove
+    // the directory watch once the direct file watch attaches so unrelated /dev
+    // traffic never wakes the daemon.
     int inotifyFd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     int displayWatchWd = -1;
+    int displayDirWd = -1;
     auto ensureDisplayWatch = [&]() {
         if (inotifyFd < 0 || displayWatchWd >= 0) return;
         displayWatchWd = inotify_add_watch(inotifyFd, kDisplayOffPath,
-                                           IN_CLOSE_WRITE | IN_MODIFY | IN_DELETE_SELF);
+                                           IN_CLOSE_WRITE | IN_MODIFY | IN_ATTRIB |
+                                           IN_DELETE_SELF | IN_MOVE_SELF);
+        if (displayWatchWd >= 0) {
+            if (displayDirWd >= 0) {
+                (void)inotify_rm_watch(inotifyFd, displayDirWd);
+                displayDirWd = -1;
+            }
+            return;
+        }
+        if (displayDirWd < 0) {
+            displayDirWd = inotify_add_watch(inotifyFd, "/dev", IN_CREATE | IN_MOVED_TO);
+            // Close TOCTOU window if composer created the file right before watching /dev.
+            displayWatchWd = inotify_add_watch(inotifyFd, kDisplayOffPath,
+                                               IN_CLOSE_WRITE | IN_MODIFY | IN_ATTRIB |
+                                               IN_DELETE_SELF | IN_MOVE_SELF);
+            if (displayWatchWd >= 0 && displayDirWd >= 0) {
+                (void)inotify_rm_watch(inotifyFd, displayDirWd);
+                displayDirWd = -1;
+            }
+        }
     };
     ensureDisplayWatch();
     bool lastDisplayOff = readDisplayOffFile();
@@ -3403,7 +3427,8 @@ int main(int argc, char** argv) {
 
     while (gRunning.load(std::memory_order_acquire)) {
         const int64_t nowMs = monotonicMs();
-        if ((bezelFd < 0 || touchScrFd < 0 || gpioKeysFd < 0 || powerKeysFd < 0 || displayWatchWd < 0) &&
+        if ((bezelFd < 0 || touchScrFd < 0 || gpioKeysFd < 0 || powerKeysFd < 0 ||
+             (displayWatchWd < 0 && displayDirWd < 0)) &&
             (nowMs - lastProbeMs) >= 1000) {
             lastProbeMs = nowMs;
             ensureDisplayWatch();
@@ -3464,7 +3489,8 @@ int main(int argc, char** argv) {
 
         // Zero idle CPU wakeups: block indefinitely (-1) whenever devices are open and idle!
         int timeoutMs = -1;
-        if (bezelFd < 0 || touchScrFd < 0 || gpioKeysFd < 0 || powerKeysFd < 0) {
+        if (bezelFd < 0 || touchScrFd < 0 || gpioKeysFd < 0 || powerKeysFd < 0 ||
+            (displayWatchWd < 0 && displayDirWd < 0)) {
             timeoutMs = 1000;
         }
         if (ctrl.needsFastTick()) {
@@ -3489,21 +3515,35 @@ int main(int argc, char** argv) {
         const int64_t evNowMs = monotonicMs();
 
         if (inotifyIdx >= 0 && (pfds[inotifyIdx].revents & POLLIN)) {
-            char ibuf[256];
+            alignas(struct inotify_event) char ibuf[1024];
+            bool relevantDisplayEv = false;
             for (;;) {
                 ssize_t ir = read(inotifyFd, ibuf, sizeof(ibuf));
                 if (ir <= 0) break;
                 size_t off = 0;
                 while (off + sizeof(struct inotify_event) <= static_cast<size_t>(ir)) {
                     const auto* ie = reinterpret_cast<const struct inotify_event*>(ibuf + off);
-                    if (ie->mask & (IN_DELETE_SELF | IN_IGNORED)) {
-                        displayWatchWd = -1;
+                    if (displayWatchWd >= 0 && ie->wd == displayWatchWd) {
+                        relevantDisplayEv = true;
+                        if (ie->mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED)) {
+                            displayWatchWd = -1;
+                        }
+                    } else if (displayDirWd >= 0 && ie->wd == displayDirWd) {
+                        if (ie->mask & IN_IGNORED) {
+                            displayDirWd = -1;
+                        } else if (ie->len > 0 && std::strcmp(ie->name, ".oww251_display_off") == 0) {
+                            relevantDisplayEv = true;
+                        }
                     }
                     off += sizeof(struct inotify_event) + ie->len;
                 }
             }
-            ensureDisplayWatch();
-            handleDisplayStateSync(evNowMs);
+            if (relevantDisplayEv || displayWatchWd < 0) {
+                ensureDisplayWatch();
+                if (relevantDisplayEv) {
+                    handleDisplayStateSync(evNowMs);
+                }
+            }
         }
 
         if (touchScrIdx >= 0) {

@@ -46,6 +46,7 @@
 #include <hidl/HidlTransportSupport.h>
 #include <log/log.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
@@ -53,6 +54,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -770,6 +772,47 @@ static void notifyDccAfeEcgActive(bool active) {
     notifyDccEvent(kDccEventTypeAfeEcgActive, static_cast<uint8_t>(active ? 1u : 0u));
 }
 
+// BEGIN GW_V044_HOST_TESTABLE_SENSOR_FILTER
+static constexpr const char* kSensorsDisplayOffGuardPath = "/dev/.oww251_display_off";
+// 120s bio safety cap gives full headroom for 60s Health Checkup (finger-placement wait + 60s ECG/PWV)
+// while still auto-reclaiming leaked listeners if an app dies without unregistering.
+static constexpr int64_t kVirtualBioSensorMaxDurationNs = 120LL * 1000000000LL;
+static constexpr int64_t kVirtualCompassMaxDurationNs = 300LL * 1000000000LL;    // 5 min max continuous Compass
+
+static bool isSensorsDisplayOffGuardActive() {
+    int fd = open(kSensorsDisplayOffGuardPath, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char ch = '0';
+    const ssize_t nr = read(fd, &ch, 1);
+    close(fd);
+    return (nr == 1 && ch == '1');
+}
+
+// Filters internal raw Samsung BioActive AFE4510S / electrode diagnostic channels out of public
+// getSensorsList() so ColorOS apps scanning Sensor.TYPE_ALL cannot accidentally power on raw
+// PPG/ECG/BIA/EDA LEDs & electrodes behind SensorHubBridge's back. Internal handles are still
+// captured by oww_sensors_bridge to back virtual OPPO ECG (0x110b4) and PPG Raw (0x110a9/ab/ae).
+static bool isInternalSamsungBioRawSensor(int32_t type, const std::string& typeAsString) {
+    if (type == kSamsungEcgSensorType) return true;
+    return typeAsString == "com.samsung.sensor.ecg" ||
+           typeAsString == "com.samsung.sensor.hr_raw" ||
+           typeAsString == "com.samsung.sensor.ppg" ||
+           typeAsString == "com.samsung.sensor.bia" ||
+           typeAsString == "com.samsung.sensor.eda" ||
+           typeAsString == "com.samsung.sensor.mfm";
+}
+
+static bool shouldAutoShutoffVirtualSensor(bool displayOff, int64_t activeDurationNs, int64_t maxDurationNs) {
+    if (displayOff) return true;
+    return (maxDurationNs > 0 && activeDurationNs >= maxDurationNs);
+}
+// END GW_V044_HOST_TESTABLE_SENSOR_FILTER
+
+static int64_t sensorsSteadyNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 static V2_1::SensorInfo makeVirtualOppoEcgSensorInfo() {
     V2_1::SensorInfo info{};
     info.sensorHandle = kVirtualOppoEcgHandle;
@@ -967,6 +1010,40 @@ struct SamsungEcgStreamState {
     uint32_t frameSeq = 0;
     uint32_t startupGuardPackets = 0;
     int lastNotifiedLeadOn = -1;
+    // Lockstep 250 Hz embedded PPG state synchronized with ECG frameSeq for HeyResearch PwvDataBuilder
+    uint32_t lastBatchStartFrame = 0;
+    size_t lastEmittedSamples = 0;
+    bool ppgCarryValid = false;
+    float ppgCarryG = 0.0f;
+    float ppgCarryIr = 0.0f;
+    float ppgCarryR = 0.0f;
+    int64_t ppgCarryTsNs = 0;
+    bool ppgHasPrev = false;
+    float ppgPrevG = 0.0f;
+    float ppgPrevIr = 0.0f;
+    float ppgPrevR = 0.0f;
+    bool ppgHasValidWord = false;
+    float ppgLastG = 0.0f;
+    float ppgLastIr = 0.0f;
+    float ppgLastR = 0.0f;
+
+    void resetPpgStream() {
+        lastBatchStartFrame = 0;
+        lastEmittedSamples = 0;
+        ppgCarryValid = false;
+        ppgCarryG = 0.0f;
+        ppgCarryIr = 0.0f;
+        ppgCarryR = 0.0f;
+        ppgCarryTsNs = 0;
+        ppgHasPrev = false;
+        ppgPrevG = 0.0f;
+        ppgPrevIr = 0.0f;
+        ppgPrevR = 0.0f;
+        ppgHasValidWord = false;
+        ppgLastG = 0.0f;
+        ppgLastIr = 0.0f;
+        ppgLastR = 0.0f;
+    }
 
     void reset() {
         leadOnEstablished = false;
@@ -975,19 +1052,30 @@ struct SamsungEcgStreamState {
         carryTsNs = 0;
         startupGuardPackets = 0;
         lastNotifiedLeadOn = -1;
+        resetPpgStream();
     }
 };
 
 struct ParsedSamsungEcgPacket {
     bool leadOn = false;
     bool railSaturated = false;
+    bool hasEmbeddedPpg = false;
     uint8_t rawLeadOffByte = 0xFFu;
     uint8_t countFlag = 0u;
     uint8_t accuracy = 0u;
     int32_t adcOffset = 0;
     size_t sample250Count = 0u;
     float oppoSamples250[5] = {};
+    int32_t embeddedPpgWords[6] = {};
 };
+
+static inline float clampPpgAdc24(double val) {
+    if (!std::isfinite(val)) return 0.0f;
+    // Stay strictly inside +-2^23 (-8388608..8388607) so libpwvLib.so ppgoverflowflag never false-trips.
+    if (val > 8388607.0) val = 8388607.0;
+    if (val < -8388607.0) val = -8388607.0;
+    return static_cast<float>(std::round(val));
+}
 
 static ParsedSamsungEcgPacket decodeSamsungEcgPacketV1(const uint8_t pkt[128]) {
     ParsedSamsungEcgPacket res{};
@@ -997,6 +1085,11 @@ static ParsedSamsungEcgPacket decodeSamsungEcgPacketV1(const uint8_t pkt[128]) {
     res.countFlag = pkt[61];
     res.accuracy = pkt[108];
     res.adcOffset = readLeInt32(pkt + 116);
+
+    for (size_t i = 0; i < 6u; ++i) {
+        res.embeddedPpgWords[i] = readLeInt32(pkt + 64u + i * 4u);
+        if (res.embeddedPpgWords[i] != 0) res.hasEmbeddedPpg = true;
+    }
 
     double rawMv[10] = {};
     const size_t rawCount = (res.countFlag != 0u) ? 10u : 5u;
@@ -1027,18 +1120,21 @@ static void translateSamsungEcgPacketToOppo(const uint8_t pkt[128],
                                             int64_t tsNs,
                                             SamsungEcgStreamState* state,
                                             std::vector<V2_1::Event>* out,
-                                            ParsedSamsungEcgPacket* outParsed = nullptr) {
+                                            ParsedSamsungEcgPacket* outParsed = nullptr,
+                                            bool waitForEmbeddedPpg = false) {
     if (!pkt || !state || !out) return;
     const ParsedSamsungEcgPacket parsed = decodeSamsungEcgPacketV1(pkt);
     if (outParsed) *outParsed = parsed;
+    state->lastEmittedSamples = 0u;
 
     if (!parsed.leadOn) {
-        // HeyEcg EcgMeasureManager.k() resets mIsLeadOnReady (C=false) on every state=2 lead-off event,
-        // so clear leadOnEstablished + carryValid + startupGuardPackets to emit a fresh size=0 handshake
-        // when finger returns.
+        // HeyEcg EcgMeasureManager.k() & HeyResearch PwvSensorReader reset lead-on state on every
+        // state=2 lead-off event, so clear both ECG and PPG stream state to emit a fresh size=0
+        // handshake when the finger returns.
         state->leadOnEstablished = false;
         state->carryValid = false;
         state->startupGuardPackets = 0u;
+        state->resetPpgStream();
         V2_1::Event ev{};
         ev.timestamp = tsNs;
         ev.sensorHandle = kVirtualOppoEcgHandle;
@@ -1046,24 +1142,29 @@ static void translateSamsungEcgPacketToOppo(const uint8_t pkt[128],
         ev.u.data[0] = 2.0f;  // state = 2 (lead-off)
         ev.u.data[1] = 0.0f;  // leadOn = 0
         ev.u.data[2] = 0.0f;  // size = 0
-        writeRawU32AsFloat(&ev.u.data[7], state->frameSeq++);
+        writeRawU32AsFloat(&ev.u.data[7], state->frameSeq);
+        state->frameSeq += 2u;
         out->push_back(ev);
         return;
     }
 
     // Hold off emitting the initial lead-on handshake & sample #0 if AFE4510S is still
-    // discharging its enable saturation rail (+-1,012,074 counts) during the first <= 200 ms.
-    if (!state->leadOnEstablished && parsed.railSaturated &&
+    // discharging its enable saturation rail (+-1,012,074 counts) or waiting for embedded PPG
+    // words during 60s Checkup warmup (strictly bounded to <= 200 ms so ECG never hangs).
+    if (!state->leadOnEstablished &&
+        (parsed.railSaturated || (waitForEmbeddedPpg && !parsed.hasEmbeddedPpg)) &&
         state->startupGuardPackets < kEcgMaxStartupGuardPackets) {
         ++state->startupGuardPackets;
         return;
     }
 
-    // CRITICAL HeyEcg EcgMeasureManager.onSensorChanged (0x17ed8a..0x17f02a) requirement:
+    // CRITICAL HeyEcg EcgMeasureManager.onSensorChanged (0x17ed8a..0x17f02a) & HeyResearch PwvSensorReader:
     //   Before EcgMeasureManager.r (int[] mReceiveData) is allocated, any event with size > 0 crashes
     //   with UninitializedPropertyAccessException("mReceiveData")! Allocation of new int[2] and
-    //   sendEmptyMessage(2600) ("finger detected, start 30s countdown") ONLY happen on an initial
-    //   {state=1.0f, leadOn=1.0f, size=0.0f} event whenever C == false.
+    //   sendEmptyMessage(2600) ("finger detected, start countdown") ONLY happen on an initial
+    //   {state=1.0f, leadOn=1.0f, size=0.0f} event whenever leadOnEstablished == false.
+    //   PwvSensorReader also flips c=true on this first lead==1 event WITHOUT calling PwvDataBuilder.q(),
+    //   so do NOT increment frameSeq here — sample #0 of the first size=2 batch starts at frameSeq.
     if (!state->leadOnEstablished) {
         V2_1::Event hs{};
         hs.timestamp = (tsNs > 4000000LL) ? (tsNs - 4000000LL) : tsNs;
@@ -1071,11 +1172,12 @@ static void translateSamsungEcgPacketToOppo(const uint8_t pkt[128],
         hs.sensorType = static_cast<V2_1::SensorType>(kOppoEcgSensorType);
         hs.u.data[0] = 1.0f;  // state = 1 (lead-on ready)
         hs.u.data[1] = 1.0f;  // leadOn = 1
-        hs.u.data[2] = 0.0f;  // size = 0 (allocates mReceiveData[2] & triggers msg 2600)
-        writeRawU32AsFloat(&hs.u.data[7], state->frameSeq++);
+        hs.u.data[2] = 0.0f;  // size = 0 (allocates mReceiveData[2] & sets PwvSensorReader.c=true)
+        writeRawU32AsFloat(&hs.u.data[7], state->frameSeq);
         out->push_back(hs);
         state->leadOnEstablished = true;
         state->carryValid = false;
+        state->resetPpgStream();
     }
 
     // Assemble 250 Hz stream (5 samples per 20 ms = 4 ms sample interval) into uniform 2-sample
@@ -1095,6 +1197,7 @@ static void translateSamsungEcgPacketToOppo(const uint8_t pkt[128],
         ++total;
     }
 
+    state->lastBatchStartFrame = state->frameSeq;
     size_t pos = 0u;
     while (pos + 2u <= total) {
         V2_1::Event ev{};
@@ -1103,12 +1206,17 @@ static void translateSamsungEcgPacketToOppo(const uint8_t pkt[128],
         ev.sensorType = static_cast<V2_1::SensorType>(kOppoEcgSensorType);
         ev.u.data[0] = 1.0f;  // state = 1 (measuring / lead-on)
         ev.u.data[1] = 1.0f;  // leadOn = 1
-        ev.u.data[2] = 2.0f;  // uniform 2-sample batch for OWW251 (devicesHwVersion=5)
+        ev.u.data[2] = 2.0f;  // uniform 2-sample batch for OWW251/OWW261 (devicesHwVersion>=5)
         ev.u.data[3] = streamSamples[pos];
         ev.u.data[4] = streamSamples[pos + 1u];
-        writeRawU32AsFloat(&ev.u.data[7], state->frameSeq++);
+        // Verified against X3 HeyResearch PwvDataBuilder.q() & PwvSensorReader.onSensorChanged:
+        // PwvDataBuilder.q() appends frame and frame+1 for a size=2 batch, and PwvSensorReader
+        // tracks ECG frame continuity with step=2, so frameSeq MUST advance by +2 per size=2 event!
+        writeRawU32AsFloat(&ev.u.data[7], state->frameSeq);
+        state->frameSeq += 2u;
         out->push_back(ev);
         pos += 2u;
+        state->lastEmittedSamples += 2u;
     }
     if (pos < total) {
         state->carryValid = true;
@@ -1118,47 +1226,137 @@ static void translateSamsungEcgPacketToOppo(const uint8_t pkt[128],
 }
 
 // Extracts real synchronized AFE4510S PPG channels embedded in bytes [64..87] of the 128-byte
-// Samsung ECG v1 packet (6 x int32_t LE hardware ADC words), enabling HeyResearch PwvSensorReader
-// to receive live hardware ECG + PPG without concurrently opening vendor com.samsung.sensor.hr_raw
-// (handle 18) on the same AFE4510S chip (which previously triggered CHUB "[ECG]E Mode:3" fault spam
-// and Nanohub Silent Reset during the 60s Health Checkup).
+// Samsung ECG v1 packet (6 x int32_t LE hardware ADC words), emitting 250 Hz PPG-G0 (0x110a9),
+// PPG-IR0 (0x110ab), and PPG-R0 (0x110ae) in exact 1-to-1 frame lockstep with ECG for HeyResearch
+// PwvDataBuilder without opening vendor com.samsung.sensor.hr_raw (which triggers AFE4510S Mode:3
+// fault & Nanohub Silent Reset).
+//
+// Verified byte-for-byte against X3 HeyResearch PwvDataBuilder.s() (G0), .t() (IR0), and .n():
+//   - values[0]: discarded status float
+//   - values[1..4]: ppg_pd1..ppg_pd4 (libpwvLib.so ppg_online_process averages (pd1+pd2+pd3+pd4)/4)
+//   - values[5]: skipCount float — MUST be 4.0f so PwvDataBuilder.t() (PPG-IR0) skips values[6..9]
+//     and values[10] to read raw int32 frame at values[11] (leaving values[5]==0 read values[7]==0!)
+//   - values[11]: raw int32 frame index matching ECG PwvDataBuilder.e[i] == j[i] == o[i] for every i.
 static void extractEmbeddedPpgFromSamsungEcgPacket(const uint8_t pkt[128],
                                                    int64_t tsNs,
                                                    bool g0On,
                                                    bool ir0On,
                                                    bool r0On,
-                                                   uint32_t* ppgFrameSeq,
+                                                   SamsungEcgStreamState* state,
                                                    std::vector<V2_1::Event>* out) {
-    if (!pkt || !ppgFrameSeq || !out) return;
+    if (!pkt || !state || !out) return;
     if (!g0On && !ir0On && !r0On) return;
+    if (!state->leadOnEstablished || state->lastEmittedSamples == 0u) return;
 
     int32_t w[6] = {0, 0, 0, 0, 0, 0};
+    int32_t firstNonZero = 0;
     bool anyNonZero = false;
     for (size_t i = 0; i < 6u; ++i) {
         w[i] = readLeInt32(pkt + 64u + i * 4u);
-        if (w[i] != 0) anyNonZero = true;
+        if (w[i] != 0) {
+            if (!anyNonZero) firstNonZero = w[i];
+            anyNonZero = true;
+        }
     }
-    if (!anyNonZero) return;
 
-    const uint32_t seq = (*ppgFrameSeq)++;
-    auto emit = [&](int32_t handle, int32_t type, int32_t chA, int32_t chB) {
+    float gA = 0.0f, gB = 0.0f;
+    float irA = 0.0f, irB = 0.0f;
+    float rA = 0.0f, rB = 0.0f;
+    if (anyNonZero) {
+        const int32_t rawGa = (w[0] != 0) ? w[0] : ((w[3] != 0) ? w[3] : firstNonZero);
+        const int32_t rawGb = (w[3] != 0) ? w[3] : rawGa;
+        const int32_t rawIra = (w[1] != 0) ? w[1] : ((w[4] != 0) ? w[4] : firstNonZero);
+        const int32_t rawIrb = (w[4] != 0) ? w[4] : rawIra;
+        const int32_t rawRa = (w[2] != 0) ? w[2] : ((w[5] != 0) ? w[5] : firstNonZero);
+        const int32_t rawRb = (w[5] != 0) ? w[5] : rawRa;
+        gA = clampPpgAdc24(rawGa);
+        gB = clampPpgAdc24(rawGb);
+        irA = clampPpgAdc24(rawIra);
+        irB = clampPpgAdc24(rawIrb);
+        rA = clampPpgAdc24(rawRa);
+        rB = clampPpgAdc24(rawRb);
+        state->ppgHasValidWord = true;
+        state->ppgLastG = gB;
+        state->ppgLastIr = irB;
+        state->ppgLastR = rB;
+    } else if (state->ppgHasValidWord) {
+        // Hold last real hardware ADC sample across a single dropped-word packet so frame lockstep
+        // (e[i] == j[i] == o[i]) is never broken mid-exam.
+        gA = gB = state->ppgLastG;
+        irA = irB = state->ppgLastIr;
+        rA = rB = state->ppgLastR;
+    } else {
+        // Strictly never fabricate PPG vitals if hardware has emitted zero optical ADC words.
+        return;
+    }
+
+    auto interp5 = [](bool hasPrev, float prevTail, float a, float b, float dst[5]) {
+        const float p0 = hasPrev ? prevTail : a;
+        dst[0] = clampPpgAdc24(0.6 * p0 + 0.4 * a);
+        dst[1] = clampPpgAdc24(0.2 * p0 + 0.8 * a);
+        dst[2] = a;
+        dst[3] = clampPpgAdc24(0.5 * a + 0.5 * b);
+        dst[4] = b;
+    };
+
+    float g5[5], ir5[5], r5[5];
+    interp5(state->ppgHasPrev, state->ppgPrevG, gA, gB, g5);
+    interp5(state->ppgHasPrev, state->ppgPrevIr, irA, irB, ir5);
+    interp5(state->ppgHasPrev, state->ppgPrevR, rA, rB, r5);
+    state->ppgPrevG = gB;
+    state->ppgPrevIr = irB;
+    state->ppgPrevR = rB;
+    state->ppgHasPrev = true;
+
+    float streamG[6], streamIr[6], streamR[6];
+    int64_t streamTs[6];
+    size_t total = 0u;
+    if (state->ppgCarryValid) {
+        streamG[total] = state->ppgCarryG;
+        streamIr[total] = state->ppgCarryIr;
+        streamR[total] = state->ppgCarryR;
+        streamTs[total] = state->ppgCarryTsNs;
+        ++total;
+        state->ppgCarryValid = false;
+    }
+    for (size_t j = 0; j < 5u; ++j) {
+        streamG[total] = g5[j];
+        streamIr[total] = ir5[j];
+        streamR[total] = r5[j];
+        streamTs[total] = tsNs + static_cast<int64_t>(j) * 4000000LL;
+        ++total;
+    }
+
+    const size_t emitCount = (state->lastEmittedSamples <= total) ? state->lastEmittedSamples : total;
+    auto emitSample = [&](int32_t handle, int32_t type, int64_t sampleTs, float val, uint32_t frameIdx) {
         V2_1::Event ev{};
-        ev.timestamp = tsNs;
+        ev.timestamp = sampleTs;
         ev.sensorHandle = handle;
         ev.sensorType = static_cast<V2_1::SensorType>(type);
-        const float fa = static_cast<float>(chA);
-        const float fb = (chB != 0) ? static_cast<float>(chB) : fa;
-        ev.u.data[0] = fa;
-        ev.u.data[1] = fb;
-        ev.u.data[2] = fa;
-        ev.u.data[3] = fb;
-        ev.u.data[4] = fa;
-        writeRawU32AsFloat(&ev.u.data[11], seq);
+        ev.u.data[0] = 0.0f;  // skipped by PwvDataBuilder.s()/t()
+        ev.u.data[1] = val;   // pd1
+        ev.u.data[2] = val;   // pd2
+        ev.u.data[3] = val;   // pd3
+        ev.u.data[4] = val;   // pd4
+        ev.u.data[5] = 4.0f;  // skipCount=4 so PwvDataBuilder.t() (PPG-IR0) reads frame at values[11]
+        writeRawU32AsFloat(&ev.u.data[11], frameIdx);
         out->push_back(ev);
     };
-    if (g0On) emit(kVirtualOppoPpgG0Handle, kOppoPpgRawG0SensorType, w[0], w[3]);
-    if (ir0On) emit(kVirtualOppoPpgIr0Handle, kOppoPpgRawIr0SensorType, w[1], w[4]);
-    if (r0On) emit(kVirtualOppoPpgR0Handle, kOppoPpgRawR0SensorType, w[2], w[5]);
+
+    for (size_t k = 0; k < emitCount; ++k) {
+        const uint32_t frameIdx = state->lastBatchStartFrame + static_cast<uint32_t>(k);
+        if (g0On) emitSample(kVirtualOppoPpgG0Handle, kOppoPpgRawG0SensorType, streamTs[k], streamG[k], frameIdx);
+        if (ir0On) emitSample(kVirtualOppoPpgIr0Handle, kOppoPpgRawIr0SensorType, streamTs[k], streamIr[k], frameIdx);
+        if (r0On) emitSample(kVirtualOppoPpgR0Handle, kOppoPpgRawR0SensorType, streamTs[k], streamR[k], frameIdx);
+    }
+
+    if (emitCount < total) {
+        state->ppgCarryValid = true;
+        state->ppgCarryG = streamG[emitCount];
+        state->ppgCarryIr = streamIr[emitCount];
+        state->ppgCarryR = streamR[emitCount];
+        state->ppgCarryTsNs = streamTs[emitCount];
+    }
 }
 
 static void convertHidlEventToAidl(const V2_1::Event& src, AidlSensorEvent* dst) {
@@ -1474,8 +1672,12 @@ public:
                        mVirtualPpgR0Active.load(std::memory_order_acquire) ||
                        mVendorHrRawDirectActive.load(std::memory_order_acquire);
             };
+            const int64_t nowNs = sensorsSteadyNs();
             if (isVirtualOppoPpgHandle(sensorHandle)) {
                 handledVirtualOrShared = true;
+                const bool wasAnyPpg = mVirtualPpgG0Active.load(std::memory_order_acquire) ||
+                                       mVirtualPpgIr0Active.load(std::memory_order_acquire) ||
+                                       mVirtualPpgR0Active.load(std::memory_order_acquire);
                 if (sensorHandle == kVirtualOppoPpgG0Handle) {
                     mVirtualPpgG0Active.store(enabled, std::memory_order_release);
                 } else if (sensorHandle == kVirtualOppoPpgIr0Handle) {
@@ -1487,6 +1689,12 @@ public:
                 const bool wantPpg = mVirtualPpgG0Active.load(std::memory_order_acquire) ||
                                      mVirtualPpgIr0Active.load(std::memory_order_acquire) ||
                                      mVirtualPpgR0Active.load(std::memory_order_acquire);
+                if (wantPpg && !wasAnyPpg) {
+                    mVirtualPpgStartNs = nowNs;
+                } else if (!wantPpg) {
+                    mVirtualPpgStartNs = 0;
+                    mEcgStreamState.resetPpgStream();
+                }
                 ALOGI("Virtual OPPO PPG raw (handle=0x%x) activate(%d) -> vendorHrRaw=%d want=%d ecgOwnsAfe=%d",
                       sensorHandle, enabled ? 1 : 0, mVendorHrRawHandle, wantPpg ? 1 : 0, ecgOwnsAfe ? 1 : 0);
                 if (mVendorHrRawHandle < 0) {
@@ -1508,9 +1716,22 @@ public:
                     mVendorHrRawHwOn = wantVendor;
                     toggles.push_back({mVendorHrRawHandle, wantVendor, &mVendorHrRawHwOn, 0u});
                 }
+            } else if (mVendorHrHandle >= 0 && sensorHandle == mVendorHrHandle) {
+                handledVirtualOrShared = true;
+                mVendorHrDirectActive.store(enabled, std::memory_order_release);
+                const bool wantVendor = !wantEcgNow() && enabled;
+                if (wantVendor != mVendorHrHwOn) {
+                    mVendorHrHwOn = wantVendor;
+                    toggles.push_back({mVendorHrHandle, wantVendor, &mVendorHrHwOn, 0u});
+                }
             } else if (sensorHandle == kVirtualOppoEcgHandle) {
                 handledVirtualOrShared = true;
                 if (mVendorEcgHandle < 0) return V1_0::Result::BAD_VALUE;
+                if (enabled && !mVirtualEcgActive.load(std::memory_order_acquire)) {
+                    mVirtualEcgStartNs = nowNs;
+                } else if (!enabled) {
+                    mVirtualEcgStartNs = 0;
+                }
                 mVirtualEcgActive.store(enabled, std::memory_order_release);
                 mEcgHalfValid = false;
                 mEcgStreamState.reset();
@@ -1520,12 +1741,17 @@ public:
                     notifyLeadOff = true;
                 }
                 const bool wantVendor = wantEcgNow();
-                ALOGI("Virtual OPPO ECG (0x110b4) activate(%d) -> vendor AFE4510 handle=%d want=%d hrRawWasOn=%d",
-                      enabled ? 1 : 0, mVendorEcgHandle, wantVendor ? 1 : 0, mVendorHrRawHwOn ? 1 : 0);
+                ALOGI("Virtual OPPO ECG (0x110b4) activate(%d) -> vendor AFE4510 handle=%d want=%d hrRawWasOn=%d hrWasOn=%d",
+                      enabled ? 1 : 0, mVendorEcgHandle, wantVendor ? 1 : 0, mVendorHrRawHwOn ? 1 : 0, mVendorHrHwOn ? 1 : 0);
                 if (wantVendor != mVendorEcgHwOn) {
                     if (wantVendor) {
                         notifyAfeOnBefore = true;
-                        // Tear down hr_raw (18) BEFORE enabling ECG (17) so AFE4510S never faults.
+                        // Tear down BOTH HEART_RATE (21) and hr_raw (18) BEFORE enabling ECG (17)
+                        // so AFE4510S never triggers CHUB '[ECG]E Mode:3' Silent Reset!
+                        if (mVendorHrHandle >= 0 && mVendorHrHwOn) {
+                            mVendorHrHwOn = false;
+                            toggles.push_back({mVendorHrHandle, false, &mVendorHrHwOn, 40000u});
+                        }
                         if (mVendorHrRawHandle >= 0 && mVendorHrRawHwOn) {
                             mVendorHrRawHwOn = false;
                             toggles.push_back({mVendorHrRawHandle, false, &mVendorHrRawHwOn, 40000u});
@@ -1539,6 +1765,10 @@ public:
                         if (mVendorHrRawHandle >= 0 && wantHrRawNow() && !mVendorHrRawHwOn) {
                             mVendorHrRawHwOn = true;
                             toggles.push_back({mVendorHrRawHandle, true, &mVendorHrRawHwOn, 0u});
+                        }
+                        if (mVendorHrHandle >= 0 && mVendorHrDirectActive.load(std::memory_order_acquire) && !mVendorHrHwOn) {
+                            mVendorHrHwOn = true;
+                            toggles.push_back({mVendorHrHandle, true, &mVendorHrHwOn, 0u});
                         }
                     }
                 }
@@ -1549,6 +1779,10 @@ public:
                 if (wantVendor != mVendorEcgHwOn) {
                     if (wantVendor) {
                         notifyAfeOnBefore = true;
+                        if (mVendorHrHandle >= 0 && mVendorHrHwOn) {
+                            mVendorHrHwOn = false;
+                            toggles.push_back({mVendorHrHandle, false, &mVendorHrHwOn, 40000u});
+                        }
                         if (mVendorHrRawHandle >= 0 && mVendorHrRawHwOn) {
                             mVendorHrRawHwOn = false;
                             toggles.push_back({mVendorHrRawHandle, false, &mVendorHrRawHwOn, 40000u});
@@ -1563,6 +1797,10 @@ public:
                             mVendorHrRawHwOn = true;
                             toggles.push_back({mVendorHrRawHandle, true, &mVendorHrRawHwOn, 0u});
                         }
+                        if (mVendorHrHandle >= 0 && mVendorHrDirectActive.load(std::memory_order_acquire) && !mVendorHrHwOn) {
+                            mVendorHrHwOn = true;
+                            toggles.push_back({mVendorHrHandle, true, &mVendorHrHwOn, 0u});
+                        }
                     }
                 }
             } else if (sensorHandle == kVirtualOppoOrientationHandle) {
@@ -1571,6 +1809,11 @@ public:
                 const bool useAccelMag = (!useRotVec && mVendorAccelHandle >= 0 && mVendorMagHandle >= 0);
                 if (!useRotVec && !useAccelMag) {
                     return V1_0::Result::BAD_VALUE;
+                }
+                if (enabled && !mVirtualOrientationActive.load(std::memory_order_acquire)) {
+                    mVirtualOrientStartNs = nowNs;
+                } else if (!enabled) {
+                    mVirtualOrientStartNs = 0;
                 }
                 mVirtualOrientationActive.store(enabled, std::memory_order_release);
                 if (!enabled) {
@@ -1901,9 +2144,12 @@ private:
         if (st == STATUS_OK && outParcel) {
             AStatus* status = nullptr;
             if (AParcel_readStatusHeader(outParcel, &status) == STATUS_OK && status && AStatus_isOk(status)) {
-                readAidlSensorInfoVector(outParcel, out);
+                std::vector<V2_1::SensorInfo> rawList;
+                readAidlSensorInfoVector(outParcel, &rawList);
                 int32_t foundEcgHandle = -1;
                 int32_t foundHrRawHandle = -1;
+                int32_t foundHrHandle = -1;
+                bool foundHrWakeup = true;
                 int32_t foundRotVecHandle = -1;
                 bool foundRotVecWakeup = true;
                 int32_t foundMagHandle = -1;
@@ -1915,14 +2161,20 @@ private:
                 bool hasOppoPpgG0 = false;
                 bool hasOppoPpgIr0 = false;
                 bool hasOppoPpgR0 = false;
-                for (const auto& info : *out) {
+                out->reserve(rawList.size() + 5u);
+                for (const auto& info : rawList) {
                     const int32_t t = static_cast<int32_t>(info.type);
                     const bool isWakeup = ((info.flags & 1u) != 0u);
                     if (t == kSamsungEcgSensorType || info.typeAsString == "com.samsung.sensor.ecg") {
                         foundEcgHandle = info.sensorHandle;
                     } else if (info.typeAsString == "com.samsung.sensor.hr_raw" ||
-                               info.typeAsString == "com.samsung.sensor.ppg") {
+                               (info.typeAsString == "com.samsung.sensor.ppg" && foundHrRawHandle < 0)) {
                         foundHrRawHandle = info.sensorHandle;
+                    } else if (t == static_cast<int32_t>(V2_1::SensorType::HEART_RATE)) {
+                        if (foundHrHandle < 0 || (foundHrWakeup && !isWakeup)) {
+                            foundHrHandle = info.sensorHandle;
+                            foundHrWakeup = isWakeup;
+                        }
                     } else if (t == static_cast<int32_t>(V2_1::SensorType::ORIENTATION)) {
                         hasOrientation = true;
                     } else if (t == static_cast<int32_t>(V2_1::SensorType::ROTATION_VECTOR)) {
@@ -1949,11 +2201,15 @@ private:
                     } else if (t == kOppoPpgRawR0SensorType) {
                         hasOppoPpgR0 = true;
                     }
+                    if (!isInternalSamsungBioRawSensor(t, info.typeAsString)) {
+                        out->push_back(info);
+                    }
                 }
                 {
                     std::lock_guard<std::mutex> lk(mEcgLock);
                     if (foundEcgHandle >= 0) mVendorEcgHandle = foundEcgHandle;
                     if (foundHrRawHandle >= 0) mVendorHrRawHandle = foundHrRawHandle;
+                    if (foundHrHandle >= 0) mVendorHrHandle = foundHrHandle;
                     if (foundRotVecHandle >= 0) mVendorRotVecHandle = foundRotVecHandle;
                     if (foundMagHandle >= 0) mVendorMagHandle = foundMagHandle;
                     if (foundAccelHandle >= 0) mVendorAccelHandle = foundAccelHandle;
@@ -1986,8 +2242,8 @@ private:
                         kVirtualOppoPpgR0Handle, kOppoPpgRawR0SensorType,
                         "OPPO Virtual PPG Raw R0 (Bridge)", "com.oplus.sensor.ppg_raw_r0"));
                 }
-                ALOGI("getSensorsList: bridged %zu sensors from SM-L705F multihal (vendorHrRaw=%d rotVec=%d mag=%d)",
-                      out->size(), foundHrRawHandle, foundRotVecHandle, foundMagHandle);
+                ALOGI("getSensorsList: bridged %zu sensors from SM-L705F multihal (vendorHrRaw=%d vendorHr=%d rotVec=%d mag=%d)",
+                      out->size(), foundHrRawHandle, foundHrHandle, foundRotVecHandle, foundMagHandle);
             } else {
                 ALOGW("getSensorsList AIDL error: %s", status ? AStatus_getDescription(status) : "null");
             }
@@ -2187,15 +2443,14 @@ private:
             if (mEcgLoggedPackets < 6u) {
                 ++mEcgLoggedPackets;
             }
-            translateSamsungEcgPacketToOppo(fullPkt, pktTs, &mEcgStreamState, out, &parsed);
-            if (!mVendorHrRawHwOn) {
-                const bool g0On = mVirtualPpgG0Active.load(std::memory_order_acquire);
-                const bool ir0On = mVirtualPpgIr0Active.load(std::memory_order_acquire);
-                const bool r0On = mVirtualPpgR0Active.load(std::memory_order_acquire);
-                if (g0On || ir0On || r0On) {
-                    extractEmbeddedPpgFromSamsungEcgPacket(fullPkt, pktTs, g0On, ir0On, r0On,
-                                                           &mPpgFrameSeq, out);
-                }
+            const bool g0On = mVirtualPpgG0Active.load(std::memory_order_acquire);
+            const bool ir0On = mVirtualPpgIr0Active.load(std::memory_order_acquire);
+            const bool r0On = mVirtualPpgR0Active.load(std::memory_order_acquire);
+            const bool needEmbeddedPpg = (!mVendorHrRawHwOn) && (g0On || ir0On || r0On);
+            translateSamsungEcgPacketToOppo(fullPkt, pktTs, &mEcgStreamState, out, &parsed, needEmbeddedPpg);
+            if (needEmbeddedPpg) {
+                extractEmbeddedPpgFromSamsungEcgPacket(fullPkt, pktTs, g0On, ir0On, r0On,
+                                                       &mEcgStreamState, out);
             }
             if (parsed.leadOn) {
                 leadOnLogIdx = mEcgLoggedLeadOnPackets;
@@ -2219,12 +2474,14 @@ private:
             notifyDccEcgLeadState(notifyLeadVal);
         }
         if (logIdx < 6u || (parsed.leadOn && leadOnLogIdx < 6u)) {
-            ALOGI("AFE4510S ECG v1 pkt#%u(on#%u) ts=%lld leadOn=%d(b58=0x%02x) railSat=%d cntFlag=%u acc=%u adcOff=%d s250=[%.0f,%.0f,%.0f,%.0f,%.0f]",
+            ALOGI("AFE4510S ECG v1 pkt#%u(on#%u) ts=%lld leadOn=%d(b58=0x%02x) railSat=%d cntFlag=%u acc=%u adcOff=%d s250=[%.0f,%.0f,%.0f,%.0f,%.0f] ppg64=[%d,%d,%d,%d,%d,%d]",
                   logIdx, leadOnLogIdx, static_cast<long long>(pktTs), parsed.leadOn ? 1 : 0,
                   parsed.rawLeadOffByte, parsed.railSaturated ? 1 : 0, parsed.countFlag,
                   parsed.accuracy, parsed.adcOffset,
                   parsed.oppoSamples250[0], parsed.oppoSamples250[1], parsed.oppoSamples250[2],
-                  parsed.oppoSamples250[3], parsed.oppoSamples250[4]);
+                  parsed.oppoSamples250[3], parsed.oppoSamples250[4],
+                  parsed.embeddedPpgWords[0], parsed.embeddedPpgWords[1], parsed.embeddedPpgWords[2],
+                  parsed.embeddedPpgWords[3], parsed.embeddedPpgWords[4], parsed.embeddedPpgWords[5]);
         }
     }
 
@@ -2384,11 +2641,12 @@ private:
             ev.timestamp = aev.timestamp;
             ev.sensorHandle = handle;
             ev.sensorType = static_cast<V2_1::SensorType>(type);
-            ev.u.data[0] = baseVal;
+            ev.u.data[0] = 0.0f;
             ev.u.data[1] = baseVal;
             ev.u.data[2] = baseVal;
             ev.u.data[3] = baseVal;
             ev.u.data[4] = baseVal;
+            ev.u.data[5] = 4.0f;  // skipCount=4 so PwvDataBuilder.t() reads frame at values[11]
             writeRawU32AsFloat(&ev.u.data[11], seq);
             out->push_back(ev);
         };
@@ -2422,13 +2680,57 @@ private:
                 const int32_t vendorRotVecH = mVendorRotVecHandle;
                 const int32_t vendorMagH = mVendorMagHandle;
                 const int32_t vendorAccelH = mVendorAccelHandle;
-                const bool virtualEcgOn = mVirtualEcgActive.load(std::memory_order_acquire);
+                bool virtualEcgOn = mVirtualEcgActive.load(std::memory_order_acquire);
                 const bool directEcgOn = mVendorEcgDirectActive.load(std::memory_order_acquire);
-                const bool virtualPpgOn = mVirtualPpgG0Active.load(std::memory_order_acquire) ||
-                                          mVirtualPpgIr0Active.load(std::memory_order_acquire) ||
-                                          mVirtualPpgR0Active.load(std::memory_order_acquire);
+                bool virtualPpgOn = mVirtualPpgG0Active.load(std::memory_order_acquire) ||
+                                    mVirtualPpgIr0Active.load(std::memory_order_acquire) ||
+                                    mVirtualPpgR0Active.load(std::memory_order_acquire);
                 const bool directHrRawOn = mVendorHrRawDirectActive.load(std::memory_order_acquire);
-                const bool virtualOrientOn = mVirtualOrientationActive.load(std::memory_order_acquire);
+                bool virtualOrientOn = mVirtualOrientationActive.load(std::memory_order_acquire);
+
+                // Event-driven leaked-listener guard (zero polling threads, zero wakeups when idle):
+                // If HeyEcg, HeyResearch, or HeyCompass leaves a virtual high-power sensor open across
+                // screen-off or past its hard safety duration, shut down the underlying vendor channel cleanly.
+                if (virtualEcgOn || virtualPpgOn || virtualOrientOn) {
+                    const int64_t nowNs = sensorsSteadyNs();
+                    if ((nowNs - mLastVirtualWatchdogCheckNs) >= 1000000000LL) {
+                        mLastVirtualWatchdogCheckNs = nowNs;
+                        const bool dispOff = isSensorsDisplayOffGuardActive();
+                        bool killEcg = false, killPpg = false, killOrient = false;
+                        {
+                            std::lock_guard<std::mutex> lk(mEcgLock);
+                            if (virtualEcgOn && mVirtualEcgStartNs > 0 &&
+                                shouldAutoShutoffVirtualSensor(dispOff, nowNs - mVirtualEcgStartNs, kVirtualBioSensorMaxDurationNs)) {
+                                killEcg = true;
+                            }
+                            if (virtualPpgOn && mVirtualPpgStartNs > 0 &&
+                                shouldAutoShutoffVirtualSensor(dispOff, nowNs - mVirtualPpgStartNs, kVirtualBioSensorMaxDurationNs)) {
+                                killPpg = true;
+                            }
+                            if (virtualOrientOn && mVirtualOrientStartNs > 0 &&
+                                shouldAutoShutoffVirtualSensor(dispOff, nowNs - mVirtualOrientStartNs, kVirtualCompassMaxDurationNs)) {
+                                killOrient = true;
+                            }
+                        }
+                        if (killEcg) {
+                            ALOGW("Watchdog: auto-disabling leaked Virtual OPPO ECG (0x110b4) (displayOff=%d)", dispOff ? 1 : 0);
+                            (void)activate(kVirtualOppoEcgHandle, false);
+                            virtualEcgOn = false;
+                        }
+                        if (killPpg) {
+                            ALOGW("Watchdog: auto-disabling leaked Virtual OPPO PPG Raw (displayOff=%d)", dispOff ? 1 : 0);
+                            (void)activate(kVirtualOppoPpgG0Handle, false);
+                            (void)activate(kVirtualOppoPpgIr0Handle, false);
+                            (void)activate(kVirtualOppoPpgR0Handle, false);
+                            virtualPpgOn = false;
+                        }
+                        if (killOrient) {
+                            ALOGW("Watchdog: auto-disabling leaked Virtual ORIENTATION (displayOff=%d)", dispOff ? 1 : 0);
+                            (void)activate(kVirtualOppoOrientationHandle, false);
+                            virtualOrientOn = false;
+                        }
+                    }
+                }
                 const bool directRotVecOn = mVendorRotVecDirectActive.load(std::memory_order_acquire);
                 const bool directMagOn = mVendorMagDirectActive.load(std::memory_order_acquire);
                 const bool directAccelOn = mVendorAccelDirectActive.load(std::memory_order_acquire);
@@ -2609,6 +2911,13 @@ private:
     std::atomic<bool> mVendorEcgDirectActive{false};
     int32_t mVendorHrRawHandle = -1;
     bool mVendorHrRawHwOn = false;
+    int32_t mVendorHrHandle = -1;
+    bool mVendorHrHwOn = false;
+    std::atomic<bool> mVendorHrDirectActive{false};
+    int64_t mVirtualEcgStartNs = 0;
+    int64_t mVirtualPpgStartNs = 0;
+    int64_t mVirtualOrientStartNs = 0;
+    int64_t mLastVirtualWatchdogCheckNs = 0;
     std::atomic<bool> mVirtualPpgG0Active{false};
     std::atomic<bool> mVirtualPpgIr0Active{false};
     std::atomic<bool> mVirtualPpgR0Active{false};
@@ -2848,10 +3157,11 @@ static bool runSelfTest() {
 
         std::vector<V2_1::Event> outPkt1;
         translateSamsungEcgPacketToOppo(pkt, 1000000000LL, &st, &outPkt1);
-        // Packet 1 (settled rising lead-on): 1 handshake (size=0) + 2 sample batches (size=2) = 3 events, 1 sample carried
-        uint32_t seq0 = 999u, seq2 = 999u;
+        // Packet 1 (settled rising lead-on): 1 handshake (size=0, seq=0) + 2 sample batches (size=2, seq=0,2)
+        uint32_t seq0 = 999u, seq1 = 999u, seq2 = 999u;
         if (outPkt1.size() == 3u) {
             std::memcpy(&seq0, &outPkt1[0].u.data[7], sizeof(uint32_t));
+            std::memcpy(&seq1, &outPkt1[1].u.data[7], sizeof(uint32_t));
             std::memcpy(&seq2, &outPkt1[2].u.data[7], sizeof(uint32_t));
         }
         if (outPkt1.size() != 3u || !st.leadOnEstablished || !st.carryValid ||
@@ -2862,21 +3172,25 @@ static bool runSelfTest() {
             outPkt1[2].u.data[2] != 2.0f ||
             std::fabs(outPkt1[2].u.data[3] - 887683.0f) > 50.0f ||
             outPkt1[2].u.data[4] != 0.0f ||
-            seq0 != 0u || seq2 != 2u) {
-            fprintf(stderr, "[FAIL] translateSamsungEcgPacketToOppo pkt1 handshake/scaling mismatch (n=%zu s0=%.1f s2=%.1f)\n",
-                    outPkt1.size(),
-                    outPkt1.size() > 1 ? outPkt1[1].u.data[3] : -1.0f,
-                    outPkt1.size() > 2 ? outPkt1[2].u.data[3] : -1.0f);
+            seq0 != 0u || seq1 != 0u || seq2 != 2u || st.frameSeq != 4u) {
+            fprintf(stderr, "[FAIL] translateSamsungEcgPacketToOppo pkt1 handshake/scaling/stride mismatch (n=%zu seq0=%u seq1=%u seq2=%u next=%u)\n",
+                    outPkt1.size(), seq0, seq1, seq2, st.frameSeq);
             return false;
         }
 
-        // Packet 2 (steady lead-on): carried sample (+0.5 mV -> +2220) + 5 new = 6 samples -> 3 uniform size=2 events
+        // Packet 2 (steady lead-on): carried sample (+0.5 mV -> +2220) + 5 new = 6 samples -> 3 uniform size=2 events (seq=4,6,8)
         std::vector<V2_1::Event> outPkt2;
         translateSamsungEcgPacketToOppo(pkt, 1020000000LL, &st, &outPkt2);
+        uint32_t p2Seq0 = 999u, p2Seq2 = 999u;
+        if (outPkt2.size() == 3u) {
+            std::memcpy(&p2Seq0, &outPkt2[0].u.data[7], sizeof(uint32_t));
+            std::memcpy(&p2Seq2, &outPkt2[2].u.data[7], sizeof(uint32_t));
+        }
         if (outPkt2.size() != 3u || st.carryValid ||
             outPkt2[0].u.data[2] != 2.0f || outPkt2[1].u.data[2] != 2.0f || outPkt2[2].u.data[2] != 2.0f ||
+            p2Seq0 != 4u || p2Seq2 != 8u || st.frameSeq != 10u ||
             std::fabs(outPkt2[0].u.data[3] - 2220.0f) > 5.0f) {
-            fprintf(stderr, "[FAIL] translateSamsungEcgPacketToOppo pkt2 carry/250Hz mismatch (n=%zu c=%.1f)\n",
+            fprintf(stderr, "[FAIL] translateSamsungEcgPacketToOppo pkt2 carry/250Hz/stride mismatch (n=%zu c=%.1f)\n",
                     outPkt2.size(), outPkt2.empty() ? -1.0f : outPkt2[0].u.data[3]);
             return false;
         }
@@ -2889,8 +3203,8 @@ static bool runSelfTest() {
         if (!outOff.empty()) std::memcpy(&offSeq, &outOff[0].u.data[7], sizeof(uint32_t));
         if (outOff.size() != 1u || st.leadOnEstablished || st.carryValid || st.startupGuardPackets != 0u ||
             outOff[0].u.data[0] != 2.0f || outOff[0].u.data[1] != 0.0f || outOff[0].u.data[2] != 0.0f ||
-            offSeq != 6u) {
-            fprintf(stderr, "[FAIL] translateSamsungEcgPacketToOppo lead-off reset mismatch\n");
+            offSeq != 10u) {
+            fprintf(stderr, "[FAIL] translateSamsungEcgPacketToOppo lead-off reset mismatch (offSeq=%u)\n", offSeq);
             return false;
         }
     }
@@ -2958,42 +3272,111 @@ static bool runSelfTest() {
         }
     }
 
-    // 10. Verify embedded AFE4510S PPG extraction from 128B Samsung ECG v1 packets (pkt[64..87])
-    //     used during ECG+PPG 60s Checkup mutual exclusion (prevents Nanohub silent reset).
+    // 10. Verify 60s Checkup PWV lockstep ECG + PPG-G0/IR0 extraction from 128B Samsung ECG v1 packets:
+    //     - Zero-PPG packet must emit zero PPG events (strictly no fabricated PPG readings).
+    //     - Settled ECG+PPG across 2 packets (4 + 6 = 10 samples) must satisfy HeyResearch PwvDataBuilder
+    //       invariants: values[5]==4.0f (IR0 skipCount), values[1..4] PD layout, and e[i]==j[i]==o[i] == i.
     {
         uint8_t pkt[128] = {0};
-        uint32_t seq = 7u;
+        pkt[58] = 0u;  // lead-on
+        pkt[61] = 1u;  // 10 samples @ 500 Hz -> 5 @ 250 Hz
+        const int32_t adcOff = 1000;
+        std::memcpy(pkt + 116, &adcOff, 4);
+        for (size_t i = 0; i < 10u; ++i) {
+            const int32_t sample = 4757;
+            std::memcpy(pkt + 16u + i * 4u, &sample, 4);
+        }
+        SamsungEcgStreamState stZero{};
+        stZero.leadOnEstablished = true;
+        stZero.lastEmittedSamples = 4u;
         std::vector<V2_1::Event> outEmpty;
-        // All-zero pkt[64..87] must emit zero events (strictly no fabricated PPG readings).
-        extractEmbeddedPpgFromSamsungEcgPacket(pkt, 2000000000LL, true, true, true, &seq, &outEmpty);
-        if (!outEmpty.empty() || seq != 7u) {
+        extractEmbeddedPpgFromSamsungEcgPacket(pkt, 2000000000LL, true, true, true, &stZero, &outEmpty);
+        if (!outEmpty.empty()) {
             fprintf(stderr, "[FAIL] extractEmbeddedPpgFromSamsungEcgPacket emitted on zero payload\n");
             return false;
         }
-        const int32_t ppgWords[6] = {123456, 234567, 345678, 123500, 234600, 345700};
+
+        const int32_t ppgWords1[6] = {120000, 230000, 340000, 121000, 231000, 341000};
         for (size_t i = 0; i < 6u; ++i) {
-            std::memcpy(pkt + 64u + i * 4u, &ppgWords[i], 4);
+            std::memcpy(pkt + 64u + i * 4u, &ppgWords1[i], 4);
         }
-        std::vector<V2_1::Event> outPpg;
-        extractEmbeddedPpgFromSamsungEcgPacket(pkt, 2020000000LL, true, true, false, &seq, &outPpg);
-        uint32_t gotSeq = 0u;
-        if (!outPpg.empty()) std::memcpy(&gotSeq, &outPpg[0].u.data[11], sizeof(uint32_t));
-        if (outPpg.size() != 2u || seq != 8u || gotSeq != 7u ||
-            outPpg[0].sensorHandle != kVirtualOppoPpgG0Handle ||
-            outPpg[0].u.data[0] != 123456.0f || outPpg[0].u.data[1] != 123500.0f ||
-            outPpg[1].sensorHandle != kVirtualOppoPpgIr0Handle ||
-            outPpg[1].u.data[0] != 234567.0f || outPpg[1].u.data[1] != 234600.0f ||
+        SamsungEcgStreamState pwvSt{};
+        std::vector<V2_1::Event> pwvOut;
+        translateSamsungEcgPacketToOppo(pkt, 2000000000LL, &pwvSt, &pwvOut, nullptr, true);
+        extractEmbeddedPpgFromSamsungEcgPacket(pkt, 2000000000LL, true, true, false, &pwvSt, &pwvOut);
+        const int32_t ppgWords2[6] = {122000, 232000, 342000, 123000, 233000, 343000};
+        for (size_t i = 0; i < 6u; ++i) {
+            std::memcpy(pkt + 64u + i * 4u, &ppgWords2[i], 4);
+        }
+        translateSamsungEcgPacketToOppo(pkt, 2020000000LL, &pwvSt, &pwvOut, nullptr, true);
+        extractEmbeddedPpgFromSamsungEcgPacket(pkt, 2020000000LL, true, true, false, &pwvSt, &pwvOut);
+
+        // Simulate HeyResearch PwvSensorReader + PwvDataBuilder.q/s/t/n frame verification verbatim!
+        bool readerLeadOn = false;
+        std::vector<uint32_t> ecgFrames, g0Frames, ir0Frames;
+        for (const auto& ev : pwvOut) {
+            if (ev.sensorHandle == kVirtualOppoEcgHandle) {
+                uint32_t fr = 0u;
+                std::memcpy(&fr, &ev.u.data[7], sizeof(uint32_t));
+                if (!readerLeadOn) {
+                    if (ev.u.data[0] == 1.0f) readerLeadOn = true;
+                } else {
+                    const int sz = static_cast<int>(ev.u.data[2]);
+                    for (int k = 0; k < sz; ++k) ecgFrames.push_back(fr + static_cast<uint32_t>(k));
+                }
+            } else if (ev.sensorHandle == kVirtualOppoPpgG0Handle) {
+                if (!readerLeadOn || ev.u.data[5] != 4.0f || ev.u.data[1] <= 0.0f) {
+                    fprintf(stderr, "[FAIL] PPG-G0 event invalid before leadOn or bad skipCount/PD\n");
+                    return false;
+                }
+                uint32_t fr = 0u;
+                std::memcpy(&fr, &ev.u.data[11], sizeof(uint32_t));
+                g0Frames.push_back(fr);
+            } else if (ev.sensorHandle == kVirtualOppoPpgIr0Handle) {
+                if (!readerLeadOn || ev.u.data[5] != 4.0f || ev.u.data[1] <= 0.0f) {
+                    fprintf(stderr, "[FAIL] PPG-IR0 event invalid before leadOn or bad skipCount/PD\n");
+                    return false;
+                }
+                const int skip = static_cast<int>(ev.u.data[5]);
+                uint32_t fr = 0u;
+                std::memcpy(&fr, &ev.u.data[7 + skip], sizeof(uint32_t));
+                ir0Frames.push_back(fr);
+            }
+        }
+        if (ecgFrames.size() != 10u || g0Frames.size() != 10u || ir0Frames.size() != 10u ||
             kDccEventTypeAfeEcgActive != 3u) {
-            fprintf(stderr, "[FAIL] extractEmbeddedPpgFromSamsungEcgPacket channel mapping mismatch (n=%zu seq=%u)\n",
-                    outPpg.size(), seq);
+            fprintf(stderr, "[FAIL] PWV 250Hz lockstep count mismatch (ecg=%zu g0=%zu ir0=%zu)\n",
+                    ecgFrames.size(), g0Frames.size(), ir0Frames.size());
             return false;
         }
+        for (size_t i = 0; i < 10u; ++i) {
+            if (ecgFrames[i] != i || g0Frames[i] != i || ir0Frames[i] != i) {
+                fprintf(stderr, "[FAIL] PWV frame mismatch at i=%zu (ecg=%u g0=%u ir0=%u)\n",
+                        i, ecgFrames[i], g0Frames[i], ir0Frames[i]);
+                return false;
+            }
+        }
+    }
+
+    // 11. Verify raw Samsung BioActive AFE4510S diagnostic channel hiding & virtual sensor watchdog predicates
+    if (!isInternalSamsungBioRawSensor(kSamsungEcgSensorType, "com.samsung.sensor.ecg") ||
+        !isInternalSamsungBioRawSensor(65590, "com.samsung.sensor.hr_raw") ||
+        !isInternalSamsungBioRawSensor(65591, "com.samsung.sensor.ppg") ||
+        !isInternalSamsungBioRawSensor(65592, "com.samsung.sensor.bia") ||
+        !isInternalSamsungBioRawSensor(65593, "com.samsung.sensor.eda") ||
+        isInternalSamsungBioRawSensor(21, "android.sensor.heart_rate") ||
+        isInternalSamsungBioRawSensor(34, "android.sensor.low_latency_offbody_detect") ||
+        !shouldAutoShutoffVirtualSensor(true, 1000000LL, kVirtualBioSensorMaxDurationNs) ||
+        shouldAutoShutoffVirtualSensor(false, 95LL * 1000000000LL, kVirtualBioSensorMaxDurationNs) ||
+        !shouldAutoShutoffVirtualSensor(false, kVirtualBioSensorMaxDurationNs, kVirtualBioSensorMaxDurationNs)) {
+        fprintf(stderr, "[FAIL] isInternalSamsungBioRawSensor / shouldAutoShutoffVirtualSensor check failed\n");
+        return false;
     }
 
     sp<Sensors21Bridge> svc = new Sensors21Bridge();
     sp<Sensors21Bridge> svc2 = new Sensors21Bridge();
     svc2.clear();
-    printf("[PASS] oww251 sensors@2.1 -> AIDL ISensors V3 bridge instantiated (%p) + sizeof(Event)=96B + memfd FMQ + class/status(-12) + SSENSOR remap + Samsung ECG v1(size=0/250Hz/4438-gain/rail-guard/AFE-mutex-PPG) + Virtual ORIENTATION(type=3) & PPG(0x110a9/ab/ae) OK\n",
+    printf("[PASS] oww251 sensors@2.1 -> AIDL ISensors V3 bridge instantiated (%p) + sizeof(Event)=96B + memfd FMQ + class/status(-12) + SSENSOR remap + Samsung ECG v1(size=0/250Hz/4438-gain/rail-guard/AFE-mutex-PWV-lockstep) + RawBioFilter + Watchdog(120s) + Virtual ORIENTATION(type=3) & PPG(0x110a9/ab/ae) OK\n",
            svc.get());
     return true;
 }

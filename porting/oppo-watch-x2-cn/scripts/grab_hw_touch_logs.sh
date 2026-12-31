@@ -239,6 +239,28 @@ echo "[4/6] 采集全量硬件子系统状态（输入/显示/充电/电池/传�
     echo ""
     echo "=== dumpsys thermalservice ==="
     run_to 10 dumpsys thermalservice 2>&1
+    echo ""
+    echo "=== dumpsys deviceidle ==="
+    run_to 10 dumpsys deviceidle 2>&1
+    echo ""
+    echo "=== dumpsys batterystats --charged (head 220) ==="
+    run_to 15 dumpsys batterystats --charged 2>&1 | head -n 220
+    echo ""
+    echo "=== dumpsys alarm (wakeup stats tail 160) ==="
+    run_to 10 dumpsys alarm 2>&1 | tail -n 160
+    echo ""
+    echo "=== dumpsys sensorservice (active connections, head 120) ==="
+    run_to 10 dumpsys sensorservice 2>&1 | head -n 120
+    echo ""
+    echo "=== Kernel wakeup sources (/sys/kernel/debug/wakeup_sources or /sys/class/wakeup) ==="
+    if [ -r /sys/kernel/debug/wakeup_sources ]; then
+        head -n 120 /sys/kernel/debug/wakeup_sources 2>&1
+    elif [ -d /sys/class/wakeup ]; then
+        for ws in /sys/class/wakeup/wakeup*; do
+            [ -d "$ws" ] || continue
+            echo "  $(cat "$ws/name" 2>/dev/null): active=$(cat "$ws/active_count" 2>/dev/null) total_ms=$(cat "$ws/total_time_ms" 2>/dev/null) max_ms=$(cat "$ws/max_time_ms" 2>/dev/null)"
+        done | head -n 120
+    fi
 } > "$WORK/hw/04_power_charging_thermal.txt" 2>&1
 
 # 4d. Sensors (SSP / Exynos multihal / PPG / ECG / Accel / Gyro / Baro / Mag)

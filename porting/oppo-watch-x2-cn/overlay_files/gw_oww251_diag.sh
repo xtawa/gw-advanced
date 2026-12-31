@@ -295,9 +295,16 @@ silence_nfc_erpc_crash() {
             if /system/bin/service check nfc 2>/dev/null | grep -qi "not found"; then
                 /system/bin/am broadcast -p com.android.nfc -a android.intent.action.LOCKED_BOOT_COMPLETED >/dev/null 2>&1 || true
             fi
-            /system/bin/svc nfc enable >/dev/null 2>&1 || true
+            # Only force-enable NFC once on initial clean-JNI migration; respect user NFC OFF across reboots.
+            NFC_INIT_SENTINEL="/data/system/.gw_nfc_initial_enabled"
+            if [ ! -f "$NFC_INIT_SENTINEL" ]; then
+                /system/bin/svc nfc enable >/dev/null 2>&1 || true
+                touch "$NFC_INIT_SENTINEL" 2>/dev/null || true
+                echo "--- [NFC] Enabled com.android.nfc + first-boot svc nfc enable (clean ARM32 JNI -> SM-L705F NXP SNxxx AIDL bridge) ---" >> "$LOG"
+            else
+                echo "--- [NFC] Enabled com.android.nfc (preserving user NFC toggle state across reboot) ---" >> "$LOG"
+            fi
             touch "$NFC_DONE_FLAG" 2>/dev/null || true
-            echo "--- [NFC] Enabled com.android.nfc + svc nfc enable (clean ARM32 JNI -> SM-L705F NXP SNxxx AIDL bridge) ---" >> "$LOG"
             return 0
         fi
         return 1
@@ -450,14 +457,36 @@ disable_rtos_powersaver() {
 ensure_bt_doze_keepalive() {
     [ -f "$BT_KEEPALIVE_DONE_FLAG" ] && return 0
     [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
-    # Prevent Wear Doze / App Standby from deferring HeyAccessory HeartBeat alarms
-    # when the screen turns off (otherwise HeartBeat timeout triggers disconnectDevice).
-    for pkg in com.heytap.accessory com.heytap.wearable.devicemanager com.heytap.wearable.health \
-               com.heytap.wearable.launcher com.heytap.wearable.systemui com.android.bluetooth; do
+    # Keep ONLY core BT/OAF transport packages whitelisted so HeartBeat stays alive
+    # without blocking Deep Doze overnight.
+    for pkg in com.heytap.accessory com.heytap.wearable.devicemanager com.android.bluetooth; do
         /system/bin/cmd deviceidle whitelist "+${pkg}" >/dev/null 2>&1 || true
         /system/bin/cmd appops set "$pkg" RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true
         /system/bin/cmd appops set "$pkg" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
     done
+    # Remove over-broad legacy whitelists (zero-wipe upgrade cleanup) so Health/Launcher/SystemUI/
+    # companion tools enter Deep Doze cleanly overnight instead of holding idle wakeup alarms.
+    for pkg in com.heytap.wearable.health com.heytap.wearable.launcher com.heytap.wearable.systemui \
+               com.gwadvanced.logrecorder com.gwadvanced.keyremap; do
+        /system/bin/cmd deviceidle whitelist "-${pkg}" >/dev/null 2>&1 || true
+        /system/bin/cmd appops set "$pkg" RUN_IN_BACKGROUND default >/dev/null 2>&1 || true
+        /system/bin/cmd appops set "$pkg" RUN_ANY_IN_BACKGROUND default >/dev/null 2>&1 || true
+    done
+    # Watch-tuned motion-immune Deep Doze & standby power settings:
+    # - Disable passive always-on Wi-Fi / BLE background scanning & Wi-Fi auto-wakeup
+    # - Enable App Standby, Adaptive Battery, and Cached Apps Freezer
+    # - Enter Light Doze in 45s and Deep Doze in 3m with sensing_to=0,locating_to=0,motion_inactive_to=0
+    #   so DeviceIdleController never opens CHUB motion/GNSS sensors and turning over in bed never aborts Deep Doze
+    /system/bin/cmd settings put global wifi_scan_always_enabled 0 >/dev/null 2>&1 || true
+    /system/bin/cmd settings put global ble_scan_always_enabled 0 >/dev/null 2>&1 || true
+    /system/bin/cmd settings put global wifi_wakeup_enabled 0 >/dev/null 2>&1 || true
+    /system/bin/cmd settings put global wifi_networks_available_notification_on 0 >/dev/null 2>&1 || true
+    /system/bin/cmd settings put global app_standby_enabled 1 >/dev/null 2>&1 || true
+    /system/bin/cmd settings put global adaptive_battery_management_enabled 1 >/dev/null 2>&1 || true
+    /system/bin/cmd settings put global cached_apps_freezer enabled >/dev/null 2>&1 || true
+    /system/bin/cmd settings put system accelerometer_rotation 0 >/dev/null 2>&1 || true
+    /system/bin/cmd settings put global device_idle_constants \
+        "light_after_inactive_to=45000,light_pre_idle_to=15000,light_idle_to=300000,light_idle_factor=2.0,light_max_idle_to=900000,inactive_to=180000,sensing_to=0,locating_to=0,location_accuracy=20.0,motion_inactive_to=0,idle_after_inactive_to=0,idle_pending_to=60000,max_idle_pending_to=120000,idle_pending_factor=2.0,idle_to=1800000,max_idle_to=7200000,idle_factor=2.0" >/dev/null 2>&1 || true
     # Keep BMManager in SMART mode (0), never dormant BALANCE mode (1).
     /system/bin/cmd settings put system smart_mode_switch 0 >/dev/null 2>&1 || true
     # Disable BES2700 nighttime DeepinSleepManager (23:00-05:30 default) which acquires
@@ -488,7 +517,11 @@ ensure_bt_doze_keepalive() {
     /system/bin/cmd settings put global captive_portal_https_url "https://connect.rom.miui.com/generate_204" >/dev/null 2>&1 || true
     # Keep HeyCameraAssistant PreviewActivity natively on AP (instead of BES2700 MCU handoff)
     /system/bin/cmd settings put global camera_assistant_ability 1 >/dev/null 2>&1 || true
-    # Pre-grant BODY_SENSORS / phone / location permissions for HeyTemperature, HeyOsa & HeySafety
+    # Pre-grant BODY_SENSORS / phone / location permissions for 60s Checkup (HeyHealthAssessment/HeyResearch/HeyEcg),
+    # HeyTemperature, HeyOsa & HeySafety
+    /system/bin/pm grant com.heytap.wearable.healthassessment android.permission.BODY_SENSORS >/dev/null 2>&1 || true
+    /system/bin/pm grant com.heytap.wearable.research android.permission.BODY_SENSORS >/dev/null 2>&1 || true
+    /system/bin/pm grant com.heytap.wearable.ecg android.permission.BODY_SENSORS >/dev/null 2>&1 || true
     /system/bin/pm grant com.heytap.wearable.temperature android.permission.BODY_SENSORS >/dev/null 2>&1 || true
     /system/bin/pm grant com.heytap.wearable.osa android.permission.BODY_SENSORS >/dev/null 2>&1 || true
     /system/bin/pm grant com.oplus.wearable.safety android.permission.CALL_PHONE >/dev/null 2>&1 || true
@@ -499,7 +532,7 @@ ensure_bt_doze_keepalive() {
     if [ -d /sys/class/net/wlan0 ] && command -v iw >/dev/null 2>&1; then
         iw dev wlan0 set power_save on >/dev/null 2>&1 || true
     fi
-    echo "--- [BT/Power/WiFi] Whitelisted OAF/BT, smart_mode=0, deep_sleep=0, AOD-guard, hidden_api=1, CN captive_portal=0, camera_ability=1, health/safety grants ---" >> "$LOG"
+    echo "--- [BT/Power/WiFi] Trimmed Doze whitelist (OAF/BT only), motion-immune Wear Doze + scan-off, smart_mode=0, deep_sleep=0, AOD-guard, hidden_api=1, CN captive_portal=0, camera_ability=1, 60s-checkup/health/safety grants ---" >> "$LOG"
     touch "$BT_KEEPALIVE_DONE_FLAG" 2>/dev/null || true
     return 0
 }
@@ -614,9 +647,6 @@ ensure_watch_log_recorder_app() {
     cur_ver="$(/system/bin/dumpsys package com.gwadvanced.logrecorder 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' || true)"
     if watch_bezel_version_ok "$cur_ver" "$want_ver" &&
        /system/bin/cmd package path com.gwadvanced.logrecorder 2>/dev/null | grep -q "^package:"; then
-        /system/bin/cmd deviceidle whitelist +com.gwadvanced.logrecorder >/dev/null 2>&1 || true
-        /system/bin/cmd appops set com.gwadvanced.logrecorder RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true
-        /system/bin/cmd appops set com.gwadvanced.logrecorder RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
         /system/bin/pm grant com.gwadvanced.logrecorder android.permission.WRITE_EXTERNAL_STORAGE >/dev/null 2>&1 || true
         /system/bin/pm grant com.gwadvanced.logrecorder android.permission.READ_EXTERNAL_STORAGE >/dev/null 2>&1 || true
         echo "--- [Tools] WatchLogRecorder ready v${cur_ver} (com.gwadvanced.logrecorder) ---" >> "$LOG"
@@ -726,9 +756,6 @@ ensure_watch_key_remap_app() {
     cur_ver="$(/system/bin/dumpsys package com.gwadvanced.keyremap 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/' || true)"
     if watch_bezel_version_ok "$cur_ver" "$want_ver" &&
        /system/bin/cmd package path com.gwadvanced.keyremap 2>/dev/null | grep -q "^package:"; then
-        /system/bin/cmd deviceidle whitelist +com.gwadvanced.keyremap >/dev/null 2>&1 || true
-        /system/bin/cmd appops set com.gwadvanced.keyremap RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true
-        /system/bin/cmd appops set com.gwadvanced.keyremap RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
         echo "--- [Tools] WatchKeyRemap ready v${cur_ver} (com.gwadvanced.keyremap) ---" >> "$LOG"
         touch "$KEYREMAP_APP_DONE_FLAG" 2>/dev/null || true
         rc=0
@@ -919,10 +946,15 @@ if [ -n "$HWLOG_PID" ]; then
     wait "$HWLOG_PID" 2>/dev/null || true
 fi
 
-# Stay alive as a near-zero-CPU daemon (10 min cadence) so AP enters deep sleep cleanly
-# while mirroring any unexpected crash tombstones to /cache.
+# Stay alive as a near-zero-CPU daemon (30 min screen-off / 10 min screen-on cadence)
+# and skip settings/crash forks whenever the display is OFF so AP stays in Deep Doze.
 while true; do
+    if [ "$(cat /dev/.oww251_display_off 2>/dev/null | tr -d '\r\n' || echo 0)" = "1" ]; then
+        sleep 1800
+        continue
+    fi
     sleep 600
+    [ "$(cat /dev/.oww251_display_off 2>/dev/null | tr -d '\r\n' || echo 0)" = "1" ] && continue
     sync_vibrator_intensity || true
     mirror_crashes_to_cache || true
 done

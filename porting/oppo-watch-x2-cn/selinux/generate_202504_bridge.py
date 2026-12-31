@@ -565,7 +565,9 @@ def generate_bridge(
     if "hal_sensors_default" in all_known_types:
         if "sysfs_ski_display_writable" in all_known_types:
             lines.append("(allow hal_sensors_default sysfs_ski_display_writable (dir (search read open getattr)))")
+            lines.append("(allow hal_sensors_default sysfs_ski_display_writable (file (read open getattr)))")
         if "sysfs_ski_display_readable" in all_known_types:
+            lines.append("(allow hal_sensors_default sysfs_ski_display_readable (dir (search read open getattr)))")
             lines.append("(allow hal_sensors_default sysfs_ski_display_readable (file (read open getattr)))")
     if "mediaserver" in all_known_types:
         if "mediaextractor_tmpfs" in all_known_types:

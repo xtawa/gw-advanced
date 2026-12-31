@@ -201,6 +201,7 @@ struct NfcRuntimeState {
     bool routingDirty = false;
 
     bool rfDiscoveryStarted = false;
+    bool rfDiscoveryPausedForScreenOff = false;
     bool pollingEnabled = false;
     bool listeningEnabled = false;
     bool hostEmuActive = false;
@@ -766,6 +767,7 @@ jboolean mgr_doInitialize(JNIEnv*, jobject) {
         gState.dmEnableStatus = 0xff;
         gState.eeRegDone = false;
         gState.rfDiscoveryStarted = false;
+        gState.rfDiscoveryPausedForScreenOff = false;
         gState.pollingEnabled = false;
         gState.listeningEnabled = false;
         gState.hostEmuActive = false;
@@ -862,6 +864,7 @@ jboolean mgr_doDeinitialize(JNIEnv*, jobject) {
         std::lock_guard<std::mutex> lk(gState.mtx);
         gState.nfcEnabled = false;
         gState.rfDiscoveryStarted = false;
+        gState.rfDiscoveryPausedForScreenOff = false;
         gState.pollingEnabled = false;
         gState.listeningEnabled = false;
         gState.mcuNfcState = kNfcStateOff;
@@ -1044,6 +1047,7 @@ void mgr_doEnableDiscovery(JNIEnv*, jobject, jint techMask, jboolean /*enableLow
     {
         std::lock_guard<std::mutex> lk(gState.mtx);
         if (!gState.nfcEnabled) return;
+        gState.rfDiscoveryPausedForScreenOff = false;
     }
 
     stopRfDiscoveryIfNeeded();
@@ -1121,6 +1125,7 @@ void mgr_disableDiscovery(JNIEnv*, jobject) {
     {
         std::lock_guard<std::mutex> lk(gState.mtx);
         if (!gState.nfcEnabled) return;
+        gState.rfDiscoveryPausedForScreenOff = false;
     }
     stopRfDiscoveryIfNeeded();
 }
@@ -1173,7 +1178,33 @@ void mgr_doSetScreenState(JNIEnv*, jobject, jint stateMask) {
     } else {
         nciState = 1; /* SCREEN_STATE_OFF_UNLOCKED */
     }
-    (void)NFA_SetPowerSubStateForScreenState(nciState);
+    const bool screenOff = (nciState == 1u || nciState == 3u);
+    if (screenOff) {
+        bool needPause = false;
+        {
+            std::lock_guard<std::mutex> lk(gState.mtx);
+            needPause = gState.rfDiscoveryStarted && !gState.rfDiscoveryPausedForScreenOff;
+        }
+        if (needPause) {
+            stopRfDiscoveryIfNeeded();
+            std::lock_guard<std::mutex> lk(gState.mtx);
+            gState.rfDiscoveryPausedForScreenOff = true;
+        }
+        (void)NFA_SetPowerSubStateForScreenState(nciState);
+    } else {
+        (void)NFA_SetPowerSubStateForScreenState(nciState);
+        bool needResume = false;
+        {
+            std::lock_guard<std::mutex> lk(gState.mtx);
+            if (gState.rfDiscoveryPausedForScreenOff) {
+                gState.rfDiscoveryPausedForScreenOff = false;
+                needResume = true;
+            }
+        }
+        if (needResume) {
+            startRfDiscoveryIfNeeded();
+        }
+    }
 }
 
 void mgr_doDisableScreenOffSuspend(JNIEnv*, jobject) {}

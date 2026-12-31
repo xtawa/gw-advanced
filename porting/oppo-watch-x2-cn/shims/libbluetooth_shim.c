@@ -35,6 +35,7 @@
 #include <android/log.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stddef.h>
@@ -395,6 +396,7 @@ static int g_a319_adv_id = -1;
 static int g_a319_adv_in_flight = 0;
 static uint32_t g_a319_adv_gen = 0;
 static int g_a319_adv_workers = 0;
+static int g_a319_adv_low_power = 0;
 static struct {
     int in_use;
     int conn_id;
@@ -1976,10 +1978,55 @@ static void a319_adv_start_invoke(gw_adv_bind_state_t* bs, uint8_t adv_id,
     }
 }
 
+/* BEGIN GW_A319_HOST_TESTABLE_BLE_ADV_PROFILE */
+typedef struct {
+    uint32_t min_interval;
+    uint32_t max_interval;
+    int8_t tx_power;
+    uint16_t duration_10ms;
+    int is_low_power;
+} gw_bb15_adv_profile_t;
+
+static gw_bb15_adv_profile_t gw_choose_bb15_adv_profile(int display_off, int low_power_phase) {
+    gw_bb15_adv_profile_t p;
+    if (display_off || low_power_phase) {
+        /* Low-power standby connectable advertising (~1000 ms, -7 dBm, continuous):
+         * cuts disconnected BLE TX duty cycle by ~10x overnight while remaining
+         * connectable by HeyTap Health / iOS without keeping AP awake. */
+        p.min_interval = 1600u;   /* 1000 ms (1600 * 0.625 ms, ADVERTISE_MODE_LOW_POWER) */
+        p.max_interval = 1680u;   /* 1050 ms */
+        p.tx_power = -7;          /* -7 dBm (ADVERTISE_TX_POWER_LOW) */
+        p.duration_10ms = 0u;     /* Continuous until connected or BT off */
+        p.is_low_power = 1;
+    } else {
+        /* Fast pairing/reconnect burst (100 ms, +1 dBm) bounded to 60 s, then
+         * automatically transitions via timeout_cb into low-power standby mode. */
+        p.min_interval = 160u;    /* 100 ms (ADVERTISE_MODE_LOW_LATENCY) */
+        p.max_interval = 210u;    /* 131.25 ms */
+        p.tx_power = 1;           /* +1 dBm (ADVERTISE_TX_POWER_HIGH) */
+        p.duration_10ms = 6000u;  /* 60 s in 10 ms units */
+        p.is_low_power = 0;
+    }
+    return p;
+}
+/* END GW_A319_HOST_TESTABLE_BLE_ADV_PROFILE */
+
+static int gw_read_display_off_flag(void) {
+    int fd = open("/dev/.oww251_display_off", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    char ch = '0';
+    ssize_t n = read(fd, &ch, 1);
+    close(fd);
+    return (n == 1 && ch == '1') ? 1 : 0;
+}
+
 static void a319_adv_timeout_invoke(gw_adv_bind_state_t* bs, uint8_t adv_id, uint8_t status) {
     void* unreg_iface = NULL;
     int was_active = 0;
     int can_recheck = 0;
+    int entered_low_power = 0;
 
     pthread_mutex_lock(&g_shim_lock);
     uint32_t gen = bs ? bs->gen : 0u;
@@ -1991,11 +2038,17 @@ static void a319_adv_timeout_invoke(gw_adv_bind_state_t* bs, uint8_t adv_id, uin
     if (was_active && gen == g_a319_adv_gen && g_bt_state_on && g_bb15_shadow_ready &&
         g_has_bdaddr && aa15_live_conn_count_locked() == 0u) {
         can_recheck = 1;
+        /* Non-zero status (e.g. 0x3C HCI_ERR_ADVERTISING_TIMEOUT) means our 60 s fast
+         * discovery burst expired without a client; drop to low-power 1000 ms standby. */
+        if (status != 0u) {
+            g_a319_adv_low_power = 1;
+            entered_low_power = 1;
+        }
     }
     pthread_mutex_unlock(&g_shim_lock);
 
-    ALOGI("A.319 connectable 0000bb15 BLE adv terminated (adv_id=%u, status=%u, was_active=%d)",
-          (unsigned)adv_id, (unsigned)status, was_active);
+    ALOGI("A.319 connectable 0000bb15 BLE adv terminated (adv_id=%u, status=%u, was_active=%d, low_power=%d)",
+          (unsigned)adv_id, (unsigned)status, was_active, entered_low_power);
     if (was_active) {
         a319_bb15_adv_unregister_now(unreg_iface, (int)adv_id, "adv_terminated");
     }
@@ -2003,7 +2056,9 @@ static void a319_adv_timeout_invoke(gw_adv_bind_state_t* bs, uint8_t adv_id, uin
         /* If status==0 (peer connected via BLE AE), wait 800 ms: gatts_connection_cb(connected=1)
          * bumps g_a319_adv_gen and cancels this recheck; if the connection aborted before GATT
          * conn_cb, connectable advertising recovers automatically. */
-        schedule_a319_bb15_adv_start("terminated_recheck", status == 0u ? 800 : 400, 0u);
+        schedule_a319_bb15_adv_start(
+            entered_low_power ? "low_power_fallback" : "terminated_recheck",
+            status == 0u ? 800 : 250, 0u);
     }
 }
 
@@ -2045,6 +2100,7 @@ static void* a319_bb15_adv_worker_thread(void* arg) {
     void* aosp_handle = NULL;
     uint8_t mac_copy[6];
     int can_start = 0;
+    int low_power_phase = 0;
 
     pthread_mutex_lock(&g_shim_lock);
     if (g_a319_adv_gen == task->gen &&
@@ -2059,6 +2115,7 @@ static void* a319_bb15_adv_worker_thread(void* arg) {
         adv_iface = g_ble_advertiser;
         aosp_handle = g_aosp_handle;
         memcpy(mac_copy, g_bdaddr, 6);
+        low_power_phase = g_a319_adv_low_power;
         can_start = 1;
     }
     pthread_mutex_unlock(&g_shim_lock);
@@ -2165,13 +2222,16 @@ static void* a319_bb15_adv_worker_thread(void* arg) {
 
     gw_byte_vec_t periodic_vec = { NULL, NULL, NULL };
 
+    const int display_off = gw_read_display_off_flag();
+    const gw_bb15_adv_profile_t prof = gw_choose_bb15_adv_profile(display_off, low_power_phase);
+
     gw_ble_adv_params_t params;
     memset(&params, 0, sizeof(params));
     params.advertising_event_properties = 0x0013u; /* Legacy (0x10) | Connectable (0x01) | Scannable (0x02) */
-    params.min_interval = 160u;                    /* 100 ms (ADVERTISE_MODE_LOW_LATENCY) */
-    params.max_interval = 210u;                    /* 160 + 50 (AdvertiseManager.java) */
+    params.min_interval = prof.min_interval;
+    params.max_interval = prof.max_interval;
     params.channel_map = 0x07u;                    /* All 3 advertising channels */
-    params.tx_power = 1;                           /* +1 dBm (ADVERTISE_TX_POWER_HIGH) */
+    params.tx_power = prof.tx_power;
     params.primary_advertising_phy = 1u;           /* LE 1M */
     params.secondary_advertising_phy = 1u;         /* LE 1M */
     params.scan_request_notification_enable = 0u;
@@ -2179,12 +2239,15 @@ static void* a319_bb15_adv_worker_thread(void* arg) {
     gw_ble_periodic_params_t periodic_params;
     memset(&periodic_params, 0, sizeof(periodic_params));
 
-    ALOGI("Starting A.319 connectable 0000bb15 BLE adv (reason=%s, retry=%u, mac=%02X%02X, adv=%zuB, scan=%zuB)",
-          task->reason, (unsigned)task->retry,
+    ALOGI("Starting A.319 connectable 0000bb15 BLE adv (reason=%s, mode=%s, int=%u..%u, tx=%d dBm, dur=%u*10ms, dispOff=%d, retry=%u, mac=%02X%02X, adv=%zuB, scan=%zuB)",
+          task->reason, prof.is_low_power ? "LOW_POWER" : "FAST_60S",
+          (unsigned)prof.min_interval, (unsigned)prof.max_interval,
+          (int)prof.tx_power, (unsigned)prof.duration_10ms, display_off,
+          (unsigned)task->retry,
           (unsigned)mac_copy[4], (unsigned)mac_copy[5], adv_len, scan_len);
 
     start_set_fn(adv_iface, &start_cb, params, &adv_vec, &scan_vec,
-                 periodic_params, &periodic_vec, 0u, 0u, &timeout_cb);
+                 periodic_params, &periodic_vec, prof.duration_10ms, 0u, &timeout_cb);
 
     a319_adv_release_callback(&timeout_cb, cb_dtor);
     a319_adv_release_callback(&start_cb, cb_dtor);
@@ -2231,6 +2294,11 @@ static void schedule_a319_bb15_adv_start(const char* reason, int delay_ms, uint3
         pthread_mutex_unlock(&g_shim_lock);
         return;
     }
+    /* Fresh triggers (BT on, shadow ready, peer disconnect) reset to fast 60 s burst when display is ON;
+     * low_power_fallback preserves g_a319_adv_low_power=1 so advertising stays in 1000 ms standby. */
+    if (!reason || strcmp(reason, "low_power_fallback") != 0) {
+        g_a319_adv_low_power = 0;
+    }
     g_a319_adv_gen++;
     task->gen = g_a319_adv_gen;
     task->retry = retry;
@@ -2266,6 +2334,7 @@ static void reset_bb15_shadow_locked(void) {
     g_bb15_shadow_ready = 0;
     g_a319_adv_id = -1;
     g_a319_adv_in_flight = 0;
+    g_a319_adv_low_power = 0;
     g_a319_adv_gen++;
     memset(g_aa15_live_conns, 0, sizeof(g_aa15_live_conns));
     g_aa15_live_conn_cursor = 0;

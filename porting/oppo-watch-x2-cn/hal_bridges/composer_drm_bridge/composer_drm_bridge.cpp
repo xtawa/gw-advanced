@@ -655,6 +655,59 @@ public:
         mPowerHalLastInteractive = want;
     }
 
+    static bool readSysfsToken(const char* path, std::string* out) {
+        std::ifstream ifs(path);
+        if (!ifs) return false;
+        std::string tok;
+        if (!(ifs >> tok) || tok.empty()) return false;
+        *out = tok;
+        return true;
+    }
+
+    static void writeSysfsToken(const char* path, const std::string& val) {
+        std::ofstream ofs(path);
+        if (ofs) ofs << val;
+    }
+
+    void applyScreenOffCpuProfileLocked(bool displayOn) {
+        if (mSelfTestMock) return;
+        const int want = displayOn ? 1 : 0;
+        if (mLastCpuPowerProfileDisplayOn == want) return;
+
+        static constexpr const char* kPolicy4MaxPath =
+            "/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq";
+        static constexpr const char* kPolicy4MinInfoPath =
+            "/sys/devices/system/cpu/cpufreq/policy4/cpuinfo_min_freq";
+        static constexpr const char* kTopAppCpusPath = "/dev/cpuset/top-app/cpus";
+        static constexpr const char* kForegroundCpusPath = "/dev/cpuset/foreground/cpus";
+
+        if (mPolicy4ActiveMaxFreq.empty()) {
+            if (!readSysfsToken(kPolicy4MaxPath, &mPolicy4ActiveMaxFreq)) {
+                mPolicy4ActiveMaxFreq = "1200000";
+            }
+        }
+        if (mPolicy4IdleMinFreq.empty()) {
+            if (!readSysfsToken(kPolicy4MinInfoPath, &mPolicy4IdleMinFreq)) {
+                mPolicy4IdleMinFreq = "400000";
+            }
+        }
+
+        if (displayOn) {
+            /* Restore full interactive cluster headroom BEFORE first frame renders. */
+            writeSysfsToken(kPolicy4MaxPath, mPolicy4ActiveMaxFreq);
+            writeSysfsToken(kTopAppCpusPath, "0-4");
+            writeSysfsToken(kForegroundCpusPath, "0-4");
+        } else {
+            /* Screen OFF: keep overnight background wakeups on Cortex-A55 LITTLE cores (0-3)
+             * and clamp Cortex-A78 (policy4) to its minimum frequency without touching any
+             * kernel thermal/PMIC/battery safety controls. */
+            writeSysfsToken(kTopAppCpusPath, "0-3");
+            writeSysfsToken(kForegroundCpusPath, "0-3");
+            writeSysfsToken(kPolicy4MaxPath, mPolicy4IdleMinFreq);
+        }
+        mLastCpuPowerProfileDisplayOn = want;
+    }
+
     void writeDisplayStateSideEffects(bool displayOn) {
         if (mSelfTestMock) return;
         {
@@ -671,6 +724,7 @@ public:
          * kernel panel notifier already suspends/resumes ZTM730 on CRTC blank/unblank,
          * and a second userspace write triggers a duplicate 100ms baseline reset right
          * as the user's finger hits the screen on wake. */
+        applyScreenOffCpuProfileLocked(displayOn);
         notifySamsungPowerHalInteractiveLocked(displayOn);
     }
 
@@ -1204,6 +1258,9 @@ private:
     PrimeFbCache mPrevPrime;
     AIBinder* mPowerHalBinder = nullptr;
     int mPowerHalLastInteractive = -1;
+    int mLastCpuPowerProfileDisplayOn = -1;
+    std::string mPolicy4ActiveMaxFreq;
+    std::string mPolicy4IdleMinFreq;
 };
 
 /* Safe FMQ allocator: tries Android ashmem_create_region() first, then falls back

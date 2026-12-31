@@ -155,22 +155,70 @@ static bool isPowerSupplyUevent(const char* data, size_t len) {
 }
 
 struct HealthUpdateSchedule {
-    static constexpr int kFallbackMs = 15000;
+    static constexpr int kPollOnlyFallbackMs = 15000;
+    static constexpr int kFallbackMs = 60000;
+    static constexpr int kScreenOffFallbackMs = 300000;
     static constexpr int kMinimumMs = 250;
     int64_t last;
     int64_t pending = -1;
+    bool ueventLive = true;
+    bool charging = false;
     explicit HealthUpdateSchedule(int64_t now) : last(now) {}
+    void setMode(bool hasUevent, bool isCharging) {
+        ueventLive = hasUevent;
+        charging = isCharging;
+    }
+    int activeFallbackMs(bool screenOff = false) const {
+        if (!ueventLive) return kPollOnlyFallbackMs;
+        if (charging) return kFallbackMs;
+        return screenOff ? kScreenOffFallbackMs : kFallbackMs;
+    }
     void event(int64_t now) {
         // Never postpone an already-scheduled update during a burst.
         if (pending < 0) pending = std::max(now, last + kMinimumMs);
     }
-    int timeoutMs(int64_t now) const {
-        int64_t next = last + kFallbackMs;
+    int timeoutMs(int64_t now, bool screenOff = false) const {
+        int64_t next = last + activeFallbackMs(screenOff);
         if (pending >= 0) next = std::min(next, pending);
         return static_cast<int>(std::max<int64_t>(0, next - now));
     }
     void updated(int64_t now) { last = now; pending = -1; }
 };
+
+struct HealthSnapshotSummary {
+    bool valid = false;
+    bool chargerAcOnline = false;
+    bool chargerUsbOnline = false;
+    bool chargerWirelessOnline = false;
+    int32_t batteryStatus = 0;
+    int32_t batteryHealth = 0;
+    bool batteryPresent = true;
+    int32_t batteryLevel = -1;
+    int32_t batteryVoltage = 0;
+    int32_t batteryTemperature = 0;
+    int32_t batteryChargeCounter = 0;
+};
+
+static bool healthTelemetryMateriallyChanged(const HealthSnapshotSummary& prev,
+                                             const HealthSnapshotSummary& cur,
+                                             int64_t elapsedMs,
+                                             bool screenOff) {
+    if (!prev.valid) return true;
+    if (prev.chargerAcOnline != cur.chargerAcOnline ||
+        prev.chargerUsbOnline != cur.chargerUsbOnline ||
+        prev.chargerWirelessOnline != cur.chargerWirelessOnline ||
+        prev.batteryStatus != cur.batteryStatus ||
+        prev.batteryHealth != cur.batteryHealth ||
+        prev.batteryPresent != cur.batteryPresent ||
+        prev.batteryLevel != cur.batteryLevel) {
+        return true;
+    }
+    if (std::abs(cur.batteryTemperature - prev.batteryTemperature) >= 5) return true;       // >= 0.5 C
+    if (std::abs(cur.batteryVoltage - prev.batteryVoltage) >= 30) return true;              // >= 30 mV
+    if (std::abs(cur.batteryChargeCounter - prev.batteryChargeCounter) >= 2000) return true;// >= 2 mAh
+    const int64_t heartbeatMs = screenOff ? 600000LL : 120000LL;  // 10 min screen-off, 2 min screen-on
+    return elapsedMs >= heartbeatMs;
+}
 // END GW_A319_HOST_TESTABLE_TELEMETRY
 
 static std::string readStockProperty(const char* key) {
@@ -199,7 +247,7 @@ static DriverNote readBuildNote(const char* path) {
     return {std::string(bytes, 36), 0};
 }
 
-static CurrentProfileStatus readCurrentProfile() {
+static CurrentProfileStatus readCurrentProfileUncached() {
     const std::string model = readStockProperty("ro.product.vendor.model");
     const std::string build = readStockProperty("ro.vendor.build.version.incremental");
     if (model.empty() || build.empty() ||
@@ -208,6 +256,20 @@ static CurrentProfileStatus readCurrentProfile() {
     return classifyCurrentProfile(model, build,
         readBuildNote("/sys/module/sec_battery/notes/.note.gnu.build-id"),
         readBuildNote("/sys/module/s2mpw05_fuelgauge/notes/.note.gnu.build-id"));
+}
+
+static CurrentProfileStatus readCurrentProfile() {
+    static std::atomic<int> sCached{-1};
+    const int cached = sCached.load(std::memory_order_acquire);
+    if (cached >= 0) {
+        return static_cast<CurrentProfileStatus>(cached);
+    }
+    const CurrentProfileStatus st = readCurrentProfileUncached();
+    if (st != CurrentProfileStatus::IdentityUnavailable &&
+        st != CurrentProfileStatus::NotesUnavailable) {
+        sCached.store(static_cast<int>(st), std::memory_order_release);
+    }
+    return st;
 }
 
 static bool readIdentifiedCurrent(CurrentProfileStatus profile, bool average, int32_t* current) {
@@ -359,25 +421,18 @@ public:
     }
 
     Return<Result> update() override {
-        HealthInfo info = readHealthInfoFromSysfs();
-        std::vector<sp<IHealthInfoCallback>> cbs;
-        {
-            std::lock_guard<std::mutex> lock(mLock);
-            cbs = mCallbacks;
-        }
-        for (const auto& cb : cbs) {
-            if (!cb) continue;
-            sp<android::hardware::health::V2_1::IHealthInfoCallback> cb21 =
-                android::hardware::health::V2_1::IHealthInfoCallback::castFrom(cb);
-            if (cb21 != nullptr) {
-                auto r = cb21->healthInfoChanged_2_1(info);
-                (void)r.isOk();
-            } else {
-                auto r = cb->healthInfoChanged(info.legacy);
-                (void)r.isOk();
-            }
-        }
+        dispatchHealthInfo(readHealthInfoFromSysfs(), steadyMs(), true /* force */);
         return Result::SUCCESS;
+    }
+
+    bool updateIfChanged(int64_t nowMs, bool screenOff) {
+        const HealthInfo info = readHealthInfoFromSysfs();
+        const auto& leg = info.legacy.legacy;
+        const bool isCharging = leg.chargerAcOnline || leg.chargerUsbOnline ||
+                                leg.chargerWirelessOnline ||
+                                leg.batteryStatus == BatteryStatus::CHARGING;
+        dispatchHealthInfo(info, nowMs, false /* force */, screenOff);
+        return isCharging;
     }
 
     Return<void> getChargeCounter(getChargeCounter_cb _hidl_cb) override {
@@ -459,17 +514,78 @@ public:
     }
 
 private:
+    static HealthSnapshotSummary summarizeHealthInfo(const HealthInfo& info) {
+        HealthSnapshotSummary s{};
+        s.valid = true;
+        s.chargerAcOnline = info.legacy.legacy.chargerAcOnline;
+        s.chargerUsbOnline = info.legacy.legacy.chargerUsbOnline;
+        s.chargerWirelessOnline = info.legacy.legacy.chargerWirelessOnline;
+        s.batteryStatus = static_cast<int32_t>(info.legacy.legacy.batteryStatus);
+        s.batteryHealth = static_cast<int32_t>(info.legacy.legacy.batteryHealth);
+        s.batteryPresent = info.legacy.legacy.batteryPresent;
+        s.batteryLevel = info.legacy.legacy.batteryLevel;
+        s.batteryVoltage = info.legacy.legacy.batteryVoltage;
+        s.batteryTemperature = info.legacy.legacy.batteryTemperature;
+        s.batteryChargeCounter = info.legacy.legacy.batteryChargeCounter;
+        return s;
+    }
+
+    void dispatchHealthInfo(const HealthInfo& info, int64_t nowMs, bool force, bool screenOff = false) {
+        const HealthSnapshotSummary cur = summarizeHealthInfo(info);
+        std::vector<sp<IHealthInfoCallback>> cbs;
+        {
+            std::lock_guard<std::mutex> lock(mLock);
+            const int64_t elapsedMs = (mLastPublishedMs > 0) ? (nowMs - mLastPublishedMs) : INT64_MAX;
+            if (!force && !healthTelemetryMateriallyChanged(mLastPublished, cur, elapsedMs, screenOff)) {
+                return;
+            }
+            mLastPublished = cur;
+            mLastPublishedMs = nowMs;
+            cbs = mCallbacks;
+        }
+        for (const auto& cb : cbs) {
+            if (!cb) continue;
+            sp<android::hardware::health::V2_1::IHealthInfoCallback> cb21 =
+                android::hardware::health::V2_1::IHealthInfoCallback::castFrom(cb);
+            if (cb21 != nullptr) {
+                auto r = cb21->healthInfoChanged_2_1(info);
+                (void)r.isOk();
+            } else {
+                auto r = cb->healthInfoChanged(info.legacy);
+                (void)r.isOk();
+            }
+        }
+    }
+
     std::mutex mLock;
     std::vector<sp<IHealthInfoCallback>> mCallbacks;
+    HealthSnapshotSummary mLastPublished{};
+    int64_t mLastPublishedMs = 0;
 };
+
+static bool readDisplayOffFlag() {
+    int fd = open("/dev/.oww251_display_off", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char ch = '0';
+    const ssize_t n = read(fd, &ch, 1);
+    close(fd);
+    return n == 1 && ch == '1';
+}
 
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "--self-test") == 0) {
+        HealthUpdateSchedule sched(1000);
+        sched.setMode(/*hasUevent=*/false, /*isCharging=*/false);
+        if (sched.timeoutMs(1000, true) != 15000) return 1;
+        sched.setMode(/*hasUevent=*/true, /*isCharging=*/false);
+        if (sched.timeoutMs(1000, false) != 60000 || sched.timeoutMs(1000, true) != 300000) return 1;
+        sched.setMode(/*hasUevent=*/true, /*isCharging=*/true);
+        if (sched.timeoutMs(1000, true) != 60000) return 1;
         sp<HealthBridge> svc = new HealthBridge();
         auto info = readHealthInfoFromSysfs();
-        std::printf("[PASS] oww251 health@2.1 bridge instantiated (%p), fallback_level=%d%%\n",
+        std::printf("[PASS] oww251 health@2.1 bridge instantiated (%p), fallback_level=%d%% (uevent-300s-dedup+cached-profile OK)\n",
                     svc.get(), info.legacy.legacy.batteryLevel);
         return 0;
     }
@@ -482,29 +598,35 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Event-triggered update of read-only telemetry, with burst coalescing
-    // and the original 15s fallback. No new permissions/policies are required.
+    // Event-triggered update of read-only telemetry, with burst coalescing,
+    // material-change deduplication, and 15s poll-only / 60s active / 300s screen-off fallback.
     std::thread poller([service]() {
         int fd = openPowerSupplyUevents();
         if (fd >= 0) ALOGI("power_supply notifications: uevent+poll");
         else ALOGI("power_supply notifications: poll-only errno=%d", errno);
         HealthUpdateSchedule schedule(steadyMs());
+        bool isCharging = service->updateIfChanged(steadyMs(), readDisplayOffFlag());
+        schedule.setMode(fd >= 0, isCharging);
         while (true) {
+            const bool screenOff = readDisplayOffFlag();
             struct pollfd pfd{fd, POLLIN, 0};
             int ret = poll(fd >= 0 ? &pfd : nullptr, fd >= 0 ? 1 : 0,
-                           schedule.timeoutMs(steadyMs()));
+                           schedule.timeoutMs(steadyMs(), screenOff));
             if (fd >= 0 && ((ret < 0 && errno != EINTR) ||
                 (ret > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))))) {
-                ALOGW("power_supply uevents unavailable; using periodic fallback");
+                ALOGW("power_supply uevents unavailable; using 15s periodic fallback");
                 close(fd);
                 fd = -1;
+                schedule.setMode(false, isCharging);
             } else if (ret > 0 && (pfd.revents & POLLIN) && drainPowerSupplyUevents(fd)) {
                 schedule.event(steadyMs());
             }
-            if (schedule.timeoutMs(steadyMs()) == 0) {
-                auto r = service->update();
-                (void)r.isOk();
-                schedule.updated(steadyMs());
+            const int64_t nowMs = steadyMs();
+            const bool curScreenOff = readDisplayOffFlag();
+            if (schedule.timeoutMs(nowMs, curScreenOff) == 0) {
+                isCharging = service->updateIfChanged(nowMs, curScreenOff);
+                schedule.setMode(fd >= 0, isCharging);
+                schedule.updated(nowMs);
             }
         }
     });
