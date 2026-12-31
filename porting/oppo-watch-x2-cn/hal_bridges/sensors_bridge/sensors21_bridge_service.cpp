@@ -695,8 +695,11 @@ static void convertAidlEventToHidl(const AidlSensorEvent& src, V2_1::Event* dst)
 //       pkt[16..55]:  10 x int32_t LE raw ECG ADC samples
 //       pkt[58]:      uint8_t lead_off (0 = electrode lead-ON / finger contact; !=0 = lead-OFF)
 //       pkt[60]:      uint8_t pattern
-//       pkt[61]:      uint8_t count_flag (0 -> 5 samples @ 250 Hz; 1 -> 10 samples @ 500 Hz)
-//       pkt[64..87]:  PPG IR/Green channels (not ECG)
+//       pkt[61]:      uint8_t count_flag (0 -> 5 ECG / 1 PPG; 1 -> 10 ECG / 2 PPG)
+//       pkt[64..87]:  6 x int32_t LE embedded optical words (verified ECGHandler.parseECGEventVersion1):
+//                       w[0] pkt[64..67] = ppg_infrared[0], w[1] pkt[68..71] = aux/red[0], w[2] pkt[72..75] = ppg_green[0]
+//                       w[3] pkt[76..79] = ppg_infrared[1], w[4] pkt[80..83] = aux/red[1], w[5] pkt[84..87] = ppg_green[1]
+//                       (second sample w[3..5] is valid only when count_flag == 1)
 //       pkt[108]:     uint8_t accuracy
 //       pkt[116..119]:int32_t LE adc_offset
 //       Physical mV:  ecg_mV[i] = (rawSample[i] - adc_offset) * 0.000266142
@@ -724,11 +727,12 @@ constexpr int32_t kVirtualOppoOrientationHandle = 0x4f570005;
 constexpr double kSamsungEcgMvPerLsb = 0.000266142;
 constexpr double kOppoEcgUvPerLsb = 0.21457672119 * 1.05;
 constexpr double kOppoEcgCountsPerMv = 1000.0 / kOppoEcgUvPerLsb;
-// Startup AFE4510S enable rail-saturation guard: skips initial +-1,012,074 raw ADC settling transient
-// (up to 10 packets / 200 ms) before emitting size=0 handshake so libecgprocess.so ecg_first_data = input[0]
-// latches the settled skin-electrode baseline instead of a saturation rail spike.
+// Startup AFE4510S enable rail-saturation / optical warmup guard: skips initial +-1,012,074 raw ADC
+// settling transient or zero-PPG warmup (up to 25 packets / 500 ms) before emitting size=0 handshake
+// so libecgprocess.so latches settled baseline and libpwvLib.so starts with live Green PPG lockstep.
 constexpr int64_t kEcgStartupRailRawThreshold = 950000LL;
-constexpr uint32_t kEcgMaxStartupGuardPackets = 10u;
+constexpr uint32_t kEcgMaxStartupGuardPackets = 25u;
+constexpr uint32_t kPpgMaxStalePackets = 3u;
 
 // BEGIN GW_V047_HOST_TESTABLE_AFE_HANDSHAKE
 static constexpr const char* kDccEventsSocketName = "gw_oww251_dcc_events";
@@ -2016,7 +2020,7 @@ static V2_1::SensorInfo makeVirtualOppoPpgSensorInfo(int32_t handle,
     info.maxRange = 16777215.0f;
     info.resolution = 1.0f;
     info.power = 2.0f;
-    info.minDelay = 10000;    // 100 Hz nominal PPG raw stream
+    info.minDelay = 4000;     // 250 Hz lockstep PPG stream (matches libpwvLib.so 250 Hz)
     info.maxDelay = 1000000;
     info.fifoReservedEventCount = 0;
     info.fifoMaxEventCount = 64;
@@ -2191,7 +2195,16 @@ struct SamsungEcgStreamState {
     float ppgPrevG = 0.0f;
     float ppgPrevIr = 0.0f;
     float ppgPrevR = 0.0f;
+    bool ppgHasPrevG = false;
+    bool ppgHasPrevIr = false;
+    bool ppgHasPrevR = false;
     bool ppgHasValidWord = false;
+    bool ppgHasValidG = false;
+    bool ppgHasValidIr = false;
+    bool ppgHasValidR = false;
+    uint32_t ppgStaleG = 0u;
+    uint32_t ppgStaleIr = 0u;
+    uint32_t ppgStaleR = 0u;
     float ppgLastG = 0.0f;
     float ppgLastIr = 0.0f;
     float ppgLastR = 0.0f;
@@ -2208,7 +2221,16 @@ struct SamsungEcgStreamState {
         ppgPrevG = 0.0f;
         ppgPrevIr = 0.0f;
         ppgPrevR = 0.0f;
+        ppgHasPrevG = false;
+        ppgHasPrevIr = false;
+        ppgHasPrevR = false;
         ppgHasValidWord = false;
+        ppgHasValidG = false;
+        ppgHasValidIr = false;
+        ppgHasValidR = false;
+        ppgStaleG = 0u;
+        ppgStaleIr = 0u;
+        ppgStaleR = 0u;
         ppgLastG = 0.0f;
         ppgLastIr = 0.0f;
         ppgLastR = 0.0f;
@@ -2257,8 +2279,12 @@ static ParsedSamsungEcgPacket decodeSamsungEcgPacketV1(const uint8_t pkt[128]) {
 
     for (size_t i = 0; i < 6u; ++i) {
         res.embeddedPpgWords[i] = readLeInt32(pkt + 64u + i * 4u);
-        if (res.embeddedPpgWords[i] != 0) res.hasEmbeddedPpg = true;
     }
+    // Verified SM-L705F ECGHandler.parseECGEventVersion1:
+    //   pkt[72] (w[2]) = ppg_green[0], pkt[84] (w[5]) = ppg_green[1] (valid only when countFlag == 1).
+    // libpwvLib.so v3.0.3 computes PWV solely from Green PPG (gpd1..4), so startup guard waits for Green PPG.
+    const bool hasTwoPpg = (res.countFlag == 1u);
+    res.hasEmbeddedPpg = (res.embeddedPpgWords[2] != 0) || (hasTwoPpg && res.embeddedPpgWords[5] != 0);
 
     double rawMv[10] = {};
     const size_t rawCount = (res.countFlag != 0u) ? 10u : 5u;
@@ -2319,7 +2345,7 @@ static void translateSamsungEcgPacketToOppo(const uint8_t pkt[128],
 
     // Hold off emitting the initial lead-on handshake & sample #0 if AFE4510S is still
     // discharging its enable saturation rail (+-1,012,074 counts) or waiting for embedded PPG
-    // words during 60s Checkup warmup (strictly bounded to <= 200 ms so ECG never hangs).
+    // words during 60s Checkup warmup (strictly bounded to <= 500 ms so ECG never hangs).
     if (!state->leadOnEstablished &&
         (parsed.railSaturated || (waitForEmbeddedPpg && !parsed.hasEmbeddedPpg)) &&
         state->startupGuardPackets < kEcgMaxStartupGuardPackets) {
@@ -2400,12 +2426,15 @@ static void translateSamsungEcgPacketToOppo(const uint8_t pkt[128],
 // PwvDataBuilder without opening vendor com.samsung.sensor.hr_raw (which triggers AFE4510S Mode:3
 // fault & Nanohub Silent Reset).
 //
-// Verified byte-for-byte against X3 HeyResearch PwvDataBuilder.s() (G0), .t() (IR0), and .n():
-//   - values[0]: discarded status float
-//   - values[1..4]: ppg_pd1..ppg_pd4 (libpwvLib.so ppg_online_process averages (pd1+pd2+pd3+pd4)/4)
-//   - values[5]: skipCount float — MUST be 4.0f so PwvDataBuilder.t() (PPG-IR0) skips values[6..9]
-//     and values[10] to read raw int32 frame at values[11] (leaving values[5]==0 read values[7]==0!)
-//   - values[11]: raw int32 frame index matching ECG PwvDataBuilder.e[i] == j[i] == o[i] for every i.
+// Verified byte-for-byte against BOTH SM-L705F ECGHandler.parseECGEventVersion1 AND X3 libpwvLib.so v3.0.3:
+//   - Samsung raw128 offsets (= ECGHandler ByteBuffer offset - 2):
+//       w[0] pkt[64..67] = ppg_infrared[0], w[1] pkt[68..71] = aux/red[0], w[2] pkt[72..75] = ppg_green[0]
+//       w[3] pkt[76..79] = ppg_infrared[1], w[4] pkt[80..83] = aux/red[1], w[5] pkt[84..87] = ppg_green[1]
+//       countFlag == 0 -> 1 PPG sample/20ms (w[0..2] only); countFlag == 1 -> 2 PPG samples/20ms (w[0..5]).
+//   - libpwvLib.so computes PWV strictly from G0 (gpd1..4 average, no cross-PD variance check) and ignores IR0
+//     values, while PwvDataBuilder.n() enforces exact e[i] == j[i] == o[i] frame lockstep.
+//   - Uniform 250 Hz linear resampling eliminates 50 Hz second-derivative distortion for libpwvLib.so SQI,
+//     with zero cross-channel bleed and bounded stale-packet hold (<= 3 packets / 60 ms).
 static void extractEmbeddedPpgFromSamsungEcgPacket(const uint8_t pkt[128],
                                                    int64_t tsNs,
                                                    bool g0On,
@@ -2413,69 +2442,113 @@ static void extractEmbeddedPpgFromSamsungEcgPacket(const uint8_t pkt[128],
                                                    bool r0On,
                                                    SamsungEcgStreamState* state,
                                                    std::vector<V2_1::Event>* out) {
+    static constexpr uint32_t kLocalPpgMaxStalePackets = 3u;
     if (!pkt || !state || !out) return;
     if (!g0On && !ir0On && !r0On) return;
     if (!state->leadOnEstablished || state->lastEmittedSamples == 0u) return;
 
     int32_t w[6] = {0, 0, 0, 0, 0, 0};
-    int32_t firstNonZero = 0;
-    bool anyNonZero = false;
     for (size_t i = 0; i < 6u; ++i) {
         w[i] = readLeInt32(pkt + 64u + i * 4u);
-        if (w[i] != 0) {
-            if (!anyNonZero) firstNonZero = w[i];
-            anyNonZero = true;
-        }
     }
+    const bool hasTwoPpg = (pkt[61] == 1u);
+    // Exact SM-L705F ECGHandler.parseECGEventVersion1 channel mapping:
+    const int32_t rawIr0 = w[0];
+    const int32_t rawIr1 = hasTwoPpg ? w[3] : 0;
+    const int32_t rawR0  = w[1];
+    const int32_t rawR1  = hasTwoPpg ? w[4] : 0;
+    const int32_t rawG0  = w[2];
+    const int32_t rawG1  = hasTwoPpg ? w[5] : 0;
+
+    auto resolveChannel = [hasTwoPpg](int32_t s0, int32_t s1,
+                                      bool* hasValid, uint32_t* staleCnt, float* lastVal,
+                                      float* outA, float* outB, bool* outTwo) -> bool {
+        const bool present = (s0 != 0) || (hasTwoPpg && s1 != 0);
+        if (present) {
+            if (hasTwoPpg) {
+                const int32_t a = (s0 != 0) ? s0 : s1;
+                const int32_t b = (s1 != 0) ? s1 : s0;
+                *outA = clampPpgAdc24(a);
+                *outB = clampPpgAdc24(b);
+                *outTwo = (s0 != 0 && s1 != 0);
+            } else {
+                *outA = clampPpgAdc24(s0);
+                *outB = *outA;
+                *outTwo = false;
+            }
+            *hasValid = true;
+            *staleCnt = 0u;
+            *lastVal = *outB;
+            return true;
+        }
+        if (*hasValid && *staleCnt < kLocalPpgMaxStalePackets) {
+            ++(*staleCnt);
+            *outA = *lastVal;
+            *outB = *lastVal;
+            *outTwo = false;
+            return true;
+        }
+        *hasValid = false;
+        *outA = 0.0f;
+        *outB = 0.0f;
+        *outTwo = false;
+        return false;
+    };
 
     float gA = 0.0f, gB = 0.0f;
     float irA = 0.0f, irB = 0.0f;
     float rA = 0.0f, rB = 0.0f;
-    if (anyNonZero) {
-        const int32_t rawGa = (w[0] != 0) ? w[0] : ((w[3] != 0) ? w[3] : firstNonZero);
-        const int32_t rawGb = (w[3] != 0) ? w[3] : rawGa;
-        const int32_t rawIra = (w[1] != 0) ? w[1] : ((w[4] != 0) ? w[4] : firstNonZero);
-        const int32_t rawIrb = (w[4] != 0) ? w[4] : rawIra;
-        const int32_t rawRa = (w[2] != 0) ? w[2] : ((w[5] != 0) ? w[5] : firstNonZero);
-        const int32_t rawRb = (w[5] != 0) ? w[5] : rawRa;
-        gA = clampPpgAdc24(rawGa);
-        gB = clampPpgAdc24(rawGb);
-        irA = clampPpgAdc24(rawIra);
-        irB = clampPpgAdc24(rawIrb);
-        rA = clampPpgAdc24(rawRa);
-        rB = clampPpgAdc24(rawRb);
-        state->ppgHasValidWord = true;
-        state->ppgLastG = gB;
-        state->ppgLastIr = irB;
-        state->ppgLastR = rB;
-    } else if (state->ppgHasValidWord) {
-        // Hold last real hardware ADC sample across a single dropped-word packet so frame lockstep
-        // (e[i] == j[i] == o[i]) is never broken mid-exam.
-        gA = gB = state->ppgLastG;
-        irA = irB = state->ppgLastIr;
-        rA = rB = state->ppgLastR;
-    } else {
-        // Strictly never fabricate PPG vitals if hardware has emitted zero optical ADC words.
+    bool gTwo = false, irTwo = false, rTwo = false;
+    const bool gOk = resolveChannel(rawG0, rawG1, &state->ppgHasValidG, &state->ppgStaleG,
+                                    &state->ppgLastG, &gA, &gB, &gTwo);
+    const bool irOk = resolveChannel(rawIr0, rawIr1, &state->ppgHasValidIr, &state->ppgStaleIr,
+                                     &state->ppgLastIr, &irA, &irB, &irTwo);
+    const bool rOk = resolveChannel(rawR0, rawR1, &state->ppgHasValidR, &state->ppgStaleR,
+                                    &state->ppgLastR, &rA, &rB, &rTwo);
+    state->ppgHasValidWord = gOk || irOk || rOk;
+    if (!state->ppgHasValidWord) {
+        // Strictly never fabricate PPG vitals or hold flatline past kLocalPpgMaxStalePackets.
+        state->ppgHasPrev = false;
+        state->ppgHasPrevG = false;
+        state->ppgHasPrevIr = false;
+        state->ppgHasPrevR = false;
         return;
     }
 
-    auto interp5 = [](bool hasPrev, float prevTail, float a, float b, float dst[5]) {
-        const float p0 = hasPrev ? prevTail : a;
-        dst[0] = clampPpgAdc24(0.6 * p0 + 0.4 * a);
-        dst[1] = clampPpgAdc24(0.2 * p0 + 0.8 * a);
-        dst[2] = a;
-        dst[3] = clampPpgAdc24(0.5 * a + 0.5 * b);
-        dst[4] = b;
+    auto interp5Uniform = [](bool chOk, bool* hasPrev, float* prevTail,
+                             float a, float b, bool twoSample, float dst[5]) {
+        if (!chOk) {
+            for (size_t i = 0; i < 5u; ++i) dst[i] = 0.0f;
+            *hasPrev = false;
+            *prevTail = 0.0f;
+            return;
+        }
+        const float p0 = (*hasPrev) ? (*prevTail) : a;
+        if (twoSample) {
+            // Exact uniform 4 ms instants (+4, +8, +12, +16, +20 ms) across [0ms=p0, 10ms=a, 20ms=b].
+            dst[0] = clampPpgAdc24(0.6 * p0 + 0.4 * a);
+            dst[1] = clampPpgAdc24(0.2 * p0 + 0.8 * a);
+            dst[2] = clampPpgAdc24(0.8 * a  + 0.2 * b);
+            dst[3] = clampPpgAdc24(0.4 * a  + 0.6 * b);
+            dst[4] = b;
+            *prevTail = b;
+        } else {
+            // Exact uniform 4 ms instants (+4, +8, +12, +16, +20 ms) across [0ms=p0, 20ms=a].
+            dst[0] = clampPpgAdc24(0.8 * p0 + 0.2 * a);
+            dst[1] = clampPpgAdc24(0.6 * p0 + 0.4 * a);
+            dst[2] = clampPpgAdc24(0.4 * p0 + 0.6 * a);
+            dst[3] = clampPpgAdc24(0.2 * p0 + 0.8 * a);
+            dst[4] = a;
+            *prevTail = a;
+        }
+        *hasPrev = true;
     };
 
     float g5[5], ir5[5], r5[5];
-    interp5(state->ppgHasPrev, state->ppgPrevG, gA, gB, g5);
-    interp5(state->ppgHasPrev, state->ppgPrevIr, irA, irB, ir5);
-    interp5(state->ppgHasPrev, state->ppgPrevR, rA, rB, r5);
-    state->ppgPrevG = gB;
-    state->ppgPrevIr = irB;
-    state->ppgPrevR = rB;
-    state->ppgHasPrev = true;
+    interp5Uniform(gOk, &state->ppgHasPrevG, &state->ppgPrevG, gA, gB, gTwo, g5);
+    interp5Uniform(irOk, &state->ppgHasPrevIr, &state->ppgPrevIr, irA, irB, irTwo, ir5);
+    interp5Uniform(rOk, &state->ppgHasPrevR, &state->ppgPrevR, rA, rB, rTwo, r5);
+    state->ppgHasPrev = state->ppgHasPrevG || state->ppgHasPrevIr || state->ppgHasPrevR;
 
     float streamG[6], streamIr[6], streamR[6];
     int64_t streamTs[6];
@@ -4632,16 +4705,16 @@ static bool runSelfTest() {
                     for (int k = 0; k < sz; ++k) ecgFrames.push_back(fr + static_cast<uint32_t>(k));
                 }
             } else if (ev.sensorHandle == kVirtualOppoPpgG0Handle) {
-                if (!readerLeadOn || ev.u.data[5] != 4.0f || ev.u.data[1] <= 0.0f) {
-                    fprintf(stderr, "[FAIL] PPG-G0 event invalid before leadOn or bad skipCount/PD\n");
+                if (!readerLeadOn || ev.u.data[5] != 4.0f || ev.u.data[1] < 300000.0f) {
+                    fprintf(stderr, "[FAIL] PPG-G0 event invalid or swapped with IR0 (val=%.1f)\n", ev.u.data[1]);
                     return false;
                 }
                 uint32_t fr = 0u;
                 std::memcpy(&fr, &ev.u.data[11], sizeof(uint32_t));
                 g0Frames.push_back(fr);
             } else if (ev.sensorHandle == kVirtualOppoPpgIr0Handle) {
-                if (!readerLeadOn || ev.u.data[5] != 4.0f || ev.u.data[1] <= 0.0f) {
-                    fprintf(stderr, "[FAIL] PPG-IR0 event invalid before leadOn or bad skipCount/PD\n");
+                if (!readerLeadOn || ev.u.data[5] != 4.0f || ev.u.data[1] <= 0.0f || ev.u.data[1] > 200000.0f) {
+                    fprintf(stderr, "[FAIL] PPG-IR0 event invalid or swapped with G0 (val=%.1f)\n", ev.u.data[1]);
                     return false;
                 }
                 const int skip = static_cast<int>(ev.u.data[5]);
