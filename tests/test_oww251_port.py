@@ -6882,18 +6882,33 @@ def test_x3_oww261_a318_v050_power_charging_thermal_optimization(tmp_path: Path)
     t_end = therm_src.index("// END GW_V050_HOST_TESTABLE_THERMAL") + len("// END GW_V050_HOST_TESTABLE_THERMAL")
     t_harness = tmp_path / "test_v050_thermal.cpp"
     t_harness.write_text(
-        "#include <cassert>\n#include <cmath>\n#include <cstdint>\n#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#include <string>\n\n"
+        "#include <cassert>\n#include <climits>\n#include <cmath>\n#include <cstdint>\n#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#include <string>\n\n"
         "enum class TemperatureType : int32_t { UNKNOWN = -1, CPU = 0, GPU = 1, BATTERY = 2, SKIN = 3, USB_PORT = 4, POWER_AMPLIFIER = 5 };\n"
         "enum class ThrottlingSeverity : int32_t { NONE = 0, LIGHT = 1, MODERATE = 2, SEVERE = 3, CRITICAL = 4, EMERGENCY = 5, SHUTDOWN = 6 };\n\n"
         + therm_src[t_start:t_end]
         + "\n\nint main() {\n"
-        "    // Unit normalization: millideg-C, deci-deg-C (fixes old 380 -> 380 C SHUTDOWN bug), whole-deg-C\n"
-        "    assert(std::fabs(normalizeThermalZoneTempC(42500) - 42.5f) < 0.01f);\n"
-        "    assert(std::fabs(normalizeThermalZoneTempC(-5000) - (-5.0f)) < 0.01f);\n"
-        "    assert(std::fabs(normalizeThermalZoneTempC(380) - 38.0f) < 0.01f);\n"
-        "    assert(std::fabs(normalizeThermalZoneTempC(455) - 45.5f) < 0.01f);\n"
-        "    assert(std::fabs(normalizeThermalZoneTempC(39) - 39.0f) < 0.01f);\n"
-        "    assert(std::fabs(normalizeThermalZoneTempC(120) - 120.0f) < 0.01f);\n"
+        "    // Unit normalization: non-battery thermal_zone ABI is always millideg-C (freezing 120 mC -> 0.12 C, never SHUTDOWN)\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::CPU, 42500) - 42.5f) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::CPU, -5000) - (-5.0f)) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::CPU, 120) - 0.12f) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::SKIN, 120) - 0.12f) < 0.01f);\n"
+        "    assert(computeSeverity(TemperatureType::SKIN, normalizeThermalZoneTempC(TemperatureType::SKIN, 120)) == ThrottlingSeverity::NONE);\n"
+        "    // BATTERY zone: millideg-C (>=1500) and deci-deg-C (<1500), including cold 6.6-12.0 C and hot 100.0 C\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 42500) - 42.5f) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 8000) - 8.0f) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, -5000) - (-5.0f)) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 380) - 38.0f) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 455) - 45.5f) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 120) - 12.0f) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 80) - 8.0f) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 66) - 6.6f) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, -50) - (-5.0f)) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 1000) - 100.0f) < 0.01f);\n"
+        "    assert(computeSeverity(TemperatureType::BATTERY, normalizeThermalZoneTempC(TemperatureType::BATTERY, 80)) == ThrottlingSeverity::NONE);\n"
+        "    assert(computeSeverity(TemperatureType::BATTERY, normalizeThermalZoneTempC(TemperatureType::BATTERY, 120)) == ThrottlingSeverity::NONE);\n"
+        "    assert(computeSeverity(TemperatureType::BATTERY, normalizeThermalZoneTempC(TemperatureType::BATTERY, 1000)) == ThrottlingSeverity::SHUTDOWN);\n"
+        "    // UB safety on LONG_MIN\n"
+        "    assert(normalizeThermalZoneTempC(TemperatureType::BATTERY, LONG_MIN) < 0.0f);\n"
         "    // Classification including Exynos W1000 zones + token boundary safety\n"
         "    assert(classifyThermalZone(\"BIG\") == TemperatureType::CPU);\n"
         "    assert(classifyThermalZone(\"LITTLE\") == TemperatureType::CPU);\n"
@@ -6930,7 +6945,7 @@ def test_x3_oww261_a318_v050_power_charging_thermal_optimization(tmp_path: Path)
     assert "[PASS] v0.5.0 thermal unit/classification/thresholds OK" in subprocess.run([str(t_exe)], capture_output=True, text=True, check=True).stdout
 
     # 2. Host C++17 unit test: health21_bridge_service ChargingThermalGovernor safety invariants,
-    #    hysteresis, fail-closed sensor errors, UeventPlugTracker dedup, and charging limit normalization.
+    #    hysteresis, coil-trip persistence across sensor loss, voltage floor, UeventPlugTracker dedup.
     health_src = (BRIDGES_DIR / "health_bridge" / "health21_bridge_service.cpp").read_text(encoding="utf-8")
     h_start = health_src.index("// BEGIN GW_A319_HOST_TESTABLE_TELEMETRY")
     h_end = health_src.index("// END GW_A319_HOST_TESTABLE_TELEMETRY") + len("// END GW_A319_HOST_TESTABLE_TELEMETRY")
@@ -6977,23 +6992,30 @@ def test_x3_oww261_a318_v050_power_charging_thermal_optimization(tmp_path: Path)
         "    // Re-engage, then hit hard batt ceiling 47.0 C -> immediate disengage + cooldown hysteresis 45.0 C\n"
         "    assert(gov.evaluate({true, true, 430, true, 440, 4350}));\n"
         "    assert(!gov.evaluate({true, true, 470, true, 460, 4350}));\n"
-        "    assert(gov.thermalTripped);\n"
+        "    assert(gov.thermalTripped && gov.battTripped && !gov.blkTripped);\n"
         "    assert(!gov.evaluate({true, true, 460, true, 450, 4350})); // still cooling\n"
         "    assert(!gov.evaluate({true, true, 451, true, 450, 4350})); // still cooling\n"
         "    assert(gov.evaluate({true, true, 450, true, 450, 4350}));  // cooled <= 45.0 C -> re-engage\n"
-        "    // Hard coil/blk_temp ceiling 48.0 C -> immediate disengage + cooldown <= 46.0 C\n"
+        "    // Hard coil/blk_temp ceiling 48.0 C -> losing blk_temp MUST NOT clear blkTripped latch!\n"
         "    assert(!gov.evaluate({true, true, 430, true, 480, 4350}));\n"
-        "    assert(!gov.evaluate({true, true, 430, true, 465, 4350}));\n"
-        "    assert(gov.evaluate({true, true, 430, true, 460, 4350}));\n"
-        "    // Missing blk_temp tightens battery cap to 46.0 C\n"
+        "    assert(gov.blkTripped && gov.thermalTripped);\n"
+        "    assert(!gov.evaluate({true, true, 430, false, 0, 4350}));  // missing blk_temp keeps coil latch!\n"
+        "    assert(gov.blkTripped && gov.thermalTripped);\n"
+        "    assert(!gov.evaluate({true, true, 430, true, 465, 4350})); // still cooling > 46.0 C\n"
+        "    assert(gov.evaluate({true, true, 430, true, 460, 4350}));  // valid blk_temp <= 46.0 C clears latch\n"
+        "    assert(!gov.blkTripped && !gov.thermalTripped);\n"
+        "    // Missing blk_temp (when not coil-tripped) tightens battery cap to 46.0 C\n"
         "    assert(gov.evaluate({true, true, 459, false, 0, 4350}));\n"
         "    assert(!gov.evaluate({true, true, 460, false, 0, 4350}));\n"
-        "    // Unplug resets trip cleanly\n"
+        "    // Unplug resets all trips cleanly\n"
         "    assert(!gov.evaluate({false, true, 460, true, 470, 4350}));\n"
-        "    assert(!gov.thermalTripped && !gov.relaxActive);\n"
-        "    // Fail-closed on OVP voltage >= 4480 mV, missing temp, or corrupt/implausible temp\n"
+        "    assert(!gov.thermalTripped && !gov.battTripped && !gov.blkTripped && !gov.relaxActive);\n"
+        "    // Fail-closed on OVP voltage >= 4480 mV, corrupt low voltage < 2500 mV, missing/corrupt temp\n"
         "    assert(!gov.evaluate({true, true, 430, true, 430, 4480}));\n"
         "    assert(!gov.evaluate({true, true, 430, true, 430, 0}));\n"
+        "    assert(!gov.evaluate({true, true, 430, true, 430, 1}));\n"
+        "    assert(!gov.evaluate({true, true, 430, true, 430, 2499}));\n"
+        "    assert(gov.evaluate({true, true, 430, true, 430, 2500}));\n"
         "    assert(!gov.evaluate({true, false, 430, true, 430, 4200}));\n"
         "    assert(!gov.evaluate({true, true, 950, true, 430, 4200}));\n"
         "    assert(!gov.evaluate({true, true, 430, true, -300, 4200}));\n"
@@ -7069,7 +7091,52 @@ def test_x3_oww261_a318_v050_power_charging_thermal_optimization(tmp_path: Path)
     assert rs.returncode == 0, f"v0.5.0 sensors AFE iso compile failed:\n{rs.stderr}"
     assert "[PASS] v0.5.0 sensors AFE release 60s isolation OK" in subprocess.run([str(s_exe)], capture_output=True, text=True, check=True).stdout
 
-    # 5. Static & safety invariants across RC, preadapt config, diag script, and HAL bridges
+    # 5. Behavioral shell test: sync_vibrator_intensity boot_completed & write-failure gating
+    diag_path = OVERLAY_DIR / "gw_oww251_diag.sh"
+    assert subprocess.run(["sh", "-n", str(diag_path)], capture_output=True, text=True).returncode == 0
+    diag_txt = diag_path.read_text(encoding="utf-8")
+    vib_start = diag_txt.index("sync_vibrator_intensity() {")
+    vib_end = diag_txt.index("\nmirror_crashes_to_cache()", vib_start)
+    vib_fn = diag_txt[vib_start:vib_end].replace("/system/bin/cmd", "mock_cmd")
+    vib_test_sh = tmp_path / "test_vib.sh"
+    vib_flag = tmp_path / "vib_done"
+    vib_log = tmp_path / "cmd_calls.log"
+    vib_test_sh.write_text(
+        f"#!/bin/sh\n"
+        f"VIB_DONE_FLAG='{vib_flag}'\n"
+        f"LAST_VIB_LEVEL=''\n"
+        f"getprop() {{ echo \"${{MOCK_BOOT:-0}}\"; }}\n"
+        f"mock_cmd() {{\n"
+        f"  echo \"$*\" >> '{vib_log}'\n"
+        f"  if [ \"$2\" = \"get\" ]; then\n"
+        f"    [ \"${{MOCK_GET_FAIL:-0}}\" = \"1\" ] && return 1\n"
+        f"    echo \"${{MOCK_VAL:-}}\"; return 0\n"
+        f"  fi\n"
+        f"  [ \"${{MOCK_PUT_FAIL:-0}}\" = \"1\" ] && return 1\n"
+        f"  return 0\n"
+        f"}}\n"
+        f"{vib_fn}\n"
+        f"# Case A: before boot_completed=1 -> must fail and NOT touch VIB_DONE_FLAG or set LAST_VIB_LEVEL\n"
+        f"MOCK_BOOT=0; sync_vibrator_intensity && exit 10\n"
+        f"[ ! -f \"$VIB_DONE_FLAG\" ] || exit 11\n"
+        f"[ -z \"$LAST_VIB_LEVEL\" ] || exit 12\n"
+        f"# Case B: boot_completed=1 but settings put fails -> must fail and NOT touch VIB_DONE_FLAG\n"
+        f"MOCK_BOOT=1; MOCK_PUT_FAIL=1; sync_vibrator_intensity && exit 13\n"
+        f"[ ! -f \"$VIB_DONE_FLAG\" ] || exit 14\n"
+        f"[ -z \"$LAST_VIB_LEVEL\" ] || exit 15\n"
+        f"# Case C: boot_completed=1 and settings put succeeds -> writes settings & sets flag/cache\n"
+        f"MOCK_PUT_FAIL=0; MOCK_VAL=''; sync_vibrator_intensity || exit 16\n"
+        f"[ -f \"$VIB_DONE_FLAG\" ] || exit 17\n"
+        f"[ \"$LAST_VIB_LEVEL\" = \"_unset\" ] || exit 18\n"
+        f"echo '[PASS] v0.5.0 sync_vibrator_intensity gating OK'\n",
+        encoding="utf-8",
+    )
+    rvib = subprocess.run(["sh", str(vib_test_sh)], capture_output=True, text=True)
+    assert rvib.returncode == 0, f"sync_vibrator_intensity behavioral test failed (rc={rvib.returncode}): {rvib.stderr}"
+    assert "[PASS] v0.5.0 sync_vibrator_intensity gating OK" in rvib.stdout
+    assert "put system haptic_feedback_enabled 1" in vib_log.read_text(encoding="utf-8")
+
+    # 6. Static & safety invariants across RC, preadapt config, diag script, SELinux, and HAL bridges
     x3_dir = REPO_ROOT / "porting" / "oppo-watch-x3-cn"
     rc_x3 = (x3_dir / "overlay_files" / "gw_oww261_port_a318.rc").read_text(encoding="utf-8")
     for req in (
@@ -7093,12 +7160,10 @@ def test_x3_oww261_a318_v050_power_charging_thermal_optimization(tmp_path: Path)
     sext_del = cfg_x3["partitions"]["system_ext"]["delete_paths"]
     assert "etc/init/common_dcs.rc" in sext_del and "etc/init/self_init_bsp_kevent.rc" in sext_del
 
-    diag_path = OVERLAY_DIR / "gw_oww251_diag.sh"
-    assert subprocess.run(["sh", "-n", str(diag_path)], capture_output=True, text=True).returncode == 0
-    diag_txt = diag_path.read_text(encoding="utf-8")
     for marker in (
         "cmd settings put system enable_temp 0",
         "cmd settings put system mcu_monitor_enable 0",
+        'thermal_ok=1',
         "OOBE_DONE_FLAG=",
         "VIB_DONE_FLAG=",
         "LAST_VIB_LEVEL=",
@@ -7109,6 +7174,9 @@ def test_x3_oww261_a318_v050_power_charging_thermal_optimization(tmp_path: Path)
     nfc_src = (BRIDGES_DIR / "nfc_bridge" / "nfc12_bridge_service.cpp").read_text(encoding="utf-8")
     close_blk = nfc_src[nfc_src.index("NfcStatus closeCommon("):nfc_src.index("NfcStatus simpleVoidCall(")]
     assert "getExistingAidlNfc()" in close_blk and "getAidlNfc()" not in close_blk
+    ex_blk = nfc_src[nfc_src.index("AIBinder* getExistingAidlNfc()"):nfc_src.index("AIBinder* getAidlNfc()")]
+    assert "AServiceManager_checkService(kAidlNfcInstance)" in ex_blk
+    assert "property_set(" not in ex_blk and "ensureNfcPvddReady(" not in ex_blk
 
     wifi_src = (BRIDGES_DIR / "wifi_bridge" / "wifi14_bridge_service.cpp").read_text(encoding="utf-8")
     ll_blk = wifi_src[
@@ -7117,20 +7185,25 @@ def test_x3_oww261_a318_v050_power_charging_thermal_optimization(tmp_path: Path)
     assert "STA_TX_ENABLE_LL_STATS" not in ll_blk and "okStatus()" in ll_blk
 
     comp_src = (BRIDGES_DIR / "composer_drm_bridge" / "composer_drm_bridge.cpp").read_text(encoding="utf-8")
-    assert "mCachedMaxBacklight" in comp_src and "mLastWrittenDisplayState" in comp_src
+    assert "mCachedMaxBacklight" in comp_src and "mLastWrittenDisplayState" in comp_src and "mFallbackLock" in comp_src
     assert "kDmaBufFailThreshold" in comp_src and "kCpuFallbackRetryFrames" in comp_src
     poff_blk = comp_src[comp_src.index("bool setPowerOff()"):comp_src.index("bool setPowerOn(")]
     assert poff_blk.index("if (alreadyRequested && mPowerOffConfirmed) return true;") < poff_blk.rindex("writeDisplayStateSideEffects(false);")
 
     dcc_src = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
     assert "notifyBtShimDisplayState(true);" in dcc_src
-    assert "preOobeDispWatch" in dcc_src
+    pre_oobe_blk = dcc_src[dcc_src.index("DisplayOffWatcher preOobeDispWatch;"):dcc_src.index("OOBE watchdog: user_setup_complete=1")]
+    assert pre_oobe_blk.index("preOobeDispWatch.ensureWatch();") < pre_oobe_blk.index("if (!isDisplayOffGuardActive()) continue;")
     assert "lastMonitorMs" in dcc_src
     assert "stStep.requested = wantStepCounter;" in dcc_src
     assert "'G', 'W', 'D', 'P'" in dcc_src and "(uint8_t)'G'" in bt_src and "(uint8_t)'P'" in bt_src
     assert "resetSwellingControlAsyncSafe();" in health_src
+    assert "pipe2(gShutdownPipeFd" in health_src and "gShutdownSignal" in health_src
     assert "std::signal(SIGTERM, onTerminationSignal);" in health_src
+    assert "watcher.hasWatch()" in sens_src and "pollTimeoutMs = watchLive ? -1 : 5000" in sens_src
     assert "mDisplayOffCached" in sens_src and "mDisplayStateDirty" in sens_src
+    bezel_src = (BRIDGES_DIR / "bezel_daemon" / "gw_bezel_daemon.cpp").read_text(encoding="utf-8")
+    assert "IN_Q_OVERFLOW" in bezel_src
     se_src = SELINUX_SCRIPT.read_text(encoding="utf-8")
     assert "(allow gw_oww251_bridge sysfs_thermal (file (read open getattr)))" in se_src
     assert "(allow gw_oww251_bridge sysfs_thermal (file (read write" not in se_src

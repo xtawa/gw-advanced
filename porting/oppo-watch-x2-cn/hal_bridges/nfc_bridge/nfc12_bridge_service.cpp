@@ -513,6 +513,23 @@ private:
             AIBinder_decStrong(mAidlBinder);
             mAidlBinder = nullptr;
         }
+        // Non-starting check: attaches if vendor.nfc_hal_service is already alive
+        // (e.g. across an oww_nfc_bridge restart), without setting pvdd or ctl.start.
+        AIBinder* b = AServiceManager_checkService(kAidlNfcInstance);
+        if (b && AIBinder_isAlive(b)) {
+            static AIBinder_Class* cls = AIBinder_Class_define(
+                kAidlNfcDesc,
+                [](void* a) -> void* { return a; },
+                [](void*) {},
+                [](AIBinder*, transaction_code_t, const AParcel*, AParcel*) -> binder_status_t {
+                    return STATUS_UNKNOWN_TRANSACTION;
+                });
+            if (cls) AIBinder_associateClass(b, cls);
+            mAidlBinder = b;
+            AIBinder_incStrong(mAidlBinder);
+            return mAidlBinder;
+        }
+        if (b) AIBinder_decStrong(b);
         return nullptr;
     }
 

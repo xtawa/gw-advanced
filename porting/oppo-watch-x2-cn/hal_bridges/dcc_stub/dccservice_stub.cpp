@@ -6788,6 +6788,8 @@ public:
             for (;;) {
                 if (stuckSeconds == 0 && isDisplayOffGuardActive()) {
                     preOobeDispWatch.ensureWatch();
+                    // Re-check after attaching inotify watch to eliminate display-ON TOCTOU hang.
+                    if (!isDisplayOffGuardActive()) continue;
                     const int pfdFd = preOobeDispWatch.fd();
                     if (pfdFd >= 0) {
                         struct pollfd pfd{pfdFd, POLLIN, 0};
@@ -7450,12 +7452,11 @@ private:
                     wantOffbody = !(displayOff && (mSleepModeActive || mTheaterModeActive) &&
                                     !mSportActive && !anyBgOvernightEnabled);
                     // Pause CHUB StepCounter while confirmed off-wrist (e.g. charging puck / nightstand)
-                    // or during Sleep/Theater screen-off so idle/charging watch takes zero step wakeups.
+                    // with display off so idle/charging watch takes zero step wakeups, while keeping
+                    // on-wrist step counting intact even in Theater/Sleep mode.
                     const bool confirmedOffWrist =
                         mHasOffbody && (mOnWristState == 0u) && (mOffbodyPendingZeroDeadlineMs == 0);
-                    wantStepCounter = !(displayOff &&
-                                        (confirmedOffWrist || mSleepModeActive || mTheaterModeActive) &&
-                                        !mSportActive);
+                    wantStepCounter = !(displayOff && confirmedOffWrist && !mSportActive);
                     wantWristTilt = isLiftWristAllowedLocked();
                     // Never keep wrist_down (69655, LibType 58) active while display is already OFF.
                     wantWristDown = wantWristTilt && !displayOff;

@@ -365,12 +365,15 @@ struct ChargingThermalGovernor {
     static constexpr int kReengageBattTempDeciC = 450;      // 45.0 C (2.0 C cooldown hysteresis)
     static constexpr int kMaxSafeBlkTempDeciC = 480;        // 48.0 C (forced-ept = 49.0 C, tx-off = 48.0 C)
     static constexpr int kReengageBlkTempDeciC = 460;       // 46.0 C (2.0 C cooldown hysteresis)
+    static constexpr int kMinSafeVoltageMv = 2500;          // fail-closed on corrupt low/zero readings
     static constexpr int kMaxSafeVoltageMv = 4480;          // 50 mV above 4430 mV float voltage
     static constexpr int kMinPlausibleTempDeciC = -200;     // -20.0 C
     static constexpr int kMaxPlausibleTempDeciC = 900;      //  90.0 C
     static constexpr int kActiveWatchdogMs = 10000;         // 10 s check while relaxed
 
     bool relaxActive = false;
+    bool battTripped = false;
+    bool blkTripped = false;
     bool thermalTripped = false;
 
     static bool isPlausibleTemp(int deciC) {
@@ -380,11 +383,13 @@ struct ChargingThermalGovernor {
     bool evaluate(const ChargingThermalSample& s) {
         if (!s.activelyCharging) {
             relaxActive = false;
+            battTripped = false;
+            blkTripped = false;
             thermalTripped = false;
             return false;
         }
         if (!s.battTempValid || !isPlausibleTemp(s.battTempDeciC) ||
-            s.voltageMv <= 0 || s.voltageMv >= kMaxSafeVoltageMv) {
+            s.voltageMv < kMinSafeVoltageMv || s.voltageMv >= kMaxSafeVoltageMv) {
             relaxActive = false;
             return false;
         }
@@ -393,20 +398,26 @@ struct ChargingThermalGovernor {
             return false;
         }
         const int battCeiling = s.blkTempValid ? kMaxSafeBattTempDeciC : kMaxSafeBattTempNoBlkDeciC;
-        if (s.battTempDeciC >= battCeiling ||
-            (s.blkTempValid && s.blkTempDeciC >= kMaxSafeBlkTempDeciC)) {
+        const bool battOver = (s.battTempDeciC >= battCeiling);
+        const bool blkOver = (s.blkTempValid && s.blkTempDeciC >= kMaxSafeBlkTempDeciC);
+        if (battOver || blkOver) {
+            if (battOver) battTripped = true;
+            if (blkOver) blkTripped = true;
             thermalTripped = true;
             relaxActive = false;
             return false;
         }
+        if (battTripped && s.battTempDeciC <= kReengageBattTempDeciC) {
+            battTripped = false;
+        }
+        // Never clear a coil thermal trip if blk_temp is missing/unreadable.
+        if (blkTripped && s.blkTempValid && s.blkTempDeciC <= kReengageBlkTempDeciC) {
+            blkTripped = false;
+        }
+        thermalTripped = battTripped || blkTripped;
         if (thermalTripped) {
-            const bool battCooled = (s.battTempDeciC <= kReengageBattTempDeciC);
-            const bool blkCooled = (!s.blkTempValid || s.blkTempDeciC <= kReengageBlkTempDeciC);
-            if (!battCooled || !blkCooled) {
-                relaxActive = false;
-                return false;
-            }
-            thermalTripped = false;
+            relaxActive = false;
+            return false;
         }
         if (relaxActive) {
             if (s.battTempDeciC < kDisengageLowBattTempDeciC) {
@@ -527,29 +538,57 @@ static int openPowerSupplyUevents() {
 
 static constexpr const char* kSwellingControlPath =
     "/sys/class/power_supply/battery/batt_swelling_control";
+static int gShutdownPipeFd[2] = {-1, -1};
+static volatile sig_atomic_t gShutdownSignal = 0;
 
 static void resetSwellingControlAsyncSafe() {
-    int fd = open(kSwellingControlPath, O_WRONLY | O_CLOEXEC);
+    int fd = -1;
+    do {
+        fd = open(kSwellingControlPath, O_WRONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
     if (fd >= 0) {
         const char zero = '0';
-        ssize_t n = write(fd, &zero, 1);
+        ssize_t n = -1;
+        do {
+            n = write(fd, &zero, 1);
+        } while (n < 0 && errno == EINTR);
         (void)n;
         close(fd);
     }
 }
 
 static void onTerminationSignal(int sig) {
+    const sig_atomic_t prev = gShutdownSignal;
+    gShutdownSignal = sig;
+    if (prev == 0 && gShutdownPipeFd[1] >= 0) {
+        const char byte = 'q';
+        ssize_t n = -1;
+        do {
+            n = write(gShutdownPipeFd[1], &byte, 1);
+        } while (n < 0 && errno == EINTR);
+        (void)n;
+        return;  // Sole-writer poller wakes immediately, writes '0', and terminates cleanly.
+    }
+    // Second signal or pipe unavailable: best-effort async-signal-safe reset before default exit.
     resetSwellingControlAsyncSafe();
     std::signal(sig, SIG_DFL);
     std::raise(sig);
 }
 
 static bool writeSwellingControl(bool relax) {
-    int fd = open(kSwellingControlPath, O_WRONLY | O_CLOEXEC);
+    int fd = -1;
+    do {
+        fd = open(kSwellingControlPath, O_WRONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     const char val = relax ? '1' : '0';
-    ssize_t n = write(fd, &val, 1);
+    ssize_t n = -1;
+    do {
+        n = write(fd, &val, 1);
+    } while (n < 0 && errno == EINTR);
+    const int savedErrno = errno;
     close(fd);
+    errno = savedErrno;
     return n == 1;
 }
 
@@ -568,11 +607,11 @@ static ChargingThermalSample readChargingThermalSampleFromSysfs() {
                         (wpc_online != 0 && chargingStatus);
     s.activelyCharging = online && chargingStatus;
     s.battTempValid = readSysfsIntOk("/sys/class/power_supply/battery/temp", &s.battTempDeciC);
-    s.blkTempValid = readSysfsIntOk("/sys/class/power_supply/battery/blk_temp", &s.blkTempDeciC) ||
-                     readSysfsIntOk("/sys/devices/virtual/sec/sec-blk-thermistor/temperature", &s.blkTempDeciC);
+    // SM-L705F sb-adc.ko exposes blk_temp under power_supply/battery (covered by sysfs_battery).
+    s.blkTempValid = readSysfsIntOk("/sys/class/power_supply/battery/blk_temp", &s.blkTempDeciC);
     int v_uv = 0;
     if (readSysfsIntOk("/sys/class/power_supply/battery/voltage_now", &v_uv) && v_uv > 0) {
-        s.voltageMv = (v_uv > 20000) ? (v_uv / 1000) : v_uv;
+        s.voltageMv = (v_uv > 100000) ? (v_uv / 1000) : v_uv;
     }
     return s;
 }
@@ -992,8 +1031,6 @@ int main(int argc, char** argv) {
 
     // Fail-safe reset before serving: never inherit a stale batt_swelling_control=1 across restart.
     resetSwellingControlAsyncSafe();
-    std::signal(SIGTERM, onTerminationSignal);
-    std::signal(SIGINT, onTerminationSignal);
 
     ALOGI("Starting OWW251 HIDL health@2.1 sysfs bridge for SM-L705F");
     android::hardware::configureRpcThreadpool(2, true);
@@ -1003,9 +1040,18 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (pipe2(gShutdownPipeFd, O_CLOEXEC | O_NONBLOCK) != 0) {
+        gShutdownPipeFd[0] = -1;
+        gShutdownPipeFd[1] = -1;
+    }
+    std::signal(SIGTERM, onTerminationSignal);
+    std::signal(SIGINT, onTerminationSignal);
+
     // Event-triggered telemetry with burst coalescing, material-change deduplication,
     // instant screen-on / plug-transition refresh, uevent silent-stall recovery, and
     // closed-loop fail-safe charging thermal relaxation (batt_swelling_control).
+    // This poller thread is the SOLE writer of batt_swelling_control during execution,
+    // waking on gShutdownPipeFd[0] for race-free SIGTERM/SIGINT reset to 0.
     std::thread poller([service]() {
         int fd = openPowerSupplyUevents();
         int64_t lastNetlinkRetryMs = steadyMs();
@@ -1019,9 +1065,11 @@ int main(int argc, char** argv) {
         int64_t lastThermalEvalMs = 0;
 
         auto syncChargingThermal = [&](int64_t nowMs) {
+            if (gShutdownSignal != 0) return;
             lastThermalEvalMs = nowMs;
             const ChargingThermalSample sample = readChargingThermalSampleFromSysfs();
             const bool wantRelax = thermalGov.evaluate(sample);
+            if (gShutdownSignal != 0) return;
             if (wantRelax != appliedRelax) {
                 if (writeSwellingControl(wantRelax)) {
                     appliedRelax = wantRelax;
@@ -1048,12 +1096,14 @@ int main(int argc, char** argv) {
         syncChargingThermal(initMs);
         schedule.setMode(fd >= 0, isCharging);
         bool sawUeventSinceLastUpdate = false;
-        while (true) {
+        while (gShutdownSignal == 0) {
             dispWatch.ensureWatch();
             const int dispFd = dispWatch.fd();
             const bool screenOff = readDisplayOffFlag();
-            struct pollfd pfds[2];
+            struct pollfd pfds[3];
             nfds_t nfds = 0;
+            const int shutSlot = (gShutdownPipeFd[0] >= 0) ? static_cast<int>(nfds++) : -1;
+            if (shutSlot >= 0) pfds[shutSlot] = pollfd{gShutdownPipeFd[0], POLLIN, 0};
             const int ueventSlot = (fd >= 0) ? static_cast<int>(nfds++) : -1;
             if (ueventSlot >= 0) pfds[ueventSlot] = pollfd{fd, POLLIN, 0};
             const int dispSlot = (dispFd >= 0) ? static_cast<int>(nfds++) : -1;
@@ -1071,6 +1121,10 @@ int main(int argc, char** argv) {
             }
 
             int ret = poll(nfds > 0 ? pfds : nullptr, nfds, waitMs);
+            if (gShutdownSignal != 0 ||
+                (shutSlot >= 0 && ret > 0 && (pfds[shutSlot].revents & (POLLIN | POLLERR | POLLHUP)))) {
+                break;
+            }
             const int64_t nowMs = steadyMs();
             bool forceRefresh = false;
 
@@ -1132,6 +1186,18 @@ int main(int argc, char** argv) {
                 syncChargingThermal(nowMs);
             }
         }
+
+        // Sole-writer deterministic shutdown cleanup: guaranteed to run AFTER any writeSwellingControl(true).
+        resetSwellingControlAsyncSafe();
+        if (fd >= 0) close(fd);
+        const int sig = static_cast<int>(gShutdownSignal);
+        ALOGI("ChargingThermalGovernor: graceful shutdown (sig=%d), batt_swelling_control reset to 0", sig);
+        if (sig > 0) {
+            std::signal(sig, SIG_DFL);
+            std::raise(sig);
+            std::_Exit(128 + sig);
+        }
+        std::_Exit(0);
     });
     poller.detach();
 

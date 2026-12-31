@@ -3677,7 +3677,9 @@ int main(int argc, char** argv) {
                 size_t off = 0;
                 while (off + sizeof(struct inotify_event) <= static_cast<size_t>(ir)) {
                     const auto* ie = reinterpret_cast<const struct inotify_event*>(ibuf + off);
-                    if (displayWatchWd >= 0 && ie->wd == displayWatchWd) {
+                    if (ie->mask & IN_Q_OVERFLOW) {
+                        relevantDisplayEv = true;
+                    } else if (displayWatchWd >= 0 && ie->wd == displayWatchWd) {
                         relevantDisplayEv = true;
                         if (ie->mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED)) {
                             displayWatchWd = -1;

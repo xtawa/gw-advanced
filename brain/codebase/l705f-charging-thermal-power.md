@@ -21,3 +21,8 @@ Verified by static AArch64 disassembly of stock `L705FXXS3BZF4` `.ko` modules (`
 - `McuRecoveryMonitor` (`wear-services.jar`): acquires 20-min wakelock + 5s `setExact` alarms probing nonexistent `oplus,sensor-hub/reset`. Disable via `Settings.System mcu_monitor_enable=0`.
 - `ThermalManagerService` only shuts down on `ThrottlingSeverity::SHUTDOWN`; `BatteryService` shuts down at `config_shutdownBatteryTemperature = 68.0°C`.
 - `common_dcs`, `bsp_kevent`, `iorapd` are dead/unneeded daemons on SM-L705F DSU.
+
+## SM-L705F SELinux & Thermal Zone ABI Proof
+- `vendor_sepolicy.cil`: `/devices/platform/.../power_supply/battery` is `sysfs_battery` (R/W granted to `gw_oww251_bridge`), `/devices/virtual/thermal/` is `sysfs_thermal` (must grant read-only `dir/file/lnk_file` to `gw_oww251_bridge` in `generate_202504_bridge.py`), and `/devices/virtual/sec/sec-blk-thermistor/temperature` is `sysfs_ss_writable` (do not rely on it from `gw_oww251_bridge`; read `battery/blk_temp` instead).
+- `dtb_001/002`: `BIG`, `LITTLE`, `G3D`, `CP` thermal zones use standard Linux millideg-C (`0x4e20` = 20000 .. `0x1d4c0` = 120000); `/sys/class/power_supply/battery/temp` is always deci-°C (`sb-adc.ko`). Never leave `|raw| <= 120` unscaled on `thermal_zone` or `BATTERY` (causes false cold-weather `SHUTDOWN`).
+

@@ -16,6 +16,7 @@
 #include <log/log.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -57,9 +58,10 @@ static bool readLine(const std::string& path, std::string* out) {
 static bool readLong(const std::string& path, long* out) {
     std::string s;
     if (!readLine(path, &s)) return false;
+    errno = 0;
     char* end = nullptr;
     long v = std::strtol(s.c_str(), &end, 10);
-    if (!end || end == s.c_str()) return false;
+    if (errno == ERANGE || !end || end == s.c_str() || *end != '\0') return false;
     *out = v;
     return true;
 }
@@ -114,15 +116,19 @@ static TemperatureType classifyThermalZone(const std::string& raw_name) {
     return TemperatureType::SKIN;
 }
 
-/* Normalize Linux thermal_zone temp values safely:
- * - |raw| >= 1000: standard Linux millidegrees C (e.g. 42500 -> 42.5 C)
- * - 120 < |raw| < 1000: vendor/Samsung deci-degrees C (e.g. 380 -> 38.0 C, NOT 380.0 C!)
- * - |raw| <= 120: whole degrees C (e.g. 39 -> 39.0 C) */
-static float normalizeThermalZoneTempC(long raw_temp) {
-    const long mag = std::labs(raw_temp);
-    if (mag >= 1000L) return static_cast<float>(raw_temp) / 1000.0f;
-    if (mag > 120L) return static_cast<float>(raw_temp) / 10.0f;
-    return static_cast<float>(raw_temp);
+/* Normalize Linux /sys/class/thermal/thermal_zone/temp values safely:
+ * - Non-BATTERY zones (Exynos TMU BIG/LITTLE/G3D/CP and standard Linux thermal ABI):
+ *   always millidegrees C (e.g. 42500 -> 42.5 C, 120 -> 0.12 C, never false SHUTDOWN).
+ * - BATTERY thermal zones: |raw| >= 1500 is millidegrees C (power_supply_read_temp),
+ *   while |raw| < 1500 is deci-degrees C (e.g. 80 -> 8.0 C, 120 -> 12.0 C, 380 -> 38.0 C,
+ *   1000 -> 100.0 C). Uses double magnitude to avoid std::labs(LONG_MIN) UB. */
+static float normalizeThermalZoneTempC(TemperatureType type, long raw_temp) {
+    if (type == TemperatureType::BATTERY) {
+        const double mag = (raw_temp < 0) ? -static_cast<double>(raw_temp) : static_cast<double>(raw_temp);
+        if (mag >= 1500.0) return static_cast<float>(static_cast<double>(raw_temp) / 1000.0);
+        return static_cast<float>(static_cast<double>(raw_temp) / 10.0);
+    }
+    return static_cast<float>(static_cast<double>(raw_temp) / 1000.0);
 }
 
 /* Broadly relaxed charging/skin thermal thresholds for SM-L705F wireless charging
@@ -160,6 +166,8 @@ static ThrottlingSeverity computeSeverity(TemperatureType type, float temp_c) {
 static std::vector<Temperature> readAllTemperatures() {
     std::vector<Temperature> out;
     bool has_battery = false;
+    long ps_bat_deci = 0;
+    const bool has_ps_bat = readLong("/sys/class/power_supply/battery/temp", &ps_bat_deci);
 
     DIR* d = opendir("/sys/class/thermal");
     if (d) {
@@ -169,10 +177,14 @@ static std::vector<Temperature> readAllTemperatures() {
             std::string ztype;
             long raw_temp = 0;
             if (!readLine(base + "/type", &ztype) || !readLong(base + "/temp", &raw_temp)) continue;
-            float temp_c = normalizeThermalZoneTempC(raw_temp);
             Temperature t{};
             t.type = classifyThermalZone(ztype);
             t.name = ztype;
+            // For BATTERY, prefer the authoritative power_supply deci-C node when readable
+            // so even 0.1..1.4 C winter readings have zero unit ambiguity.
+            const float temp_c = (t.type == TemperatureType::BATTERY && has_ps_bat)
+                                     ? static_cast<float>(ps_bat_deci) / 10.0f
+                                     : normalizeThermalZoneTempC(t.type, raw_temp);
             t.value = temp_c;
             t.throttlingStatus = computeSeverity(t.type, temp_c);
             if (t.type == TemperatureType::BATTERY) has_battery = true;
@@ -181,16 +193,13 @@ static std::vector<Temperature> readAllTemperatures() {
         closedir(d);
     }
 
-    if (!has_battery) {
-        long bat_deci = 320;
-        if (readLong("/sys/class/power_supply/battery/temp", &bat_deci)) {
-            Temperature t{};
-            t.type = TemperatureType::BATTERY;
-            t.name = "battery";
-            t.value = bat_deci / 10.0f;
-            t.throttlingStatus = computeSeverity(TemperatureType::BATTERY, t.value);
-            out.push_back(t);
-        }
+    if (!has_battery && has_ps_bat) {
+        Temperature t{};
+        t.type = TemperatureType::BATTERY;
+        t.name = "battery";
+        t.value = static_cast<float>(ps_bat_deci) / 10.0f;
+        t.throttlingStatus = computeSeverity(TemperatureType::BATTERY, t.value);
+        out.push_back(t);
     }
     return out;
 }
@@ -360,9 +369,14 @@ int main(int argc, char** argv) {
             classifyThermalZone("battery") != TemperatureType::BATTERY ||
             classifyThermalZone("blk_temp") != TemperatureType::USB_PORT ||
             classifyThermalZone("TZ_CP") != TemperatureType::POWER_AMPLIFIER ||
-            std::fabs(normalizeThermalZoneTempC(42500) - 42.5f) > 0.01f ||
-            std::fabs(normalizeThermalZoneTempC(380) - 38.0f) > 0.01f ||
-            std::fabs(normalizeThermalZoneTempC(39) - 39.0f) > 0.01f ||
+            std::fabs(normalizeThermalZoneTempC(TemperatureType::CPU, 42500) - 42.5f) > 0.01f ||
+            std::fabs(normalizeThermalZoneTempC(TemperatureType::CPU, 120) - 0.12f) > 0.01f ||
+            std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 42500) - 42.5f) > 0.01f ||
+            std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 8000) - 8.0f) > 0.01f ||
+            std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 380) - 38.0f) > 0.01f ||
+            std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 120) - 12.0f) > 0.01f ||
+            std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 80) - 8.0f) > 0.01f ||
+            std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 1000) - 100.0f) > 0.01f ||
             computeSeverity(TemperatureType::CPU, 45.0f) != ThrottlingSeverity::NONE ||
             computeSeverity(TemperatureType::CPU, 86.0f) != ThrottlingSeverity::SEVERE ||
             computeSeverity(TemperatureType::BATTERY, 45.0f) != ThrottlingSeverity::NONE ||

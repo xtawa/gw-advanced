@@ -1146,16 +1146,23 @@ public:
         if (mSelfTestMock) return;
         const int want = displayOn ? 1 : 0;
         if (mLastWrittenDisplayState != want) {
+            bool guardOk = false;
             {
                 std::ofstream guard("/dev/.oww251_display_off", std::ios::trunc);
-                if (guard) guard << (displayOn ? "0\n" : "1\n");
+                if (guard) {
+                    guard << (displayOn ? "0\n" : "1\n");
+                    guard.flush();
+                    guardOk = guard.good();
+                }
             }
             {
                 /* Inform Samsung sec-battery driver of real LCD state (harmless on BZF4). */
                 std::ofstream lcd("/sys/class/power_supply/battery/lcd");
                 if (lcd) lcd << (displayOn ? "1" : "0");
             }
-            mLastWrittenDisplayState = want;
+            if (guardOk) {
+                mLastWrittenDisplayState = want;
+            }
         }
         /* Do NOT write /sys/class/sec/tsp/input/enabled here: Samsung exynos-drm's
          * kernel panel notifier already suspends/resumes ZTM730 on CRTC blank/unblank,
@@ -2299,7 +2306,10 @@ public:
     uint64_t presentedFrames() const { return mPresentedFrames.load(); }
     uint64_t failedFrames() const { return mFailedFrames.load(); }
     uint32_t lastStrideBytes() const { return mLastStrideBytes.load(); }
-    bool usingCpuFallback() const { return mForceCpuFallback; }
+    bool usingCpuFallback() const {
+        std::lock_guard<std::mutex> lk(mFallbackLock);
+        return mForceCpuFallback;
+    }
 
 private:
     using CommandQueue = MessageQueue<uint32_t, kSynchronizedReadWrite>;
@@ -2468,15 +2478,26 @@ private:
          * Never latch CPU fallback permanently on a single transient modeset-race error:
          * require 3 consecutive PRIME failures to engage CPU fallback, and re-probe PRIME
          * periodically (every 180 frames) and on every display wake. */
-        const bool tryPrime = !mForceCpuFallback || (mCpuFallbackFrames >= kCpuFallbackRetryFrames);
+        bool tryPrime = false;
+        {
+            std::lock_guard<std::mutex> flk(mFallbackLock);
+            tryPrime = !mForceCpuFallback || (mCpuFallbackFrames >= kCpuFallbackRetryFrames);
+        }
         if (tryPrime) {
             if (mDrm->presentDmaBuf(h->data[0], w, ht, stride_bytes)) {
-                if (mForceCpuFallback) {
-                    ALOGI("Recovered PRIME zero-copy scanout after %u CPU fallback frames", mCpuFallbackFrames);
+                bool wasFallback = false;
+                uint32_t prevFallbackFrames = 0u;
+                {
+                    std::lock_guard<std::mutex> flk(mFallbackLock);
+                    wasFallback = mForceCpuFallback;
+                    prevFallbackFrames = mCpuFallbackFrames;
+                    mForceCpuFallback = false;
+                    mConsecDmaBufFails = 0u;
+                    mCpuFallbackFrames = 0u;
                 }
-                mForceCpuFallback = false;
-                mConsecDmaBufFails = 0u;
-                mCpuFallbackFrames = 0u;
+                if (wasFallback) {
+                    ALOGI("Recovered PRIME zero-copy scanout after %u CPU fallback frames", prevFallbackFrames);
+                }
                 releaseImported();
                 uint64_t n = mPresentedFrames.fetch_add(1) + 1;
                 if (n <= 3 || (n % 300) == 0) {
@@ -2485,10 +2506,13 @@ private:
                 }
                 return true;
             }
-            if (mForceCpuFallback) {
-                mCpuFallbackFrames = 0u;
-            } else {
-                ++mConsecDmaBufFails;
+            {
+                std::lock_guard<std::mutex> flk(mFallbackLock);
+                if (mForceCpuFallback) {
+                    mCpuFallbackFrames = 0u;
+                } else {
+                    ++mConsecDmaBufFails;
+                }
             }
         }
 
@@ -2523,16 +2547,21 @@ private:
             }
             releaseImported();
             if (presented) {
-                if (mConsecDmaBufFails >= kDmaBufFailThreshold) {
-                    mForceCpuFallback = true;
-                }
-                if (mForceCpuFallback) {
-                    ++mCpuFallbackFrames;
+                uint32_t consecFails = 0u;
+                {
+                    std::lock_guard<std::mutex> flk(mFallbackLock);
+                    if (mConsecDmaBufFails >= kDmaBufFailThreshold) {
+                        mForceCpuFallback = true;
+                    }
+                    if (mForceCpuFallback) {
+                        ++mCpuFallbackFrames;
+                    }
+                    consecFails = mConsecDmaBufFails;
                 }
                 uint64_t n = mPresentedFrames.fetch_add(1) + 1;
                 if (n <= 3 || (n % 300) == 0) {
                     ALOGI("Presented frame #%llu via CPU dumb-FB fallback (slot=%d stride=%u consecFails=%u)",
-                          static_cast<unsigned long long>(n), slot_idx, stride_bytes, mConsecDmaBufFails);
+                          static_cast<unsigned long long>(n), slot_idx, stride_bytes, consecFails);
                 }
                 return true;
             }
@@ -2688,6 +2717,7 @@ private:
         }
         const bool ok = mDrm->setPowerOn(false);
         if (ok) {
+            std::lock_guard<std::mutex> flk(mFallbackLock);
             mForceCpuFallback = false;
             mConsecDmaBufFails = 0u;
             mCpuFallbackFrames = 0u;
@@ -2732,6 +2762,7 @@ private:
     Layer mSelectedLayer = 0;
     static constexpr uint32_t kDmaBufFailThreshold = 3u;
     static constexpr uint32_t kCpuFallbackRetryFrames = 180u;
+    mutable std::mutex mFallbackLock;
     bool mForceCpuFallback = false;
     uint32_t mConsecDmaBufFails = 0u;
     uint32_t mCpuFallbackFrames = 0u;

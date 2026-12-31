@@ -508,8 +508,9 @@ ensure_bt_doze_keepalive() {
     # 3s shutdown, and 60s SkinLowTempStrategy exact-idle wake alarms) and BES2700 McuRecoveryMonitor
     # (acquires 20-min wakelock + 5s setExact alarms probing missing oplus,sensor-hub/reset).
     # Real hardware protection remains in kernel sec-battery/sb-temp/cps4019 + thermal@2.0 + BatteryService.
-    /system/bin/cmd settings put system enable_temp 0 >/dev/null 2>&1 || true
-    /system/bin/cmd settings put system mcu_monitor_enable 0 >/dev/null 2>&1 || true
+    thermal_ok=1
+    /system/bin/cmd settings put system enable_temp 0 >/dev/null 2>&1 || thermal_ok=0
+    /system/bin/cmd settings put system mcu_monitor_enable 0 >/dev/null 2>&1 || thermal_ok=0
     # Disable dock Dream/screensaver & charger stay-on so screen always sleeps cleanly day & night.
     /system/bin/cmd settings put secure screensaver_enabled 0 >/dev/null 2>&1 || true
     /system/bin/cmd settings put secure screensaver_activate_on_dock 0 >/dev/null 2>&1 || true
@@ -550,6 +551,7 @@ ensure_bt_doze_keepalive() {
     if [ -d /sys/class/net/wlan0 ] && command -v iw >/dev/null 2>&1; then
         iw dev wlan0 set power_save on >/dev/null 2>&1 || true
     fi
+    [ "$thermal_ok" = "1" ] || return 1
     echo "--- [BT/Power/WiFi] Trimmed Doze whitelist (OAF/BT only), motion-immune Wear Doze + scan-off, smart_mode=0, deep_sleep=0, AOD-guard, hidden_api=1, CN captive_portal=0, camera_ability=1, 60s-checkup/health/safety grants ---" >> "$LOG"
     touch "$BT_KEEPALIVE_DONE_FLAG" 2>/dev/null || true
     return 0
@@ -559,7 +561,8 @@ sync_vibrator_intensity() {
     # Map ColorOS Settings.System.vibrator_level (0=weak, 1=medium, 2=strong) onto Android
     # VibratorService intensity tiers (1=LOW, 2=MEDIUM, 3=HIGH) and ensure haptic feedback
     # is enabled so SM-L705F CS40L26 vibrations feel crisp across UI, notifications & calls.
-    lvl="$(/system/bin/cmd settings get system vibrator_level 2>/dev/null | tr -d '\r\n' || true)"
+    [ "$(getprop sys.boot_completed 2>/dev/null | tr -d '\r\n')" = "1" ] || return 1
+    lvl="$(/system/bin/cmd settings get system vibrator_level 2>/dev/null | tr -d '\r\n')" || return 1
     [ -n "$LAST_VIB_LEVEL" ] && [ "${lvl:-_unset}" = "$LAST_VIB_LEVEL" ] && return 0
     case "$lvl" in
         0) hi=1; ni=2; ri=2 ;;
@@ -572,13 +575,16 @@ sync_vibrator_intensity() {
     cur_ri="$(/system/bin/cmd settings get system ring_vibration_intensity 2>/dev/null | tr -d '\r\n' || true)"
     cur_he="$(/system/bin/cmd settings get system haptic_feedback_enabled 2>/dev/null | tr -d '\r\n' || true)"
     cur_vr="$(/system/bin/cmd settings get system vibrate_when_ringing 2>/dev/null | tr -d '\r\n' || true)"
-    [ "$cur_hi" = "$hi" ] || /system/bin/cmd settings put system haptic_feedback_intensity "$hi" >/dev/null 2>&1 || true
-    [ "$cur_ni" = "$ni" ] || /system/bin/cmd settings put system notification_vibration_intensity "$ni" >/dev/null 2>&1 || true
-    [ "$cur_ri" = "$ri" ] || /system/bin/cmd settings put system ring_vibration_intensity "$ri" >/dev/null 2>&1 || true
-    [ "$cur_he" = "1" ] || /system/bin/cmd settings put system haptic_feedback_enabled 1 >/dev/null 2>&1 || true
-    [ "$cur_vr" = "1" ] || /system/bin/cmd settings put system vibrate_when_ringing 1 >/dev/null 2>&1 || true
+    vib_ok=1
+    [ "$cur_hi" = "$hi" ] || /system/bin/cmd settings put system haptic_feedback_intensity "$hi" >/dev/null 2>&1 || vib_ok=0
+    [ "$cur_ni" = "$ni" ] || /system/bin/cmd settings put system notification_vibration_intensity "$ni" >/dev/null 2>&1 || vib_ok=0
+    [ "$cur_ri" = "$ri" ] || /system/bin/cmd settings put system ring_vibration_intensity "$ri" >/dev/null 2>&1 || vib_ok=0
+    [ "$cur_he" = "1" ] || /system/bin/cmd settings put system haptic_feedback_enabled 1 >/dev/null 2>&1 || vib_ok=0
+    [ "$cur_vr" = "1" ] || /system/bin/cmd settings put system vibrate_when_ringing 1 >/dev/null 2>&1 || vib_ok=0
+    [ "$vib_ok" = "1" ] || return 1
     LAST_VIB_LEVEL="${lvl:-_unset}"
     touch "$VIB_DONE_FLAG" 2>/dev/null || true
+    return 0
 }
 
 mirror_crashes_to_cache() {

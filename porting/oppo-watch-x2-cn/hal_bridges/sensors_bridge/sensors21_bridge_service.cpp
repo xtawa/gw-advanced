@@ -1924,6 +1924,7 @@ public:
     SensorsDisplayOffWatcher& operator=(const SensorsDisplayOffWatcher&) = delete;
 
     int fd() const { return mInotifyFd; }
+    bool hasWatch() const { return mInotifyFd >= 0 && (mFileWd >= 0 || mDirWd >= 0); }
 
     void ensureWatch() {
         if (mInotifyFd < 0) return;
@@ -1953,7 +1954,10 @@ public:
             size_t off = 0u;
             while (off + sizeof(struct inotify_event) <= static_cast<size_t>(n)) {
                 const auto* ev = reinterpret_cast<const struct inotify_event*>(buf + off);
-                if (ev->wd == mFileWd) {
+                if (ev->mask & IN_Q_OVERFLOW) {
+                    relevant = true;
+                    needRewatch = true;
+                } else if (ev->wd == mFileWd) {
                     relevant = true;
                     if (ev->mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED)) {
                         if (mFileWd >= 0 && !(ev->mask & IN_IGNORED)) {
@@ -4062,12 +4066,14 @@ private:
         SensorsDisplayOffWatcher watcher;
         if (watcher.fd() >= 0) {
             mDisplayOffCached.store(isSensorsDisplayOffGuardActive(), std::memory_order_release);
-            mDisplayWatchLive.store(true, std::memory_order_release);
+            mDisplayWatchLive.store(watcher.hasWatch(), std::memory_order_release);
             mDisplayStateDirty.store(true, std::memory_order_release);
             wakeEventPump();
         }
         while (!mStopPumps.load()) {
             watcher.ensureWatch();
+            const bool watchLive = watcher.hasWatch();
+            mDisplayWatchLive.store(watchLive, std::memory_order_release);
             struct pollfd pfds[2];
             nfds_t nfds = 0;
             const int stopSlot = (mDisplayStopFd >= 0) ? static_cast<int>(nfds++) : -1;
@@ -4076,7 +4082,10 @@ private:
             if (watchSlot >= 0) pfds[watchSlot] = pollfd{watcher.fd(), POLLIN, 0};
             if (nfds == 0) break;
 
-            const int prc = poll(pfds, nfds, -1);
+            // Use a finite retry timeout if no inotify watch is attached yet so ensureWatch() retries
+            // instead of blocking indefinitely in poll(-1) with zero active watches.
+            const int pollTimeoutMs = watchLive ? -1 : 5000;
+            const int prc = poll(pfds, nfds, pollTimeoutMs);
             if (prc < 0) {
                 if (errno == EINTR) continue;
                 break;
@@ -4091,6 +4100,7 @@ private:
                     mDisplayStateDirty.store(true, std::memory_order_release);
                     wakeEventPump();
                 }
+                mDisplayWatchLive.store(watcher.hasWatch(), std::memory_order_release);
             }
         }
         mDisplayWatchLive.store(false, std::memory_order_release);
