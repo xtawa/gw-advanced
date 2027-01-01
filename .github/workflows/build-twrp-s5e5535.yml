@@ -16,6 +16,12 @@ on:
         required: false
         default: "twrp-12.1"
         type: string
+      dsu_fbe_lab:
+        description: "Experimental Android 11 FBEv2 (requires an existing userdata_gsi mapper)"
+        required: false
+        default: "off"
+        type: choice
+        options: ["off", "ext4", "f2fs"]
       sign_avb:
         description: "Sign recovery image with AVB RSA-4096 testkey & wrap Odin .tar.md5"
         required: false
@@ -102,6 +108,13 @@ jobs:
           cp -a gw-advanced/twrp/device/samsung/projectx2ul/. twrp_src/device/samsung/projectx2ul/
           chmod +x twrp_src/device/samsung/projectx2ul/recovery/root/system/bin/*
 
+      - name: Configure isolated DSU FBE experiment
+        if: inputs.dsu_fbe_lab == 'ext4' || inputs.dsu_fbe_lab == 'f2fs'
+        env:
+          DSU_FS: ${{ inputs.dsu_fbe_lab }}
+        run: |
+          python3 gw-advanced/twrp/tools/configure_dsu_fbe.py twrp_src/device/samsung/projectx2ul "$DSU_FS"
+
       - name: Build TWRP recoveryimage for projectx2ul
         run: |
           cd twrp_src
@@ -130,9 +143,8 @@ jobs:
         with:
           name: twrp-sm-l705f-projectx2ul
           path: |
-            dist/recovery-sm-l705f-twrp-v1.0-rc1-avb.img
-            dist/recovery-sm-l705f-twrp-v1.0-rc1-unsigned.img
-            dist/AP_twrp-sm-l705f-v1.0-rc1-avb.tar.md5
+            dist/recovery-sm-l705f-twrp-*.img
+            dist/AP_twrp-sm-l705f-*.tar.md5
             dist/AVB_REPORT.json
             dist/SHA256SUMS.txt
           retention-days: 30

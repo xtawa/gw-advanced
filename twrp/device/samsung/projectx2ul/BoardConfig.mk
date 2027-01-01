@@ -114,9 +114,18 @@ PLATFORM_VERSION := 16.1.0
 PLATFORM_SECURITY_PATCH := 2099-12-31
 VENDOR_SECURITY_PATCH := 2099-12-31
 BOARD_USES_METADATA_PARTITION := true
+# Optional lab build for a pre-mapped Android 11 DSU volume only.
+# A dedicated fstab prevents the crypto build from targeting Samsung userdata.
+ifneq ($(wildcard $(DEVICE_PATH)/dsu-fbe.fstab),)
+TARGET_RECOVERY_FSTAB := $(DEVICE_PATH)/dsu-fbe.fstab
+TW_INCLUDE_CRYPTO := true
+TW_INCLUDE_CRYPTO_FBE := true
+TW_USE_FSCRYPT_POLICY := 2
+else
 TW_INCLUDE_CRYPTO := false
 TW_INCLUDE_CRYPTO_FBE := false
 TW_INCLUDE_FBE_METADATA_DECRYPT := false
+endif
 
 # ============================================================================
 # TWRP Circular Watch UI, Touch Ergonomics & Samsung WPC Wireless Charging

@@ -73,7 +73,9 @@ def run_wifiadb_scenario(name: str, extra_env: dict, mock_overrides: dict,
         bindir = os.path.join(td, "bin")
         os.makedirs(bindir)
         sysnet = os.path.join(td, "sys_net")
-        os.makedirs(os.path.join(sysnet, "wlan0"))
+        os.makedirs(sysnet)
+        if not extra_env.get("_DELAY_WLAN"):
+            os.mkdir(os.path.join(sysnet, "wlan0"))
         misc = os.path.join(td, "misc")
         open(misc, "wb").write(misc_bytes)
         cmdf = os.path.join(td, "cmdline")
@@ -98,11 +100,11 @@ def run_wifiadb_scenario(name: str, extra_env: dict, mock_overrides: dict,
             "pidof": "exit 1",
             "mount": "exit 1",
             "umount": "exit 0",
-            "ip": 'if [ "$1" = "-4" ]; then echo "    inet 192.168.1.55/24 brd 192.168.1.255 scope global wlan0"; fi; exit 0',
+            "ip": 'if [ "$2" = add ]; then touch "$GW_TMP/ap_ip"; fi; if [ "$1" = "-4" ]; then addr=192.168.1.55; [ ! -e "$GW_TMP/ap_ip" ] || addr=192.168.49.1; echo "    inet $addr/24"; fi; exit 0',
             "mf_supplicant": "exit 0",
             "dhcp": "exit 0",
-            "hostapd": "exit 0",
-            "dhcpd": "exit 0",
+            "hostapd": '/bin/sleep 0.6 </dev/null >/dev/null 2>&1 & echo "$!" > "$3"',
+            "dhcpd": 'exec /bin/sleep 0.3',
             "lsmod": "echo 'scsc_wlan 12345 0'",
             "sleep": "exit 0",
             "usleep": "exit 0",
@@ -135,10 +137,14 @@ def run_wifiadb_scenario(name: str, extra_env: dict, mock_overrides: dict,
         for fname, content in extra_env.get("_STAGE_FILES", []):
             open(os.path.join(gw_tmp, fname), "w").write(content)
         env.pop("_STAGE_FILES", None)
+        env.pop("_DELAY_WLAN", None)
 
+        # Isolate daemon pidfiles and test sockets from other scenarios.
+        script = open(os.path.join(ROOT, "recovery/wifi/gw_wifiadb.sh")).read()
+        script = script.replace("/tmp/", td + "/")
         r = subprocess.run(
-            ["sh", os.path.join(ROOT, "recovery/wifi/gw_wifiadb.sh")],
-            env=env, capture_output=True, text=True
+            ["sh", "-c", script],
+            env=env, capture_output=True, text=True, timeout=10
         )
         state = {}
         if os.path.exists(state_file):
@@ -204,6 +210,29 @@ def test_wifi_and_adb_security():
     assert st.get("ADB_AUTH") == "INTERACTIVE" and st.get("ADB_STATE") == "PROMPT_READY"
     assert "ctl.start gw_httpd" in props
     print("  PASS: STA interactive prompt, STA key+prompt, AP fallback, and gw_httpd verified with awk disabled")
+
+
+def test_wifi_failures():
+    rc, st, _, log = run_wifiadb_scenario("late_wlan", {"_DELAY_WLAN": "1"}, {
+        "sleep": 'mkdir -p "$GW_SYS_NET/wlan0"'
+    })
+    assert rc == 0 and st["STATE"] == "AP_ACTIVE" and "state=DRIVER" in log
+    rc, st, _, _ = run_wifiadb_scenario("no_wlan", {"GW_SYS_NET": "/nonexistent/gw-test"}, {})
+    assert rc != 0 and st["NOTE"] == "No wlan0" and not st["IP"]
+    for name, override, note in [
+        ("ap_crash", {"hostapd": "exit 0"}, "AP start failed"),
+        ("no_addr", {"ip": 'if [ "$2" = add ]; then exit 1; fi'}, "AP address failed"),
+        ("dhcpd_exit", {"dhcpd": "exit 1", "sleep": 'exec /bin/sleep 0.03'}, "AP daemon exited"),
+    ]:
+        rc, st, _, _ = run_wifiadb_scenario(name, {}, override)
+        assert rc != 0 and st["STATE"] == "ERROR" and st["NOTE"] == note and not st["IP"]
+    rc, st, _, _ = run_wifiadb_scenario("sta_fallback", {"_STAGE_FILES": [
+        ("wpa.conf", 'network={}') ]}, {"mf_supplicant": "exit 1"})
+    assert rc == 0 and st["STATE"] == "AP_ACTIVE"
+    rc, st, _, _ = run_wifiadb_scenario("wlan1", {}, {
+        "hostapd": 'if grep -q "^interface=wlan0" "$4"; then mkdir -p "$GW_SYS_NET/wlan1"; exit 1; fi; /bin/sleep 0.6 </dev/null >/dev/null 2>&1 & echo "$!" > "$3"'
+    })
+    assert rc == 0 and st["IFACE"] == "wlan1" and st["STATE"] == "AP_ACTIVE"
 
 
 def test_offline_sepolicy():
@@ -291,6 +320,7 @@ def main():
     test_init_rc()
     test_netodin_preservation()
     test_wifi_and_adb_security()
+    test_wifi_failures()
     test_offline_sepolicy()
     print("\nALL V0.2-V0.4 TESTS PASSED.")
     return 0

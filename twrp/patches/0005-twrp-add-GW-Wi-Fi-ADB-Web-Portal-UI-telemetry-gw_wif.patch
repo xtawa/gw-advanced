@@ -29,7 +29,7 @@ index 9e3a232..2010f2d 100755
 +
 +			<text style="text_m">
 +				<placement x="%center_x%" y="%row3_y%" placement="5"/>
-+				<text>%tw_gw_wifi_mode% %tw_gw_wifi_ip%</text>
++				<text>%tw_gw_wifi_summary%</text>
 +			</text>
 +
 +			<text style="text_m">
@@ -204,7 +204,7 @@ index 7b4fce2..c0dd8ab 100644
  	else
  		TWFunc::tw_reboot(rb_system);
  }
-@@ -502,6 +504,63 @@ int main(int argc, char **argv) {
+@@ -502,6 +504,71 @@ int main(int argc, char **argv) {
  			value = std::to_string(lastVal) + "%" + charging;
  			DataManager::SetValue("tw_battery", value);
  
@@ -248,9 +248,17 @@ index 7b4fce2..c0dd8ab 100644
 +				DataManager::SetValue("tw_gw_web_armed", warm);
 +				DataManager::SetValue("tw_gw_web_pin", wpin);
 +				DataManager::SetValue("tw_gw_web_url", "http://" + wip + ":" + wport);
-+				std::string wsum = (wip != "0.0.0.0" && !wip.empty())
-+				                       ? (wmode + " " + wip)
-+				                       : "Wi-Fi Starting...";
++				std::string phase, note;
++				readKvFile("/tmp/gw_net.state", "STATE", phase);
++				readKvFile("/tmp/gw_net.state", "NOTE", note);
++				std::string wsum;
++				if (phase.empty()) wsum = "Wi-Fi: no service";
++				else if (phase == "WIRELESS_DOWNLOAD") wsum = "NetOdin";
++				else if (phase == "ERROR") wsum = note.empty() ? "Wi-Fi error" : note;
++				else if ((phase == "AP_ACTIVE" || phase == "CONNECTED") &&
++				         !wip.empty() && wip != "0.0.0.0") wsum = wmode + " " + wip;
++				else if (phase == "STARTING") wsum = "Wi-Fi init";
++				else wsum = note.empty() ? phase : note;
 +				DataManager::SetValue("tw_gw_wifi_summary", wsum);
 +			}
 +			// Poll pending Web Portal flash confirmation every 1s so watch UI pops APPROVE/DENY immediately

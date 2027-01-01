@@ -20,7 +20,11 @@ STOCK_RECOVERY="${STOCK_RECOVERY:-/home/antigravity/.gemini/jetski/brain/v1/defa
 PREBUILT="${PREBUILT:-$REPO_ROOT/twrp/device/samsung/projectx2ul/prebuilt}"
 OUT_DIST="${OUT_DIST:-/tmp/twrp_dist}"
 SIGN_AVB="${SIGN_AVB:-1}"
-VERSION="${VERSION:-v1.0-rc2}"
+VERSION="${VERSION:-v1.0-rc5}"
+DSU_FSTAB="$TWRP_SRC/device/samsung/projectx2ul/dsu-fbe.fstab"
+if [ -f "$DSU_FSTAB" ]; then
+    VERSION="$VERSION-dsu-fbe-lab"
+fi
 
 PROD_OUT="$TWRP_SRC/out/target/product/projectx2ul"
 SRC_ROOT="$PROD_OUT/recovery/root"
@@ -38,6 +42,16 @@ trap 'rm -rf "$WORKDIR"' EXIT
 STAGE="$WORKDIR/root"
 echo "[1/7] Cloning compiled recovery/root into clean staging dir ..."
 cp -a "$SRC_ROOT" "$STAGE"
+# Reject stale incremental builds, including a physical data target in a lab image.
+if [ -f "$DSU_FSTAB" ]; then
+    found=0
+    for f in "$STAGE"/system/etc/{recovery,twrp}.fstab "$STAGE"/etc/{recovery,twrp}.fstab; do
+        [ -f "$f" ] || continue
+        cmp -s "$DSU_FSTAB" "$f" || { echo "Unexpected lab fstab $f" >&2; exit 1; }
+        found=1
+    done
+    [ "$found" = 1 ] || { echo "Missing lab fstab" >&2; exit 1; }
+fi
 
 # Ensure freshly rebuilt shared libs in $PROD_OUT/system/lib/ (especially libminuitwrp.so)
 # overwrite any stale incremental copies or fill deleted copies in recovery/root/system/lib/
@@ -144,10 +158,12 @@ if [ "$SIGN_AVB" = "1" ]; then
     cat "$OUT_DIST/AVB_REPORT.json"
     FINAL_IMG="$IMG_SIGNED"
 else
-    FINAL_IMG="$IMG_UNSIGNED"
+    (cd "$OUT_DIST" && sha256sum "$(basename "$IMG_UNSIGNED")" > SHA256SUMS.txt)
+    echo "Unsigned image only. No AVB or Odin artifacts generated."
+    exit 0
 fi
 
-echo "[6/7] Wrapping Samsung Odin / NetOdin AP_twrp-sm-l705f-v1.0-rc1-avb.tar.md5 (recovery.img.lz4) ..."
+echo "[6/7] Wrapping Samsung Odin / NetOdin $(basename "$TAR_MD5") ..."
 python3 "$REPO_ROOT/tools/bootimg_v2.py" tar-md5 "$FINAL_IMG" "$TAR_MD5" > "$OUT_DIST/TAR_MD5_REPORT.json"
 cat "$OUT_DIST/TAR_MD5_REPORT.json"
 
