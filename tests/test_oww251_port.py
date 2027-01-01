@@ -3109,13 +3109,13 @@ def test_x3_oww261_a318_port_invariants_and_host_bt_units(tmp_path: Path) -> Non
         assert sk["ro.oppo.salemode.state"] == "3"
         assert sk["ro.adb.secure"] == "0"
         assert sk["ro.gw_port.donor"] == "oppo-watch-x3-cn-oww261-11-a.318"
-        assert sk["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.8"
-        assert sk["ro.gw_port.patch"] == "v0.4.8"
+        assert sk["ro.gw_port.version"] == "oww261-a318-stage2-v0.5.0"
+        assert sk["ro.gw_port.patch"] == "v0.5.0"
 
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.sf.lcd_density"] == "320"
-    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.8"
-    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.8"
+    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.5.0"
+    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.5.0"
 
     # No leaked X2 identity strings in donor metadata or prop_patches
     for part in cfg["partitions"].values():
@@ -3180,13 +3180,13 @@ def test_x3_oww261_a318_port_invariants_and_host_bt_units(tmp_path: Path) -> Non
     assert "preadapt_config_a318.json" in build_sh
     assert "gw_oww261_port_a318.rc" in build_sh
     assert "DONOR=oppo-watch-x3-cn-oww261-11-a.318" in build_sh
-    assert "VERSION=oww261-a318-stage2-v0.4.8" in build_sh
+    assert "VERSION=oww261-a318-stage2-v0.5.0" in build_sh
     assert "WatchPhotoPicker.apk" in build_sh
     assert "WatchKeyRemap.apk" in build_sh
     assert "WatchMinimalMode.apk" in build_sh
     assert "reserve_libs" in build_sh
     install_sh = install_sh_path.read_text(encoding="utf-8")
-    assert "/sdcard/oww261_a318_stage2_v0.4.8" in install_sh
+    assert "/sdcard/oww261_a318_stage2_v0.5.0" in install_sh
     assert "/sdcard/oww261_a318_stage2_v0.4.6" in install_sh
     assert "/sdcard/oww261_a318_stage2_v0.4.5" in install_sh
     assert "/sdcard/oww261_a318_stage2_v0.4.4" in install_sh
@@ -6622,6 +6622,10 @@ int main(void) {{
     assert(dec_rsp.has_f5 && dec_rsp.pairing_seq == 1u);
     assert(dec_rsp.has_f6 && dec_rsp.f6_len == 6u && dec_rsp.f6[0] == 0xAAu && dec_rsp.f6[5] == 0xFFu);
 
+    uint8_t routed[64];
+    assert(build_watch_dm_reply(routed, 5u, &parsed, 99u) == wm_rlen);
+    assert(memcmp(routed, wm_rsp, wm_rlen) == 0);
+
     // 2. oaf_profile_matches accepts v2 aliases ("wear:health2", "wear:devicemanager2") & rejects ".game"
     assert(oaf_profile_matches((const uint8_t*)"wear:health", 11u, "wear:health") == 1);
     assert(oaf_profile_matches((const uint8_t*)"wear:health:1.0", 15u, "wear:health") == 1);
@@ -7210,3 +7214,51 @@ def test_x3_oww261_a318_v050_power_charging_thermal_optimization(tmp_path: Path)
 
 
 
+
+
+def test_x3_v050_density_and_provider(tmp_path: Path) -> None:
+    import subprocess
+
+    x3 = PORT_DIR.parent / "oppo-watch-x3-cn"
+    product = json.loads((x3 / "preadapt_config_a318.json").read_text())["partitions"]["product"]
+    assert any(f["path"] == "app/webview/webview.apk" for f in product["add_files"])
+    assert {"app/webview/oat", "app/webview/lib"} <= set(product["delete_paths"])
+    diag = (PORT_DIR / "overlay_files/gw_oww251_diag.sh").read_text()
+    fn = diag[diag.index("migrate_x3_density() {"):diag.index("configure_x3_tools() {")]
+    script = fn.replace("/system/bin/cmd", "mock_cmd") + """
+mock_cmd() {
+    case "$1 $2" in
+        "settings get") cat done 2>/dev/null || echo null ;;
+        "settings put") echo "$5" > done ;;
+        "window density")
+            if [ -n "$3" ]; then
+                [ "$fail" != 1 ] || return 1
+                override="$3"
+            else
+                echo "Physical density: $physical"
+                if [ -n "$override" ]; then echo "Override density: $override"; fi
+            fi ;;
+    esac
+}
+set -e
+physical=340
+fail=1
+if migrate_x3_density; then exit 1; fi
+test ! -e done
+fail=0
+migrate_x3_density
+test "$override" = 320
+override=340
+migrate_x3_density
+test "$override" = 340
+rm done
+override=300
+migrate_x3_density
+test "$override" = 300
+rm done
+physical=320
+override=340
+migrate_x3_density
+test "$override" = 320
+"""
+    subprocess.run(["sh", "-c", script], cwd=tmp_path, check=True)

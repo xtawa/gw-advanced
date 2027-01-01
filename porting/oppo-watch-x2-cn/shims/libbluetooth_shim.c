@@ -1459,6 +1459,19 @@ static size_t build_dm_work_mode_reply(uint8_t out[32], uint16_t session_id,
     return oaf_wrap_frame(out, body, pos);
 }
 
+/* X2 uses an increasing response sequence in f3. X3 uses a constant
+ * even when the phone omits the optional pairing fields. */
+static size_t build_watch_dm_reply(uint8_t out[64], uint16_t session_id,
+                                   const gw_dm_work_mode_req_t* req, uint32_t seq) {
+    char model[PROP_VALUE_MAX] = {0};
+    if (!req->has_f4 && !req->has_f5 && !req->has_f6 &&
+        __system_property_get("ro.product.model", model) > 0 &&
+        strcmp(model, "OWW251") == 0) {
+        return build_dm_work_mode_reply(out, session_id, req->req_f2, seq);
+    }
+    return build_dm_work_mode_reply_v2(out, session_id, req);
+}
+
 static void clear_bb15_oaf_state_locked(int conn_id) {
     for (unsigned i = 0; i < GW_MAX_BB15_SESSIONS; ++i) {
         if (g_bb15_sessions[i].in_use && (conn_id < 0 || g_bb15_sessions[i].conn_id == conn_id)) {
@@ -2217,6 +2230,11 @@ static void snoop_aa15_oaf_locked(int conn_id, const gw_byte_vec_t* vec, const c
      * or rejected SC RSP (status != 0x00). */
     const int is_live_sc_rsp = (msg_type == 0x02u && (size_t)frame_len >= semi + 4u &&
                                 body[semi + 1u] == 0x00u);
+    if (msg_type == 0x01u || msg_type == 0x02u) {
+        ALOGI("AA15 SC conn=%d type=%u accepted=%d dm=%d", conn_id,
+              (unsigned)msg_type, is_live_sc_rsp,
+              oaf_profile_matches(body + 7u, semi - 7u, "wear:devicemanager"));
+    }
     if (is_live_sc_rsp) {
         if (g_aa15_ancs_conn_id != conn_id) {
             uint8_t peer_bda[6];
@@ -4541,11 +4559,11 @@ static gw_dm_reply_task_t* maybe_prepare_dm_work_mode_reply_locked(int conn_id,
     task->session_id = g_dm_session_id;
     snprintf(task->tag, sizeof(task->tag), "DM_WORK_MODE(35) sess=%u seq=%u",
              (unsigned)task->session_id, (unsigned)task->resp_seq);
-    task->frame_len = build_dm_work_mode_reply_v2(task->frame, task->session_id, &wm_req);
+    task->frame_len = build_watch_dm_reply(task->frame, task->session_id, &wm_req, task->resp_seq);
     g_dm_wm_active_workers++;
-    ALOGI("Intercepted wear:devicemanager DM_WORK_MODE(35) (conn_id=%d, sess=%u, req_f2=%u, f4=%u, f5=%u, f6=%zuB)",
+    ALOGI("Intercepted wear:devicemanager DM_WORK_MODE(35) (conn_id=%d, sess=%u, req_f2=%u, f4=%u, has_f5=%u, f6=%zuB)",
           conn_id, (unsigned)task->session_id, (unsigned)wm_req.req_f2,
-          (unsigned)wm_req.phone_type, (unsigned)wm_req.pairing_seq, wm_req.f6_len);
+          (unsigned)wm_req.phone_type, (unsigned)wm_req.has_f5, wm_req.f6_len);
     return task;
 }
 
@@ -4872,8 +4890,8 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
                                 gw_dm_reply_task_t* aa_task =
                                     (gw_dm_reply_task_t*)calloc(1u, sizeof(*aa_task));
                                 if (aa_task != NULL) {
-                                    size_t rlen = build_dm_work_mode_reply_v2(
-                                        aa_task->frame, g_aa15_dm_session_id, &wm_req);
+                                    size_t rlen = build_watch_dm_reply(
+                                        aa_task->frame, g_aa15_dm_session_id, &wm_req, g_dm_wm_resp_seq + 1u);
                                     if (rlen > 0u) {
                                         g_dm_wm_resp_seq++;
                                         aa_task->conn_id = conn_id;
@@ -5925,7 +5943,7 @@ static int maybe_handle_rfcomm_dm_work_mode(gw_rfcomm_oaf_proxy_t* p,
 
     uint32_t seq = ++p->dm_wm_seq;
     uint8_t reply[64];
-    size_t rlen = build_dm_work_mode_reply_v2(reply, dm_sess, &wm_req);
+    size_t rlen = build_watch_dm_reply(reply, dm_sess, &wm_req, seq);
     if (rlen == 0u) {
         return 0;
     }
@@ -5935,9 +5953,9 @@ static int maybe_handle_rfcomm_dm_work_mode(gw_rfcomm_oaf_proxy_t* p,
         wrc = rfcomm_write_all(p->bt_fd, reply, rlen);
     }
     pthread_mutex_unlock(&p->tx_lock);
-    ALOGI("Answered RFCOMM DM_WORK_MODE(35) -> SMART(1) (bb15=%d, sess=%u, req_f2=%u, f4=%u, f5=%u, f6=%zuB, seq=%u, rc=%d)",
+    ALOGI("Answered RFCOMM DM_WORK_MODE(35) -> SMART(1) (bb15=%d, sess=%u, req_f2=%u, f4=%u, has_f5=%u, f6=%zuB, seq=%u, rc=%d)",
           p->is_bb15, (unsigned)dm_sess, (unsigned)wm_req.req_f2,
-          (unsigned)wm_req.phone_type, (unsigned)wm_req.pairing_seq, wm_req.f6_len,
+          (unsigned)wm_req.phone_type, (unsigned)wm_req.has_f5, wm_req.f6_len,
           (unsigned)seq, wrc);
     return 1;
 }

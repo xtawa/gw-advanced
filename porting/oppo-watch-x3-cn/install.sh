@@ -76,6 +76,7 @@ if ! match_dir "$DIR"; then
   else
     FOUND=""
     for cand in \
+      /sdcard/oww261_a318_stage2_v0.5.0 /sdcard/Download/oww261_a318_stage2_v0.5.0 \
       /sdcard/oww261_a318_stage2_v0.4.8 /sdcard/Download/oww261_a318_stage2_v0.4.8 \
       /sdcard/oww261_a318_stage2_v0.4.7 /sdcard/Download/oww261_a318_stage2_v0.4.7 \
       /sdcard/oww261_a318_stage2_v0.4.6 /sdcard/Download/oww261_a318_stage2_v0.4.6 \

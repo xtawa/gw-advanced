@@ -758,12 +758,27 @@ ensure_watch_photo_picker_app() {
 
 # X3 only. Run once after PackageManager is ready, outside the retry loops.
 # Respect an existing user install and later uninstalls. No root or runtime grants.
+migrate_x3_density() {
+    [ "$(/system/bin/cmd settings get global gw_x3_density_v1)" != 1 ] || return 0
+    report="$(/system/bin/cmd window density 2>/dev/null)" || return 1
+    physical="$(printf '%s\n' "$report" | sed -n 's/^Physical density: //p')"
+    override="$(printf '%s\n' "$report" | sed -n 's/^Override density: //p')"
+    [ -n "$physical" ] || return 1
+    # Preserve custom scales. Only migrate the donor's 340 dpi on X3.
+    if [ "${override:-$physical}" = 340 ]; then
+        /system/bin/cmd window density 320 || return 1
+        /system/bin/cmd window density | grep -q '^Override density: 320$' || return 1
+    fi
+    /system/bin/cmd settings put global gw_x3_density_v1 1
+}
+
 configure_x3_tools() {
     case "$(/system/bin/getprop ro.gw_port.donor)" in
         oppo-watch-x3-cn-oww261-*) ;;
         *) return 0 ;;
     esac
     [ "$(/system/bin/getprop sys.boot_completed)" = 1 ] || return 0
+    migrate_x3_density || true
     if [ "$(/system/bin/cmd settings get global gw_x3_font_v1)" != 1 ]; then
         scale="$(/system/bin/cmd settings get system font_scale)" || return 1
         case "$scale" in

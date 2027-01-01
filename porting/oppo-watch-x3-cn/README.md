@@ -1,6 +1,14 @@
 # OPPO Watch X3 (`OWW261_11_A.318`) -> Galaxy Watch Ultra (`SM-L705F`) DSU Port
 
-Reproducible Stage-2 EROFS DSU port of China domestic **OPPO Watch X3 (`OWW261_11_A.318`, project `25901`, ColorOS 17.0.0 Watch 8.0, Android 11 / SDK 30 / `armeabi-v7a`)** onto Samsung Galaxy Watch Ultra (`SM-L705F`, Exynos W1000 `s5e5535`, Android 16 vendor `202504`). The v0.4.8 source adds backend retry gating, AFE release after HAL initialization, and support for root DSU status output. Build and validate the release on hardware before distribution.
+Reproducible Stage-2 EROFS DSU port of China domestic **OPPO Watch X3 (`OWW261_11_A.318`, project `25901`, ColorOS 17.0.0 Watch 8.0, Android 11 / SDK 30 / `armeabi-v7a`)** onto Samsung Galaxy Watch Ultra (`SM-L705F`, Exynos W1000 `s5e5535`, Android 16 vendor `202504`). The v0.5.0 integration includes the health, Bluetooth, power and thermal branches. Validate on hardware before distribution.
+
+### v0.5.0 integration
+
+Build matching system, system_ext and product images. The old system-only delta cannot replace WebView. The build stages a digest-pinned AOSP ARM WebView 128.0.6613.88 for the NFC card app crash seen in WebView 83. Set X3_WEBVIEW_APK to the exact offline APK or X3_KEEP_STOCK_WEBVIEW=1 to retain the donor provider. This is a legacy compatibility build. Verify provider selection with dumpsys webviewupdate and check the card app after boot. Test previously installed WebView updates separately for signer compatibility.
+
+The X3 boot migration changes effective 340 dpi to 320 once, including a saved 340 override. Other custom densities are preserved.
+
+The power branch disables the donor WatchTempController, raises HAL thresholds and can write batt_swelling_control. A forced process kill can skip cleanup. Validate thermal recovery and plug transitions on instrumented hardware before relying on this build.
 
 ## Verified Differences Adapted for X3 (`OWW261_11_A.318`) vs X2 (`OWW251_11_A.319`)
 
@@ -25,7 +33,7 @@ Reproducible Stage-2 EROFS DSU port of China domestic **OPPO Watch X3 (`OWW261_1
   --oww-zip        /path/to/OWW261_11_OTA_3180_all_202610191219.zip \
   --vendor-selinux /path/to/l705f/vendor/etc/selinux \
   --odm-selinux    /path/to/l705f/odm/etc/selinux \
-  --out-dir        /path/to/dsu_out_oww261_a318_v0.4.8
+  --out-dir        /path/to/dsu_out_oww261_a318_v0.5.0
 ```
 
 (Or pass `--oww-parts /path/to/extracted/parts` containing `system.img`, `system_ext.img`, `product.img`.)
