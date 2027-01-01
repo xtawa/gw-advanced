@@ -47,6 +47,7 @@
 #include <sys/system_properties.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <time.h>
 
 #define LOG_TAG "gw_bt_shim"
 #ifndef ANDROID_LOG_WARN
@@ -128,7 +129,7 @@
 #define GW_BB15_ELEM_COUNT                  5u
 #define GW_MAX_BB15_CONNS                   16u
 #define GW_MAX_BB15_TRANS                   32u
-#define GW_MAX_GATTS_IND_QUEUE              32u
+#define GW_MAX_GATTS_IND_QUEUE              128u /* room for all pre-delimiter notifications */
 #define GW_MAX_DM_WM_WORKERS                8
 #define GW_OAF_DM_CMD_WORK_MODE             0x23u
 #define GW_OAF_DM_WORK_MODE_SMART           1u
@@ -324,6 +325,8 @@ static pthread_once_t g_load_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t g_shim_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Serializes orig send_indication submission with FIFO queue tracking (lock order: ind_call -> shim). */
 static pthread_mutex_t g_gatts_ind_call_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Serializes synthetic multi-piece SC_REJECT waits without stalling other GATT connections. */
+static pthread_mutex_t g_synth_reject_lock = PTHREAD_MUTEX_INITIALIZER;
 static void* g_aosp_handle = NULL;
 static const uint32_t* g_aosp_iface = NULL;
 static bt_init_fn g_orig_init = NULL;
@@ -439,6 +442,7 @@ typedef struct {
     int lock_inited;
     int in_use;
     int alive;
+    int sc_confirmed;  /* a socket is not yet a negotiated OAF link */
     int tx_alive;
     uint64_t gen;
     uint64_t tx_gen;
@@ -495,6 +499,20 @@ static int g_a319_adv_in_flight = 0;
 static uint32_t g_a319_adv_in_flight_gen = 0;
 static int64_t g_a319_adv_in_flight_since_ms = 0;
 static uint32_t g_a319_adv_gen = 0;
+/* Separate from soft service/connection generations: a submitted start may already
+ * be live even when its callback has not arrived. Only its matching completion or
+ * actual BT_STATE_OFF retires this ticket. A stale id from before OFF is never used. */
+enum { ADV_SUBMIT_IDLE = 0, ADV_SUBMIT_PENDING, ADV_SUBMIT_RETIRING };
+static int g_a319_submit_phase;
+static uint32_t g_a319_submit_gen;
+/* Bitset is only diagnostic except for its nonempty scheduler gate. A void
+ * controller method confirms submission, not RF termination. No absent method
+ * is counted as a retirement; only a real controller OFF releases unknown IDs. */
+static uint32_t g_adv_unretired_ids[8];
+static int gw_adv_retirement_unknown(void) {
+    for (unsigned i = 0; i < 8u; ++i) if (g_adv_unretired_ids[i]) return 1;
+    return 0;
+}
 static int g_a319_adv_workers = 0;
 static int g_a319_adv_low_power = 0;
 static int g_display_off_known = 0;
@@ -628,10 +646,13 @@ static uint8_t g_bb15_capex_rsp_body[GW_MAX_BB15_CAPEX_BODY];
 #define GW_BB15_BRIDGE_MAX_PROFILES         32u
 #define GW_BB15_BRIDGE_SESS_WORDS           16u   /* 16 * 64 = 1024 bits (all 10-bit OAF sessions) */
 #define GW_BB15_BRIDGE_PROFILE_CAP          64u
-#define GW_BB15_BRIDGE_MAX_FRAG_CONNS       8u
+#define GW_BB15_BRIDGE_MAX_FRAG_CONNS       16u    /* matches GW_MAX_BB15_CONNS */
 #define GW_BB15_BRIDGE_REASM_CAP            1024u
-#define GW_BB15_RX_HOLD_MAX_FRAMES          4u
+/* Before the name delimiter there are at most 5+63 payload bytes. Keep even
+ * one-byte positive chunks without a 68*96 rectangular buffer per connection. */
+#define GW_BB15_RX_HOLD_MAX_FRAMES          (5u + GW_BB15_BRIDGE_PROFILE_CAP - 1u)
 #define GW_BB15_RX_HOLD_FRAME_CAP           96u
+#define GW_BB15_HOLD_BYTES                  (9u * GW_BB15_RX_HOLD_MAX_FRAMES)
 #define GW_BB15_BRIDGE_PENDING_TTL_MS       30000LL
 #define GW_BB15_BRIDGE_CLOSING_TTL_MS       15000LL
 
@@ -651,16 +672,60 @@ typedef enum {
 typedef struct {
     gw_bb15_pf_state_t state;
     uint32_t slot_gen;
+    uint32_t closing_gen; /* non-zero only for the generation awaiting an ST response */
     int conn_id;
     uint16_t watch_agent_id;
     uint16_t phone_agent_id;
     int64_t state_ts_ms;
     char profile[GW_BB15_BRIDGE_PROFILE_CAP];
     uint16_t session_count;
+    int retire_empty; /* only a witnessed final-SID revocation requests deferred release */
+    int data_only; /* native re-open owns future controls; already submitted SIDs settle separately */
+    unsigned tx_pins; /* ordinary expiry cannot evict a submitted, unacknowledged generation */
     uint64_t sess_mask[GW_BB15_BRIDGE_SESS_WORDS];
+    /* Native reconcilers affect only plans for this live connection + profile generation. */
+    uint32_t sess_claim_rev[1024];
 } gw_bb15_bridged_profile_t;
 
+/* Parse the declared, possibly duplicate, 16-bit SID list with bounded memory.
+ * Do not accept a prefix as a complete native ownership transaction. */
 typedef struct {
+    unsigned header_pos, name_len, stage;
+    uint16_t expected, received;
+    uint8_t hi, half;
+    uint64_t mask[GW_BB15_BRIDGE_SESS_WORDS];
+} gw_sc_stream_t;
+
+static void gw_sc_feed(gw_sc_stream_t* s, const uint8_t* data, size_t len) {
+    for (size_t i = 0; i < len && s->stage < 6u; ++i) {
+        uint8_t b = data[i];
+        switch (s->stage) {
+        case 0: /* mtype + two agent ids */
+            if (s->header_pos == 0u && b != 2u) { s->stage = 7u; break; }
+            if (++s->header_pos == 5u) s->stage = 1u;
+            break;
+        case 1:
+            if (b == ';') s->stage = s->name_len ? 2u : 7u;
+            else if (++s->name_len >= GW_BB15_BRIDGE_PROFILE_CAP) s->stage = 7u;
+            break;
+        case 2: s->stage = b == 0u ? 3u : 7u; break; /* only accepted responses claim ownership */
+        case 3: s->expected = (uint16_t)b << 8; s->stage = 4u; break;
+        case 4: s->expected |= b; s->stage = s->expected ? 5u : 6u; break;
+        case 5:
+            if (!s->half) { s->hi = b; s->half = 1u; }
+            else {
+                unsigned sid = ((unsigned)s->hi << 8) | b;
+                if (sid >= 10u && sid <= 1023u) s->mask[sid >> 6] |= 1ULL << (sid & 63u);
+                s->half = 0u;
+                if (++s->received == s->expected) s->stage = 6u;
+            }
+            break;
+        }
+    }
+}
+
+typedef struct {
+    gw_sc_stream_t sc;
     int in_use;
     int conn_id;
     int decided;
@@ -668,18 +733,23 @@ typedef struct {
     int overflow;
     int bound_profile_idx;
     uint32_t bound_slot_gen;
+    uint32_t owner_rev_at_start;
+    uint32_t rx_start_gen;
+    int64_t tx_hold_since_ms;
+    uint32_t tx_candidates[GW_BB15_BRIDGE_MAX_PROFILES]; /* only during undecided notification TX */
     size_t reasm_len;
     uint8_t reasm_buf[GW_BB15_BRIDGE_REASM_CAP];
     /* Tiny-MTU RX hold queue: buffers pre-';' fragments until full profile is known. */
     uint8_t held_count;
     uint16_t held_lens[GW_BB15_RX_HOLD_MAX_FRAMES];
-    uint8_t held_frames[GW_BB15_RX_HOLD_MAX_FRAMES][GW_BB15_RX_HOLD_FRAME_CAP];
+    uint16_t held_bytes;
+    uint8_t held_frames[GW_BB15_HOLD_BYTES];
 } gw_bb15_s1_frag_t;
 
 typedef struct {
     uint8_t count;
     uint16_t lens[GW_BB15_RX_HOLD_MAX_FRAMES];
-    uint8_t frames[GW_BB15_RX_HOLD_MAX_FRAMES][GW_BB15_RX_HOLD_FRAME_CAP];
+    uint8_t frames[GW_BB15_HOLD_BYTES];
 } gw_bb15_rx_replay_t;
 
 typedef struct {
@@ -694,12 +764,9 @@ typedef struct {
     gw_bb15_s1_frag_t tx_frags[GW_BB15_BRIDGE_MAX_FRAG_CONNS];
     gw_bb15_s1_frag_t aa15_rx_frags[GW_BB15_BRIDGE_MAX_FRAG_CONNS];
     gw_bb15_conn_epoch_t conn_epochs[GW_BB15_BRIDGE_MAX_FRAG_CONNS];
-    uint32_t sess_claim_rev[1024];
     unsigned frag_cursor;
-    unsigned epoch_cursor;
     uint32_t next_slot_gen;
     uint32_t next_conn_epoch;
-    uint32_t global_reset_epoch;
     uint32_t next_owner_rev;
 } gw_bb15_bridge_state_t;
 
@@ -713,6 +780,8 @@ typedef enum {
 
 typedef struct {
     int route_to_bb15;
+    int hold_tx, replay_held, restart_tx;
+    int drop_tx;  /* error instead of silently falling through to native ATT handle */
     int conn_id;
     uint32_t conn_epoch;
     uint32_t owner_rev;
@@ -723,6 +792,7 @@ typedef struct {
     int update_tx_frag;
     int tx_frag_finish;
     int tx_frag_start;
+    gw_sc_stream_t sc; /* candidate, committed only after successful ATT submission */
     int tx_frag_route_bb15;
     int tx_frag_decided;
     int tx_frag_overflow;
@@ -783,47 +853,33 @@ static uint32_t gw_bb15_br_next_conn_epoch(gw_bb15_bridge_state_t* st) {
     return e;
 }
 
+/* Allocate an incarnation only for an actual operation, never for an unrelated
+ * disconnect. No slot eviction/no shared default token; zero can never commit. */
 static uint32_t gw_bb15_br_get_conn_epoch(const gw_bb15_bridge_state_t* st, int conn_id) {
-    if (!st) {
-        return 0u;
-    }
-    for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_FRAG_CONNS; ++i) {
-        if (st->conn_epochs[i].in_use && st->conn_epochs[i].conn_id == conn_id) {
+    if (st && conn_id >= 0) for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_FRAG_CONNS; ++i)
+        if (st->conn_epochs[i].in_use && st->conn_epochs[i].conn_id == conn_id)
             return st->conn_epochs[i].epoch;
-        }
-    }
-    return st->global_reset_epoch;
+    return 0u;
 }
-
+static uint32_t gw_bb15_br_ensure_conn_epoch(gw_bb15_bridge_state_t* st, int conn_id) {
+    uint32_t old = gw_bb15_br_get_conn_epoch(st, conn_id);
+    if (old || !st || conn_id < 0) return old;
+    for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_FRAG_CONNS; ++i) {
+        gw_bb15_conn_epoch_t* e = &st->conn_epochs[i];
+        if (!e->in_use) {
+            e->conn_id = conn_id;
+            e->epoch = gw_bb15_br_next_conn_epoch(st);
+            e->in_use = 1;
+            return e->epoch;
+        }
+    }
+    return 0u;
+}
 static void gw_bb15_br_bump_conn_epoch(gw_bb15_bridge_state_t* st, int conn_id) {
-    if (!st) {
-        return;
-    }
-    if (conn_id < 0) {
-        st->global_reset_epoch = gw_bb15_br_next_conn_epoch(st);
-        memset(st->conn_epochs, 0, sizeof(st->conn_epochs));
-        st->epoch_cursor = 0u;
-        return;
-    }
-    for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_FRAG_CONNS; ++i) {
-        if (st->conn_epochs[i].in_use && st->conn_epochs[i].conn_id == conn_id) {
-            st->conn_epochs[i].epoch = gw_bb15_br_next_conn_epoch(st);
-            return;
-        }
-    }
-    gw_bb15_conn_epoch_t* slot = NULL;
-    for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_FRAG_CONNS; ++i) {
-        if (!st->conn_epochs[i].in_use) {
-            slot = &st->conn_epochs[i];
-            break;
-        }
-    }
-    if (!slot) {
-        slot = &st->conn_epochs[st->epoch_cursor++ % GW_BB15_BRIDGE_MAX_FRAG_CONNS];
-    }
-    slot->in_use = 1;
-    slot->conn_id = conn_id;
-    slot->epoch = gw_bb15_br_next_conn_epoch(st);
+    if (!st) return;
+    for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_FRAG_CONNS; ++i)
+        if (conn_id < 0 || st->conn_epochs[i].conn_id == conn_id)
+            st->conn_epochs[i].in_use = 0;
 }
 
 static uint16_t gw_bb15_br_crc16_arc(const uint8_t* data, size_t len) {
@@ -905,7 +961,7 @@ static void gw_bb15_bridge_reset(gw_bb15_bridge_state_t* st, int conn_id) {
 }
 
 static int gw_bb15_br_is_entry_expired(const gw_bb15_bridged_profile_t* e, int64_t now_ms) {
-    if (!e || e->state == GW_BB15_PF_UNUSED || now_ms <= 0 || e->state_ts_ms <= 0) {
+    if (!e || e->state == GW_BB15_PF_UNUSED || e->tx_pins || now_ms <= 0 || e->state_ts_ms <= 0) {
         return 0;
     }
     if (e->state == GW_BB15_PF_PENDING &&
@@ -1031,7 +1087,7 @@ static int gw_bb15_br_find_profile(const gw_bb15_bridge_state_t* st, int conn_id
     }
     for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_PROFILES; ++i) {
         const gw_bb15_bridged_profile_t* e = &st->profiles[i];
-        if (e->state == GW_BB15_PF_UNUSED || e->conn_id != conn_id ||
+        if (e->state == GW_BB15_PF_UNUSED || e->data_only || e->conn_id != conn_id ||
             gw_bb15_br_is_entry_expired(e, now_ms)) {
             continue;
         }
@@ -1044,37 +1100,26 @@ static int gw_bb15_br_find_profile(const gw_bb15_bridge_state_t* st, int conn_id
     return -1;
 }
 
-/* Prefix match for tiny-MTU TX frag=1 frames split before ';':
- * matches uniquely by (conn_id, agents) and non-empty profile prefix (never unnamed wildcards). */
-static int gw_bb15_br_find_profile_prefix(const gw_bb15_bridge_state_t* st, int conn_id,
-                                          uint16_t a, uint16_t b,
-                                          const char* prefix, size_t prefix_len,
-                                          int64_t now_ms) {
-    int match = -1;
+/* A negative candidate set proves native. A positive prefix is NEVER enough
+ * to select BB15. Snapshot only this connection's plausible generations. */
+static int gw_bb15_br_candidates(const gw_bb15_bridge_state_t* st, int cid,
+                                 const uint8_t* pl, size_t n, int64_t now,
+                                 uint32_t out[GW_BB15_BRIDGE_MAX_PROFILES]) {
+    int any = 0;
     for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_PROFILES; ++i) {
         const gw_bb15_bridged_profile_t* e = &st->profiles[i];
-        if (e->state == GW_BB15_PF_UNUSED || e->conn_id != conn_id ||
-            gw_bb15_br_is_entry_expired(e, now_ms)) {
-            continue;
+        int ok = e->state && !e->data_only && e->conn_id == cid && !gw_bb15_br_is_entry_expired(e, now);
+        if (ok && n >= 5u) {
+            uint16_t a = gw_bb15_br_read_be16(pl+1), b = gw_bb15_br_read_be16(pl+3);
+            size_t k = n - 5u;
+            ok = ((a == e->watch_agent_id && b == e->phone_agent_id) ||
+                  (b == e->watch_agent_id && a == e->phone_agent_id)) &&
+                 k <= strlen(e->profile) && !memcmp(pl+5, e->profile, k);
         }
-        size_t elen = strlen(e->profile);
-        if (elen == 0u) {
-            continue;
-        }
-        int agents_ok = ((e->watch_agent_id == a && e->phone_agent_id == b) ||
-                         (e->watch_agent_id == b && e->phone_agent_id == a));
-        if (!agents_ok) {
-            continue;
-        }
-        if (prefix_len == 0u ||
-            (elen >= prefix_len && memcmp(e->profile, prefix, prefix_len) == 0)) {
-            if (match >= 0) {
-                return -1; /* Ambiguous across multiple entries */
-            }
-            match = (int)i;
-        }
+        if (out) out[i] = ok ? e->slot_gen : 0u;
+        if (ok) any = 1;
     }
-    return match;
+    return any;
 }
 
 static int gw_bb15_br_has_session(const gw_bb15_bridge_state_t* st, int conn_id,
@@ -1101,32 +1146,23 @@ static void gw_bb15_br_revoke_mask(gw_bb15_bridge_state_t* st, int conn_id,
     if (!st || !mask) {
         return;
     }
-    if (record_aa15_owner) {
-        uint32_t rev = ++st->next_owner_rev;
-        if (rev == 0u) {
-            rev = ++st->next_owner_rev;
-        }
-        for (unsigned w = 0; w < GW_BB15_BRIDGE_SESS_WORDS; ++w) {
-            uint64_t bits = mask[w];
-            while (bits != 0ULL) {
-                uint64_t lsb = bits & (0ULL - bits);
-                unsigned bit = 0u;
-                while (((1ULL << bit) & lsb) == 0ULL) {
-                    bit++;
-                }
-                st->sess_claim_rev[(w << 6) | bit] = rev;
-                bits ^= lsb;
-            }
-        }
-    }
+    uint32_t rev = 0u;
+    if (record_aa15_owner && (rev = ++st->next_owner_rev) == 0u) rev = ++st->next_owner_rev;
     for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_PROFILES; ++i) {
         if ((int)i == skip_idx) {
             continue;
         }
         gw_bb15_bridged_profile_t* e = &st->profiles[i];
-        if (e->state == GW_BB15_PF_UNUSED || e->conn_id != conn_id || e->session_count == 0u) {
-            continue;
+        if (e->state == GW_BB15_PF_UNUSED || e->conn_id != conn_id) continue;
+        if (record_aa15_owner) {
+            for (unsigned w = 0; w < GW_BB15_BRIDGE_SESS_WORDS; ++w) {
+                for (uint64_t bits = mask[w]; bits; bits &= bits - 1u) {
+                    unsigned sid = w * 64u + (unsigned)__builtin_ctzll(bits);
+                    e->sess_claim_rev[sid] = rev;
+                }
+            }
         }
+        if (e->session_count == 0u) continue;
         int changed = 0;
         for (unsigned w = 0; w < GW_BB15_BRIDGE_SESS_WORDS; ++w) {
             if ((e->sess_mask[w] & mask[w]) != 0ULL) {
@@ -1137,7 +1173,8 @@ static void gw_bb15_br_revoke_mask(gw_bb15_bridge_state_t* st, int conn_id,
         if (changed) {
             e->session_count = gw_bb15_mask_count(e->sess_mask);
             if (e->session_count == 0u && e->state != GW_BB15_PF_PENDING) {
-                memset(e, 0, sizeof(*e));
+                if (e->tx_pins) e->retire_empty = 1;
+                else memset(e, 0, sizeof(*e));
             }
         }
     }
@@ -1191,9 +1228,14 @@ static int gw_bb15_br_upsert_profile(gw_bb15_bridge_state_t* st, int conn_id,
     gw_bb15_br_expire_stale(st, now_ms, -1);
     int existing = gw_bb15_br_find_profile(st, conn_id, watch_id, phone_id, prof, plen, now_ms);
     if (existing >= 0) {
+        /* No vendor lock is held during ATT submission. Refuse a competing
+         * negotiation explicitly instead of delivering SUCCESS for a generation
+         * a second SC request has already recycled. The peer can retry. */
+        if (st->profiles[existing].tx_pins) return -1;
         st->profiles[existing].watch_agent_id = watch_id;
         st->profiles[existing].phone_agent_id = phone_id;
         st->profiles[existing].slot_gen = gw_bb15_br_next_slot_gen(st);
+        st->profiles[existing].closing_gen = 0u;
         if (st->profiles[existing].state == GW_BB15_PF_CLOSING) {
             st->profiles[existing].state = (st->profiles[existing].session_count > 0u)
                                                ? GW_BB15_PF_ESTABLISHED
@@ -1210,8 +1252,8 @@ static int gw_bb15_br_upsert_profile(gw_bb15_bridge_state_t* st, int conn_id,
             slot = (int)i;
             break;
         }
-        if (st->profiles[i].state == GW_BB15_PF_PENDING ||
-            st->profiles[i].state == GW_BB15_PF_CLOSING) {
+        if (!st->profiles[i].tx_pins && (st->profiles[i].state == GW_BB15_PF_PENDING ||
+            st->profiles[i].state == GW_BB15_PF_CLOSING)) {
             if (reclaim_slot < 0 || st->profiles[i].state_ts_ms < oldest_ts) {
                 reclaim_slot = (int)i;
                 oldest_ts = st->profiles[i].state_ts_ms;
@@ -1265,8 +1307,16 @@ static gw_bb15_post_rx_action_t gw_bb15_br_classify_rx_s1(
     if (idx < 0) {
         return GW_BB15_POST_SWALLOW;
     }
+    if (mtype == 4u) {
+        const gw_bb15_bridged_profile_t* ce = &st->profiles[idx];
+        if (ce->state != GW_BB15_PF_CLOSING || ce->closing_gen == 0u ||
+            ce->slot_gen != ce->closing_gen || ce->tx_pins != 0u) {
+            return GW_BB15_POST_SWALLOW;
+        }
+    }
     if (mtype == 3u) {
         st->profiles[idx].state = GW_BB15_PF_CLOSING;
+        st->profiles[idx].closing_gen = st->profiles[idx].slot_gen;
         st->profiles[idx].state_ts_ms = now_ms;
     }
     return GW_BB15_POST_FORWARD_AA15;
@@ -1301,6 +1351,7 @@ static gw_bb15_post_rx_action_t gw_bb15_bridge_on_rx(gw_bb15_bridge_state_t* st,
         return GW_BB15_POST_SWALLOW;
     }
     if (out_sess_id) *out_sess_id = sess_id;
+    if (!gw_bb15_br_ensure_conn_epoch(st, conn_id)) return GW_BB15_POST_SWALLOW;
 
     if (sess_id == 1u) {
         if (is_ctrl || flen < 2u) {
@@ -1314,6 +1365,7 @@ static gw_bb15_post_rx_action_t gw_bb15_bridge_on_rx(gw_bb15_bridge_state_t* st,
             rf->in_use = 1;
             rf->conn_id = conn_id;
             rf->bound_profile_idx = -1;
+            rf->rx_start_gen = st->next_slot_gen;
             size_t cp = pl_len <= GW_BB15_BRIDGE_REASM_CAP ? pl_len : GW_BB15_BRIDGE_REASM_CAP;
             memcpy(rf->reasm_buf, pl, cp);
             rf->reasm_len = cp;
@@ -1327,8 +1379,10 @@ static gw_bb15_post_rx_action_t gw_bb15_bridge_on_rx(gw_bb15_bridge_state_t* st,
                                              &mtype, &watch_id, &phone_id, &prof, &plen, &semi)) {
                 /* Tiny-MTU frag=1 split before ';': hold frame without creating any unnamed slot
                  * until the continuation fragment supplies ';' and the exact profile name. */
-                if (!rf->overflow && total <= GW_BB15_RX_HOLD_FRAME_CAP) {
-                    memcpy(rf->held_frames[0], buf, total);
+                if (!rf->overflow && pl_len > 0u && pl_len <= GW_BB15_RX_HOLD_MAX_FRAMES &&
+                    total <= GW_BB15_RX_HOLD_FRAME_CAP) {
+                    memcpy(rf->held_frames, buf, total);
+                    rf->held_bytes = (uint16_t)total;
                     rf->held_lens[0] = (uint16_t)total;
                     rf->held_count = 1u;
                 } else {
@@ -1342,6 +1396,19 @@ static gw_bb15_post_rx_action_t gw_bb15_bridge_on_rx(gw_bb15_bridge_state_t* st,
                 out_prof, out_msg_type, out_watch_id, out_phone_id);
             rf->decided = 1;
             rf->route_to_bb15 = (act == GW_BB15_POST_FORWARD_AA15) ? 1 : 0;
+            if (mtype == 4u && rf->route_to_bb15) {
+                int idx = gw_bb15_br_find_profile(st, conn_id, watch_id, phone_id, prof, plen, now_ms);
+                if (idx >= 0 && st->profiles[idx].state == GW_BB15_PF_CLOSING &&
+                    st->profiles[idx].closing_gen != 0u &&
+                    st->profiles[idx].slot_gen == st->profiles[idx].closing_gen &&
+                    st->profiles[idx].tx_pins == 0u) {
+                    rf->bound_profile_idx = idx;
+                    rf->bound_slot_gen = st->profiles[idx].closing_gen;
+                } else {
+                    rf->route_to_bb15 = 0;
+                    act = GW_BB15_POST_SWALLOW;
+                }
+            }
             return act;
         }
         if (frag == 2u || frag == 3u) {
@@ -1369,19 +1436,35 @@ static gw_bb15_post_rx_action_t gw_bb15_bridge_on_rx(gw_bb15_bridge_state_t* st,
                         out_prof, out_msg_type, out_watch_id, out_phone_id);
                     rf->decided = 1;
                     rf->route_to_bb15 = (act == GW_BB15_POST_FORWARD_AA15) ? 1 : 0;
+                    if (mtype == 4u && rf->route_to_bb15) {
+                        int idx = gw_bb15_br_find_profile(st, conn_id, watch_id, phone_id, prof, plen, now_ms);
+                        if (idx < 0 || (int32_t)(st->profiles[idx].slot_gen - rf->rx_start_gen) > 0 ||
+                            st->profiles[idx].state != GW_BB15_PF_CLOSING ||
+                            st->profiles[idx].closing_gen == 0u ||
+                            st->profiles[idx].slot_gen != st->profiles[idx].closing_gen ||
+                            st->profiles[idx].tx_pins != 0u) {
+                            rf->route_to_bb15 = 0;
+                            rf->held_count = 0u;
+                            act = GW_BB15_POST_SWALLOW;
+                        } else {
+                            rf->bound_profile_idx = idx;
+                            rf->bound_slot_gen = st->profiles[idx].closing_gen;
+                        }
+                    }
                     if (act == GW_BB15_POST_FORWARD_AA15 && out_replay && rf->held_count > 0u) {
                         out_replay->count = rf->held_count;
-                        for (uint8_t h = 0u; h < rf->held_count; ++h) {
-                            out_replay->lens[h] = rf->held_lens[h];
-                            memcpy(out_replay->frames[h], rf->held_frames[h], rf->held_lens[h]);
-                        }
+                        memcpy(out_replay->lens, rf->held_lens, rf->held_count * sizeof(rf->held_lens[0]));
+                        memcpy(out_replay->frames, rf->held_frames, rf->held_bytes);
                     }
                     rf->held_count = 0u;
                 } else if (frag == 2u && !rf->overflow &&
+                           pl_len > 0u && rf->reasm_len <= GW_BB15_RX_HOLD_MAX_FRAMES &&
                            rf->held_count < GW_BB15_RX_HOLD_MAX_FRAMES &&
-                           total <= GW_BB15_RX_HOLD_FRAME_CAP) {
+                           total <= GW_BB15_RX_HOLD_FRAME_CAP &&
+                           (size_t)rf->held_bytes + total <= sizeof(rf->held_frames)) {
                     uint8_t hi = rf->held_count++;
-                    memcpy(rf->held_frames[hi], buf, total);
+                    memcpy(rf->held_frames + rf->held_bytes, buf, total);
+                    rf->held_bytes += (uint16_t)total;
                     rf->held_lens[hi] = (uint16_t)total;
                     return GW_BB15_POST_SWALLOW;
                 } else {
@@ -1392,20 +1475,18 @@ static gw_bb15_post_rx_action_t gw_bb15_bridge_on_rx(gw_bb15_bridge_state_t* st,
             } else {
                 act = rf->route_to_bb15 ? GW_BB15_POST_FORWARD_AA15 : GW_BB15_POST_SWALLOW;
             }
-            if (frag == 3u) {
-                if (act == GW_BB15_POST_FORWARD_AA15 && !rf->overflow) {
-                    uint8_t mtype = 0u;
-                    uint16_t a = 0u, b = 0u;
-                    const char* prof = NULL;
-                    size_t plen = 0u, semi = 0u;
-                    if (gw_bb15_br_parse_s1_payload(rf->reasm_buf, rf->reasm_len,
-                                                    &mtype, &a, &b, &prof, &plen, &semi) && mtype == 4u) {
-                        int idx = gw_bb15_br_find_profile(st, conn_id, a, b, prof, plen, now_ms);
-                        if (idx >= 0) {
-                            memset(&st->profiles[idx], 0, sizeof(st->profiles[idx]));
-                        }
-                    }
+            if (rf->bound_profile_idx >= 0) {
+                gw_bb15_bridged_profile_t* e = &st->profiles[rf->bound_profile_idx];
+                if (e->state != GW_BB15_PF_CLOSING || e->conn_id != conn_id ||
+                    e->closing_gen == 0u || e->slot_gen != rf->bound_slot_gen ||
+                    e->closing_gen != rf->bound_slot_gen || e->tx_pins != 0u) {
+                    rf->route_to_bb15 = 0;
+                    act = GW_BB15_POST_SWALLOW;
+                } else if (frag == 3u && act == GW_BB15_POST_FORWARD_AA15 && !rf->overflow) {
+                    memset(e, 0, sizeof(*e));
                 }
+            }
+            if (frag == 3u) {
                 memset(rf, 0, sizeof(*rf));
             }
             return act;
@@ -1425,7 +1506,13 @@ static gw_bb15_post_rx_action_t gw_bb15_bridge_on_rx(gw_bb15_bridge_state_t* st,
         if (act == GW_BB15_POST_FORWARD_AA15 && mtype == 4u) {
             int idx = gw_bb15_br_find_profile(st, conn_id, watch_id, phone_id, prof, plen, now_ms);
             if (idx >= 0) {
-                memset(&st->profiles[idx], 0, sizeof(st->profiles[idx]));
+                gw_bb15_bridged_profile_t* e = &st->profiles[idx];
+                if (e->state == GW_BB15_PF_CLOSING && e->closing_gen != 0u &&
+                    e->slot_gen == e->closing_gen && e->tx_pins == 0u) {
+                    memset(e, 0, sizeof(*e));
+                } else {
+                    act = GW_BB15_POST_SWALLOW;
+                }
             }
         }
         return act;
@@ -1435,6 +1522,16 @@ static gw_bb15_post_rx_action_t gw_bb15_bridge_on_rx(gw_bb15_bridge_state_t* st,
         return GW_BB15_POST_FORWARD_AA15;
     }
     return GW_BB15_POST_SWALLOW;
+}
+
+/* Native SC controls immediately stop using the old BB control binding. A
+ * response already submitted to BB may legitimately install different SIDs:
+ * keep that generation private to its caller until it settles. Only a real
+ * accepted native SC list revokes individual SIDs. */
+static void gw_bb15_native_reopen(gw_bb15_bridged_profile_t* e) {
+    if (!e->tx_pins) { memset(e,0,sizeof(*e)); return; }
+    e->data_only = e->retire_empty = 1; e->session_count = 0; e->state = GW_BB15_PF_ESTABLISHED;
+    memset(e->sess_mask,0,sizeof(e->sess_mask));
 }
 
 /* Reconcile incoming native 0000aa15 writes (both unfragmented and fragmented):
@@ -1454,7 +1551,7 @@ static void gw_bb15_bridge_reconcile_aa15_s1(gw_bb15_bridge_state_t* st, int con
     if (mtype == 1u) {
         int idx = gw_bb15_br_find_profile(st, conn_id, a, b, prof, plen, now_ms);
         if (idx >= 0) {
-            memset(&st->profiles[idx], 0, sizeof(st->profiles[idx]));
+            gw_bb15_native_reopen(&st->profiles[idx]);
         }
     } else if (mtype == 2u) {
         uint8_t status = 0xffu;
@@ -1483,6 +1580,7 @@ static void gw_bb15_bridge_on_aa15_rx(gw_bb15_bridge_state_t* st, int conn_id,
     if (sess_id != 1u || is_ctrl || flen < 2u) {
         return;
     }
+    if (!gw_bb15_br_ensure_conn_epoch(st, conn_id)) return;
     const uint8_t* pl = body + 2u;
     size_t pl_len = (size_t)flen - 2u;
     if (frag == 0u) {
@@ -1495,6 +1593,7 @@ static void gw_bb15_bridge_on_aa15_rx(gw_bb15_bridge_state_t* st, int conn_id,
         af->in_use = 1;
         af->conn_id = conn_id;
         af->bound_profile_idx = -1;
+        gw_sc_feed(&af->sc, pl, pl_len);
         size_t cp = pl_len <= GW_BB15_BRIDGE_REASM_CAP ? pl_len : GW_BB15_BRIDGE_REASM_CAP;
         memcpy(af->reasm_buf, pl, cp);
         af->reasm_len = cp;
@@ -1507,7 +1606,7 @@ static void gw_bb15_bridge_on_aa15_rx(gw_bb15_bridge_state_t* st, int conn_id,
         if (gw_bb15_br_parse_s1_payload(pl, pl_len, &mtype, &a, &b, &prof, &plen, &semi) && mtype == 1u) {
             int idx = gw_bb15_br_find_profile(st, conn_id, a, b, prof, plen, now_ms);
             if (idx >= 0) {
-                memset(&st->profiles[idx], 0, sizeof(st->profiles[idx]));
+                gw_bb15_native_reopen(&st->profiles[idx]);
             }
         }
         return;
@@ -1517,6 +1616,7 @@ static void gw_bb15_bridge_on_aa15_rx(gw_bb15_bridge_state_t* st, int conn_id,
         if (!af) {
             return;
         }
+        gw_sc_feed(&af->sc, pl, pl_len);
         if (!af->overflow && af->reasm_len + pl_len <= GW_BB15_BRIDGE_REASM_CAP) {
             memcpy(af->reasm_buf + af->reasm_len, pl, pl_len);
             af->reasm_len += pl_len;
@@ -1530,47 +1630,24 @@ static void gw_bb15_bridge_on_aa15_rx(gw_bb15_bridge_state_t* st, int conn_id,
             af->overflow = 1;
         }
         if (frag == 3u) {
-            gw_bb15_bridge_reconcile_aa15_s1(st, conn_id, af->reasm_buf, af->reasm_len,
-                                             af->overflow, now_ms);
+            if (af->reasm_len && af->reasm_buf[0] == 2u) {
+                if (af->sc.stage == 6u) gw_bb15_br_revoke_mask(st, conn_id, af->sc.mask, -1, 1);
+            } else {
+                gw_bb15_bridge_reconcile_aa15_s1(st, conn_id, af->reasm_buf, af->reasm_len, 0, now_ms);
+            }
             memset(af, 0, sizeof(*af));
         }
     }
 }
 
-/* Read-only TX routing planner: decides whether an outgoing HeyAccessory indication
- * should route to 0000bb15 and prepares a deferred commit plan. Does NOT mutate st
- * until gw_bb15_bridge_commit_tx() is called after orig_fn() succeeds (rc == 0). */
-static void gw_bb15_bridge_prepare_tx(const gw_bb15_bridge_state_t* st, int conn_id,
-                                      const uint8_t* buf, size_t total, int64_t now_ms,
-                                      gw_bb15_tx_plan_t* plan) {
-    memset(plan, 0, sizeof(*plan));
-    plan->conn_id = conn_id;
-    plan->profile_idx = -1;
-    plan->now_ms = now_ms;
-    if (!st) {
-        return;
-    }
-    plan->conn_epoch = gw_bb15_br_get_conn_epoch(st, conn_id);
-    plan->owner_rev = st->next_owner_rev;
-    const uint8_t* body = NULL;
-    uint16_t flen = 0u, sess_id = 0u;
-    uint8_t frag = 0u;
-    int is_ctrl = 0;
-    if (!gw_bb15_br_validate_frame(buf, total, &body, &flen, &sess_id, &frag, &is_ctrl)) {
-        return;
-    }
-    plan->sess_id = sess_id;
-
+static void gw_bb15_plan_payload(gw_bb15_bridge_state_t* st, int conn_id, uint16_t sess_id,
+                                 uint8_t frag, const uint8_t* pl, size_t pl_len,
+                                 int64_t now_ms, gw_bb15_tx_plan_t* plan) {
     if (sess_id == 1u) {
-        if (is_ctrl || flen < 2u) {
-            return;
-        }
-        const uint8_t* pl = body + 2u;
-        size_t pl_len = (size_t)flen - 2u;
-
         if (frag == 1u) {
             plan->update_tx_frag = 1;
             plan->tx_frag_start = 1;
+            gw_sc_feed(&plan->sc, pl, pl_len);
             size_t cp = pl_len <= GW_BB15_BRIDGE_REASM_CAP ? pl_len : GW_BB15_BRIDGE_REASM_CAP;
             memcpy(plan->tx_frag_chunk, pl, cp);
             plan->tx_frag_chunk_len = cp;
@@ -1598,31 +1675,16 @@ static void gw_bb15_bridge_prepare_tx(const gw_bb15_bridge_state_t* st, int conn
                         }
                     }
                 }
-            } else if (pl_len >= 5u && pl[0] >= 2u && pl[0] <= 6u) {
-                /* Tiny-MTU frag=1 split before ';': resolve uniquely by (agents, profile_prefix). */
-                mtype = pl[0];
-                a = gw_bb15_br_read_be16(pl + 1u);
-                b = gw_bb15_br_read_be16(pl + 3u);
-                const char* pfx = (const char*)(pl + 5u);
-                size_t pfx_len = pl_len - 5u;
-                plan->msg_type = mtype;
-                plan->tx_frag_decided = 1;
-                int idx = gw_bb15_br_find_profile_prefix(st, conn_id, a, b, pfx, pfx_len, now_ms);
-                if (idx >= 0) {
-                    plan->route_to_bb15 = 1;
-                    plan->tx_frag_route_bb15 = 1;
-                    plan->profile_idx = idx;
-                    plan->profile_slot_gen = st->profiles[idx].slot_gen;
-                    plan->touch_profile_ts = 1;
-                    if (mtype == 3u) {
-                        plan->mut_kind = GW_BB15_TX_MUT_MARK_CLOSING;
-                    }
-                } else {
-                    plan->tx_frag_route_bb15 = 0;
-                }
             } else {
-                plan->tx_frag_decided = 1;
-                plan->tx_frag_route_bb15 = 0;
+                if (!pl_len || pl[0] < 1u || pl[0] > 6u ||
+                    pl_len > GW_BB15_RX_HOLD_MAX_FRAMES ||
+                    (pl_len > 5u && memchr(pl+5, ';', pl_len-5u))) {
+                    plan->drop_tx = 1; plan->update_tx_frag = 0;
+                } else if (pl[0] == 1u || !gw_bb15_br_candidates(st, conn_id, pl, pl_len, now_ms, NULL)) {
+                    plan->tx_frag_decided = 1; /* type 1 is intrinsically native, even one byte */
+                } else {
+                    plan->hold_tx = 1; plan->update_tx_frag = 0;
+                }
             }
             return;
         }
@@ -1630,8 +1692,12 @@ static void gw_bb15_bridge_prepare_tx(const gw_bb15_bridge_state_t* st, int conn
         if (frag == 2u || frag == 3u) {
             const gw_bb15_s1_frag_t* tf = gw_bb15_br_find_frag((gw_bb15_s1_frag_t*)st->tx_frags, conn_id);
             if (!tf) {
+                plan->drop_tx = 1; /* orphaned continuation cannot default to native */
                 return;
             }
+            plan->owner_rev = tf->owner_rev_at_start;
+            plan->sc = tf->sc;
+            gw_sc_feed(&plan->sc, pl, pl_len);
             plan->update_tx_frag = 1;
             plan->tx_frag_finish = (frag == 3u) ? 1 : 0;
             int bound_valid = 0;
@@ -1645,11 +1711,13 @@ static void gw_bb15_bridge_prepare_tx(const gw_bb15_bridge_state_t* st, int conn
                     !gw_bb15_br_is_entry_expired(be, now_ms)) {
                     bound_valid = 1;
                     plan->profile_idx = tf->bound_profile_idx;
+                    plan->touch_profile_ts = 1;
                     plan->profile_slot_gen = tf->bound_slot_gen;
                 }
             }
             plan->route_to_bb15 = bound_valid;
             plan->tx_frag_route_bb15 = bound_valid;
+            if (tf->route_to_bb15 && !bound_valid) plan->drop_tx = 1;
             size_t cp = pl_len <= GW_BB15_BRIDGE_REASM_CAP ? pl_len : GW_BB15_BRIDGE_REASM_CAP;
             memcpy(plan->tx_frag_chunk, pl, cp);
             plan->tx_frag_chunk_len = cp;
@@ -1685,37 +1753,26 @@ static void gw_bb15_bridge_prepare_tx(const gw_bb15_bridge_state_t* st, int conn
                             /* Profile mismatch vs bound slot -> fail closed */
                             plan->route_to_bb15 = 0;
                             plan->tx_frag_route_bb15 = 0;
+                            plan->drop_tx = 1;
                         } else if (mtype == 2u) {
-                            if (overflow) {
-                                /* Never deliver a truncated/overflowing SC rsp to BB15 without full ownership */
-                                plan->route_to_bb15 = 0;
-                                plan->tx_frag_route_bb15 = 0;
-                                if (be->session_count == 0u) {
-                                    plan->mut_kind = GW_BB15_TX_MUT_CLEAR_PROFILE;
-                                }
+                            if (plan->sc.stage == 6u) {
+                                memcpy(plan->sess_mask, plan->sc.mask, sizeof(plan->sess_mask));
+                                plan->sess_count = gw_bb15_mask_count(plan->sess_mask);
+                                plan->mut_kind = GW_BB15_TX_MUT_INSTALL_SESSIONS;
+                            } else if (full_len > semi + 1u && full[semi + 1u] != 0u) {
+                                if (be->session_count == 0u) plan->mut_kind = GW_BB15_TX_MUT_CLEAR_PROFILE;
                             } else {
-                                uint8_t status = 0xffu;
-                                if (gw_bb15_br_parse_sc_rsp_sessions(full, full_len, semi, 0,
-                                                                     &status, plan->sess_mask,
-                                                                     &plan->sess_count)) {
-                                    if (status == 0x00u && plan->sess_count > 0u) {
-                                        plan->mut_kind = GW_BB15_TX_MUT_INSTALL_SESSIONS;
-                                    } else if (status != 0x00u && be->session_count == 0u) {
-                                        plan->mut_kind = GW_BB15_TX_MUT_CLEAR_PROFILE;
-                                    }
-                                }
+                                plan->drop_tx = 1; /* missing declared SID bytes, never split routes */
                             }
+                        } else if (overflow) {
+                            plan->drop_tx = 1;
                         } else if (mtype == 4u) {
                             plan->mut_kind = GW_BB15_TX_MUT_CLEAR_PROFILE;
                         }
-                    } else if (!tf->route_to_bb15 && mtype == 2u) {
-                        uint8_t status = 0xffu;
-                        if (gw_bb15_br_parse_sc_rsp_sessions(full, full_len, semi, overflow,
-                                                             &status, plan->sess_mask,
-                                                             &plan->sess_count) &&
-                            status == 0x00u && plan->sess_count > 0u) {
-                            plan->mut_kind = GW_BB15_TX_MUT_REVOKE_AA15_SESSIONS;
-                        }
+                    } else if (!tf->route_to_bb15 && mtype == 2u && plan->sc.stage == 6u) {
+                        memcpy(plan->sess_mask, plan->sc.mask, sizeof(plan->sess_mask));
+                        plan->sess_count = gw_bb15_mask_count(plan->sess_mask);
+                        if (plan->sess_count) plan->mut_kind = GW_BB15_TX_MUT_REVOKE_AA15_SESSIONS;
                     }
                 }
             }
@@ -1774,69 +1831,190 @@ static void gw_bb15_bridge_prepare_tx(const gw_bb15_bridge_state_t* st, int conn
     plan->route_to_bb15 = gw_bb15_br_has_session(st, conn_id, sess_id, now_ms);
 }
 
-static void gw_bb15_bridge_commit_tx(gw_bb15_bridge_state_t* st, const gw_bb15_tx_plan_t* plan) {
-    if (!st || !plan) {
+/* Stage only bytes accepted by the local unconfirmed-notification transport;
+ * no peer-confirmed indication is ever acknowledged here. Exact identity, the
+ * original connection incarnation and candidate generations gate replay. */
+static int gw_bb15_stage_prefix(gw_bb15_bridge_state_t* st, const gw_bb15_tx_plan_t* p,
+                                const uint8_t* raw, size_t n) {
+    if (!p->hold_tx || n < 9u || n > GW_BB15_RX_HOLD_FRAME_CAP ||
+        !p->conn_epoch || p->conn_epoch != gw_bb15_br_get_conn_epoch(st, p->conn_id)) return 0;
+    gw_bb15_s1_frag_t* f = gw_bb15_br_find_frag(st->tx_frags, p->conn_id);
+    if (p->restart_tx) {
+        f = gw_bb15_br_alloc_frag(st, st->tx_frags, p->conn_id);
+        memset(f, 0, sizeof(*f)); f->in_use = 1; f->conn_id = p->conn_id;
+        f->bound_profile_idx = -1; f->owner_rev_at_start = p->owner_rev;
+        f->tx_hold_since_ms = p->now_ms;
+        gw_bb15_br_candidates(st, p->conn_id, raw+6, n-8, p->now_ms, f->tx_candidates);
+    }
+    if (!f || f->decided || (size_t)f->held_bytes + n > sizeof(f->held_frames) ||
+        f->held_count >= GW_BB15_RX_HOLD_MAX_FRAMES ||
+        f->reasm_len + n-8u > GW_BB15_RX_HOLD_MAX_FRAMES) return 0;
+    f->held_lens[f->held_count++] = (uint16_t)n;
+    memcpy(f->held_frames+f->held_bytes, raw, n); f->held_bytes += (uint16_t)n;
+    memcpy(f->reasm_buf+f->reasm_len, raw+6, n-8u); f->reasm_len += n-8u;
+    return 1;
+}
+
+static void gw_bb15_bridge_prepare_tx(gw_bb15_bridge_state_t* st, int conn_id,
+                                      const uint8_t* buf, size_t total, int64_t now_ms,
+                                      gw_bb15_tx_plan_t* plan) {
+    memset(plan, 0, sizeof(*plan)); plan->conn_id = conn_id;
+    plan->profile_idx = -1; plan->now_ms = now_ms;
+    if (!st) return;
+    plan->conn_epoch = gw_bb15_br_ensure_conn_epoch(st, conn_id);
+    plan->owner_rev = st->next_owner_rev;
+    if (!plan->conn_epoch) { plan->drop_tx = 1; return; }
+    const uint8_t* body; uint16_t flen, sid; uint8_t frag; int ctrl;
+    if (!gw_bb15_br_validate_frame(buf, total, &body, &flen, &sid, &frag, &ctrl)) return;
+    plan->sess_id = sid;
+    if (sid == 1u && ctrl) return;
+    const uint8_t* pl = body+2;
+    size_t n = (size_t)flen-2u;
+    plan->restart_tx = sid == 1u && (frag == 0u || frag == 1u);
+    gw_bb15_s1_frag_t* f = sid == 1u && frag >= 2u ? gw_bb15_br_find_frag(st->tx_frags,conn_id) : NULL;
+    if (!f || !f->held_count) {
+        gw_bb15_plan_payload(st, conn_id, sid, frag, pl, n, now_ms, plan); return;
+    }
+    /* GATT maximum attribute length is 512. Inspect at most one actual ATT
+     * value plus the bounded name prefix; never reframe the original wire bytes. */
+    uint8_t joined[512u + GW_BB15_RX_HOLD_MAX_FRAMES];
+    size_t first_n = (size_t)f->held_lens[0] - 8u;
+    uint32_t live[GW_BB15_BRIDGE_MAX_PROFILES];
+    gw_bb15_br_candidates(st, conn_id, f->reasm_buf, first_n, now_ms, live);
+    if (!n || total > 512u || now_ms - f->tx_hold_since_ms > GW_BB15_BRIDGE_PENDING_TTL_MS ||
+        f->reasm_len > GW_BB15_RX_HOLD_MAX_FRAMES ||
+        memcmp(live, f->tx_candidates, sizeof(live)) != 0) {
+        plan->drop_tx = 1; return; /* never fall through to a changed owner */
+    }
+    memcpy(joined,f->reasm_buf,f->reasm_len); memcpy(joined+f->reasm_len,pl,n);
+    n += f->reasm_len; uint8_t mt; uint16_t a,b; const char* name; size_t nl,semi;
+    if (!gw_bb15_br_parse_s1_payload(joined,n,&mt,&a,&b,&name,&nl,&semi)) {
+        if (frag == 2u && n <= GW_BB15_RX_HOLD_MAX_FRAMES &&
+            (n <= 5u || !memchr(joined+5,';',n-5u))) plan->hold_tx = 1;
+        else plan->drop_tx = 1;
         return;
     }
-    /* Per-connection epoch check: unrelated connection resets never abort this commit,
-     * while any local reset / BB15 CCCD disable / disconnect rejects stale commits. */
-    if (gw_bb15_br_get_conn_epoch(st, plan->conn_id) != plan->conn_epoch) {
-        return;
-    }
-    if (plan->update_tx_frag) {
-        if (plan->tx_frag_start) {
-            gw_bb15_s1_frag_t* tf = gw_bb15_br_alloc_frag(st, st->tx_frags, plan->conn_id);
-            memset(tf, 0, sizeof(*tf));
-            tf->in_use = 1;
-            tf->conn_id = plan->conn_id;
-            tf->decided = plan->tx_frag_decided;
-            tf->route_to_bb15 = plan->tx_frag_route_bb15;
-            tf->overflow = plan->tx_frag_overflow;
-            tf->bound_profile_idx = plan->profile_idx;
-            tf->bound_slot_gen = plan->profile_slot_gen;
-            memcpy(tf->reasm_buf, plan->tx_frag_chunk, plan->tx_frag_chunk_len);
-            tf->reasm_len = plan->tx_frag_chunk_len;
-        } else {
-            gw_bb15_s1_frag_t* tf = gw_bb15_br_find_frag(st->tx_frags, plan->conn_id);
-            if (tf) {
-                if (plan->tx_frag_finish) {
-                    memset(tf, 0, sizeof(*tf));
-                } else if (!tf->overflow && tf->reasm_len + plan->tx_frag_chunk_len <= GW_BB15_BRIDGE_REASM_CAP) {
-                    memcpy(tf->reasm_buf + tf->reasm_len, plan->tx_frag_chunk, plan->tx_frag_chunk_len);
-                    tf->reasm_len += plan->tx_frag_chunk_len;
-                } else {
-                    if (!tf->overflow && tf->reasm_len < GW_BB15_BRIDGE_REASM_CAP) {
-                        size_t room = GW_BB15_BRIDGE_REASM_CAP - tf->reasm_len;
-                        size_t cp = plan->tx_frag_chunk_len < room ? plan->tx_frag_chunk_len : room;
-                        memcpy(tf->reasm_buf + tf->reasm_len, plan->tx_frag_chunk, cp);
-                        tf->reasm_len += cp;
-                    }
-                    tf->overflow = 1;
+    plan->replay_held = 1;
+    plan->owner_rev = f->owner_rev_at_start;
+    gw_bb15_plan_payload(st,conn_id,sid,frag == 3u ? 0u : 1u,joined,n,now_ms,plan);
+}
+
+/* Caller already serializes outgoing GATT calls. Reserve only the exact slot
+ * generation against normal timeouts while the vendor function runs unlocked. */
+typedef struct {
+    int valid;
+    int pinned;
+    int route_to_bb15;
+    int conn_id;
+    uint32_t conn_epoch;
+    uint32_t owner_rev;
+    int touch_profile_ts;
+    int had_frag_update;
+    uint32_t frag_chain_id;
+    gw_bb15_tx_mut_kind_t mut_kind;
+    int profile_idx;
+    uint32_t profile_slot_gen;
+    uint16_t sess_count;
+    uint64_t sess_mask[GW_BB15_BRIDGE_SESS_WORDS];
+} gw_bb15_tx_settle_t;
+
+static void gw_bb15_pin_tx_slot(gw_bb15_bridge_state_t* st, int route_to_bb15, int conn_id,
+                                int profile_idx, uint32_t profile_slot_gen, int pin) {
+    if (!st || !route_to_bb15 || profile_idx < 0 || profile_idx >= (int)GW_BB15_BRIDGE_MAX_PROFILES) return;
+    gw_bb15_bridged_profile_t* e = &st->profiles[profile_idx];
+    if (e->state == GW_BB15_PF_UNUSED || e->conn_id != conn_id || e->slot_gen != profile_slot_gen) return;
+    if (pin) ++e->tx_pins;
+    else if (e->tx_pins && !--e->tx_pins && e->retire_empty && !e->session_count)
+        memset(e, 0, sizeof(*e)); /* settle a last-SID revocation after success/failure */
+}
+
+static void gw_bb15_pin_tx(gw_bb15_bridge_state_t* st, const gw_bb15_tx_plan_t* p, int pin) {
+    if (!p) return;
+    gw_bb15_pin_tx_slot(st, p->route_to_bb15, p->conn_id, p->profile_idx, p->profile_slot_gen, pin);
+}
+
+static void gw_bb15_make_tx_settle(const gw_bb15_tx_plan_t* plan, uint32_t frag_chain_id,
+                                   int pinned, gw_bb15_tx_settle_t* out) {
+    memset(out, 0, sizeof(*out));
+    if (!plan) return;
+    out->valid = 1;
+    out->pinned = pinned;
+    out->route_to_bb15 = plan->route_to_bb15;
+    out->conn_id = plan->conn_id;
+    out->conn_epoch = plan->conn_epoch;
+    out->owner_rev = plan->owner_rev;
+    out->touch_profile_ts = plan->touch_profile_ts;
+    out->had_frag_update = plan->update_tx_frag;
+    out->frag_chain_id = frag_chain_id;
+    out->mut_kind = plan->mut_kind;
+    out->profile_idx = plan->profile_idx;
+    out->profile_slot_gen = plan->profile_slot_gen;
+    out->sess_count = plan->sess_count;
+    memcpy(out->sess_mask, plan->sess_mask, sizeof(out->sess_mask));
+}
+
+static void gw_bb15_bridge_commit_tx_frag(gw_bb15_bridge_state_t* st, const gw_bb15_tx_plan_t* plan) {
+    if (!st || !plan || !plan->update_tx_frag) return;
+    if (!plan->conn_epoch || gw_bb15_br_get_conn_epoch(st, plan->conn_id) != plan->conn_epoch) return;
+    if (plan->tx_frag_start) {
+        gw_bb15_s1_frag_t* tf = gw_bb15_br_alloc_frag(st, st->tx_frags, plan->conn_id);
+        memset(tf, 0, sizeof(*tf));
+        tf->in_use = 1;
+        tf->conn_id = plan->conn_id;
+        tf->decided = plan->tx_frag_decided;
+        tf->route_to_bb15 = plan->tx_frag_route_bb15;
+        tf->overflow = plan->tx_frag_overflow;
+        tf->bound_profile_idx = plan->profile_idx;
+        tf->bound_slot_gen = plan->profile_slot_gen;
+        tf->owner_rev_at_start = plan->owner_rev;
+        tf->sc = plan->sc;
+        memcpy(tf->reasm_buf, plan->tx_frag_chunk, plan->tx_frag_chunk_len);
+        tf->reasm_len = plan->tx_frag_chunk_len;
+    } else {
+        gw_bb15_s1_frag_t* tf = gw_bb15_br_find_frag(st->tx_frags, plan->conn_id);
+        if (tf) {
+            tf->sc = plan->sc;
+            if (plan->tx_frag_finish) {
+                memset(tf, 0, sizeof(*tf));
+            } else if (!tf->overflow && tf->reasm_len + plan->tx_frag_chunk_len <= GW_BB15_BRIDGE_REASM_CAP) {
+                memcpy(tf->reasm_buf + tf->reasm_len, plan->tx_frag_chunk, plan->tx_frag_chunk_len);
+                tf->reasm_len += plan->tx_frag_chunk_len;
+            } else {
+                if (!tf->overflow && tf->reasm_len < GW_BB15_BRIDGE_REASM_CAP) {
+                    size_t room = GW_BB15_BRIDGE_REASM_CAP - tf->reasm_len;
+                    size_t cp = plan->tx_frag_chunk_len < room ? plan->tx_frag_chunk_len : room;
+                    memcpy(tf->reasm_buf + tf->reasm_len, plan->tx_frag_chunk, cp);
+                    tf->reasm_len += cp;
                 }
+                tf->overflow = 1;
             }
         }
     }
+}
+
+static void gw_bb15_bridge_commit_tx_settle(gw_bb15_bridge_state_t* st,
+                                            const gw_bb15_tx_settle_t* s, int64_t now_ms) {
+    if (!st || !s || !s->valid) return;
+    if (!s->conn_epoch || gw_bb15_br_get_conn_epoch(st, s->conn_id) != s->conn_epoch) return;
     int committed_idx = -1;
-    if (plan->touch_profile_ts &&
-        plan->profile_idx >= 0 && plan->profile_idx < (int)GW_BB15_BRIDGE_MAX_PROFILES) {
-        gw_bb15_bridged_profile_t* e = &st->profiles[plan->profile_idx];
-        if (e->state != GW_BB15_PF_UNUSED && e->conn_id == plan->conn_id &&
-            e->slot_gen == plan->profile_slot_gen) {
-            e->state_ts_ms = plan->now_ms;
-            committed_idx = plan->profile_idx;
+    if (s->touch_profile_ts &&
+        s->profile_idx >= 0 && s->profile_idx < (int)GW_BB15_BRIDGE_MAX_PROFILES) {
+        gw_bb15_bridged_profile_t* e = &st->profiles[s->profile_idx];
+        if (e->state != GW_BB15_PF_UNUSED && e->conn_id == s->conn_id &&
+            e->slot_gen == s->profile_slot_gen) {
+            e->state_ts_ms = now_ms;
+            committed_idx = s->profile_idx;
         }
     }
-    if (plan->mut_kind == GW_BB15_TX_MUT_INSTALL_SESSIONS &&
-        plan->profile_idx >= 0 && plan->profile_idx < (int)GW_BB15_BRIDGE_MAX_PROFILES) {
-        gw_bb15_bridged_profile_t* e = &st->profiles[plan->profile_idx];
-        if (e->state != GW_BB15_PF_UNUSED && e->conn_id == plan->conn_id &&
-            e->slot_gen == plan->profile_slot_gen) {
-            /* Filter out any session claimed by a newer authoritative native AA15 SC rsp
-             * while orig_fn() was running unlocked. */
+    if (s->mut_kind == GW_BB15_TX_MUT_INSTALL_SESSIONS &&
+        s->profile_idx >= 0 && s->profile_idx < (int)GW_BB15_BRIDGE_MAX_PROFILES) {
+        gw_bb15_bridged_profile_t* e = &st->profiles[s->profile_idx];
+        if (e->state != GW_BB15_PF_UNUSED && e->conn_id == s->conn_id &&
+            e->slot_gen == s->profile_slot_gen) {
             uint64_t filtered[GW_BB15_BRIDGE_SESS_WORDS];
             memset(filtered, 0, sizeof(filtered));
             for (unsigned w = 0; w < GW_BB15_BRIDGE_SESS_WORDS; ++w) {
-                uint64_t bits = plan->sess_mask[w];
+                uint64_t bits = s->sess_mask[w];
                 while (bits != 0ULL) {
                     uint64_t lsb = bits & (0ULL - bits);
                     unsigned bit = 0u;
@@ -1844,8 +2022,8 @@ static void gw_bb15_bridge_commit_tx(gw_bb15_bridge_state_t* st, const gw_bb15_t
                         bit++;
                     }
                     uint16_t sid = (uint16_t)((w << 6) | bit);
-                    if (st->sess_claim_rev[sid] == 0u ||
-                        (int32_t)(st->sess_claim_rev[sid] - plan->owner_rev) <= 0) {
+                    if (e->sess_claim_rev[sid] == 0u ||
+                        (int32_t)(e->sess_claim_rev[sid] - s->owner_rev) <= 0) {
                         filtered[w] |= lsb;
                     }
                     bits ^= lsb;
@@ -1853,36 +2031,48 @@ static void gw_bb15_bridge_commit_tx(gw_bb15_bridge_state_t* st, const gw_bb15_t
             }
             uint16_t surviving = gw_bb15_mask_count(filtered);
             if (surviving > 0u) {
-                gw_bb15_br_revoke_mask(st, plan->conn_id, filtered, plan->profile_idx, 0);
+                gw_bb15_br_revoke_mask(st, s->conn_id, filtered, s->profile_idx, 0);
                 memcpy(e->sess_mask, filtered, sizeof(filtered));
                 e->session_count = surviving;
+                e->retire_empty = 0;
+                e->closing_gen = 0u;
                 e->state = GW_BB15_PF_ESTABLISHED;
-                e->state_ts_ms = plan->now_ms;
-                committed_idx = plan->profile_idx;
-            } else if (e->session_count == 0u) {
+                e->state_ts_ms = now_ms;
+                committed_idx = s->profile_idx;
+            } else {
                 memset(e, 0, sizeof(*e));
             }
         }
-    } else if (plan->mut_kind == GW_BB15_TX_MUT_CLEAR_PROFILE &&
-               plan->profile_idx >= 0 && plan->profile_idx < (int)GW_BB15_BRIDGE_MAX_PROFILES) {
-        gw_bb15_bridged_profile_t* e = &st->profiles[plan->profile_idx];
-        if (e->state != GW_BB15_PF_UNUSED && e->conn_id == plan->conn_id &&
-            e->slot_gen == plan->profile_slot_gen) {
+    } else if (s->mut_kind == GW_BB15_TX_MUT_CLEAR_PROFILE &&
+               s->profile_idx >= 0 && s->profile_idx < (int)GW_BB15_BRIDGE_MAX_PROFILES) {
+        gw_bb15_bridged_profile_t* e = &st->profiles[s->profile_idx];
+        if (e->state != GW_BB15_PF_UNUSED && e->conn_id == s->conn_id &&
+            e->slot_gen == s->profile_slot_gen) {
             memset(e, 0, sizeof(*e));
         }
-    } else if (plan->mut_kind == GW_BB15_TX_MUT_MARK_CLOSING &&
-               plan->profile_idx >= 0 && plan->profile_idx < (int)GW_BB15_BRIDGE_MAX_PROFILES) {
-        gw_bb15_bridged_profile_t* e = &st->profiles[plan->profile_idx];
-        if (e->state != GW_BB15_PF_UNUSED && e->conn_id == plan->conn_id &&
-            e->slot_gen == plan->profile_slot_gen) {
+    } else if (s->mut_kind == GW_BB15_TX_MUT_MARK_CLOSING &&
+               s->profile_idx >= 0 && s->profile_idx < (int)GW_BB15_BRIDGE_MAX_PROFILES) {
+        gw_bb15_bridged_profile_t* e = &st->profiles[s->profile_idx];
+        if (e->state != GW_BB15_PF_UNUSED && e->conn_id == s->conn_id &&
+            e->slot_gen == s->profile_slot_gen) {
             e->state = GW_BB15_PF_CLOSING;
-            e->state_ts_ms = plan->now_ms;
-            committed_idx = plan->profile_idx;
+            e->closing_gen = e->slot_gen;
+            e->state_ts_ms = now_ms;
+            committed_idx = s->profile_idx;
         }
-    } else if (plan->mut_kind == GW_BB15_TX_MUT_REVOKE_AA15_SESSIONS && plan->sess_count > 0u) {
-        gw_bb15_br_revoke_mask(st, plan->conn_id, plan->sess_mask, -1, 1);
+    } else if (s->mut_kind == GW_BB15_TX_MUT_REVOKE_AA15_SESSIONS && s->sess_count > 0u) {
+        gw_bb15_br_revoke_mask(st, s->conn_id, s->sess_mask, -1, 1);
     }
-    gw_bb15_br_expire_stale(st, plan->now_ms, committed_idx);
+    gw_bb15_br_expire_stale(st, now_ms, committed_idx);
+}
+
+static inline void gw_bb15_bridge_commit_tx(gw_bb15_bridge_state_t* st, const gw_bb15_tx_plan_t* plan) {
+    if (!st || !plan) return;
+    if (!plan->conn_epoch || gw_bb15_br_get_conn_epoch(st, plan->conn_id) != plan->conn_epoch) return;
+    gw_bb15_bridge_commit_tx_frag(st, plan);
+    gw_bb15_tx_settle_t settle;
+    gw_bb15_make_tx_settle(plan, 0u, 0, &settle);
+    gw_bb15_bridge_commit_tx_settle(st, &settle, plan->now_ms);
 }
 /* END GW_BB15_HOST_TESTABLE_POST_HANDOFF_BRIDGE */
 
@@ -1909,12 +2099,72 @@ static uint8_t g_aa15_ancs_ble_bda[6];
 static int g_aa15_ancs_has_ble = 0;
 static int g_dm_bridge_started = 0;
 
-static struct {
+typedef struct {
     int conn_id;
     int is_synth;
-} g_gatts_ind_q[GW_MAX_GATTS_IND_QUEUE];
+    int uncertain; /* no subsequent same-connection credit until a lost receipt settles */
+    int outbox_piece;
+    uint32_t entry_seq;
+    gw_bb15_tx_settle_t settle;
+} gw_gatts_ind_q_entry_t;
+
+static gw_gatts_ind_q_entry_t g_gatts_ind_q[GW_MAX_GATTS_IND_QUEUE];
 static unsigned g_gatts_ind_q_head = 0;
 static unsigned g_gatts_ind_q_count = 0;
+static uint32_t g_gatts_ind_q_next_seq = 0u;
+static uint32_t g_tx_frag_chain_seq = 0u;
+
+#define GW_TX_OUTBOX_MAX_PIECES (GW_BB15_RX_HOLD_MAX_FRAMES + 4u)
+typedef struct {
+    uint16_t off;
+    uint16_t len;
+    int server_if;
+    int handle;
+    int confirm;
+    int swallow_cb;
+    gw_bb15_tx_settle_t settle;
+} gw_tx_outbox_piece_t;
+
+typedef struct {
+    int in_use;
+    int conn_id;
+    int pumping;
+    int in_flight;
+    int sync_caller_active;
+    int sync_failed;
+    int last_piece_failed;
+    unsigned pending_local_credits;
+    uint32_t active_frag_chain_id;
+    uint32_t failed_frag_chain_id;
+    unsigned head;
+    unsigned count;
+    uint32_t byte_used;
+    gw_bb15_tx_plan_t route_plan;
+    int has_route_plan;
+    gw_tx_outbox_piece_t pieces[GW_TX_OUTBOX_MAX_PIECES];
+    uint8_t bytes[GW_BB15_HOLD_BYTES + 1024u];
+} gw_tx_outbox_t;
+
+static gw_tx_outbox_t g_tx_outboxes[GW_BB15_BRIDGE_MAX_FRAG_CONNS];
+/* Backend completions carry only conn_id. FIFO cookies distinguish the
+ * currently awaited rejection from app, expired or other synthetic sends. */
+static int g_reject_ticket, g_reject_wait_ticket, g_reject_receipt;
+static pthread_cond_t g_reject_cv;
+static pthread_once_t g_piece_cv_once = PTHREAD_ONCE_INIT;
+static int g_piece_cv_ready;
+static void gw_piece_cv_init(void) {
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr)) return;
+    if (!pthread_condattr_setclock(&attr,CLOCK_MONOTONIC) && !pthread_cond_init(&g_reject_cv,&attr))
+        g_piece_cv_ready = 1;
+    pthread_condattr_destroy(&attr);
+}
+static int gw_piece_deadline(struct timespec* until) {
+    pthread_once(&g_piece_cv_once,gw_piece_cv_init);
+    if (!g_piece_cv_ready || clock_gettime(CLOCK_MONOTONIC,until) != 0) return 0;
+    until->tv_sec += 2;
+    return 1;
+}
 
 typedef struct {
     int in_use;
@@ -1944,7 +2194,7 @@ static void spawn_oaf_channel_open_worker(uint8_t opened_mask);
 static int is_coloros17_multilink_dm(void);
 static void ensure_dm_bridge_started(void);
 static void schedule_a319_bb15_adv_start(const char* reason, int delay_ms, uint32_t retry);
-static void a319_bb15_adv_unregister_now(void* adv_iface, int adv_id, const char* reason);
+static int a319_bb15_adv_unregister_now(void* adv_iface, int adv_id, const char* reason);
 
 /* Exported symbol matching libbluetooth.so ABI: 152-byte bt_interface_t. */
 __attribute__((visibility("default")))
@@ -2092,6 +2342,8 @@ static void shim_adapter_state_changed_cb(int state) {
     } else if (state == BT_STATE_OFF) {
         int was_rfcomm_ancs = g_rfcomm_ancs_active;
         g_bt_state_on = 0;
+        g_a319_submit_phase = ADV_SUBMIT_IDLE;  /* controller is actually OFF */
+        memset(g_adv_unretired_ids, 0, sizeof(g_adv_unretired_ids));
         g_bdname_committed_on = 0;
         g_bdname_committed_with_mac = 0;
         g_pending_mcu_ping_reply = 0;
@@ -2436,29 +2688,126 @@ static void fill_bt_base_uuid16(uint8_t out[16], uint16_t uuid16) {
     memcpy(out + 4, kBtBaseUuidTail, sizeof(kBtBaseUuidTail));
 }
 
+static void gw_tx_settle_unpin_locked(gw_bb15_tx_settle_t* s) {
+    if (s && s->valid && s->pinned) {
+        gw_bb15_pin_tx_slot(&g_bb15_bridge, s->route_to_bb15, s->conn_id,
+                            s->profile_idx, s->profile_slot_gen, 0);
+        s->pinned = 0;
+    }
+}
+
+static gw_tx_outbox_t* gw_tx_outbox_find_locked(int conn_id) {
+    if (conn_id < 0) return NULL;
+    for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_FRAG_CONNS; ++i) {
+        if (g_tx_outboxes[i].in_use && g_tx_outboxes[i].conn_id == conn_id) {
+            return &g_tx_outboxes[i];
+        }
+    }
+    return NULL;
+}
+
+static gw_tx_outbox_t* gw_tx_outbox_ensure_locked(int conn_id) {
+    gw_tx_outbox_t* ob = gw_tx_outbox_find_locked(conn_id);
+    if (ob) return ob;
+    if (conn_id < 0) return NULL;
+    for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_FRAG_CONNS; ++i) {
+        if (!g_tx_outboxes[i].in_use) {
+            memset(&g_tx_outboxes[i], 0, sizeof(g_tx_outboxes[i]));
+            g_tx_outboxes[i].in_use = 1;
+            g_tx_outboxes[i].conn_id = conn_id;
+            return &g_tx_outboxes[i];
+        }
+    }
+    return NULL;
+}
+
+static void gw_tx_outbox_clear_conn_locked(int cid) {
+    for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_FRAG_CONNS; ++i) {
+        gw_tx_outbox_t* ob = &g_tx_outboxes[i];
+        if (!ob->in_use || (cid >= 0 && ob->conn_id != cid)) continue;
+        for (unsigned k = 0; k < ob->count; ++k) {
+            unsigned idx = (ob->head + k) % GW_TX_OUTBOX_MAX_PIECES;
+            gw_tx_settle_unpin_locked(&ob->pieces[idx].settle);
+        }
+        ob->head = 0u;
+        ob->count = 0u;
+        ob->byte_used = 0u;
+        ob->in_flight = 0;
+        ob->pending_local_credits = 0u;
+        ob->has_route_plan = 0;
+        if (!ob->pumping && !ob->sync_caller_active) {
+            memset(ob, 0, sizeof(*ob));
+        } else {
+            ob->sync_failed = 1;
+        }
+    }
+}
+
+static void gw_bb15_reset_runtime_locked(int cid) {
+    gw_tx_outbox_clear_conn_locked(cid);
+    gw_bb15_bridge_reset(&g_bb15_bridge,cid);
+    if (g_reject_wait_ticket) pthread_cond_signal(&g_reject_cv);
+}
+
 static void gatts_ind_q_clear_locked(void) {
+    for (unsigned i = 0; i < g_gatts_ind_q_count; ++i) {
+        unsigned idx = (g_gatts_ind_q_head + i) % GW_MAX_GATTS_IND_QUEUE;
+        gw_tx_settle_unpin_locked(&g_gatts_ind_q[idx].settle);
+    }
     g_gatts_ind_q_head = 0u;
     g_gatts_ind_q_count = 0u;
+    gw_tx_outbox_clear_conn_locked(-1);
 }
 
-static void gatts_ind_q_push_locked(int conn_id, int is_synth) {
-    if (g_gatts_ind_q_count >= GW_MAX_GATTS_IND_QUEUE) {
-        g_gatts_ind_q_head = (g_gatts_ind_q_head + 1u) % GW_MAX_GATTS_IND_QUEUE;
-        g_gatts_ind_q_count--;
-    }
+static uint32_t gatts_ind_q_push_ex_locked(int conn_id, int is_synth, int outbox_piece,
+                                           const gw_bb15_tx_settle_t* settle) {
+    if (g_gatts_ind_q_count >= GW_MAX_GATTS_IND_QUEUE) return 0u; /* no credit eviction */
     unsigned idx = (g_gatts_ind_q_head + g_gatts_ind_q_count) % GW_MAX_GATTS_IND_QUEUE;
+    for (unsigned i = 0; i < g_gatts_ind_q_count; ++i) {
+        unsigned j = (g_gatts_ind_q_head+i)%GW_MAX_GATTS_IND_QUEUE;
+        if (g_gatts_ind_q[j].conn_id==conn_id && g_gatts_ind_q[j].uncertain) return 0u;
+    }
+    uint32_t seq = ++g_gatts_ind_q_next_seq;
+    if (seq == 0u) seq = ++g_gatts_ind_q_next_seq;
+    memset(&g_gatts_ind_q[idx], 0, sizeof(g_gatts_ind_q[idx]));
     g_gatts_ind_q[idx].conn_id = conn_id;
     g_gatts_ind_q[idx].is_synth = is_synth;
+    g_gatts_ind_q[idx].outbox_piece = outbox_piece;
+    g_gatts_ind_q[idx].entry_seq = seq;
+    if (settle) g_gatts_ind_q[idx].settle = *settle;
     g_gatts_ind_q_count++;
+    return seq;
 }
 
-static int gatts_ind_q_pop_conn_locked(int conn_id, int* out_is_synth) {
+static int gatts_ind_q_push_locked(int conn_id, int is_synth) {
+    return gatts_ind_q_push_ex_locked(conn_id, is_synth, 0, NULL) != 0u ? 1 : 0;
+}
+
+static int gatts_ind_q_pop_entry_conn_locked(int conn_id, gw_gatts_ind_q_entry_t* out_entry) {
     for (unsigned i = 0; i < g_gatts_ind_q_count; ++i) {
         unsigned idx = (g_gatts_ind_q_head + i) % GW_MAX_GATTS_IND_QUEUE;
         if (g_gatts_ind_q[idx].conn_id == conn_id) {
-            if (out_is_synth) {
-                *out_is_synth = g_gatts_ind_q[idx].is_synth;
+            if (out_entry) {
+                *out_entry = g_gatts_ind_q[idx];
             }
+            for (unsigned j = i; j + 1u < g_gatts_ind_q_count; ++j) {
+                unsigned dst = (g_gatts_ind_q_head + j) % GW_MAX_GATTS_IND_QUEUE;
+                unsigned src = (g_gatts_ind_q_head + j + 1u) % GW_MAX_GATTS_IND_QUEUE;
+                g_gatts_ind_q[dst] = g_gatts_ind_q[src];
+            }
+            g_gatts_ind_q_count--;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int gatts_ind_q_remove_seq_locked(uint32_t seq, gw_gatts_ind_q_entry_t* out_entry) {
+    if (!seq) return 0;
+    for (unsigned i = 0; i < g_gatts_ind_q_count; ++i) {
+        unsigned idx = (g_gatts_ind_q_head + i) % GW_MAX_GATTS_IND_QUEUE;
+        if (g_gatts_ind_q[idx].entry_seq == seq) {
+            if (out_entry) *out_entry = g_gatts_ind_q[idx];
             for (unsigned j = i; j + 1u < g_gatts_ind_q_count; ++j) {
                 unsigned dst = (g_gatts_ind_q_head + j) % GW_MAX_GATTS_IND_QUEUE;
                 unsigned src = (g_gatts_ind_q_head + j + 1u) % GW_MAX_GATTS_IND_QUEUE;
@@ -2476,6 +2825,7 @@ static void gatts_ind_q_remove_last_locked(int conn_id, int is_synth) {
         unsigned pos = i - 1u;
         unsigned idx = (g_gatts_ind_q_head + pos) % GW_MAX_GATTS_IND_QUEUE;
         if (g_gatts_ind_q[idx].conn_id == conn_id && g_gatts_ind_q[idx].is_synth == is_synth) {
+            gw_tx_settle_unpin_locked(&g_gatts_ind_q[idx].settle);
             for (unsigned j = pos; j + 1u < g_gatts_ind_q_count; ++j) {
                 unsigned dst = (g_gatts_ind_q_head + j) % GW_MAX_GATTS_IND_QUEUE;
                 unsigned src = (g_gatts_ind_q_head + j + 1u) % GW_MAX_GATTS_IND_QUEUE;
@@ -2495,9 +2845,12 @@ static void gatts_ind_q_purge_conn_locked(int conn_id) {
             unsigned dst = (g_gatts_ind_q_head + dst_off) % GW_MAX_GATTS_IND_QUEUE;
             g_gatts_ind_q[dst] = g_gatts_ind_q[src];
             dst_off++;
+        } else {
+            gw_tx_settle_unpin_locked(&g_gatts_ind_q[src].settle);
         }
     }
     g_gatts_ind_q_count = dst_off;
+    gw_tx_outbox_clear_conn_locked(conn_id);
 }
 
 static int gatts_ind_q_has_conn_locked(int conn_id) {
@@ -2770,7 +3123,7 @@ static void clear_bb15_oaf_state_locked(int conn_id) {
         g_bb15_capex_rsp_conn_id = -1;
         g_bb15_capex_rsp_len = 0;
     }
-    gw_bb15_bridge_reset(&g_bb15_bridge, conn_id);
+    gw_bb15_reset_runtime_locked(conn_id);
 }
 
 static void record_bb15_oaf_session_locked(int conn_id, uint16_t remote_id, uint16_t local_id,
@@ -3727,19 +4080,23 @@ static void a319_adv_release_callback(gw_base_callback_t* cb, libchrome_cb_dtor_
     }
 }
 
-static void a319_bb15_adv_unregister_now(void* adv_iface, int adv_id, const char* reason) {
-    if (!adv_iface || adv_id < 0 || adv_id > 255) {
-        return;
-    }
-    void* const* vtbl = *(void* const* const*)adv_iface;
+static int a319_bb15_adv_unregister_now(void* adv_iface, int adv_id, const char* reason) {
+    if (adv_id < 0 || adv_id > 255) return 0;
+    void* const* vtbl = adv_iface ? *(void* const* const*)adv_iface : NULL;
     if (!vtbl || !vtbl[BLE_ADV_VTABLE_SLOT_UNREGISTER]) {
-        return;
+        pthread_mutex_lock(&g_shim_lock);
+        if (g_bt_state_on)
+            g_adv_unretired_ids[(unsigned)adv_id >> 5] |= 1u << ((unsigned)adv_id & 31u);
+        pthread_mutex_unlock(&g_shim_lock);
+        ALOGE("BLE adv id=%d retirement unavailable; suppress replacement until controller OFF", adv_id);
+        return 0;
     }
     ble_adv_unregister_fn unreg_fn =
         (ble_adv_unregister_fn)vtbl[BLE_ADV_VTABLE_SLOT_UNREGISTER];
     ALOGI("A.319 connectable 0000bb15 BLE adv Unregister(adv_id=%d, reason=%s)",
           adv_id, reason ? reason : "?");
     unreg_fn(adv_iface, (uint8_t)adv_id);
+    return 1;
 }
 
 /* BEGIN GW_A319_HOST_TESTABLE_BLE_ADV_PROFILE */
@@ -3836,7 +4193,8 @@ static inline gw_ble_adv_display_action_t gw_decide_ble_adv_on_display_change(
     if (adv_id >= 0) {
         return active_low_power ? GW_BLE_ADV_DISPLAY_UPSHIFT : GW_BLE_ADV_DISPLAY_NOOP;
     }
-    if (!in_flight || in_flight_elapsed_ms >= 15000LL) {
+    (void)in_flight_elapsed_ms;  /* silence is not evidence that a set was stopped */
+    if (!in_flight) {
         return GW_BLE_ADV_DISPLAY_RECOVER;
     }
     return GW_BLE_ADV_DISPLAY_NOOP;
@@ -4008,6 +4366,17 @@ static void a319_adv_state_store_locked(const gw_a319_adv_reducer_t* in) {
 
 static int gw_read_display_off_flag(void);
 
+/* Keep a retirement ticket until the out-of-lock unregister call returns. Another
+ * lifecycle callback can request advertising meanwhile but cannot enqueue a second set. */
+static void a319_adv_finish_retire(uint32_t gen, int recheck, const char* why,
+                                   int delay_ms, uint32_t retry) {
+    pthread_mutex_lock(&g_shim_lock);
+    int own = g_a319_submit_phase == ADV_SUBMIT_RETIRING && g_a319_submit_gen == gen;
+    if (own) g_a319_submit_phase = ADV_SUBMIT_IDLE;
+    pthread_mutex_unlock(&g_shim_lock);
+    if (own && recheck) schedule_a319_bb15_adv_start(why, delay_ms, retry);
+}
+
 static void a319_adv_start_invoke(gw_adv_bind_state_t* bs, uint8_t adv_id,
                                   int8_t tx_power, uint8_t status) {
     void* adv_iface = NULL;
@@ -4022,6 +4391,11 @@ static void a319_adv_start_invoke(gw_adv_bind_state_t* bs, uint8_t adv_id,
     (void)gw_read_display_off_flag();
 
     pthread_mutex_lock(&g_shim_lock);
+    if (g_a319_submit_phase != ADV_SUBMIT_PENDING || g_a319_submit_gen != gen) {
+        pthread_mutex_unlock(&g_shim_lock);
+        return;  /* timed out, duplicate, reset or previous controller; id may be reused */
+    }
+    g_a319_submit_phase = ADV_SUBMIT_RETIRING;
     adv_iface = g_ble_advertiser;
     gw_a319_adv_reducer_t st;
     a319_adv_state_load_locked(&st);
@@ -4030,10 +4404,17 @@ static void a319_adv_start_invoke(gw_adv_bind_state_t* bs, uint8_t adv_id,
                                       g_rfcomm_ancs_active, aa15_live_conn_count_locked(),
                                       &prev_adv_id);
     a319_adv_state_store_locked(&st);
+    /* A known active id now gates the scheduler. Release its submit ticket
+     * before unlock, so a concurrent timeout owns its own retirement ticket. */
+    if (act == GW_BLE_ADV_START_OK) g_a319_submit_phase = ADV_SUBMIT_IDLE;
     pthread_mutex_unlock(&g_shim_lock);
 
+    const char* restart = NULL;
+    int delay_ms = 150;
+    uint32_t restart_retry = 0u;
     if (act == GW_BLE_ADV_START_UNREG_STALE) {
         a319_bb15_adv_unregister_now(adv_iface, (int)adv_id, "stale_start_cb");
+        restart = "stale_retired"; /* RFCOMM may already have disconnected */
     } else if (act == GW_BLE_ADV_START_RECONCILE_UPSHIFT) {
         if (prev_adv_id >= 0) {
             a319_bb15_adv_unregister_now(adv_iface, prev_adv_id, "replaced_adv_id");
@@ -4041,7 +4422,7 @@ static void a319_adv_start_invoke(gw_adv_bind_state_t* bs, uint8_t adv_id,
         ALOGI("A.319 BLE adv started as LOW_POWER during wake (adv_id=%u) -> reconciling to FAST_60S",
               (unsigned)adv_id);
         a319_bb15_adv_unregister_now(adv_iface, (int)adv_id, "reconcile_display_on");
-        schedule_a319_bb15_adv_start("reconcile_display_on", 150, 0u);
+        restart = "reconcile_display_on";
     } else if (act == GW_BLE_ADV_START_RECONCILE_DOWNSHIFT) {
         if (prev_adv_id >= 0) {
             a319_bb15_adv_unregister_now(adv_iface, prev_adv_id, "replaced_adv_id");
@@ -4049,7 +4430,7 @@ static void a319_adv_start_invoke(gw_adv_bind_state_t* bs, uint8_t adv_id,
         ALOGI("A.319 BLE adv started as FAST_60S during sleep (adv_id=%u) -> reconciling to LOW_POWER",
               (unsigned)adv_id);
         a319_bb15_adv_unregister_now(adv_iface, (int)adv_id, "reconcile_display_off");
-        schedule_a319_bb15_adv_start("low_power_fallback", 150, 0u);
+        restart = "low_power_fallback";
     } else if (act == GW_BLE_ADV_START_OK) {
         if (prev_adv_id >= 0) {
             a319_bb15_adv_unregister_now(adv_iface, prev_adv_id, "replaced_adv_id");
@@ -4060,9 +4441,15 @@ static void a319_adv_start_invoke(gw_adv_bind_state_t* bs, uint8_t adv_id,
         ALOGE("A.319 connectable 0000bb15 BLE adv start FAILED (status=%u, retry=%u)",
               (unsigned)status, (unsigned)retry);
         if (act == GW_BLE_ADV_START_RETRY) {
-            schedule_a319_bb15_adv_start("start_retry", 1000, retry + 1u);
+            restart = "start_retry";
+            delay_ms = 1000;
+            restart_retry = retry + 1u;
+        } else if (gen != st.gen) {
+            restart = "stale_retired";
         }
     }
+    if (act == GW_BLE_ADV_START_OK) return;
+    a319_adv_finish_retire(gen, restart != NULL, restart, delay_ms, restart_retry);
 }
 
 static int gw_read_display_off_flag(void) {
@@ -4108,14 +4495,33 @@ static void a319_adv_timeout_invoke(gw_adv_bind_state_t* bs, uint8_t adv_id, uin
 
     pthread_mutex_lock(&g_shim_lock);
     uint32_t gen = bs ? bs->gen : 0u;
+    /* A finite set may terminate even without its start callback. Its real id
+     * resolves the corresponding submit. Ignore delayed callbacks for a reused id. */
+    int early_timeout = g_a319_submit_phase == ADV_SUBMIT_PENDING && g_a319_submit_gen == gen;
     gw_a319_adv_reducer_t st;
     a319_adv_state_load_locked(&st);
-    was_active = gw_a319_adv_reduce_timeout_cb(&st, gen, adv_id, status,
-                                               g_bt_state_on, g_bb15_shadow_ready,
-                                               g_has_bdaddr, g_rfcomm_ancs_active,
-                                               aa15_live_conn_count_locked(),
-                                               &can_recheck, &entered_low_power);
+    if (early_timeout) {
+        was_active = 1;
+        if (st.in_flight_gen == gen) {
+            st.in_flight = 0;
+            st.in_flight_gen = 0u;
+            st.in_flight_since_ms = 0;
+        }
+        can_recheck = 1;  /* scheduler checks current BT, link and shadow state */
+        if (st.gen == gen && status != 0u) {
+            entered_low_power = 1;
+            st.want_low_power = 1;
+        }
+    } else {
+        was_active = gw_a319_adv_reduce_timeout_cb(&st, gen, adv_id, status,
+                                                   g_bt_state_on, g_bb15_shadow_ready,
+                                                   g_has_bdaddr, g_rfcomm_ancs_active,
+                                                   aa15_live_conn_count_locked(),
+                                                   &can_recheck, &entered_low_power);
+    }
     if (was_active) {
+        g_a319_submit_phase = ADV_SUBMIT_RETIRING;
+        g_a319_submit_gen = gen;
         unreg_iface = g_ble_advertiser;
     }
     a319_adv_state_store_locked(&st);
@@ -4125,11 +4531,8 @@ static void a319_adv_timeout_invoke(gw_adv_bind_state_t* bs, uint8_t adv_id, uin
           (unsigned)adv_id, (unsigned)gen, (unsigned)status, was_active, entered_low_power);
     if (was_active) {
         a319_bb15_adv_unregister_now(unreg_iface, (int)adv_id, "adv_terminated");
-    }
-    if (can_recheck) {
-        schedule_a319_bb15_adv_start(
-            entered_low_power ? "low_power_fallback" : "terminated_recheck",
-            status == 0u ? 800 : 250, 0u);
+        a319_adv_finish_retire(gen, can_recheck, entered_low_power ? "low_power_fallback" :
+                               "terminated_recheck", status == 0u ? 800 : 250, 0u);
     }
 }
 
@@ -4145,7 +4548,6 @@ static void* a319_bb15_adv_worker_thread(void* arg) {
     if (!task) {
         return NULL;
     }
-    int recover_missing_cb = 0;
 
     int slices = task->delay_ms / 20;
     if (slices < 0) {
@@ -4160,6 +4562,7 @@ static void* a319_bb15_adv_worker_thread(void* arg) {
                   g_has_bdaddr &&
                   g_ble_advertiser != NULL &&
                   g_a319_adv_id < 0 &&
+                  g_a319_submit_phase == ADV_SUBMIT_IDLE &&
                   !g_a319_adv_in_flight &&
                   !g_rfcomm_ancs_active &&
                   aa15_live_conn_count_locked() == 0u);
@@ -4182,6 +4585,7 @@ static void* a319_bb15_adv_worker_thread(void* arg) {
         g_has_bdaddr &&
         g_ble_advertiser != NULL &&
         g_a319_adv_id < 0 &&
+        g_a319_submit_phase == ADV_SUBMIT_IDLE &&
         !g_a319_adv_in_flight &&
         !g_rfcomm_ancs_active &&
         aa15_live_conn_count_locked() == 0u) {
@@ -4203,8 +4607,8 @@ static void* a319_bb15_adv_worker_thread(void* arg) {
     void* const* vtbl = *(void* const* const*)adv_iface;
     ble_adv_start_set_fn start_set_fn =
         vtbl ? (ble_adv_start_set_fn)vtbl[BLE_ADV_VTABLE_SLOT_START_SET] : NULL;
-    if (!start_set_fn) {
-        ALOGE("A.319 connectable 0000bb15 BLE adv: missing StartAdvertisingSet vtable slot");
+    if (!start_set_fn || !vtbl[BLE_ADV_VTABLE_SLOT_UNREGISTER]) {
+        ALOGE("A.319 connectable 0000bb15 BLE adv: missing start/retire vtable slot");
         pthread_mutex_lock(&g_shim_lock);
         if (g_a319_adv_gen == task->gen) {
             g_a319_adv_in_flight = 0;
@@ -4328,8 +4732,28 @@ static void* a319_bb15_adv_worker_thread(void* arg) {
           (unsigned)task->retry,
           (unsigned)mac_copy[4], (unsigned)mac_copy[5], adv_len, scan_len);
 
-    start_set_fn(adv_iface, &start_cb, params, &adv_vec, &scan_vec,
-                 periodic_params, &periodic_vec, prof.duration_10ms, 0u, &timeout_cb);
+    /* Revalidate after allocations/symbol lookup. The vendor can synchronously
+     * call either completion from StartAdvertisingSet, so never hold the lock across it. */
+    pthread_mutex_lock(&g_shim_lock);
+    int submit = (!gw_adv_retirement_unknown() && vtbl[BLE_ADV_VTABLE_SLOT_UNREGISTER] &&
+                  g_a319_submit_phase == ADV_SUBMIT_IDLE &&
+                  g_a319_adv_gen == task->gen && g_a319_adv_in_flight &&
+                  g_a319_adv_in_flight_gen == task->gen && g_bt_state_on &&
+                  g_bb15_shadow_ready && g_has_bdaddr && g_ble_advertiser == adv_iface &&
+                  g_a319_adv_id < 0 && !g_rfcomm_ancs_active && !aa15_live_conn_count_locked());
+    if (submit) {
+        g_a319_submit_phase = ADV_SUBMIT_PENDING;
+        g_a319_submit_gen = task->gen;
+    } else if (g_a319_adv_in_flight && g_a319_adv_in_flight_gen == task->gen) {
+        g_a319_adv_in_flight = 0;
+        g_a319_adv_in_flight_gen = 0u;
+        g_a319_adv_in_flight_since_ms = 0;
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+    if (submit) {
+        start_set_fn(adv_iface, &start_cb, params, &adv_vec, &scan_vec,
+                     periodic_params, &periodic_vec, prof.duration_10ms, 0u, &timeout_cb);
+    }
 
     a319_adv_release_callback(&timeout_cb, cb_dtor);
     a319_adv_release_callback(&start_cb, cb_dtor);
@@ -4343,51 +4767,9 @@ static void* a319_bb15_adv_worker_thread(void* arg) {
         free_fn(adv_vec.begin);
     }
 
-    /* Bounded generation-safe watchdog for missing StartAdvertisingSet callback (exits in
-     * <50 ms on normal start; self-heals stuck in-flight starts after 15 s without requiring
-     * another display transition). */
-    const int64_t deadline_ms = gw_monotonic_ms_now() + 15000LL;
-    for (;;) {
-        pthread_mutex_lock(&g_shim_lock);
-        int still_waiting = (g_a319_adv_gen == task->gen &&
-                             g_a319_adv_in_flight &&
-                             g_a319_adv_in_flight_gen == task->gen &&
-                             g_a319_adv_id < 0 &&
-                             g_bt_state_on && g_bb15_shadow_ready &&
-                             !g_rfcomm_ancs_active && aa15_live_conn_count_locked() == 0u);
-        if (!still_waiting) {
-            /* If we exited early (e.g. RFCOMM activated or BT toggled) while our start
-             * callback was still pending, clear our own in_flight slot so a future
-             * rfcomm_disconnect / display_on restart is never stranded. */
-            if (g_a319_adv_in_flight && g_a319_adv_in_flight_gen == task->gen) {
-                g_a319_adv_in_flight = 0;
-                g_a319_adv_in_flight_gen = 0u;
-                g_a319_adv_in_flight_since_ms = 0;
-            }
-            pthread_mutex_unlock(&g_shim_lock);
-            break;
-        }
-        if (gw_monotonic_ms_now() >= deadline_ms) {
-            g_a319_adv_in_flight = 0;
-            g_a319_adv_in_flight_gen = 0u;
-            g_a319_adv_in_flight_since_ms = 0;
-            /* Only auto-retry finite FAST_60S once so a lost callback on continuous LOW_POWER
-             * (duration=0) can never stack untracked controller-side advertisers. Leaving
-             * g_a319_adv_gen intact on LOW_POWER allows a late callback to be tracked & stopped,
-             * while clearing in_flight lets the next wake (GWDP 0) recover cleanly. */
-            if (!prof.is_low_power && task->retry == 0u) {
-                g_a319_adv_gen++;
-                recover_missing_cb = 1;
-            }
-            pthread_mutex_unlock(&g_shim_lock);
-            ALOGW("A.319 BLE adv StartAdvertisingSet callback missing after 15s (gen=%u, retry=%u, lp=%d) -> %s",
-                  (unsigned)task->gen, (unsigned)task->retry, prof.is_low_power,
-                  recover_missing_cb ? "retrying once" : "cleared in_flight");
-            break;
-        }
-        pthread_mutex_unlock(&g_shim_lock);
-        usleep(50000);
-    }
+    /* Silence is an unknown controller state, not a failed start. No timer can
+     * safely duplicate a continuous set. A start/termination callback or actual
+     * BT_STATE_OFF is required to settle the ticket; do not poll on the worker. */
 
 done:
     pthread_mutex_lock(&g_shim_lock);
@@ -4395,11 +4777,7 @@ done:
         g_a319_adv_workers--;
     }
     pthread_mutex_unlock(&g_shim_lock);
-    uint32_t next_retry = task->retry + 1u;
     free(task);
-    if (recover_missing_cb) {
-        schedule_a319_bb15_adv_start("start_cb_timeout", 250, next_retry);
-    }
     return NULL;
 }
 
@@ -4412,6 +4790,7 @@ static void schedule_a319_bb15_adv_start(const char* reason, int delay_ms, uint3
     pthread_mutex_lock(&g_shim_lock);
     if (!g_bt_state_on || !g_bb15_shadow_ready || !g_has_bdaddr ||
         g_ble_advertiser == NULL || g_a319_adv_id >= 0 || g_a319_adv_in_flight ||
+        g_a319_submit_phase != ADV_SUBMIT_IDLE || gw_adv_retirement_unknown() ||
         g_rfcomm_ancs_active || aa15_live_conn_count_locked() > 0u) {
         pthread_mutex_unlock(&g_shim_lock);
         return;
@@ -4427,13 +4806,11 @@ static void schedule_a319_bb15_adv_start(const char* reason, int delay_ms, uint3
         return;
     }
     /* Fresh lifecycle triggers reset to FAST_60S when display is ON; preserve requested
-     * low-power phase across fallback/downshift AND failure/watchdog retries so failed
-     * LOW_POWER retries can never loop back into unbounded FAST_60S restarts. */
+     * low-power phase across fallback/downshift and explicit failure retries. */
     const int preserve_lp = (retry > 0u) ||
                             (reason && (strcmp(reason, "low_power_fallback") == 0 ||
                                         strcmp(reason, "display_off_downshift") == 0 ||
-                                        strcmp(reason, "start_retry") == 0 ||
-                                        strcmp(reason, "start_cb_timeout") == 0));
+                                        strcmp(reason, "start_retry") == 0));
     if (!preserve_lp) {
         g_a319_adv_low_power = 0;
     }
@@ -4888,6 +5265,8 @@ static void shim_gatts_connection_cb(int conn_id, int server_if, int connected, 
             }
             clear_bb15_oaf_state_locked(conn_id);
             g_bb15_conn_gen++;
+        } else if (server_if == g_aa15_server_if) {
+            gw_bb15_reset_runtime_locked(conn_id);
         }
     }
     pthread_mutex_unlock(&g_shim_lock);
@@ -5190,6 +5569,7 @@ typedef struct {
     int conn_id;
     int is_aa15;
     uint32_t gen;
+    int sc_reject;
     int delay_ms;
     uint32_t req_f2;
     uint32_t resp_seq;
@@ -5199,13 +5579,12 @@ typedef struct {
     uint8_t frame[128];
 } gw_dm_reply_task_t;
 
-static int send_bb15_synthetic_frame_now(int conn_id, uint32_t expected_gen,
+static int send_bb15_synthetic_chunk_locked(int conn_id, uint32_t expected_gen,
                                          const uint8_t* frame, size_t frame_len,
-                                         const char* tag) {
+                                         const char* tag, uint32_t local_epoch, int cookie) {
     if (!frame || frame_len == 0u) {
         return 1;
     }
-    pthread_mutex_lock(&g_gatts_ind_call_lock);
     bt_gatts_send_indication_fn orig_ind = NULL;
     void* aosp_handle = NULL;
     int server_if = -1;
@@ -5213,7 +5592,8 @@ static int send_bb15_synthetic_frame_now(int conn_id, uint32_t expected_gen,
     int can_send = 0;
 
     pthread_mutex_lock(&g_shim_lock);
-    if (g_bb15_conn_gen == expected_gen &&
+    if ((local_epoch ? gw_bb15_br_get_conn_epoch(&g_bb15_bridge, conn_id) == local_epoch :
+                       g_bb15_conn_gen == expected_gen) &&
         g_bb15_shadow_ready &&
         (conn_uses_bb15_locked(conn_id) || conn_handed_off_locked(conn_id)) &&
         g_aa15_server_if >= 0 &&
@@ -5223,8 +5603,7 @@ static int send_bb15_synthetic_frame_now(int conn_id, uint32_t expected_gen,
         aosp_handle = g_aosp_handle;
         server_if = g_aa15_server_if;
         bb_tx_hdl = g_bb15_handles[1];
-        gatts_ind_q_push_locked(conn_id, 1);
-        can_send = 1;
+        can_send = gatts_ind_q_push_locked(conn_id, cookie);
     }
     pthread_mutex_unlock(&g_shim_lock);
 
@@ -5252,7 +5631,7 @@ static int send_bb15_synthetic_frame_now(int conn_id, uint32_t expected_gen,
         if (!payload) {
             ALOGE("%s OOM (%zu B)", tag ? tag : "bb15_synth", frame_len);
             pthread_mutex_lock(&g_shim_lock);
-            gatts_ind_q_remove_last_locked(conn_id, 1);
+            gatts_ind_q_remove_last_locked(conn_id, cookie);
             pthread_mutex_unlock(&g_shim_lock);
         } else {
             memcpy(payload, frame, frame_len);
@@ -5273,7 +5652,7 @@ static int send_bb15_synthetic_frame_now(int conn_id, uint32_t expected_gen,
                 ALOGE("%s synthetic send_indication failed rc=%d (conn_id=%d, hdl=%u)",
                       tag ? tag : "bb15_synth", rc, conn_id, (unsigned)bb_tx_hdl);
                 pthread_mutex_lock(&g_shim_lock);
-                gatts_ind_q_remove_last_locked(conn_id, 1);
+                gatts_ind_q_remove_last_locked(conn_id, cookie);
                 pthread_mutex_unlock(&g_shim_lock);
             } else {
                 char hex[96];
@@ -5289,7 +5668,104 @@ static int send_bb15_synthetic_frame_now(int conn_id, uint32_t expected_gen,
             }
         }
     }
-    pthread_mutex_unlock(&g_gatts_ind_call_lock);
+    return rc;
+}
+
+/* One physical submitter owns this waiter. Late callbacks retain their own
+ * cookie in the FIFO and cannot complete the next physical submission. */
+static int gw_piece_ticket_locked(void) {
+    if (g_reject_ticket < 2 || g_reject_ticket >= 0x7ffffffe) g_reject_ticket = 2;
+    else ++g_reject_ticket;
+    g_reject_receipt = -1;
+    return g_reject_wait_ticket = g_reject_ticket;
+}
+
+static int gw_piece_settle_locked(int conn, uint32_t gen, const struct timespec* deadline) {
+    while (g_reject_receipt < 0 && gw_bb15_br_get_conn_epoch(&g_bb15_bridge,conn) == gen)
+        if (pthread_cond_timedwait(&g_reject_cv,&g_shim_lock,deadline) != 0) break;
+    if (g_reject_receipt < 0) {
+        for (unsigned i=0; i<g_gatts_ind_q_count; ++i) {
+            unsigned j = (g_gatts_ind_q_head+i)%GW_MAX_GATTS_IND_QUEUE;
+            if (g_gatts_ind_q[j].conn_id == conn && g_gatts_ind_q[j].is_synth == g_reject_wait_ticket)
+                g_gatts_ind_q[j].uncertain = 1;
+        }
+    }
+    return g_reject_receipt == 0 && gw_bb15_br_get_conn_epoch(&g_bb15_bridge,conn) == gen ? 0 : 1;
+}
+
+/* Serialized by g_synth_reject_lock across synthetic replies; g_gatts_ind_call_lock
+ * wraps ONLY the instantaneous submission so waiting on air callbacks never blocks
+ * unrelated GATT connections. */
+static int gw_send_reject_piece(int conn, uint32_t gen, const uint8_t* part,
+                                size_t n, const char* tag, const struct timespec* deadline) {
+    for (unsigned attempt = 0; attempt < 3u; ++attempt) {
+        pthread_mutex_lock(&g_gatts_ind_call_lock);
+        pthread_mutex_lock(&g_shim_lock);
+        if (!gen || gw_bb15_br_get_conn_epoch(&g_bb15_bridge, conn) != gen) {
+            pthread_mutex_unlock(&g_shim_lock);
+            pthread_mutex_unlock(&g_gatts_ind_call_lock);
+            return 1;
+        }
+        const int ticket = gw_piece_ticket_locked();
+        pthread_mutex_unlock(&g_shim_lock);
+        int rc = send_bb15_synthetic_chunk_locked(conn, gen, part, n, tag, gen, ticket);
+        pthread_mutex_unlock(&g_gatts_ind_call_lock);
+
+        pthread_mutex_lock(&g_shim_lock);
+        if (rc == 0) {
+            int ok = gw_piece_settle_locked(conn,gen,deadline) == 0;
+            g_reject_wait_ticket = 0;
+            pthread_mutex_unlock(&g_shim_lock);
+            return ok ? 0 : 1;
+        }
+        g_reject_wait_ticket = 0;
+        pthread_mutex_unlock(&g_shim_lock);
+        if (attempt < 2u) usleep(10000u << attempt);
+    }
+    return 1;
+}
+
+/* No donor/server negotiated-MTU callback is assumed. The only messages that
+ * use local_epoch here are session-1 rejections. The mandatory ATT MTU=23
+ * guarantees a value of 20 bytes: OAF envelope=8, up to 12 bytes per piece. */
+static int send_bb15_synthetic_frame_now(int conn_id, uint32_t expected_gen,
+                                          const uint8_t* frame, size_t frame_len,
+                                          const char* tag, uint32_t local_epoch) {
+    if (!frame || !frame_len) return 1;
+    int rc = 1;
+    if (!local_epoch) {
+        pthread_mutex_lock(&g_gatts_ind_call_lock);
+        rc = send_bb15_synthetic_chunk_locked(conn_id, expected_gen, frame, frame_len, tag, 0u, 1);
+        pthread_mutex_unlock(&g_gatts_ind_call_lock);
+        return rc;
+    }
+    pthread_mutex_lock(&g_synth_reject_lock);
+    struct timespec deadline = {0,0};
+    if (!gw_piece_deadline(&deadline)) goto out; /* one monotonic deadline per reply */
+    if (frame_len > 20u) {
+        const uint8_t* body = NULL;
+        uint16_t flen = 0u, sid = 0u;
+        uint8_t frag = 0u;
+        int ctrl = 0;
+        if (gw_bb15_br_validate_frame(frame, frame_len, &body, &flen, &sid, &frag, &ctrl) &&
+            sid == 1u && !ctrl && !frag && flen > 2u) {
+            size_t n = (size_t)flen - 2u, off = 0u;
+            while (off < n) {
+                uint8_t part[20];
+                size_t take = n - off > 12u ? 12u : n - off;
+                uint8_t mode = off == 0u ? 1u : (off + take == n ? 3u : 2u);
+                size_t len = build_oaf_ble_fragment_frame(part, sizeof(part), sid, mode, body + 2u + off, take);
+                if (!len) { rc = 1; break; }
+                rc = gw_send_reject_piece(conn_id, local_epoch, part, len, tag, &deadline);
+                if (rc != 0) break;
+                off += take;
+            }
+        }
+    } else {
+        rc = gw_send_reject_piece(conn_id, local_epoch, frame, frame_len, tag, &deadline);
+    }
+out:
+    pthread_mutex_unlock(&g_synth_reject_lock);
     return rc;
 }
 
@@ -5491,8 +5967,7 @@ static int send_ble_oaf_single_frame(uint8_t channel, int target_conn_id,
         aosp_handle = g_aosp_handle;
         server_if = g_aa15_server_if;
         tx_hdl = target_is_bb15 ? g_bb15_handles[1] : g_aa15_handles[1];
-        gatts_ind_q_push_locked(target_conn_id, 1);
-        can_send = 1;
+        can_send = gatts_ind_q_push_locked(target_conn_id, 1);
     }
     pthread_mutex_unlock(&g_shim_lock);
 
@@ -6073,7 +6548,8 @@ static void* dm_work_mode_reply_thread(void* arg) {
     for (int i = 0; i < slices; ++i) {
         usleep(10000);
         pthread_mutex_lock(&g_shim_lock);
-        int alive = (g_bb15_conn_gen == task->gen &&
+        int alive = ((task->sc_reject ? (task->gen && gw_bb15_br_get_conn_epoch(&g_bb15_bridge, task->conn_id) == task->gen) :
+                                      g_bb15_conn_gen == task->gen) &&
                      g_bb15_shadow_ready &&
                      (conn_uses_bb15_locked(task->conn_id) ||
                       conn_handed_off_locked(task->conn_id)));
@@ -6086,7 +6562,8 @@ static void* dm_work_mode_reply_thread(void* arg) {
     /* Wait until no app notifications are in flight on this conn_id (up to 2 s). */
     for (int i = 0; i < 200; ++i) {
         pthread_mutex_lock(&g_shim_lock);
-        int alive = (g_bb15_conn_gen == task->gen &&
+        int alive = ((task->sc_reject ? (task->gen && gw_bb15_br_get_conn_epoch(&g_bb15_bridge, task->conn_id) == task->gen) :
+                                      g_bb15_conn_gen == task->gen) &&
                      g_bb15_shadow_ready &&
                      (conn_uses_bb15_locked(task->conn_id) ||
                       conn_handed_off_locked(task->conn_id)));
@@ -6101,8 +6578,9 @@ static void* dm_work_mode_reply_thread(void* arg) {
         usleep(10000);
     }
 
-    (void)send_bb15_synthetic_frame_now(task->conn_id, task->gen,
-                                        task->frame, task->frame_len, task->tag);
+    if (send_bb15_synthetic_frame_now(task->conn_id, task->gen, task->frame, task->frame_len,
+                                      task->tag, task->sc_reject ? task->gen : 0u) != 0)
+        ALOGW("OAF reply incomplete, no suffix or session committed (conn=%d tag=%s)", task->conn_id, task->tag);
 
 done:
     pthread_mutex_lock(&g_shim_lock);
@@ -6186,7 +6664,9 @@ static gw_dm_reply_task_t* maybe_prepare_bb15_sc_reject_locked(
         return NULL;
     }
     task->conn_id = conn_id;
-    task->gen = g_bb15_conn_gen;
+    task->sc_reject = 1;
+    task->gen = gw_bb15_br_ensure_conn_epoch(&g_bb15_bridge, conn_id);
+    if (!task->gen) { free(task); return NULL; }
     task->delay_ms = 30;
     snprintf(task->tag, sizeof(task->tag), "SC_REJECT(%s)", prof);
     task->frame_len = build_oaf_sc_reject_rsp(task->frame, phone_agent_id, watch_agent_id, prof);
@@ -6364,7 +6844,7 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
                         if (!any_nz) {
                             /* Peer disabled 0000bb15 CCCD -> retire bridged 0000bb15 routes
                              * while keeping 0000aa15 untouched. */
-                            gw_bb15_bridge_reset(&g_bb15_bridge, conn_id);
+                            gw_bb15_reset_runtime_locked(conn_id);
                         }
                     }
                 } else if (!dm_task &&
@@ -6635,7 +7115,7 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
                 bda_set_bb15_locked(bda, 0);
                 if (is_unsub) {
                     conn_set_handed_off_locked(conn_id, 0);
-                    gw_bb15_bridge_reset(&g_bb15_bridge, conn_id);
+                    gw_bb15_reset_runtime_locked(conn_id);
                 }
             }
         }
@@ -6742,7 +7222,7 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
                     char tag[64];
                     snprintf(tag, sizeof(tag), "ServiceTermination(%s)", term_sessions[i].profile);
                     if (send_bb15_synthetic_frame_now(conn_id, handoff_gen,
-                                                      st_frame, st_len, tag) == 0) {
+                                                      st_frame, st_len, tag, 0u) == 0) {
                         sent_cleanup++;
                     }
                 }
@@ -6753,7 +7233,7 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
                     capex_frame, capex_rsp_copy, capex_rsp_copy_len);
                 if (capex_len > 0u) {
                     if (send_bb15_synthetic_frame_now(conn_id, handoff_gen, capex_frame,
-                                                      capex_len, "CapexUninstall(dm)") == 0) {
+                                                      capex_len, "CapexUninstall(dm)", 0u) == 0) {
                         sent_cleanup++;
                     }
                 }
@@ -6780,12 +7260,11 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
         }
 
         if (orig_cb) {
+            size_t replay_off = 0u;
             for (uint8_t ri = 0u; ri < rx_replay.count; ++ri) {
-                gw_byte_vec_t rvec = {
-                    rx_replay.frames[ri],
-                    rx_replay.frames[ri] + rx_replay.lens[ri],
-                    rx_replay.frames[ri] + rx_replay.lens[ri]
-                };
+                uint8_t* frame = rx_replay.frames + replay_off;
+                gw_byte_vec_t rvec = { frame, frame + rx_replay.lens[ri], frame + rx_replay.lens[ri] };
+                replay_off += rx_replay.lens[ri];
                 orig_cb(conn_id, 0, bda, fwd_handle, 0, 0, 0, &rvec);
             }
             orig_cb(conn_id, trans_id, bda, fwd_handle, offset, need_rsp, is_prep, fwd_value_vec);
@@ -6849,28 +7328,102 @@ static void shim_gatts_rsp_confirm_cb(int status, int handle) {
     }
 }
 
+static void gw_pump_tx_outbox(int conn_id);
+
 static void shim_gatts_indication_sent_cb(int conn_id, int status) {
     bt_gatts_indication_sent_cb_fn orig_cb = NULL;
     int swallow = 0;
+    int need_pump = 0;
+    int emit_async_abort_err = 0;
+    int async_abort_status = status != 0 ? status : 1;
+    unsigned deferred_local_credits = 0u;
 
     pthread_mutex_lock(&g_shim_lock);
     if (g_orig_gatts_cb_valid) {
         orig_cb = (bt_gatts_indication_sent_cb_fn)(uintptr_t)
             g_orig_gatts_cb[BT_GATTS_CB_SLOT_INDICATION_SENT];
     }
-    int is_synth = 0;
-    if (gatts_ind_q_pop_conn_locked(conn_id, &is_synth) && is_synth) {
-        swallow = 1;
+    gw_gatts_ind_q_entry_t entry;
+    int popped = gatts_ind_q_pop_entry_conn_locked(conn_id, &entry);
+    if (popped) {
+        gw_tx_outbox_t* ob = gw_tx_outbox_find_locked(conn_id);
+        if (entry.is_synth) {
+            swallow = 1;
+            if (entry.is_synth >= 2 && entry.is_synth == g_reject_wait_ticket) {
+                g_reject_receipt = status == 0 ? 0 : 1;
+                pthread_cond_signal(&g_reject_cv);
+            }
+        }
+        if (entry.settle.valid) {
+            int chain_failed = (ob && entry.settle.frag_chain_id != 0u &&
+                                ob->failed_frag_chain_id == entry.settle.frag_chain_id);
+            if (status == 0 && !chain_failed && conn_handed_off_locked(conn_id)) {
+                gw_bb15_bridge_commit_tx_settle(&g_bb15_bridge, &entry.settle,
+                                                gw_monotonic_ms_now());
+            } else if (status != 0) {
+                if (entry.settle.had_frag_update) {
+                    gw_bb15_s1_frag_t* tf = gw_bb15_br_find_frag(g_bb15_bridge.tx_frags, conn_id);
+                    if (tf) memset(tf, 0, sizeof(*tf));
+                    if (entry.settle.frag_chain_id != 0u) {
+                        if (!ob) ob = gw_tx_outbox_ensure_locked(conn_id);
+                        if (ob) ob->failed_frag_chain_id = entry.settle.frag_chain_id;
+                    }
+                }
+            }
+            gw_tx_settle_unpin_locked(&entry.settle);
+        }
+        if (entry.outbox_piece && ob) {
+            ob->in_flight = 0;
+            if (status != 0 && swallow) {
+                ob->last_piece_failed = status;
+                if (ob->pumping || ob->sync_caller_active) {
+                    ob->sync_failed = 1;
+                } else {
+                    for (unsigned k = 0; k < ob->count; ++k) {
+                        unsigned idx = (ob->head + k) % GW_TX_OUTBOX_MAX_PIECES;
+                        gw_tx_settle_unpin_locked(&ob->pieces[idx].settle);
+                    }
+                    ob->head = 0u;
+                    ob->count = 0u;
+                    ob->byte_used = 0u;
+                    ob->has_route_plan = 0;
+                    gw_bb15_s1_frag_t* tf = gw_bb15_br_find_frag(g_bb15_bridge.tx_frags, conn_id);
+                    if (tf) memset(tf, 0, sizeof(*tf));
+                    emit_async_abort_err = 1;
+                }
+            } else if (ob->count > 0u && !ob->pumping) {
+                need_pump = 1;
+            }
+        }
+        if (!need_pump && !gatts_ind_q_has_conn_locked(conn_id)) {
+            gw_tx_outbox_t* ob2 = gw_tx_outbox_find_locked(conn_id);
+            if (ob2 && ob2->count == 0u && !ob2->in_flight && ob2->pending_local_credits > 0u) {
+                deferred_local_credits = ob2->pending_local_credits;
+                ob2->pending_local_credits = 0u;
+            }
+        }
     }
     pthread_mutex_unlock(&g_shim_lock);
 
-    if (swallow) {
-        ALOGI("Synthetic OAF indication_sent_cb swallowed (conn_id=%d, status=%d)",
-              conn_id, status);
+    if (need_pump) {
+        gw_pump_tx_outbox(conn_id);
+    }
+    if (emit_async_abort_err && orig_cb) {
+        orig_cb(conn_id, async_abort_status);
         return;
     }
-    if (orig_cb) {
+    if (swallow) {
+        if (!popped || entry.is_synth >= 1) {
+            ALOGI("Synthetic OAF indication_sent_cb swallowed (conn_id=%d, status=%d)",
+                  conn_id, status);
+        }
+    } else if (orig_cb) {
         orig_cb(conn_id, status);
+    }
+    if (orig_cb && deferred_local_credits > 0u) {
+        for (unsigned c = 0; c < deferred_local_credits; ++c) {
+            orig_cb(conn_id, 0);
+        }
     }
 }
 
@@ -7147,88 +7700,428 @@ static int shim_gatts_delete_service(int server_if, int service_handle) {
     return rc;
 }
 
+/* The caller holds the vendor submission mutex. Recheck the incarnation and
+ * handle for EVERY replayed physical frame, including the deciding frame. */
+static int gw_tx_route_live_locked(const gw_bb15_tx_plan_t* p, int server, int handle) {
+    if (!g_bb15_shadow_ready || !conn_handed_off_locked(p->conn_id) ||
+        g_aa15_server_if != server || !p->conn_epoch ||
+        gw_bb15_br_get_conn_epoch(&g_bb15_bridge,p->conn_id) != p->conn_epoch ||
+        handle != (p->route_to_bb15 ? g_bb15_handles[1] : g_aa15_handles[1])) return 0;
+    if (p->route_to_bb15) {
+        if (p->profile_idx < 0 || p->profile_idx >= (int)GW_BB15_BRIDGE_MAX_PROFILES) return 0;
+        const gw_bb15_bridged_profile_t* e = &g_bb15_bridge.profiles[p->profile_idx];
+        if (!e->state || e->data_only || e->slot_gen != p->profile_slot_gen || e->conn_id != p->conn_id) return 0;
+    }
+    return 1;
+}
+
+static int gw_tx_outbox_enqueue_locked(gw_tx_outbox_t* ob, int server_if, int handle, int confirm,
+                                       const uint8_t* data, size_t len, int swallow_cb,
+                                       const gw_bb15_tx_settle_t* settle) {
+    if (!ob || ob->count >= GW_TX_OUTBOX_MAX_PIECES || len > 0xffffu) return 0;
+    if (ob->count == 0u) {
+        ob->head = 0u;
+        ob->byte_used = 0u;
+    }
+    if ((size_t)ob->byte_used + len > sizeof(ob->bytes)) return 0;
+    unsigned idx = (ob->head + ob->count) % GW_TX_OUTBOX_MAX_PIECES;
+    gw_tx_outbox_piece_t* p = &ob->pieces[idx];
+    memset(p, 0, sizeof(*p));
+    p->off = (uint16_t)ob->byte_used;
+    p->len = (uint16_t)len;
+    p->server_if = server_if;
+    p->handle = handle;
+    p->confirm = confirm;
+    p->swallow_cb = swallow_cb;
+    if (settle) p->settle = *settle;
+    if (len > 0u) memcpy(ob->bytes + ob->byte_used, data, len);
+    ob->byte_used += (uint32_t)len;
+    ob->count++;
+    return 1;
+}
+
+static void gw_tx_outbox_abort_remaining_locked(gw_tx_outbox_t* ob, int* out_emit_async_err) {
+    if (!ob) return;
+    for (unsigned k = 0; k < ob->count; ++k) {
+        unsigned idx = (ob->head + k) % GW_TX_OUTBOX_MAX_PIECES;
+        gw_tx_settle_unpin_locked(&ob->pieces[idx].settle);
+    }
+    ob->head = 0u;
+    ob->count = 0u;
+    ob->byte_used = 0u;
+    ob->in_flight = 0;
+    ob->has_route_plan = 0;
+    gw_bb15_s1_frag_t* tf = gw_bb15_br_find_frag(g_bb15_bridge.tx_frags, ob->conn_id);
+    if (tf) memset(tf, 0, sizeof(*tf));
+    if (ob->sync_caller_active) {
+        ob->sync_failed = 1;
+    } else if (out_emit_async_err) {
+        *out_emit_async_err = 1;
+    }
+}
+
+/* Non-blocking per-connection outbox trampoline: submits one piece at a time so
+ * strict single-slot vendor transports, synchronous callbacks, same-thread post-return
+ * callbacks, and multi-threaded async callbacks all advance without holding any global
+ * lock across air completions. */
+static void gw_pump_tx_outbox(int conn_id) {
+    cpp_operator_new_fn make = (cpp_operator_new_fn)dlsym(RTLD_DEFAULT, "_Znwj");
+    cpp_operator_delete_fn drop = (cpp_operator_delete_fn)dlsym(RTLD_DEFAULT, "_ZdlPv");
+    int emit_async_err = 0;
+    bt_gatts_indication_sent_cb_fn orig_cb = NULL;
+
+    pthread_mutex_lock(&g_shim_lock);
+    void* backend = g_aosp_handle;
+    gw_tx_outbox_t* ob = gw_tx_outbox_find_locked(conn_id);
+    if (!ob || ob->pumping || ob->in_flight || ob->count == 0u) {
+        pthread_mutex_unlock(&g_shim_lock);
+        return;
+    }
+    ob->pumping = 1;
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (!make && backend) make = (cpp_operator_new_fn)dlsym(backend, "_Znwj");
+    if (!drop && backend) drop = (cpp_operator_delete_fn)dlsym(backend, "_ZdlPv");
+
+    for (;;) {
+        pthread_mutex_lock(&g_gatts_ind_call_lock);
+        pthread_mutex_lock(&g_shim_lock);
+        ob = gw_tx_outbox_find_locked(conn_id);
+        if (!ob || ob->in_flight || ob->count == 0u) {
+            if (ob) ob->pumping = 0;
+            pthread_mutex_unlock(&g_shim_lock);
+            pthread_mutex_unlock(&g_gatts_ind_call_lock);
+            break;
+        }
+        if (g_orig_gatts_cb_valid) {
+            orig_cb = (bt_gatts_indication_sent_cb_fn)(uintptr_t)
+                g_orig_gatts_cb[BT_GATTS_CB_SLOT_INDICATION_SENT];
+        }
+        if (ob->last_piece_failed) {
+            ob->last_piece_failed = 0;
+            gw_tx_outbox_abort_remaining_locked(ob, &emit_async_err);
+            ob->pumping = 0;
+            pthread_mutex_unlock(&g_shim_lock);
+            pthread_mutex_unlock(&g_gatts_ind_call_lock);
+            break;
+        }
+        bt_gatts_send_indication_fn send = g_orig_gatts_send_indication;
+        gw_tx_outbox_piece_t piece = ob->pieces[ob->head];
+        int route_ok = (!ob->has_route_plan ||
+                        gw_tx_route_live_locked(&ob->route_plan, piece.server_if, piece.handle));
+        if (!send || !make || !drop || !route_ok) {
+            gw_tx_outbox_abort_remaining_locked(ob, &emit_async_err);
+            ob->pumping = 0;
+            pthread_mutex_unlock(&g_shim_lock);
+            pthread_mutex_unlock(&g_gatts_ind_call_lock);
+            break;
+        }
+        uint8_t* bytes = (uint8_t*)make(piece.len ? piece.len : 1u);
+        if (!bytes) {
+            gw_tx_outbox_abort_remaining_locked(ob, &emit_async_err);
+            ob->pumping = 0;
+            pthread_mutex_unlock(&g_shim_lock);
+            pthread_mutex_unlock(&g_gatts_ind_call_lock);
+            break;
+        }
+        if (piece.len > 0u) memcpy(bytes, ob->bytes + piece.off, piece.len);
+        uint32_t seq = gatts_ind_q_push_ex_locked(conn_id, piece.swallow_cb ? 1 : 0, 1,
+                                                  piece.settle.valid ? &piece.settle : NULL);
+        if (!seq) {
+            drop(bytes);
+            gw_tx_outbox_abort_remaining_locked(ob, &emit_async_err);
+            ob->pumping = 0;
+            pthread_mutex_unlock(&g_shim_lock);
+            pthread_mutex_unlock(&g_gatts_ind_call_lock);
+            break;
+        }
+        ob->head = (ob->head + 1u) % GW_TX_OUTBOX_MAX_PIECES;
+        ob->count--;
+        if (ob->count == 0u) {
+            ob->head = 0u;
+            ob->byte_used = 0u;
+        }
+        ob->in_flight = 1;
+        ob->last_piece_failed = 0;
+        pthread_mutex_unlock(&g_shim_lock);
+
+        gw_byte_vec_t vec = {bytes, bytes + piece.len, bytes + piece.len};
+        int rc = send(piece.server_if, piece.handle, conn_id, piece.confirm, &vec);
+        if (vec.begin) drop(vec.begin);
+        pthread_mutex_unlock(&g_gatts_ind_call_lock);
+
+        pthread_mutex_lock(&g_shim_lock);
+        ob = gw_tx_outbox_find_locked(conn_id);
+        if (rc != 0) {
+            gw_gatts_ind_q_entry_t removed;
+            if (gatts_ind_q_remove_seq_locked(seq, &removed)) {
+                gw_tx_settle_unpin_locked(&removed.settle);
+            }
+            if (ob) {
+                ob->in_flight = 0;
+                gw_tx_outbox_abort_remaining_locked(ob, &emit_async_err);
+                ob->pumping = 0;
+            }
+            pthread_mutex_unlock(&g_shim_lock);
+            break;
+        }
+        if (!ob) {
+            pthread_mutex_unlock(&g_shim_lock);
+            break;
+        }
+        if (ob->last_piece_failed) {
+            ob->last_piece_failed = 0;
+            gw_tx_outbox_abort_remaining_locked(ob, &emit_async_err);
+            ob->pumping = 0;
+            pthread_mutex_unlock(&g_shim_lock);
+            break;
+        }
+        if (ob->in_flight || ob->count == 0u) {
+            if (ob->count == 0u && !ob->in_flight) {
+                ob->has_route_plan = 0;
+            }
+            ob->pumping = 0;
+            pthread_mutex_unlock(&g_shim_lock);
+            break;
+        }
+        pthread_mutex_unlock(&g_shim_lock);
+    }
+
+    if (emit_async_err && orig_cb) {
+        orig_cb(conn_id, 1);
+    }
+}
+
 static int shim_gatts_send_indication(int server_if, int attribute_handle, int conn_id,
                                       int confirm, void* value_vec) {
     bt_gatts_send_indication_fn orig_fn = NULL;
     int fwd_handle = attribute_handle;
     int tracked = 0;
+    uint32_t queued_seq = 0u;
+    gw_bb15_rx_replay_t replay = {0};
     int link_notify = -1;
     uint8_t opened_mask = 0u;
     int has_tx_plan = 0;
     gw_bb15_tx_plan_t tx_plan;
+    gw_bb15_tx_settle_t settle;
+    memset(&settle, 0, sizeof(settle));
+    gw_bb15_s1_frag_t saved_tf;
+    int had_saved_tf = 0;
+    int did_frag_update = 0;
+    int use_outbox = 0;
 
     pthread_mutex_lock(&g_gatts_ind_call_lock);
     pthread_mutex_lock(&g_shim_lock);
     orig_fn = g_orig_gatts_send_indication;
+    const gw_byte_vec_t* bv_top = (const gw_byte_vec_t*)value_vec;
+    size_t bv_top_len = (bv_top && bv_top->begin && bv_top->end > bv_top->begin)
+                            ? (size_t)(bv_top->end - bv_top->begin)
+                            : 0u;
+
     if (server_if == g_aa15_server_if &&
         attribute_handle > 0 && attribute_handle <= 0xffff) {
         if (g_bb15_shadow_ready && conn_uses_bb15_locked(conn_id)) {
             uint16_t mapped = map_aa_to_bb_locked((uint16_t)attribute_handle);
             if (mapped != 0u) {
                 if (attribute_handle == (int)g_aa15_handles[1] && value_vec != NULL) {
-                    snoop_bb15_outgoing_oaf_locked(conn_id, (const gw_byte_vec_t*)value_vec);
+                    snoop_bb15_outgoing_oaf_locked(conn_id, bv_top);
                 }
                 fwd_handle = (int)mapped;
-                gatts_ind_q_push_locked(conn_id, 0);
                 tracked = 1;
             }
         } else if (g_aa15_handles[1] != 0u && attribute_handle == (int)g_aa15_handles[1]) {
             int routed_bb15 = 0;
             if (g_bb15_shadow_ready && g_bb15_handles[1] != 0u &&
                 conn_handed_off_locked(conn_id) && value_vec != NULL) {
-                const gw_byte_vec_t* bv = (const gw_byte_vec_t*)value_vec;
-                size_t bv_len = (bv->begin && bv->end > bv->begin)
-                                    ? (size_t)(bv->end - bv->begin)
-                                    : 0u;
-                gw_bb15_bridge_prepare_tx(&g_bb15_bridge, conn_id, bv->begin, bv_len,
+                gw_bb15_bridge_prepare_tx(&g_bb15_bridge, conn_id, bv_top->begin, bv_top_len,
                                           gw_monotonic_ms_now(), &tx_plan);
                 has_tx_plan = 1;
+                gw_bb15_s1_frag_t* tf = gw_bb15_br_find_frag(g_bb15_bridge.tx_frags, conn_id);
+                if (tx_plan.hold_tx) {
+                    bt_gatts_indication_sent_cb_fn credit = g_orig_gatts_cb_valid ?
+                        (bt_gatts_indication_sent_cb_fn)(uintptr_t)g_orig_gatts_cb[BT_GATTS_CB_SLOT_INDICATION_SENT] : NULL;
+                    gw_tx_outbox_t* ob_cur = gw_tx_outbox_find_locked(conn_id);
+                    int busy_conn = gatts_ind_q_has_conn_locked(conn_id) ||
+                                    (ob_cur && (ob_cur->in_flight || ob_cur->count > 0u));
+                    if (!confirm && orig_fn && credit &&
+                        gw_bb15_stage_prefix(&g_bb15_bridge, &tx_plan, bv_top->begin, bv_top_len)) {
+                        if (busy_conn) {
+                            gw_tx_outbox_t* ob_def = gw_tx_outbox_ensure_locked(conn_id);
+                            if (!ob_def) {
+                                gw_bb15_s1_frag_t* f_cl = gw_bb15_br_find_frag(g_bb15_bridge.tx_frags, conn_id);
+                                if (f_cl) memset(f_cl, 0, sizeof(*f_cl));
+                                pthread_mutex_unlock(&g_shim_lock);
+                                pthread_mutex_unlock(&g_gatts_ind_call_lock);
+                                return 1;
+                            }
+                            ob_def->pending_local_credits++;
+                            pthread_mutex_unlock(&g_shim_lock);
+                            pthread_mutex_unlock(&g_gatts_ind_call_lock);
+                            return 0;
+                        }
+                        pthread_mutex_unlock(&g_shim_lock);
+                        pthread_mutex_unlock(&g_gatts_ind_call_lock);
+                        credit(conn_id, 0);
+                        return 0;
+                    }
+                    tx_plan.drop_tx = 1;
+                }
+                if (tx_plan.replay_held && !tx_plan.drop_tx) {
+                    if (!tf || !tf->held_count || confirm) tx_plan.drop_tx = 1;
+                    else {
+                        replay.count = tf->held_count;
+                        memcpy(replay.lens, tf->held_lens, replay.count * sizeof(replay.lens[0]));
+                        memcpy(replay.frames, tf->held_frames, tf->held_bytes);
+                    }
+                }
+                if (tf && (tx_plan.restart_tx || tx_plan.replay_held)) memset(tf, 0, sizeof(*tf));
+                if (tx_plan.drop_tx) {
+                    gw_bb15_s1_frag_t* f = gw_bb15_br_find_frag(g_bb15_bridge.tx_frags, conn_id);
+                    if (f) memset(f, 0, sizeof(*f));
+                    pthread_mutex_unlock(&g_shim_lock);
+                    pthread_mutex_unlock(&g_gatts_ind_call_lock);
+                    return 1;
+                }
                 if (tx_plan.route_to_bb15) {
                     fwd_handle = (int)g_bb15_handles[1];
                     routed_bb15 = 1;
                     if (tx_plan.sess_id == 1u && tx_plan.msg_type != 0u) {
                         ALOGI("Routing HeyAccessory -> 0000bb15 reply (conn_id=%d, mtype=%u, prof='%s', len=%zu)",
-                              conn_id, (unsigned)tx_plan.msg_type, tx_plan.profile, bv_len);
+                              conn_id, (unsigned)tx_plan.msg_type, tx_plan.profile, bv_top_len);
                     }
                 }
             }
             if (!routed_bb15 && value_vec != NULL) {
-                snoop_aa15_oaf_locked(conn_id, (const gw_byte_vec_t*)value_vec, "tx",
-                                      &link_notify, &opened_mask);
+                snoop_aa15_oaf_locked(conn_id, bv_top, "tx", &link_notify, &opened_mask);
             }
-            gatts_ind_q_push_locked(conn_id, 0);
             tracked = 1;
         } else if (g_bb15_shadow_ready && conn_handed_off_locked(conn_id)) {
-            gatts_ind_q_push_locked(conn_id, 0);
             tracked = 1;
         }
+    }
+
+    if (has_tx_plan) {
+        gw_tx_outbox_t* ob_chain = gw_tx_outbox_ensure_locked(conn_id);
+        uint32_t chain_id = 0u;
+        if (tx_plan.update_tx_frag) {
+            if (tx_plan.tx_frag_start || !ob_chain || ob_chain->active_frag_chain_id == 0u) {
+                chain_id = ++g_tx_frag_chain_seq;
+                if (chain_id == 0u) chain_id = ++g_tx_frag_chain_seq;
+                if (ob_chain) ob_chain->active_frag_chain_id = chain_id;
+            } else {
+                chain_id = ob_chain->active_frag_chain_id;
+            }
+            if (tx_plan.tx_frag_finish && ob_chain) {
+                ob_chain->active_frag_chain_id = 0u;
+            }
+            gw_bb15_s1_frag_t* cur_tf = gw_bb15_br_find_frag(g_bb15_bridge.tx_frags, conn_id);
+            if (cur_tf) {
+                saved_tf = *cur_tf;
+                had_saved_tf = 1;
+            }
+            gw_bb15_bridge_commit_tx_frag(&g_bb15_bridge, &tx_plan);
+            did_frag_update = 1;
+        }
+        gw_bb15_pin_tx(&g_bb15_bridge, &tx_plan, 1);
+        gw_bb15_make_tx_settle(&tx_plan, chain_id, 1, &settle);
+    }
+
+    gw_tx_outbox_t* ob_existing = gw_tx_outbox_find_locked(conn_id);
+    if (replay.count > 0u || (!confirm && tracked && ob_existing &&
+                              (ob_existing->in_flight || ob_existing->count > 0u))) {
+        use_outbox = 1;
+    }
+
+    if (use_outbox) {
+        gw_tx_outbox_t* ob = gw_tx_outbox_ensure_locked(conn_id);
+        int enq_ok = (ob != NULL && orig_fn != NULL);
+        if (enq_ok && replay.count > 0u) {
+            ob->route_plan = tx_plan;
+            ob->has_route_plan = 1;
+            for (size_t i = 0, off = 0; enq_ok && i < replay.count; ++i) {
+                enq_ok = gw_tx_outbox_enqueue_locked(ob, server_if, fwd_handle, 0,
+                                                     replay.frames + off, replay.lens[i], 1, NULL);
+                off += replay.lens[i];
+            }
+        }
+        if (enq_ok) {
+            enq_ok = gw_tx_outbox_enqueue_locked(ob, server_if, fwd_handle, confirm,
+                                                 bv_top ? bv_top->begin : NULL, bv_top_len,
+                                                 0, has_tx_plan ? &settle : NULL);
+        }
+        if (!enq_ok) {
+            if (did_frag_update) {
+                gw_bb15_s1_frag_t* cur_tf = gw_bb15_br_find_frag(g_bb15_bridge.tx_frags, conn_id);
+                if (had_saved_tf && cur_tf) *cur_tf = saved_tf;
+                else if (cur_tf) memset(cur_tf, 0, sizeof(*cur_tf));
+            }
+            if (ob) gw_tx_outbox_abort_remaining_locked(ob, NULL);
+            else gw_tx_settle_unpin_locked(&settle);
+            pthread_mutex_unlock(&g_shim_lock);
+            pthread_mutex_unlock(&g_gatts_ind_call_lock);
+            return 1;
+        }
+        ob->sync_caller_active = 1;
+        ob->sync_failed = 0;
+        pthread_mutex_unlock(&g_shim_lock);
+        pthread_mutex_unlock(&g_gatts_ind_call_lock);
+
+        gw_pump_tx_outbox(conn_id);
+
+        pthread_mutex_lock(&g_shim_lock);
+        ob = gw_tx_outbox_find_locked(conn_id);
+        int failed_sync = (!ob || ob->sync_failed);
+        if (ob) {
+            ob->sync_caller_active = 0;
+            ob->sync_failed = 0;
+        }
+        pthread_mutex_unlock(&g_shim_lock);
+
+        if (!failed_sync) {
+            if (link_notify >= 0) notify_dcc_oaf_link_state(link_notify, 0);
+            if (opened_mask != 0u) spawn_oaf_channel_open_worker(opened_mask);
+        }
+        return failed_sync ? 1 : 0;
+    }
+
+    if (tracked) {
+        queued_seq = gatts_ind_q_push_ex_locked(conn_id, 0, 0, has_tx_plan ? &settle : NULL);
     }
     pthread_mutex_unlock(&g_shim_lock);
 
-    int rc = 1;
-    if (orig_fn) {
-        rc = orig_fn(server_if, fwd_handle, conn_id, confirm, value_vec);
-    }
-    if (rc == 0 && has_tx_plan) {
-        /* Commit bridge state mutation ONLY after GATT indication submission succeeds;
-         * gw_bb15_bridge_commit_tx validates per-connection epoch & per-slot generation. */
-        pthread_mutex_lock(&g_shim_lock);
-        if (conn_handed_off_locked(conn_id)) {
-            gw_bb15_bridge_commit_tx(&g_bb15_bridge, &tx_plan);
+    int rc = (orig_fn && (!tracked || queued_seq != 0u))
+                 ? orig_fn(server_if, fwd_handle, conn_id, confirm, value_vec)
+                 : 1;
+    pthread_mutex_lock(&g_shim_lock);
+    if (rc != 0) {
+        if (did_frag_update) {
+            gw_bb15_s1_frag_t* cur_tf = gw_bb15_br_find_frag(g_bb15_bridge.tx_frags, conn_id);
+            if (had_saved_tf) {
+                if (!cur_tf) cur_tf = gw_bb15_br_alloc_frag(&g_bb15_bridge, g_bb15_bridge.tx_frags, conn_id);
+                if (cur_tf) *cur_tf = saved_tf;
+            } else if (cur_tf) {
+                memset(cur_tf, 0, sizeof(*cur_tf));
+            }
         }
-        pthread_mutex_unlock(&g_shim_lock);
-    } else if (tracked && rc != 0) {
-        pthread_mutex_lock(&g_shim_lock);
-        gatts_ind_q_remove_last_locked(conn_id, 0);
-        pthread_mutex_unlock(&g_shim_lock);
+        if (queued_seq != 0u) {
+            gw_gatts_ind_q_entry_t removed;
+            if (gatts_ind_q_remove_seq_locked(queued_seq, &removed)) {
+                gw_tx_settle_unpin_locked(&removed.settle);
+            }
+        } else {
+            gw_tx_settle_unpin_locked(&settle);
+        }
     }
+    pthread_mutex_unlock(&g_shim_lock);
     pthread_mutex_unlock(&g_gatts_ind_call_lock);
 
-    if (link_notify >= 0) {
-        notify_dcc_oaf_link_state(link_notify, 0);
-    }
-    if (opened_mask != 0u) {
-        spawn_oaf_channel_open_worker(opened_mask);
+    if (rc == 0) {
+        if (link_notify >= 0) {
+            notify_dcc_oaf_link_state(link_notify, 0);
+        }
+        if (opened_mask != 0u) {
+            spawn_oaf_channel_open_worker(opened_mask);
+        }
     }
     return rc;
 }
@@ -7435,10 +8328,10 @@ static int rfcomm_read_exact(int fd, uint8_t* buf, size_t len, int timeout_ms) {
     return 0;
 }
 
-static int any_rfcomm_proxy_alive_locked(void) {
+static int any_rfcomm_link_confirmed_locked(void) {
     for (unsigned i = 0; i < GW_MAX_RFCOMM_PROXIES; ++i) {
         gw_rfcomm_oaf_proxy_t* p = g_rfcomm_proxies[i];
-        if (p && p->in_use && p->alive) {
+        if (p && p->in_use && p->alive && p->sc_confirmed) {
             return 1;
         }
     }
@@ -7489,6 +8382,7 @@ static void snoop_rfcomm_oaf_frame_locked(gw_rfcomm_oaf_proxy_t* p,
     const int is_live_sc_rsp = (msg_type == 0x02u && (size_t)frame_len >= semi + 4u &&
                                 body[semi + 1u] == 0x00u);
     if (is_live_sc_rsp) {
+        p->sc_confirmed = 1;
         if (p->has_bt_bda) {
             memcpy(g_rfcomm_bt_bda, p->bt_bda, 6u);
             g_rfcomm_has_bt = 1;
@@ -7978,11 +8872,12 @@ cleanup: {
     int need_restart_adv = 0;
     pthread_mutex_lock(&g_shim_lock);
     p->alive = 0;
+    p->sc_confirmed = 0;
     p->dm_session_id = 0u;
     p->health_session_id = 0u;
     p->sports_session_id = 0u;
     p->oobe_session_id = 0u;
-    int any_rf_alive = any_rfcomm_proxy_alive_locked();
+    int any_rf_alive = any_rfcomm_link_confirmed_locked();
     if (g_rfcomm_ancs_active && !any_rf_alive) {
         g_rfcomm_ancs_active = 0;
         g_rfcomm_has_bt = 0;
@@ -8051,6 +8946,7 @@ static int spawn_oaf_rfcomm_stream_proxy(int bt_fd, int app_fd, int is_bb15,
             new_gen = ++g_rfcomm_proxy_gen;
             slot->in_use = 1;
             slot->alive = 0;
+            slot->sc_confirmed = 0;
             slot->gen = new_gen;
             slot->is_bb15 = is_bb15;
             slot->has_connect_sig = has_connect_sig;

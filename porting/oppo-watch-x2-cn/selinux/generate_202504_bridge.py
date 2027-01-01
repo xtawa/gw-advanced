@@ -508,6 +508,19 @@ def generate_bridge(
     if "device" in all_known_types:
         lines.append("(allow gw_oww251_bridge device (dir (create read write add_name remove_name rmdir search open getattr)))")
         lines.append("(allow gw_oww251_bridge device (file (create read write unlink rename getattr setattr open)))")
+        # This volatile marker is created by Composer under /dev on each boot.
+        # Name the file, not all regular files of the otherwise generic device type.
+        lines.append("(type gw_oww251_display_state)")
+        lines.append("(roletype object_r gw_oww251_display_state)")
+        if "dev_type" in existing_attrs:
+            lines.append("(typeattributeset dev_type (gw_oww251_display_state))")
+        lines.append('(typetransition gw_oww251_bridge device file ".oww251_display_off" gw_oww251_display_state)')
+        lines.append("(allow gw_oww251_bridge gw_oww251_display_state (file (create read write open getattr setattr)))")
+        lines.append("(allow gw_oww251_health gw_oww251_display_state (file (read open getattr)))")
+        # Older policy versions do not define the inotify permission.
+        if re.search(r"\((?:common|class)\s+file\s+\([^)]*\bwatch\b", all_plat_txt):
+            for dom in ("gw_oww251_bridge", "gw_oww251_health"):
+                lines.append(f"(allow {dom} gw_oww251_display_state (file (watch)))")
     for misc_t in ("adb_data_file", "proc_uptime", "hwservicemanager_prop"):
         if misc_t in all_known_types:
             lines.append(f"(allow gw_oww251_bridge {misc_t} (dir (search read open getattr)))")
@@ -586,8 +599,8 @@ def generate_bridge(
         lines.append("(allow bluetooth gw_oww251_bridge (unix_dgram_socket (sendto)))")
         lines.append("(allow gw_oww251_bridge bluetooth (unix_dgram_socket (sendto)))")
         if "device" in all_known_types:
-            # Allow libbluetooth_shim.c to read /dev/.oww251_display_off (0644) for BLE adv profile selection.
-            lines.append("(allow bluetooth device (file (read open getattr)))")
+            # Bluetooth needs only read access to the named state marker.
+            lines.append("(allow bluetooth gw_oww251_display_state (file (read open getattr)))")
 
     # Direct Stage-2 HAL IPC (bluetooth@1.0, gnss@2.1, vibrator AIDL, power AIDL, audio FMQ FD sharing)
     if "system_server" in all_known_types and "hal_power_service" in all_known_types:

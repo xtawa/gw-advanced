@@ -6663,14 +6663,25 @@ int main(void) {{
     gw_rfcomm_oaf_proxy_t rf;
     memset(&rf, 0, sizeof(rf));
     g_rfcomm_ancs_active = 0;
+    g_ble_advertiser = &rf;  // opaque sentinel, never dereferenced
+    g_a319_adv_id = 7;
+    void* stop_iface = NULL;
+    int stop_id = -1;
     link_notify = -1; opened_mask = 0u;
-    snoop_rfcomm_oaf_frame_locked(&rf, sc_req, l_req, "rx", &link_notify, &opened_mask);
+    snoop_rfcomm_oaf_frame_locked(&rf, sc_req, l_req, "rx", &link_notify, &opened_mask, &stop_iface, &stop_id);
     assert(link_notify == -1 && g_rfcomm_ancs_active == 0 && opened_mask == 0u);
-    snoop_rfcomm_oaf_frame_locked(&rf, sc_rej, l_rej, "tx", &link_notify, &opened_mask);
+    assert(stop_iface == NULL && stop_id == -1 && g_a319_adv_id == 7);
+    snoop_rfcomm_oaf_frame_locked(&rf, sc_rej, l_rej, "tx", &link_notify, &opened_mask, &stop_iface, &stop_id);
     assert(link_notify == -1 && g_rfcomm_ancs_active == 0 && opened_mask == 0u);
-    snoop_rfcomm_oaf_frame_locked(&rf, sc_ok, l_ok, "tx", &link_notify, &opened_mask);
+    assert(stop_iface == NULL && stop_id == -1 && g_a319_adv_id == 7);
+    snoop_rfcomm_oaf_frame_locked(&rf, sc_ok, l_ok, "tx", &link_notify, &opened_mask, &stop_iface, &stop_id);
     assert(link_notify == 1 && g_rfcomm_ancs_active == 1 && rf.health_session_id == 9u);
     assert((opened_mask & (1u << GW_OAF_BRIDGE_CHAN_HEALTH)) != 0u);
+    assert(stop_iface == &rf && stop_id == 7 && g_a319_adv_id == -1);
+    stop_iface = NULL; stop_id = -1;
+    snoop_rfcomm_oaf_frame_locked(&rf, sc_ok, l_ok, "tx", &link_notify, &opened_mask, &stop_iface, &stop_id);
+    assert(stop_iface == NULL && stop_id == -1);  // no double unregister
+    g_ble_advertiser = NULL;
 
     // 4. Screenshot permission cmd 106 -> 100 rewrite with valid OAF CRC16
     const uint8_t perm_pb[] = {{0x08u, 0x01u, 0x10u, 0x01u}};
@@ -7224,8 +7235,9 @@ def test_x3_oww261_a318_v050_power_charging_thermal_optimization(tmp_path: Path)
     comp_src = (BRIDGES_DIR / "composer_drm_bridge" / "composer_drm_bridge.cpp").read_text(encoding="utf-8")
     assert "mCachedMaxBacklight" in comp_src and "mLastWrittenDisplayState" in comp_src and "mFallbackLock" in comp_src
     assert "kDmaBufFailThreshold" in comp_src and "kCpuFallbackRetryFrames" in comp_src
-    poff_blk = comp_src[comp_src.index("bool setPowerOff()"):comp_src.index("bool setPowerOn(")]
-    assert poff_blk.index("if (alreadyRequested && mPowerOffConfirmed) return true;") < poff_blk.rindex("writeDisplayStateSideEffects(false);")
+    # Dirty-marker faults on confirmed OFF are exercised with actual production
+    # code below. A cached return sequence is not a behavior contract.
+    assert "ensureDisplayGuardLocked(false);" in comp_src
 
     dcc_src = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
     assert "syncBtShimDisplayState(true, true);" in dcc_src and "notifyBtShimDisplayState(displayOff)" in dcc_src
@@ -7808,6 +7820,7 @@ def test_v052_oaf_bb15_bridge_ble_reconnect_engmode_gnss(tmp_path):
     plat_cil = sel_in / "plat_sepolicy.cil"
     plat_cil.write_text(
         "(classorder (file dir chr_file service_manager))\n"
+        "(role object_r)\n(typeattribute dev_type)\n"
         "(type engineermode_app)\n(type dmabuf_system_heap_device)\n"
         "(type vendor_default_prop)\n(type default_android_service)\n"
         "(type linearmotor_service)\n(type bluetooth)\n(type device)\n"
@@ -7826,7 +7839,13 @@ def test_v052_oaf_bb15_bridge_ble_reconnect_engmode_gnss(tmp_path):
     assert "(allow engineermode_app default_android_service (service_manager (find)))" in cil
     assert "(allow engineermode_app linearmotor_service" not in cil
     assert "(allow engineermode_app gw_oww251_bridge" not in cil
-    assert "(allow bluetooth device (file (read open getattr)))" in cil
+    assert "(allow bluetooth device (file " not in cil
+    assert "(roletype object_r gw_oww251_display_state)" in cil
+    assert "(typeattributeset dev_type (gw_oww251_display_state))" in cil
+    assert '(typetransition gw_oww251_bridge device file ".oww251_display_off" gw_oww251_display_state)' in cil
+    assert "(allow bluetooth gw_oww251_display_state (file (read open getattr)))" in cil
+    assert "(allow gw_oww251_health gw_oww251_display_state (file (read open getattr)))" in cil
+    assert "(allow bluetooth gw_oww251_display_state (file (watch)))" not in cil
 
     # Parse actual service block in gw_oww261_port_a318.rc for airoha.anld-1-0
     rc_a318 = (PORT_DIR.parent / "oppo-watch-x3-cn" / "overlay_files" / "gw_oww261_port_a318.rc").read_text(encoding="utf-8")
@@ -7847,12 +7866,11 @@ def test_v052_oaf_bb15_bridge_ble_reconnect_engmode_gnss(tmp_path):
     worker_start = bt_src.index("static void* a319_bb15_adv_worker_thread(void* arg) {")
     worker_end = bt_src.index("static void schedule_a319_bb15_adv_start(const char* reason", worker_start)
     worker_fn = bt_src[worker_start:worker_end]
-    assert "int recover_missing_cb = 0;" in worker_fn[:240]
-    assert "if (g_a319_adv_in_flight && g_a319_adv_in_flight_gen == task->gen)" in worker_fn
+    assert "g_a319_submit_phase = ADV_SUBMIT_PENDING;" in worker_fn
     assert "!g_rfcomm_ancs_active" in worker_fn
-    assert "if (!prof.is_low_power && task->retry == 0u)" in worker_fn
-    sched_fn = bt_src[worker_end:worker_end + 1400]
-    assert "g_rfcomm_ancs_active" in sched_fn and "preserve_lp" in sched_fn
+    assert "usleep(50000)" not in worker_fn and "recover_missing_cb" not in worker_fn
+    sched_fn = bt_src[worker_end:bt_src.index("static void reset_bb15_shadow_locked(void) {", worker_end)]
+    assert "g_a319_submit_phase != ADV_SUBMIT_IDLE" in sched_fn and "preserve_lp" in sched_fn
     rfcomm_start = bt_src.index("g_rfcomm_ancs_active = 1;")
     rfcomm_act = bt_src[rfcomm_start:rfcomm_start + 800]
     assert "g_a319_adv_gen++;" in rfcomm_act and "g_a319_adv_in_flight = 0;" in rfcomm_act
@@ -7865,7 +7883,7 @@ def test_v052_oaf_bb15_bridge_ble_reconnect_engmode_gnss(tmp_path):
     disp_flag_fn = bt_src[disp_flag_start:disp_flag_start + 1200]
     assert "g_display_state_seq" in disp_flag_fn and "g_display_off_cached = val;" in disp_flag_fn
     assert "maybe_prepare_bb15_sc_reject_locked(" in bt_src and "br_watch_id, br_phone_id, br_prof" in bt_src
-    assert "rx_replay.frames[ri]" in bt_src
+    assert "rx_replay.frames + replay_off" in bt_src
 
     br_start = bt_src.index("/* BEGIN GW_BB15_HOST_TESTABLE_POST_HANDOFF_BRIDGE */")
     br_end = bt_src.index("/* END GW_BB15_HOST_TESTABLE_POST_HANDOFF_BRIDGE */") + len("/* END GW_BB15_HOST_TESTABLE_POST_HANDOFF_BRIDGE */")
@@ -8127,7 +8145,7 @@ int main(void) {
         assert(gw_bb15_bridge_on_rx(&st, 5, f_hg1, n_hg1, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_SWALLOW);
         n = make_s1_raw(f, 3u, (const uint8_t*)hg_p2, strlen(hg_p2));
         assert(gw_bb15_bridge_on_rx(&st, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_FORWARD_AA15);
-        assert(replay.count == 1u && replay.lens[0] == n_hg1 && memcmp(replay.frames[0], f_hg1, n_hg1) == 0);
+        assert(replay.count == 1u && replay.lens[0] == n_hg1 && memcmp(replay.frames, f_hg1, n_hg1) == 0);
         assert(strcmp(prof, "wear:health.game") == 0);
 
         /* (c) Retransmitted tiny-MTU wear:soundRecorder SC req creates ONE slot (no duplicates -> TX prefix unambiguous) */
@@ -8141,16 +8159,15 @@ int main(void) {
             assert(replay.count == 1u);
         }
 
-        /* Tiny-MTU TX AppAuth req (mtype=5) split before ';' matches uniquely and routes to BB15 */
+        /* A notification prefix is staged locally; the complete name chooses the ATT route. */
         uint8_t tx_aa1[] = {5u, 0x29u, 0x01u, 0x6bu, 0xeau, 'w','e','a','r',':','s','o'};
         n = make_s1_raw(f, 1u, tx_aa1, sizeof(tx_aa1));
         gw_bb15_bridge_prepare_tx(&st, 5, f, n, t, &plan);
-        assert(plan.route_to_bb15 == 1);
-        gw_bb15_bridge_commit_tx(&st, &plan);
+        assert(plan.hold_tx && !plan.route_to_bb15 && !plan.drop_tx);
+        assert(gw_bb15_stage_prefix(&st, &plan, f, n));
         n = make_s1_raw(f, 3u, (const uint8_t*)rec_p2, strlen(rec_p2));
         gw_bb15_bridge_prepare_tx(&st, 5, f, n, t, &plan);
-        assert(plan.route_to_bb15 == 1);
-        gw_bb15_bridge_commit_tx(&st, &plan);
+        assert(plan.replay_held && plan.route_to_bb15 && !plan.drop_tx);
 
         /* Tiny-MTU RX AppAuth rsp (mtype=6) split before ';' buffers and replays cleanly */
         uint8_t rx_aa1[] = {6u, 0x6bu, 0xeau, 0x29u, 0x01u, 'w','e','a','r',':','s','o'};
@@ -8335,12 +8352,13 @@ int main(void) {
     assert(gw_a319_adv_reduce_timeout_cb(&adv, 42u, 2u, 0x3cu, 1, 1, 1, 0, 0u, &can_recheck, &entered_lp) == 1);
     assert(adv.adv_id == -1 && can_recheck == 1 && entered_lp == 1 && adv.want_low_power == 1);
 
-    /* Stuck in-flight >= 15s recovers on wake; RFCOMM/BLE-connected stay NOOP */
+    /* At 15s and much later the controller may still own its set, so never resubmit. */
     adv.in_flight = 1;
     adv.in_flight_gen = 50u;
     adv.in_flight_since_ms = 10000LL;
-    assert(gw_a319_adv_reduce_display_change(&adv, 0, 25000LL, 1, 1, 1, 0, 0u, &unreg_id) == GW_BLE_ADV_DISPLAY_RECOVER);
-    assert(adv.in_flight == 0);
+    assert(gw_a319_adv_reduce_display_change(&adv, 0, 25000LL, 1, 1, 1, 0, 0u, &unreg_id) == GW_BLE_ADV_DISPLAY_NOOP);
+    assert(gw_a319_adv_reduce_display_change(&adv, 0, 120000LL, 1, 1, 1, 0, 0u, &unreg_id) == GW_BLE_ADV_DISPLAY_NOOP);
+    assert(adv.in_flight && adv.in_flight_gen == 50u);
     assert(gw_a319_adv_reduce_display_change(&adv, 0, 26000LL, 1, 1, 1, 1, 0u, &unreg_id) == GW_BLE_ADV_DISPLAY_NOOP);
     assert(gw_a319_adv_reduce_display_change(&adv, 0, 26000LL, 1, 1, 1, 0, 1u, &unreg_id) == GW_BLE_ADV_DISPLAY_NOOP);
 
@@ -8359,3 +8377,709 @@ int main(void) {
     assert rc.returncode == 0, f"v0.5.2 host C11 test compile failed:\n{rc.stderr}"
     run_out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
     assert "[PASS] v0.5.2 post-handoff bb15 OAF bridge + BLE display reconnect OK" in run_out
+
+
+def test_r2_real_gatt_submission_and_controller_lifecycle(tmp_path: Path) -> None:
+    """Run production shim entry points; only Android properties, logging, allocator and backend are fakes."""
+    import shutil
+    import subprocess
+    gcc = shutil.which("gcc")
+    assert gcc
+    (tmp_path / "android").mkdir()
+    (tmp_path / "sys").mkdir()
+    (tmp_path / "android/log.h").write_text(
+        "#define ANDROID_LOG_INFO 4\n#define ANDROID_LOG_ERROR 6\n"
+        "static inline int __android_log_print(int p,const char*t,const char*f,...){return 0;}\n")
+    (tmp_path / "sys/system_properties.h").write_text(
+        "#define PROP_VALUE_MAX 92\nstatic inline int __system_property_get(const char*k,char*v){*v=0;return 0;}\n")
+    drv = tmp_path / "gw_r2.c"
+    shim = PORT_DIR / "shims/libbluetooth_shim.c"
+    drv.write_text(r'''
+#define _GNU_SOURCE
+/* The one pointer-sized Android callback object is intentionally not emulated.
+ * Keep the remaining record layout guards even on this LP64 host. */
+#define _Static_assert(c,m) _Static_assert((c) || (sizeof(void*)!=4 && __builtin_strcmp(m,"gw_adv_bind_state_t size must be 32")==0),m)
+#include "libbluetooth_shim.c"
+#include <assert.h>
+void* _Znwj(size_t n) { return malloc(n); }
+void _ZdlPv(void* p) { free(p); }
+enum { NATIVE=54, BRIDGE=90, CID=17, IFACE=4 };
+static const char *prof="wear:soundRecorder";
+static int calls, credits, inside, localcredits, mode, failno, confirms[160], handles[160];
+static size_t lengths[160]; static uint8_t wires[160][128];
+static uint8_t reenter[100]; static size_t reenter_n;
+static void trace_reset(void) {
+    calls=credits=localcredits=inside=mode=failno=0; reenter_n=0;
+}
+static int appsend(const uint8_t *frame, size_t n, int confirm) {
+    gw_byte_vec_t vec={(uint8_t*)frame,(uint8_t*)frame+n,(uint8_t*)frame+n};
+    return shim_gatts_send_indication(IFACE,NATIVE,CID,confirm,&vec);
+}
+static void app_credit(int c,int status) {
+    assert(c==CID && status==0); ++credits;
+    if (!inside) {
+        ++localcredits;
+        assert(!pthread_mutex_trylock(&g_shim_lock)); pthread_mutex_unlock(&g_shim_lock);
+        assert(!pthread_mutex_trylock(&g_gatts_ind_call_lock)); pthread_mutex_unlock(&g_gatts_ind_call_lock);
+        if(reenter_n){size_t n=reenter_n;reenter_n=0; assert(appsend(reenter,n,0)==0);}
+    }
+}
+static size_t sc(uint8_t*out,int type,const char* name,int status,const uint16_t* ids,unsigned count) {
+    uint8_t pl[110]={0};pl[0]=type;write_be16(pl+1,10);write_be16(pl+3,20);
+    size_t z=5; memcpy(pl+z,name,strlen(name));z+=strlen(name);pl[z++]=';';
+    if(type==2){pl[z++]=status;write_be16(pl+z,count);z+=2;
+        for(unsigned i=0;i<count;i++){write_be16(pl+z,ids[i]);z+=2;}}
+    return build_oaf_ble_fragment_frame(out,128,1,0,pl,z);
+}
+static gw_bb15_post_rx_action_t open_bb(const char *name) {
+    uint8_t raw[128]; size_t n=sc(raw,1,name,0,NULL,0);
+    return gw_bb15_bridge_on_rx(&g_bb15_bridge,CID,raw,n,gw_monotonic_ms_now(),NULL,NULL,NULL,NULL,NULL,NULL);
+}
+static int has(int sid) {return gw_bb15_br_has_session(&g_bb15_bridge,CID,sid,gw_monotonic_ms_now());}
+static pthread_t delayed_tid;
+static void* delayed_fail(void* ignored) {
+    shim_gatts_indication_sent_cb(CID,12);
+    return NULL;
+}
+static int fake_send(int server,int handle,int conn,int confirm,void*v) {
+    gw_byte_vec_t* bytes=v; int i=calls++;
+    assert(conn==CID && server==IFACE && i<160);
+    lengths[i]=(size_t)(bytes->end-bytes->begin);assert(lengths[i]<=128);
+    memcpy(wires[i],bytes->begin,lengths[i]); handles[i]=handle; confirms[i]=confirm;
+    if(mode==1 && i+1==failno) return 1; /* refused; no completion */
+    if(mode==8 && i+1>=failno) return 1; /* sustained refusal */
+    ++inside;
+    if(mode==2 || mode==3 || mode==4 || mode==9) {
+        pthread_mutex_lock(&g_shim_lock);
+        if(mode==2){
+            uint8_t raw[128];uint16_t id=106;
+            size_t n=sc(raw,2,"native:other",0,&id,1);
+            gw_bb15_bridge_on_aa15_rx(&g_bb15_bridge,CID,raw,n,gw_monotonic_ms_now());
+        } else if(mode==3) assert(open_bb(prof)==GW_BB15_POST_SC_REJECT);
+        else if(mode==4) gw_bb15_bridge_reset(&g_bb15_bridge,CID);
+        else {
+            uint8_t raw[128];size_t n=sc(raw,1,prof,0,NULL,0);
+            gw_bb15_bridge_on_aa15_rx(&g_bb15_bridge,CID,raw,n,gw_monotonic_ms_now());
+        }
+        pthread_mutex_unlock(&g_shim_lock);
+    }
+    if (mode==10 && i+1==failno) assert(!pthread_create(&delayed_tid,NULL,delayed_fail,NULL));
+    else if (mode!=7 || i+1!=failno)
+        shim_gatts_indication_sent_cb(conn,mode==6 && i+1==failno ? 12:0);
+    --inside;
+    return 0;
+}
+static void boot(void) {
+    trace_reset(); gw_bb15_bridge_reset(&g_bb15_bridge,-1); gatts_ind_q_clear_locked();
+    g_aa15_server_if=IFACE; g_aa15_handles[1]=NATIVE;g_bb15_handles[1]=BRIDGE;
+    g_bb15_shadow_ready=1; conn_set_handed_off_locked(CID,1);
+    g_orig_gatts_send_indication=fake_send;g_orig_gatts_cb_valid=1;
+    assert((uintptr_t)app_credit<=UINT32_MAX);
+    g_orig_gatts_cb[BT_GATTS_CB_SLOT_INDICATION_SENT]=(uint32_t)(uintptr_t)app_credit;
+    assert(open_bb(prof)==GW_BB15_POST_FORWARD_AA15);
+}
+static size_t piece(uint8_t*out,int frag,const void*pl,size_t n) {
+    return build_oaf_ble_fragment_frame(out,128,1,frag,pl,n);
+}
+static int retire_calls, starts;
+static void dummy_start(void) { ++starts; }
+static void dummy_retire(void*o,uint8_t id) {++retire_calls;}
+int main(void) {
+    uint8_t first[128],mid[128],last[128],whole[128];
+    uint8_t p[]={5,0,10,0,20,'w','e','a','r',':','s','o'};
+    size_t a=piece(first,1,p,sizeof(p)), b=piece(mid,2,"u",1), c=piece(last,3,"ndRecorder;",11);
+    for(int native=0; native<=1; ++native){
+        boot();c=piece(last,3,native?"thern;":"ndRecorder;",native?6:11);
+        /* Synchronously consume the local queue credit and request the next part. */
+        memcpy(reenter,mid,b);reenter_n=b;
+        assert(appsend(first,a,0)==0 && !calls && credits==2 && localcredits==2);
+        assert(appsend(last,c,0)==0 && calls==3 && credits==3);
+        for(int i=0;i<3;i++) assert(handles[i]==(native?NATIVE:BRIDGE) && !confirms[i]);
+        assert(lengths[0]==a && !memcmp(wires[0],first,a));
+        assert(lengths[1]==b && !memcmp(wires[1],mid,b));
+        assert(lengths[2]==c && !memcmp(wires[2],last,c) && !g_gatts_ind_q_count);
+    }
+    /* A type-only watch-initiated request is already known native, even with ATT confirmation. */
+    boot(); uint8_t typ=1;
+    a=piece(first,1,&typ,1); const uint8_t tf[]={0,10,0,20,'n',';'};
+    c=piece(last,3,tf,sizeof(tf));
+    assert(appsend(first,a,1)==0 && appsend(last,c,1)==0 && calls==2 && !localcredits);
+    assert(handles[0]==NATIVE && handles[1]==NATIVE && confirms[0] && confirms[1]);
+    boot();a=piece(first,1,p,sizeof(p));c=piece(last,3,"undRecorder;",12);
+    /* An ambiguous confirmed operation cannot be completed before the peer ACKs.
+     * Fail synchronously rather than inventing confirmation or guessing a handle. */
+    assert(appsend(first,a,1)!=0 && !calls && !credits);
+    assert(appsend(last,c,1)!=0 && !calls);
+    /* Same prefix, changed on-connection generation: no native leak or cross-generation replay. */
+    boot();assert(!appsend(first,a,0));assert(open_bb(prof)==GW_BB15_POST_FORWARD_AA15);
+    assert(appsend(last,c,0)!=0 && !calls);
+    boot();assert(!appsend(first,a,0));
+    gw_bb15_bridge_reset(&g_bb15_bridge,CID+1);
+    assert(!appsend(last,c,0) && calls==2 && handles[0]==BRIDGE && handles[1]==BRIDGE);
+    boot();assert(!appsend(first,a,0));mode=4;
+    assert(appsend(last,c,0)!=0 && calls==1 && credits==1);
+    boot();assert(!appsend(first,a,0)); mode=6;failno=1;
+    assert(appsend(last,c,0)!=0 && calls==1 && credits==1);
+    /* Worst legal 63-byte profile, each byte in its own notification. */
+    boot();char name[64];memset(name,'x',63);name[63]=0;
+    assert(open_bb(name)==GW_BB15_POST_FORWARD_AA15);
+    uint8_t prefix[68]={5,0,10,0,20};memcpy(prefix+5,name,63);
+    for(size_t i=0;i<68;i++){size_t n=piece(first,i?2:1,prefix+i,1);assert(!appsend(first,n,0));}
+    c=piece(last,3,";",1);assert(!appsend(last,c,0) && calls==69 && localcredits==68 && credits==69);
+    for(int i=0;i<calls;i++) assert(handles[i]==BRIDGE && lengths[i]==9);
+    /* Real shim submission brackets: native last-old-SID claim, in-flight reopen, reset. */
+    boot();uint16_t one[]={106},two[]={106,107},other[]={111};
+    size_t n=sc(whole,2,prof,0,one,1);assert(!appsend(whole,n,0) && has(106));
+    mode=2;n=sc(whole,2,prof,0,two,2);
+    assert(!appsend(whole,n,0) && !has(106) && has(107));
+    mode=3;n=sc(whole,2,prof,0,other,1);
+    assert(!appsend(whole,n,0) && has(111));
+    /* Native request for the name owns subsequent controls; an already delivered
+     * unrelated BB SID stays routable until there is a real native ownership claim. */
+    mode=9;assert(!appsend(whole,n,0) && has(111));
+    mode=0;trace_reset();assert(!appsend(whole,n,0) && handles[0]==NATIVE && !has(111));
+    boot();mode=4;n=sc(whole,2,prof,0,other,1);assert(!appsend(whole,n,0) && !has(111));
+    /* Refusal never installs. Expired/failed transfers leave no physical credit or session. */
+    boot();mode=8;failno=1;assert(appsend(whole,n,0)!=0 && !has(111) && !g_gatts_ind_q_count);
+    /* Generate a reject longer than two mandatory-MTU packets, exercise real callback tags. */
+    char longname[46];memset(longname,'z',45);longname[45]=0;
+    const size_t reject_n=sc(whole,2,longname,1,NULL,0);
+    uint8_t canonical[128];size_t canonical_n=0;
+    for(int scenario=0;scenario<5;scenario++){
+        boot(); uint32_t epoch=gw_bb15_br_ensure_conn_epoch(&g_bb15_bridge,CID);
+        const int modes[]={0,1,8,6,4};mode=modes[scenario];failno=2;
+        int rc=send_bb15_synthetic_frame_now(CID,epoch,whole,reject_n,"test-reject",epoch);
+        assert(!credits);
+        if(scenario<2) {
+            assert(!rc);
+            uint8_t concat[128];size_t written=0;
+            for(int i=0;i<calls;i++){
+                assert(handles[i]==BRIDGE && lengths[i]<=20);
+                if (scenario==1 && i==1) continue; /* prior refusal, not accepted */
+                memcpy(concat+written,wires[i]+6,lengths[i]-8u); written+=lengths[i]-8u;
+            }
+            assert(written==reject_n-8 && !memcmp(concat,whole+6,written));
+            if(!scenario){memcpy(canonical,concat,written);canonical_n=written;}
+            else {assert(canonical_n==written && !memcmp(concat,canonical,written));
+                  assert(lengths[1]==lengths[2] && !memcmp(wires[1],wires[2],lengths[1]));}
+        } else assert(rc && calls==(scenario==2?4:scenario==3?2:1));
+        assert(!g_gatts_ind_q_count);
+    }
+    boot(); mode=10; failno=2; uint32_t async_epoch=gw_bb15_br_ensure_conn_epoch(&g_bb15_bridge,CID);
+    assert(send_bb15_synthetic_frame_now(CID,async_epoch,whole,reject_n,"async-failure",async_epoch)!=0);
+    pthread_join(delayed_tid,NULL); assert(calls==2 && !credits && !g_gatts_ind_q_count);
+    /* No callback is not a refusal: timing out MUST NOT resend that chunk. */
+    boot(); mode=7;failno=2;uint32_t epoch=gw_bb15_br_ensure_conn_epoch(&g_bb15_bridge,CID);
+    assert(send_bb15_synthetic_frame_now(CID,epoch,whole,reject_n,"timeout",epoch)!=0);
+    assert(calls==2 && g_gatts_ind_q_count==1 && !credits);
+    assert(appsend(whole,reject_n,0)!=0 && calls==2); /* no reassignment to a new send */
+    shim_gatts_indication_sent_cb(CID,0);assert(!g_gatts_ind_q_count && !credits);
+    /* The real worker must not start with a "start-only" vtable. */
+    void* vtable[BLE_ADV_VTABLE_SLOT_START_SET+1]={0}; void **iface=vtable;
+    vtable[BLE_ADV_VTABLE_SLOT_START_SET]=(void*)dummy_start;
+    g_ble_advertiser=&iface;g_bt_state_on=1;g_has_bdaddr=1;g_a319_adv_id=-1;g_a319_adv_gen=500;
+    g_a319_submit_phase=ADV_SUBMIT_IDLE;g_a319_adv_in_flight=0;g_rfcomm_ancs_active=0;
+    gw_a319_adv_task_t* task=calloc(1,sizeof(*task));task->gen=g_a319_adv_gen;
+    a319_bb15_adv_worker_thread(task);assert(!starts && !g_a319_adv_in_flight && g_a319_submit_phase==ADV_SUBMIT_IDLE);
+    assert(!a319_bb15_adv_unregister_now(&iface,30,"missing") && gw_adv_retirement_unknown());
+    vtable[BLE_ADV_VTABLE_SLOT_UNREGISTER]=(void*)dummy_retire;
+    assert(a319_bb15_adv_unregister_now(&iface,31,"present") && retire_calls==1);
+    assert(gw_adv_retirement_unknown()); /* retirement of another id cannot clear 30 */
+    puts("[PASS] R2 transport and controller host behaviors");
+    return 0;
+}
+''')
+    exe = tmp_path / "r2bt"
+    subprocess.run([gcc, "-std=gnu11", "-no-pie", "-rdynamic", "-pthread",
+                    "-I", str(tmp_path), "-I", str(shim.parent), str(drv), "-ldl", "-o", str(exe)],
+                   check=True, capture_output=True, text=True)
+    assert "[PASS]" in subprocess.run([str(exe)], check=True, capture_output=True,
+                                      text=True, timeout=10).stdout
+
+
+
+def test_r2_display_marker_io_and_dcc_retry_budget(tmp_path: Path) -> None:
+    """Run the actual Composer method against a temporary file, and DCC's OFF branch against a fake poll clock."""
+    import shutil
+    import subprocess
+    gxx = shutil.which("g++")
+    assert gxx
+    composer = (BRIDGES_DIR / "composer_drm_bridge/composer_drm_bridge.cpp").read_text()
+    method = composer[composer.index("    void ensureDisplayGuardLocked(bool displayOn) {"):
+                      composer.index("    void writeDisplayStateSideEffects(bool displayOn) {")]
+    dcc = (BRIDGES_DIR / "dcc_stub/dccservice_stub.cpp").read_text()
+    at = dcc.index("            int btDeliveredState = -1;")
+    end = dcc.index("            // Publish initial display state", at)
+    retry = dcc[at:end]
+    off = dcc.index("                if (isDisplayOffGuardActive()) {", end)
+    after = dcc.index("                if (wasDisplayOff) {", off)
+    off_branch = dcc[off:after]
+    drv = tmp_path / "guard_r2.cpp"
+    drv.write_text(r'''
+#include <cassert>
+#include <cerrno>
+#include <cstring>
+#include <cstdint>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <poll.h>
+#include <chrono>
+#include <thread>
+#include <vector>
+#include <string>
+#include <fstream>
+#include <iterator>
+static const char* path;
+static int opens, chmods, writes, badchmod, failwrite, interrupted;
+static int marker_open(const char* name,int flags,mode_t mode){
+    assert(!strcmp(name,"/dev/.oww251_display_off")); assert(!(flags&O_TRUNC));
+    ++opens;return ::open(path,flags,mode);
+}
+static int marker_chmod(int fd,mode_t mode){
+    ++chmods;if(badchmod){errno=EPERM;return -1;}return ::fchmod(fd,mode);
+}
+static ssize_t marker_write(int fd,const void* data,size_t n,off_t off){
+    ++writes;if(interrupted){interrupted=0;errno=EINTR;return -1;}
+    if(failwrite && off==1){errno=EIO;return -1;}
+    return ::pwrite(fd,data,n>1?1:n,off); // real short I/O, not modelled booleans
+}
+#define open marker_open
+#define fchmod marker_chmod
+#define pwrite marker_write
+#define ALOGW(...) ((void)0)
+struct Composer {bool mSelfTestMock=false;int mLastWrittenDisplayState=-1;
+''' + method + r'''
+};
+#undef open
+#undef fchmod
+#undef pwrite
+static std::string content(){std::ifstream in(path);return {std::istreambuf_iterator<char>(in),{}};}
+static void marker(){
+    Composer c;umask(0077);badchmod=1;c.ensureDisplayGuardLocked(false);
+    assert(chmods==1 && c.mLastWrittenDisplayState==-1);
+    struct stat orig{},cur{};assert(!stat(path,&orig));badchmod=0;interrupted=1;
+    c.ensureDisplayGuardLocked(false);assert(c.mLastWrittenDisplayState==0 && content()=="1\n");
+    assert(!stat(path,&cur) && (cur.st_mode&0777)==0644 && cur.st_ino==orig.st_ino);
+    int op=opens;c.ensureDisplayGuardLocked(false);assert(op==opens);
+    failwrite=1;c.ensureDisplayGuardLocked(true);assert(c.mLastWrittenDisplayState==-1);
+    failwrite=0;c.ensureDisplayGuardLocked(false);assert(c.mLastWrittenDisplayState==0 && content()=="1\n");
+    c.ensureDisplayGuardLocked(true);assert(content()=="0\n" && !stat(path,&cur) && cur.st_ino==orig.st_ino);
+}
+static std::vector<int> waits;
+static int fake_poll(struct pollfd*, nfds_t nfds, int ms){assert(nfds==1);waits.push_back(ms);return 0;}
+struct Watch{int fd(){return 7;}void ensureWatch(){}void drainAndRefresh(){}};
+struct Hub{int wake=0;void wakeSensorLooper(){++wake;}};
+#define poll fake_poll
+static void run_off(int fail_budget,int ticks){
+    Watch dispWatch;Hub hub;Hub* self=&hub;bool wasDisplayOff=false;
+    int calls=0,closes=0;waits.clear();
+    auto closeInputs=[&](){++closes;};
+    auto isDisplayOffGuardActive=[](){return true;};
+    auto notifyBtShimDisplayState=[&](bool off){assert(off);return ++calls>fail_budget;};
+''' + retry + "\nfor(int tick=0;tick<ticks;++tick){\n" + off_branch + r'''
+    }
+    assert(closes==1 && hub.wake==1 && (int)waits.size()==ticks);
+    if(fail_budget>4){assert(calls==5 && btRetryLeft==0);for(int i=0;i<4;i++) assert(waits[i]==1500);}
+    else {assert(calls==fail_budget+1 && btDeliveredState==1);for(int i=0;i<fail_budget;i++) assert(waits[i]==1500);}
+    for(int i=fail_budget>4 ? 4:fail_budget;i<ticks;i++) assert(waits[i]==-1);
+}
+int main(int argc,char** argv){assert(argc==2);path=argv[1];marker();run_off(10,9);run_off(1,6);run_off(0,4);}
+''')
+    exe = tmp_path / "r2guard"
+    subprocess.run([gxx, "-std=c++17", str(drv), "-o", str(exe)], check=True, capture_output=True, text=True)
+    subprocess.run([str(exe), str(tmp_path / "display.marker")], check=True, timeout=10)
+
+
+def test_r3_tx_callback_settlement_late_st_and_conn_isolation(tmp_path: Path) -> None:
+    '''Verify Round-4 final closure on real production entry points:
+    1. Negative indication_sent_cb on app SC rsp / ST rsp never installs undelivered SIDs or drops closing route.
+    2. Late unfragmented & fragmented RX ST rsp after reopen never wipes newly reopened/established sessions.
+    3. Waiting on Connection A's synthetic reject callback never stalls unrelated Connection B GATT sends.
+    4. Same-thread post-return single-slot callbacks & busy-queue notification prefixes deliver 100% of bytes.
+    5. Generated SELinux gw_oww251_display_state compiles cleanly with filecon under secilc (when available).'''
+    import importlib.util
+    import shutil
+    import subprocess
+
+    gcc = shutil.which("gcc")
+    assert gcc
+    (tmp_path / "android").mkdir()
+    (tmp_path / "sys").mkdir()
+    (tmp_path / "android/log.h").write_text(
+        "#define ANDROID_LOG_INFO 4\n#define ANDROID_LOG_ERROR 6\n"
+        "static inline int __android_log_print(int p,const char*t,const char*f,...){return 0;}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "sys/system_properties.h").write_text(
+        "#define PROP_VALUE_MAX 92\nstatic inline int __system_property_get(const char*k,char*v){*v=0;return 0;}\n",
+        encoding="utf-8",
+    )
+    shim = PORT_DIR / "shims/libbluetooth_shim.c"
+    drv = tmp_path / "gw_r3.c"
+    drv.write_text(r'''
+#define _GNU_SOURCE
+#define _Static_assert(c,m) _Static_assert((c) || (sizeof(void*)!=4 && __builtin_strcmp(m,"gw_adv_bind_state_t size must be 32")==0),m)
+#include "libbluetooth_shim.c"
+#include <assert.h>
+
+void* _Znwj(size_t n) { return malloc(n); }
+void _ZdlPv(void* p) { free(p); }
+
+enum { AA_TX = 0x41, BB_TX = 0x91, AA_RX = 0x45, BB_RX = 0x95, CID_A = 5, CID_B = 6, IFACE = 7 };
+static const uint16_t PHONE_ID = 48837u, WATCH_ID = 10395u;
+static const char* PROF = "wear:schoolmode";
+
+static int phys_count, ok_credits, err_credits, delayed_mode, strict_single, pending_cbs;
+static int sync_fail_at, async_fail_at, stall_conn_a, conn_a_out, inject_rx_st;
+static int phys_handles[128], phys_conns[128];
+static size_t phys_lens[128];
+static uint8_t phys_wires[128][256];
+static uint8_t peer_bda[6] = {7, 9, 5, 6, 1, 2};
+
+static void reset_fixture(void) {
+    phys_count = ok_credits = err_credits = delayed_mode = strict_single = pending_cbs = 0;
+    sync_fail_at = async_fail_at = stall_conn_a = conn_a_out = inject_rx_st = 0;
+    gw_bb15_reset_runtime_locked(-1);
+    gatts_ind_q_clear_locked();
+    g_aa15_server_if = IFACE;
+    g_aa15_handles[0] = AA_TX - 1; g_bb15_handles[0] = BB_TX - 1;
+    g_aa15_handles[1] = AA_TX;     g_bb15_handles[1] = BB_TX;
+    g_aa15_handles[4] = AA_RX;     g_bb15_handles[4] = BB_RX;
+    g_bb15_shadow_ready = 1;
+    g_orig_gatts_cb_valid = 1;
+    conn_set_handed_off_locked(CID_A, 1);
+}
+
+static void on_app_sent(int c, int status) {
+    assert(c == CID_A || c == CID_B);
+    if (status == 0) __atomic_add_fetch(&ok_credits, 1, __ATOMIC_RELAXED);
+    else __atomic_add_fetch(&err_credits, 1, __ATOMIC_RELAXED);
+}
+
+static void on_app_write(int c, int tr, const void* a, int h, int off, int need, int prep, void* v) {
+    (void)c; (void)tr; (void)a; (void)h; (void)off; (void)need; (void)prep; (void)v;
+}
+
+static size_t make_s1_frame(uint8_t* out, uint8_t frag, uint8_t mtype,
+                            uint16_t a, uint16_t b, const char* name,
+                            const uint8_t* extra, size_t elen) {
+    uint8_t pl[192];
+    size_t pos = 0u;
+    pl[pos++] = mtype;
+    write_be16(pl + pos, a); pos += 2u;
+    write_be16(pl + pos, b); pos += 2u;
+    size_t nl = strlen(name);
+    memcpy(pl + pos, name, nl); pos += nl;
+    pl[pos++] = ';';
+    if (extra && elen > 0u) { memcpy(pl + pos, extra, elen); pos += elen; }
+    return build_oaf_ble_fragment_frame(out, 256u, 1u, frag, pl, pos);
+}
+
+static size_t make_raw_piece(uint8_t* out, uint16_t sid, uint8_t frag, const void* pl, size_t n) {
+    return build_oaf_ble_fragment_frame(out, 256u, sid, frag, (const uint8_t*)pl, n);
+}
+
+static void rx_bb15(uint8_t* f, size_t n) {
+    gw_byte_vec_t v = {f, f + n, f + n};
+    shim_gatts_req_write_char_cb(CID_A, 12, peer_bda, BB_RX, 0, 0, 0, &v);
+}
+
+static int tx_conn(int cid, uint8_t* f, size_t n, int confirm) {
+    gw_byte_vec_t v = {f, f + n, f + n};
+    return shim_gatts_send_indication(IFACE, AA_TX, cid, confirm, &v);
+}
+
+static int fake_backend(int server, int h, int c, int confirm, void* vv) {
+    (void)confirm;
+    assert(server == IFACE && (c == CID_A || c == CID_B) && vv != NULL);
+    gw_byte_vec_t* v = (gw_byte_vec_t*)vv;
+    size_t n = (size_t)(v->end - v->begin);
+    int idx = __atomic_fetch_add(&phys_count, 1, __ATOMIC_SEQ_CST);
+    assert(idx < 128 && n < 256u);
+    phys_handles[idx] = h;
+    phys_conns[idx] = c;
+    phys_lens[idx] = n;
+    memcpy(phys_wires[idx], v->begin, n);
+
+    if (inject_rx_st) {
+        inject_rx_st = 0;
+        uint8_t f[128], ok = 0u;
+        size_t zn = make_s1_frame(f, 0u, 4u, PHONE_ID, WATCH_ID, PROF, &ok, 1u);
+        rx_bb15(f, zn);
+    }
+    if (stall_conn_a && c == CID_A && !__atomic_load_n(&conn_a_out, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&conn_a_out, 1, __ATOMIC_RELEASE);
+        return 0;
+    }
+    if (sync_fail_at && sync_fail_at == idx + 1) return 1;
+    if (strict_single && pending_cbs > 0) return 1;
+    if (delayed_mode) {
+        pending_cbs++;
+    } else {
+        shim_gatts_indication_sent_cb(c, (async_fail_at == idx + 1) ? 12 : 0);
+    }
+    return 0;
+}
+
+static void* late_conn_a_completer(void* arg) {
+    (void)arg;
+    while (!__atomic_load_n(&conn_a_out, __ATOMIC_ACQUIRE)) usleep(1000);
+    usleep(250000);
+    shim_gatts_indication_sent_cb(CID_A, 0);
+    return NULL;
+}
+
+int main(void) {
+    assert((uintptr_t)on_app_sent <= UINT32_MAX && (uintptr_t)on_app_write <= UINT32_MAX);
+    g_orig_gatts_send_indication = fake_backend;
+    g_orig_gatts_cb[BT_GATTS_CB_SLOT_INDICATION_SENT] = (uint32_t)(uintptr_t)on_app_sent;
+    g_orig_gatts_cb[BT_GATTS_CB_SLOT_REQ_WRITE_CHAR] = (uint32_t)(uintptr_t)on_app_write;
+
+    uint8_t f[256];
+    const uint8_t dbyte = 0x5Au;
+
+    /* 1. P1-01: Negative indication_sent_cb (immediate & delayed) on SC rsp MUST NOT install new SID,
+     *    and negative callback on TX ST rsp MUST preserve CLOSING slot for retry. */
+    for (int delayed_neg = 0; delayed_neg <= 1; ++delayed_neg) {
+        reset_fixture();
+        size_t n = make_s1_frame(f, 0u, 1u, PHONE_ID, WATCH_ID, PROF, NULL, 0u);
+        rx_bb15(f, n);
+        uint8_t sc106[] = {0u, 0u, 1u, 0u, 106u};
+        n = make_s1_frame(f, 0u, 2u, WATCH_ID, PHONE_ID, PROF, sc106, sizeof(sc106));
+        assert(tx_conn(CID_A, f, n, 0) == 0);
+
+        /* Reopen and attempt SC rsp for SID 107, which fails in indication_sent_cb */
+        n = make_s1_frame(f, 0u, 1u, PHONE_ID, WATCH_ID, PROF, NULL, 0u);
+        rx_bb15(f, n);
+        uint8_t sc107[] = {0u, 0u, 1u, 0u, 107u};
+        n = make_s1_frame(f, 0u, 2u, WATCH_ID, PHONE_ID, PROF, sc107, sizeof(sc107));
+        if (delayed_neg) delayed_mode = 1;
+        async_fail_at = phys_count + 1;
+        assert(tx_conn(CID_A, f, n, 0) == 0);
+        if (delayed_neg) {
+            pending_cbs--;
+            delayed_mode = 0;
+            shim_gatts_indication_sent_cb(CID_A, 12);
+        }
+        assert(err_credits == 1);
+        int base = phys_count;
+        n = make_raw_piece(f, 106u, 0u, &dbyte, 1u);
+        assert(tx_conn(CID_A, f, n, 0) == 0);
+        n = make_raw_piece(f, 107u, 0u, &dbyte, 1u);
+        assert(tx_conn(CID_A, f, n, 0) == 0);
+        assert(phys_handles[base] == BB_TX && phys_handles[base + 1] == AA_TX);
+
+        /* Peer sends RX ST req; first TX ST rsp fails in indication_sent_cb -> retry MUST still route to BB_TX */
+        n = make_s1_frame(f, 0u, 3u, PHONE_ID, WATCH_ID, PROF, NULL, 0u);
+        rx_bb15(f, n);
+        uint8_t st_ok = 0u;
+        n = make_s1_frame(f, 0u, 4u, WATCH_ID, PHONE_ID, PROF, &st_ok, 1u);
+        async_fail_at = phys_count + 1;
+        assert(tx_conn(CID_A, f, n, 0) == 0 && phys_handles[phys_count - 1] == BB_TX);
+        async_fail_at = 0;
+        assert(tx_conn(CID_A, f, n, 0) == 0 && phys_handles[phys_count - 1] == BB_TX);
+    }
+
+    /* 2. P1-02: Late RX ST rsp (during new SC rsp submission, unfrag after new SC rsp, and frag=1+3 after reopen)
+     *    MUST NOT erase newly reopened/established SID 107. */
+    for (int variant = 0; variant < 3; ++variant) {
+        reset_fixture();
+        size_t n = make_s1_frame(f, 0u, 1u, PHONE_ID, WATCH_ID, PROF, NULL, 0u);
+        rx_bb15(f, n);
+        uint8_t sc106[] = {0u, 0u, 1u, 0u, 106u};
+        n = make_s1_frame(f, 0u, 2u, WATCH_ID, PHONE_ID, PROF, sc106, sizeof(sc106));
+        assert(tx_conn(CID_A, f, n, 0) == 0);
+        /* Watch initiates close */
+        n = make_s1_frame(f, 0u, 3u, WATCH_ID, PHONE_ID, PROF, NULL, 0u);
+        assert(tx_conn(CID_A, f, n, 0) == 0 && phys_handles[phys_count - 1] == BB_TX);
+        /* Peer reopens before old ST rsp arrives */
+        n = make_s1_frame(f, 0u, 1u, PHONE_ID, WATCH_ID, PROF, NULL, 0u);
+        rx_bb15(f, n);
+        if (variant == 0) inject_rx_st = 1; /* arrives while new SC rsp is inside orig_fn */
+        uint8_t sc107[] = {0u, 0u, 1u, 0u, 107u};
+        n = make_s1_frame(f, 0u, 2u, WATCH_ID, PHONE_ID, PROF, sc107, sizeof(sc107));
+        assert(tx_conn(CID_A, f, n, 0) == 0 && phys_handles[phys_count - 1] == BB_TX);
+        if (variant == 1) {
+            uint8_t ok = 0u;
+            n = make_s1_frame(f, 0u, 4u, PHONE_ID, WATCH_ID, PROF, &ok, 1u);
+            rx_bb15(f, n);
+        } else if (variant == 2) {
+            /* Fragmented late RX ST rsp starting AFTER reopen */
+            uint8_t p1[] = {4u, (uint8_t)(PHONE_ID >> 8), (uint8_t)PHONE_ID,
+                            (uint8_t)(WATCH_ID >> 8), (uint8_t)WATCH_ID, 'w','e','a','r',':','s','c'};
+            const uint8_t p2[] = {'h','o','o','l','m','o','d','e',';', 0x00u};
+            n = make_raw_piece(f, 1u, 1u, p1, sizeof(p1));
+            rx_bb15(f, n);
+            n = make_raw_piece(f, 1u, 3u, p2, sizeof(p2));
+            rx_bb15(f, n);
+        }
+        int idx = phys_count;
+        n = make_raw_piece(f, 107u, 0u, &dbyte, 1u);
+        assert(tx_conn(CID_A, f, n, 0) == 0 && phys_handles[idx] == BB_TX);
+    }
+
+    /* 3. P2-01: Connection A waiting 250 ms on synthetic SC_REJECT callback MUST NOT block Connection B. */
+    {
+        reset_fixture();
+        stall_conn_a = 1;
+        gw_dm_reply_task_t* rtask = maybe_prepare_bb15_sc_reject_locked(CID_A, WATCH_ID, PHONE_ID, "wear:devicemanager");
+        assert(rtask != NULL);
+        rtask->delay_ms = 0u;
+        pthread_t th_a, th_done;
+        assert(pthread_create(&th_a, NULL, dm_work_mode_reply_thread, rtask) == 0);
+        assert(pthread_create(&th_done, NULL, late_conn_a_completer, NULL) == 0);
+        while (!__atomic_load_n(&conn_a_out, __ATOMIC_ACQUIRE)) usleep(1000);
+        int64_t t0 = gw_monotonic_ms_now();
+        size_t n = make_raw_piece(f, 232u, 0u, &dbyte, 1u);
+        assert(tx_conn(CID_B, f, n, 0) == 0);
+        int64_t dt = gw_monotonic_ms_now() - t0;
+        pthread_join(th_a, NULL);
+        pthread_join(th_done, NULL);
+        assert(dt < 100LL);
+    }
+
+    /* 4. P2-02: Same-thread post-return single-slot callbacks + busy prior callback deliver 26/26 bytes cleanly. */
+    {
+        reset_fixture();
+        size_t n = make_s1_frame(f, 0u, 1u, PHONE_ID, WATCH_ID, PROF, NULL, 0u);
+        rx_bb15(f, n);
+        delayed_mode = 1;
+        strict_single = 1;
+
+        /* Leave an earlier unrelated frame unacknowledged on CID_A before staging frag=1! */
+        size_t n_pre = make_raw_piece(f, 500u, 0u, &dbyte, 1u);
+        assert(tx_conn(CID_A, f, n_pre, 0) == 0 && pending_cbs == 1 && ok_credits == 0);
+
+        uint8_t full[256], sc_tail[] = {0u, 0u, 1u, 0u, 126u};
+        size_t full_len = make_s1_frame(full, 0u, 2u, WATCH_ID, PHONE_ID, PROF, sc_tail, sizeof(sc_tail));
+        size_t pay_len = full_len - 8u;
+        int start_phys = phys_count;
+        size_t off = 0u;
+        unsigned frags = 0u;
+        while (off < pay_len) {
+            size_t take = (pay_len - off > 7u) ? 7u : (pay_len - off);
+            uint8_t mode = (off == 0u) ? 1u : ((off + take == pay_len) ? 3u : 2u);
+            size_t plen = make_raw_piece(f, 1u, mode, full + 6u + off, take);
+            frags++;
+            assert(tx_conn(CID_A, f, plen, 0) == 0);
+            while (pending_cbs > 0) {
+                pending_cbs--;
+                shim_gatts_indication_sent_cb(CID_A, 0);
+            }
+            off += take;
+        }
+        assert(ok_credits == (int)(1u + frags) && err_credits == 0);
+        uint8_t joined[256];
+        size_t jlen = 0u;
+        for (int i = start_phys; i < phys_count; ++i) {
+            assert(phys_handles[i] == BB_TX);
+            size_t chunk = phys_lens[i] - 8u;
+            memcpy(joined + jlen, phys_wires[i] + 6u, chunk);
+            jlen += chunk;
+        }
+        assert(jlen == pay_len && memcmp(joined, full + 6u, pay_len) == 0);
+        assert(gw_bb15_br_has_session(&g_bb15_bridge, CID_A, 126u, gw_monotonic_ms_now()) == 1);
+    }
+
+    puts("[PASS] R3 callback settlement, late ST guard, and per-conn isolation OK");
+    return 0;
+}
+''', encoding="utf-8")
+
+    exe = tmp_path / "r3bt"
+    cflags = [gcc, "-std=gnu11", "-no-pie", "-rdynamic", "-pthread"]
+    probe32 = subprocess.run([gcc, "-m32", "-x", "c", "-", "-o", str(tmp_path / "p32")],
+                             input="int main(void){return 0;}\n", text=True, capture_output=True)
+    if probe32.returncode == 0:
+        cflags.append("-m32")
+    subprocess.run(cflags + ["-I", str(tmp_path), "-I", str(shim.parent), str(drv), "-ldl", "-o", str(exe)],
+                   check=True, capture_output=True, text=True)
+    out = subprocess.run([str(exe)], check=True, capture_output=True, text=True, timeout=15).stdout
+    assert "[PASS] R3 callback settlement" in out
+
+    # 5. P2-03: Compile generated SELinux CIL + filecon with secilc if available on host
+    secilc = shutil.which("secilc")
+    if secilc:
+        sel_spec = importlib.util.spec_from_file_location("gen_sel_r3", PORT_DIR / "selinux" / "generate_202504_bridge.py")
+        gen_sel = importlib.util.module_from_spec(sel_spec)
+        sel_spec.loader.exec_module(gen_sel)
+        s_in = tmp_path / "secilc_in"
+        v_dir = s_in / "vendor"
+        o_dir = s_in / "odm"
+        s_out = tmp_path / "secilc_out"
+        v_dir.mkdir(parents=True)
+        o_dir.mkdir(parents=True)
+        base_cil = s_in / "plat_sepolicy.cil"
+        base_cil.write_text(
+            "(handleunknown allow)\n(mls true)\n"
+            "(sid kernel)\n(sid security)\n(sid unlabeled)\n"
+            "(sidorder (kernel security unlabeled))\n"
+            "(class file (create read write open getattr setattr unlink rename append execute entrypoint watch ioctl map))\n"
+            "(class dir (create read write add_name remove_name rmdir search open getattr setattr))\n"
+            "(class chr_file (ioctl read write open getattr map))\n"
+            "(class lnk_file (read getattr))\n"
+            "(class fifo_file (read write getattr))\n"
+            "(class sock_file (write))\n"
+            "(class fd (use))\n"
+            "(class tcp_socket (create ioctl read write getattr setattr lock append bind connect listen accept getopt setopt shutdown name_bind node_bind))\n"
+            "(class udp_socket (create ioctl read write getattr setattr bind connect getopt setopt shutdown name_bind node_bind))\n"
+            "(class unix_dgram_socket (create ioctl read write getattr setattr bind connect getopt setopt shutdown sendto))\n"
+            "(class unix_stream_socket (read write getattr getopt setopt connectto))\n"
+            "(class netlink_generic_socket (create bind getattr setopt read write))\n"
+            "(class netlink_kobject_uevent_socket (create bind getattr setopt read))\n"
+            "(class binder (call transfer))\n"
+            "(class service_manager (add find list))\n"
+            "(class hwservice_manager (add find))\n"
+            "(class property_service (set))\n"
+            "(class process (fork sigchld transition rlimitinh siginh noatsecure getattr))\n"
+            "(class capability (sys_admin sys_nice dac_override dac_read_search net_admin net_raw))\n"
+            "(class capability2 (block_suspend wake_alarm))\n"
+            "(classorder (file dir chr_file lnk_file fifo_file sock_file fd tcp_socket udp_socket unix_dgram_socket "
+            "unix_stream_socket netlink_generic_socket netlink_kobject_uevent_socket binder "
+            "service_manager hwservice_manager property_service process capability capability2))\n"
+            "(sensitivity s0)\n(sensitivityorder (s0))\n"
+            "(role r)\n(role object_r)\n"
+            "(user u)\n(userrole u r)\n(userrole u object_r)\n"
+            "(userlevel u (s0))\n(userrange u ((s0) (s0)))\n"
+            "(type kernel_t)\n(roletype r kernel_t)\n(roletype object_r kernel_t)\n"
+            + "".join(f"(typeattribute {a})\n" for a in (
+                "domain", "file_type", "exec_type", "system_file_type", "mlstrustedsubject",
+                "binder_in_vendor_violators", "coredomain", "appdomain", "dev_type",
+            ))
+            + "".join(f"(type {t})\n(roletype r {t})\n(roletype object_r {t})\n" for t in (
+                "init", "servicemanager", "hwservicemanager", "surfaceflinger",
+                "hal_graphics_allocator_default", "vold", "system_server", "bootanim",
+                "gpu_device", "graphics_device", "device", "sysfs", "cache_file",
+                "hal_graphics_allocator_hwservice", "hal_graphics_composer_hwservice",
+                "hal_keymaster_hwservice", "hal_health_hwservice", "hidl_base_hwservice",
+                "default_android_service", "adbd", "port", "node", "adb_keys_file",
+                "system_data_file", "hal_sensors_hwservice", "hal_audio_hwservice",
+                "hal_wifi_hwservice", "hal_wifi_supplicant_hwservice", "hal_light_hwservice",
+                "hal_gatekeeper_hwservice", "hal_nfc_hwservice", "hal_thermal_hwservice",
+                "ctl_start_prop", "ctl_default_prop", "property_socket", "bluetooth",
+            ))
+            + "(sidcontext kernel (u r kernel_t ((s0) (s0))))\n"
+            "(sidcontext security (u object_r kernel_t ((s0) (s0))))\n"
+            "(sidcontext unlabeled (u object_r kernel_t ((s0) (s0))))\n",
+            encoding="utf-8",
+        )
+        (v_dir / "plat_pub_versioned.cil").write_text("", encoding="utf-8")
+        (v_dir / "vendor_sepolicy.cil").write_text("", encoding="utf-8")
+        _, bridge_cil = gen_sel.generate_bridge(
+            base_cil, s_in / "sext.cil", s_in / "prod.cil",
+            v_dir, o_dir, s_out, permissive_bringup=False,
+        )
+        fc_cil = s_in / "fc.cil"
+        fc_cil.write_text(
+            '(filecon "/dev/.oww251_display_off" file (u object_r gw_oww251_display_state ((s0) (s0))))\n',
+            encoding="utf-8",
+        )
+        pol_out = tmp_path / "policy.30"
+        fctx_out = tmp_path / "file_contexts"
+        res = subprocess.run(
+            [secilc, "-M", "true", "-c", "30", "-o", str(pol_out), "-f", str(fctx_out),
+             str(base_cil), str(bridge_cil), str(fc_cil)],
+            capture_output=True, text=True,
+        )
+        assert res.returncode == 0, f"secilc failed:\n{res.stderr}\n{res.stdout}"

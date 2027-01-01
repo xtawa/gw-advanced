@@ -1324,7 +1324,8 @@ public:
         }
     }
 
-    void writeDisplayStateSideEffects(bool displayOn) {
+    // Kept separate from power side effects: reasserting OFF may need only the marker.
+    void ensureDisplayGuardLocked(bool displayOn) {
         if (mSelfTestMock) return;
         const int want = displayOn ? 1 : 0;
         if (mLastWrittenDisplayState != want) {
@@ -1375,11 +1376,7 @@ public:
                           errno, strerror(errno));
                 }
             }
-            {
-                /* Inform Samsung sec-battery driver of real LCD state (harmless on BZF4). */
-                std::ofstream lcd("/sys/class/power_supply/battery/lcd");
-                if (lcd) lcd << (displayOn ? "1" : "0");
-            }
+
             if (guardOk) {
                 mLastWrittenDisplayState = want;
             } else {
@@ -1388,6 +1385,15 @@ public:
                 mLastWrittenDisplayState = -1;
             }
         }
+    }
+
+    void writeDisplayStateSideEffects(bool displayOn) {
+        if (mSelfTestMock) return;
+        if (mLastWrittenDisplayState != (displayOn ? 1 : 0)) {
+            std::ofstream lcd("/sys/class/power_supply/battery/lcd");
+            if (lcd) lcd << (displayOn ? "1" : "0");
+        }
+        ensureDisplayGuardLocked(displayOn);
         /* Do NOT write /sys/class/sec/tsp/input/enabled here: Samsung exynos-drm's
          * kernel panel notifier already suspends/resumes ZTM730 on CRTC blank/unblank,
          * and a second userspace write triggers a duplicate 100ms baseline reset right
@@ -1413,7 +1419,10 @@ public:
             ALOGW("Display OFF unavailable: no DRM fd");
             return false;
         }
-        if (alreadyRequested && mPowerOffConfirmed) return true;
+        if (alreadyRequested && mPowerOffConfirmed) {
+            ensureDisplayGuardLocked(false);
+            return true;
+        }
         writeDisplayStateSideEffects(false);
         if (!alreadyRequested && !mBacklightTargets.dozing) {
             const int curBl = readBacklight();
