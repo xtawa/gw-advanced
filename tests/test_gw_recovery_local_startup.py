@@ -161,8 +161,8 @@ class LocalPowerInit(unittest.TestCase):
         self.assertTrue({"disabled", "oneshot"} <= c.services["gw_ui"][1])
         content = LEGACY_LAUNCHER.read_text(encoding="utf-8")
         self.assertNotRegex(content, r"(?m)^[^\n#]*ctl\.start\s+gw_powerd\b")
-        self.assertEqual(len(re.findall(r"(?m)^setprop ctl\.start gw_ui\b", content)), 1)
-        self.assertEqual(len(re.findall(r"(?m)^if ! setprop ctl\.stop recovery;", content)), 1)
+        self.assertEqual(len(re.findall(r"(?m)^[ \t]*setprop ctl\.start gw_ui\b", content)), 1)
+        self.assertEqual(len(re.findall(r"(?m)^[ \t]*if ! setprop ctl\.stop recovery;", content)), 1)
         self.assertFalse(any(cmd[:2] in (["start", "gw_ui"], ["stop", "recovery"])
                              for group in c.actions.values() for cmd in group))
 
