@@ -459,8 +459,9 @@ def generate_bridge(
                 lines.append(f"(allow {lm_dom} linearmotor_service (service_manager (find)))")
     if "dmabuf_system_heap_device" in all_known_types:
         # Defense-in-depth for Exynos Mali-G68 gralloc4 import_exynos_ion_handles() on Linux 6.1
-        # (fixes RenderThread SIGSEGV in permissioncontroller_app, radio, and all app domains).
+        # (fixes RenderThread SIGSEGV in permissioncontroller_app, radio, engineermode_app, and all app domains).
         for heap_dom in ("permissioncontroller_app", "radio", "platform_app", "priv_app", "system_app",
+                         "engineermode_app",
                          "untrusted_app", "untrusted_app_29", "untrusted_app_27", "untrusted_app_25",
                          "isolated_app", "mediaprovider_app", "network_stack", "bluetooth", "nfc",
                          "surfaceflinger", "system_server", "bootanim", "mediacodec", "gw_oww251_bridge"):
@@ -584,6 +585,9 @@ def generate_bridge(
     if "bluetooth" in all_known_types:
         lines.append("(allow bluetooth gw_oww251_bridge (unix_dgram_socket (sendto)))")
         lines.append("(allow gw_oww251_bridge bluetooth (unix_dgram_socket (sendto)))")
+        if "device" in all_known_types:
+            # Allow libbluetooth_shim.c to read /dev/.oww251_display_off (0644) for BLE adv profile selection.
+            lines.append("(allow bluetooth device (file (read open getattr)))")
 
     # Direct Stage-2 HAL IPC (bluetooth@1.0, gnss@2.1, vibrator AIDL, power AIDL, audio FMQ FD sharing)
     if "system_server" in all_known_types and "hal_power_service" in all_known_types:
@@ -612,7 +616,7 @@ def generate_bridge(
         lines.append("(allow system_server gw_oww251_bridge (unix_stream_socket (read write getattr getopt setopt)))")
     if "settings_service" in all_known_types:
         lines.append("(allow gw_oww251_bridge settings_service (service_manager (find)))")
-    for app_dom in ("system_app", "platform_app", "priv_app", "untrusted_app",
+    for app_dom in ("system_app", "platform_app", "priv_app", "engineermode_app", "untrusted_app",
                     "untrusted_app_29", "untrusted_app_27", "untrusted_app_25"):
         if app_dom in all_known_types:
             if app_dom in ("system_app", "platform_app", "priv_app"):

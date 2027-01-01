@@ -352,13 +352,35 @@ const char* activeDisplayOffGuardPath() {
     return (ov && ov[0] != '\0') ? ov : kDisplayOffGuardPath;
 }
 
+static std::atomic<int> gLastKnownDisplayOff{-1};
+
 bool isDisplayOffGuardActive() {
-    int fd = open(activeDisplayOffGuardPath(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
-    char ch = '0';
-    ssize_t nr = read(fd, &ch, 1);
+    int fd = -1;
+    do {
+        fd = open(activeDisplayOffGuardPath(), O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            gLastKnownDisplayOff.store(0, std::memory_order_release);
+            return false;
+        }
+        const int last = gLastKnownDisplayOff.load(std::memory_order_acquire);
+        return (last == 1);
+    }
+    char ch = '\0';
+    ssize_t nr = -1;
+    do {
+        nr = read(fd, &ch, 1);
+    } while (nr < 0 && errno == EINTR);
     close(fd);
-    return (nr == 1 && ch == '1');
+    if (nr == 1 && (ch == '0' || ch == '1')) {
+        const int val = (ch == '1') ? 1 : 0;
+        gLastKnownDisplayOff.store(val, std::memory_order_release);
+        return (val == 1);
+    }
+    // Preserve last valid display state across transient empty/short reads.
+    const int last = gLastKnownDisplayOff.load(std::memory_order_acquire);
+    return (last == 1);
 }
 
 // Zero-polling, zero-spurious-wakeup inotify watcher for /dev/.oww251_display_off.
@@ -6400,9 +6422,9 @@ public:
             ALOGI("Started zero-idle-wakeup Watchface screen-off timeout monitor");
             DisplayOffWatcher dispWatch;
 
-            auto notifyBtShimDisplayState = [](bool displayOff) {
+            auto notifyBtShimDisplayState = [](bool displayOff) -> bool {
                 int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-                if (fd < 0) return;
+                if (fd < 0) return false;
                 struct sockaddr_un addr{};
                 addr.sun_family = AF_UNIX;
                 const size_t nlen = std::strlen(kOafDmBridgeSocketName);
@@ -6410,8 +6432,13 @@ public:
                 std::memcpy(addr.sun_path + 1, kOafDmBridgeSocketName, nlen);
                 const socklen_t alen = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + 1u + nlen);
                 const uint8_t pkt[5] = {'G', 'W', 'D', 'P', static_cast<uint8_t>(displayOff ? 1u : 0u)};
-                (void)sendto(fd, pkt, sizeof(pkt), MSG_NOSIGNAL, reinterpret_cast<const struct sockaddr*>(&addr), alen);
+                ssize_t sent = -1;
+                do {
+                    sent = sendto(fd, pkt, sizeof(pkt), MSG_NOSIGNAL,
+                                  reinterpret_cast<const struct sockaddr*>(&addr), alen);
+                } while (sent < 0 && errno == EINTR);
                 close(fd);
+                return (sent == static_cast<ssize_t>(sizeof(pkt)));
             };
 
             std::vector<int> inputFds;
@@ -6441,7 +6468,36 @@ public:
             int64_t lastTimeoutReadMs = 0;
             int64_t cachedTimeoutMs = 15000LL;
             int64_t idleCheckIntervalMs = cachedTimeoutMs;
-            bool wasDisplayOff = true;
+            bool wasDisplayOff = isDisplayOffGuardActive();
+            int btDeliveredState = -1;
+            int btPendingState = -1;
+            int btRetryLeft = 0;
+            auto syncBtShimDisplayState = [&](bool displayOff, bool forceTransition) {
+                const int want = displayOff ? 1 : 0;
+                if (forceTransition) {
+                    /* Invalidate prior acknowledgement so a failed forced transition is always
+                     * retried even if btDeliveredState previously matched want. */
+                    btDeliveredState = -1;
+                }
+                if (forceTransition || btDeliveredState != want || btPendingState == want) {
+                    if (notifyBtShimDisplayState(displayOff)) {
+                        btDeliveredState = want;
+                        btPendingState = -1;
+                        btRetryLeft = 0;
+                    } else {
+                        btPendingState = want;
+                        if (forceTransition) {
+                            btRetryLeft = 4;
+                        }
+                    }
+                }
+            };
+            // Publish initial display state exactly once from the same authoritative sample.
+            syncBtShimDisplayState(wasDisplayOff, true);
+            if (!wasDisplayOff) {
+                openInputs();
+                lastInputMs = monotonicMs();
+            }
 
             for (;;) {
                 dispWatch.ensureWatch();
@@ -6450,18 +6506,23 @@ public:
                         closeInputs();
                         wasDisplayOff = true;
                         // Immediately downshift any in-flight FAST_60S BLE adv burst to LOW_POWER.
-                        notifyBtShimDisplayState(true);
+                        syncBtShimDisplayState(true, true);
                         // Immediately notify SensorHubBridge so any lingering foreground UI
                         // optical/temp/baro sensor disables right away on screen-off.
                         self->wakeSensorLooper();
+                    } else if (btPendingState == 1 && btRetryLeft > 0) {
+                        --btRetryLeft;
+                        syncBtShimDisplayState(true, false);
                     }
-                    // Block with ZERO CPU wakeups (-1 infinite poll) until composer_drm_bridge updates /dev/.oww251_display_off.
+                    // Block with ZERO CPU wakeups (-1 infinite poll) once GWDP is delivered;
+                    // bounded 1500 ms retry window only when BT listener was restarting.
                     const int ifd = dispWatch.fd();
                     if (ifd >= 0) {
                         dispWatch.ensureWatch();
                         if (!isDisplayOffGuardActive()) continue;
                         struct pollfd pfd{ifd, POLLIN, 0};
-                        int rc = poll(&pfd, 1, -1);
+                        const int waitMs = (btPendingState == 1 && btRetryLeft > 0) ? 1500 : -1;
+                        int rc = poll(&pfd, 1, waitMs);
                         if (rc > 0 && (pfd.revents & POLLIN)) {
                             (void)dispWatch.drainAndRefresh();
                         }
@@ -6473,12 +6534,20 @@ public:
 
                 if (wasDisplayOff) {
                     wasDisplayOff = false;
+                    // Upshift LOW_POWER BLE adv -> FAST_60S (or recover dead adv) when screen wakes.
+                    syncBtShimDisplayState(false, true);
                     openInputs();
                     lastInputMs = monotonicMs();
                     lastTimeoutReadMs = 0;
                     idleCheckIntervalMs = cachedTimeoutMs;
-                } else if (inputFds.empty()) {
-                    openInputs();
+                } else {
+                    if (btPendingState == 0 && btRetryLeft > 0) {
+                        --btRetryLeft;
+                        syncBtShimDisplayState(false, false);
+                    }
+                    if (inputFds.empty()) {
+                        openInputs();
+                    }
                 }
 
                 const int64_t nowMs = monotonicMs();
@@ -6508,7 +6577,10 @@ public:
                     if (ifd >= 0) {
                         pfds.push_back(pollfd{ifd, POLLIN, 0});
                     }
-                    const int waitMs = static_cast<int>(std::min<int64_t>(idleCheckIntervalMs - elapsedMs, 60000LL));
+                    int waitMs = static_cast<int>(std::min<int64_t>(idleCheckIntervalMs - elapsedMs, 60000LL));
+                    if (btPendingState == 0 && btRetryLeft > 0 && waitMs > 1500) {
+                        waitMs = 1500;
+                    }
                     const int prc = pfds.empty()
                         ? 0
                         : poll(pfds.data(), static_cast<nfds_t>(pfds.size()), waitMs);

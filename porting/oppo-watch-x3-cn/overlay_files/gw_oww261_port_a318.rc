@@ -68,6 +68,16 @@ service iorapd /system/bin/true
     oneshot
     seclabel u:r:gw_oww251_bridge:s0
 
+# Pre-empt /vendor/etc/init/init.gps.rc's airoha.anld-1-0: Android 11 init overwrites
+# consecutive `capabilities` lines instead of merging them, dropping BLOCK_SUSPEND when
+# followed by `capabilities WAKE_ALARM` (causing ANLD [WAKELOCK] acquire/release errors).
+service airoha.anld-1-0 /vendor/bin/hw/anld.sh
+    class main
+    user gps
+    group gps inet sdcard_r sdcard_rw misc system wakelock
+    socket app_anld stream 660 gps system
+    capabilities BLOCK_SUSPEND WAKE_ALARM
+
 # -----------------------------------------------------------------------------
 # 2. Stage-1 Native ARM32 HAL Bridges (Boot + Display)
 # -----------------------------------------------------------------------------

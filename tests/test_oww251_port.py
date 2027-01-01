@@ -3642,22 +3642,22 @@ def test_x3_oww261_a318_v044_overnight_power_and_sensor_gating(tmp_path: Path) -
     b_slice = bt_src[b_start:b_end]
     b_harness = tmp_path / "test_v044_ble_adv.c"
     b_harness.write_text(
-        "#include <assert.h>\n#include <stdint.h>\n#include <stdio.h>\n\n"
+        "#include <assert.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n\n"
         + b_slice
         + "\n\nint main(void) {\n"
         "    gw_bb15_adv_profile_t fast = gw_choose_bb15_adv_profile(0, 0);\n"
         "    assert(!fast.is_low_power && fast.min_interval == 160u && fast.max_interval == 210u && fast.tx_power == 1 && fast.duration_10ms == 6000u);\n"
         "    gw_bb15_adv_profile_t after_to = gw_choose_bb15_adv_profile(0, 1);\n"
-        "    assert(after_to.is_low_power && after_to.min_interval == 1600u && after_to.max_interval == 1680u && after_to.tx_power == -7 && after_to.duration_10ms == 0u);\n"
+        "    assert(after_to.is_low_power && after_to.min_interval == 1364u && after_to.max_interval == 1364u && after_to.tx_power == 0 && after_to.duration_10ms == 0u);\n"
         "    gw_bb15_adv_profile_t scr_off = gw_choose_bb15_adv_profile(1, 0);\n"
-        "    assert(scr_off.is_low_power && scr_off.min_interval == 1600u && scr_off.tx_power == -7 && scr_off.duration_10ms == 0u);\n"
+        "    assert(scr_off.is_low_power && scr_off.min_interval == 1364u && scr_off.max_interval == 1364u && scr_off.tx_power == 0 && scr_off.duration_10ms == 0u);\n"
         "    printf(\"[PASS] v0.4.4 BLE two-phase adv profile OK\\n\");\n"
         "    return 0;\n"
         "}\n",
         encoding="utf-8",
     )
     b_exe = tmp_path / "test_v044_ble_adv"
-    r3 = subprocess.run([gcc, "-std=c11", "-Wall", "-Wextra", "-Werror", str(b_harness), "-o", str(b_exe)], capture_output=True, text=True)
+    r3 = subprocess.run([gcc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(b_harness), "-o", str(b_exe)], capture_output=True, text=True)
     assert r3.returncode == 0, f"ble adv host test compile failed:\n{r3.stderr}"
     r3_run = subprocess.run([str(b_exe)], capture_output=True, text=True, check=True)
     assert "[PASS] v0.4.4 BLE two-phase adv profile OK" in r3_run.stdout
@@ -7228,7 +7228,7 @@ def test_x3_oww261_a318_v050_power_charging_thermal_optimization(tmp_path: Path)
     assert poff_blk.index("if (alreadyRequested && mPowerOffConfirmed) return true;") < poff_blk.rindex("writeDisplayStateSideEffects(false);")
 
     dcc_src = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
-    assert "notifyBtShimDisplayState(true);" in dcc_src
+    assert "syncBtShimDisplayState(true, true);" in dcc_src and "notifyBtShimDisplayState(displayOff)" in dcc_src
     pre_oobe_blk = dcc_src[dcc_src.index("DisplayOffWatcher preOobeDispWatch;"):dcc_src.index("OOBE watchdog: user_setup_complete=1")]
     assert pre_oobe_blk.index("preOobeDispWatch.ensureWatch();") < pre_oobe_blk.index("if (!isDisplayOffGuardActive()) continue;")
     assert "lastMonitorMs" in dcc_src
@@ -7769,3 +7769,593 @@ def test_v051_real_watch_power_and_charging_fixes(tmp_path: Path) -> None:
     assert rwpc.returncode == 0, f"v0.5.1 WPC ADT compile failed:\n{rwpc.stderr}"
     wpc_out = subprocess.run([str(wpc_exe)], capture_output=True, text=True, check=True).stdout
     assert "[PASS] v0.5.1 WPC ADT" in wpc_out
+
+
+def test_v052_oaf_bb15_bridge_ble_reconnect_engmode_gnss(tmp_path):
+    """Verify generic post-handoff 0000bb15<->HeyAccessory OAF bridge (exclusive session ownership,
+    fragment reassembly, two-phase TX commit, versioned MCU pinning, capacity limits), BLE adv
+    state reducer (screen-off disconnect -> wake upshift, in-flight reconcile, stale timeout guard),
+    checked/non-truncating display_off guard, generated SELinux policy, and parsed airoha.anld-1-0."""
+    import re, shutil, subprocess
+
+    # 1. Structural & generated-artifact checks
+    comp_src = (BRIDGES_DIR / "composer_drm_bridge" / "composer_drm_bridge.cpp").read_text(encoding="utf-8")
+    assert "fchmod(gfd, 0644)" in comp_src and "(void)fchmod" not in comp_src
+    assert "pwrite(gfd," in comp_src
+    assert "O_TRUNC" not in comp_src[comp_src.index('open("/dev/.oww251_display_off"'):comp_src.index('open("/dev/.oww251_display_off"') + 240]
+    assert "mLastWrittenDisplayState = -1;" in comp_src
+
+    dcc_src = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    assert "bool wasDisplayOff = isDisplayOffGuardActive();" in dcc_src
+    assert "syncBtShimDisplayState(true, true);" in dcc_src
+    assert "syncBtShimDisplayState(false, true);" in dcc_src
+    assert "gLastKnownDisplayOff" in dcc_src
+    assert "btDeliveredState = -1;" in dcc_src and "btPendingState == want" in dcc_src
+    assert "if (forceTransition) {\n                            btRetryLeft = 4;" in dcc_src
+    assert "btRetryLeft <= 0" not in dcc_src
+
+    # Verify generated SELinux rules directly via generate_202504_bridge.py (real CIL output)
+    import importlib.util
+    sel_spec = importlib.util.spec_from_file_location("gen_sel", PORT_DIR / "selinux" / "generate_202504_bridge.py")
+    gen_sel = importlib.util.module_from_spec(sel_spec)
+    sel_spec.loader.exec_module(gen_sel)
+    sel_in = tmp_path / "sel_in"
+    vend_dir = sel_in / "vendor"
+    odm_dir = sel_in / "odm"
+    sel_out = tmp_path / "sel_out"
+    vend_dir.mkdir(parents=True)
+    odm_dir.mkdir(parents=True)
+    plat_cil = sel_in / "plat_sepolicy.cil"
+    plat_cil.write_text(
+        "(classorder (file dir chr_file service_manager))\n"
+        "(type engineermode_app)\n(type dmabuf_system_heap_device)\n"
+        "(type vendor_default_prop)\n(type default_android_service)\n"
+        "(type linearmotor_service)\n(type bluetooth)\n(type device)\n"
+        "(type system_app)\n(type platform_app)\n(type priv_app)\n",
+        encoding="utf-8",
+    )
+    (vend_dir / "plat_pub_versioned.cil").write_text("", encoding="utf-8")
+    (vend_dir / "vendor_sepolicy.cil").write_text("", encoding="utf-8")
+    _, bridge_cil_path = gen_sel.generate_bridge(
+        plat_cil, sel_in / "sext.cil", sel_in / "prod.cil",
+        vend_dir, odm_dir, sel_out, permissive_bringup=False,
+    )
+    cil = bridge_cil_path.read_text(encoding="utf-8")
+    assert "(allow engineermode_app dmabuf_system_heap_device (chr_file (ioctl read write open getattr map)))" in cil
+    assert "(allow engineermode_app vendor_default_prop (file (read open getattr map)))" in cil
+    assert "(allow engineermode_app default_android_service (service_manager (find)))" in cil
+    assert "(allow engineermode_app linearmotor_service" not in cil
+    assert "(allow engineermode_app gw_oww251_bridge" not in cil
+    assert "(allow bluetooth device (file (read open getattr)))" in cil
+
+    # Parse actual service block in gw_oww261_port_a318.rc for airoha.anld-1-0
+    rc_a318 = (PORT_DIR.parent / "oppo-watch-x3-cn" / "overlay_files" / "gw_oww261_port_a318.rc").read_text(encoding="utf-8")
+    m_anld = re.search(r"(?ms)^service airoha\.anld-1-0 /vendor/bin/hw/anld\.sh\n((?:[ \t]+[^\n]+\n)+)", rc_a318)
+    assert m_anld, "Missing airoha.anld-1-0 service block in gw_oww261_port_a318.rc"
+    anld_body = m_anld.group(1)
+    assert "user gps" in anld_body and "socket app_anld stream 660 gps system" in anld_body
+    cap_lines = [ln.strip() for ln in anld_body.splitlines() if ln.strip().startswith("capabilities ")]
+    assert cap_lines == ["capabilities BLOCK_SUSPEND WAKE_ALARM"], f"Unexpected capability lines: {cap_lines}"
+
+    # 2. Host C11 tests of production OAF bridge & BLE advertising reducer
+    gcc = shutil.which("clang") or shutil.which("gcc")
+    if not gcc:
+        pytest.skip("No host C compiler available")
+
+    bt_src = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
+    # Structural checks for Round-2 & Round-3 runtime concurrency/lifecycle fixes in libbluetooth_shim.c
+    worker_start = bt_src.index("static void* a319_bb15_adv_worker_thread(void* arg) {")
+    worker_end = bt_src.index("static void schedule_a319_bb15_adv_start(const char* reason", worker_start)
+    worker_fn = bt_src[worker_start:worker_end]
+    assert "int recover_missing_cb = 0;" in worker_fn[:240]
+    assert "if (g_a319_adv_in_flight && g_a319_adv_in_flight_gen == task->gen)" in worker_fn
+    assert "!g_rfcomm_ancs_active" in worker_fn
+    assert "if (!prof.is_low_power && task->retry == 0u)" in worker_fn
+    sched_fn = bt_src[worker_end:worker_end + 1400]
+    assert "g_rfcomm_ancs_active" in sched_fn and "preserve_lp" in sched_fn
+    rfcomm_start = bt_src.index("g_rfcomm_ancs_active = 1;")
+    rfcomm_act = bt_src[rfcomm_start:rfcomm_start + 800]
+    assert "g_a319_adv_gen++;" in rfcomm_act and "g_a319_adv_in_flight = 0;" in rfcomm_act
+    assert "g_a319_adv_id = -1;" in rfcomm_act and "out_unreg_adv_id" in rfcomm_act
+    assert 'a319_bb15_adv_unregister_now(unreg_adv_iface, unreg_adv_id, "rfcomm_active")' in bt_src
+    start_inv_start = bt_src.index("static void a319_adv_start_invoke(")
+    start_inv = bt_src[start_inv_start:start_inv_start + 700]
+    assert "(void)gw_read_display_off_flag();" in start_inv
+    disp_flag_start = bt_src.index("static int gw_read_display_off_flag(void) {")
+    disp_flag_fn = bt_src[disp_flag_start:disp_flag_start + 1200]
+    assert "g_display_state_seq" in disp_flag_fn and "g_display_off_cached = val;" in disp_flag_fn
+    assert "maybe_prepare_bb15_sc_reject_locked(" in bt_src and "br_watch_id, br_phone_id, br_prof" in bt_src
+    assert "rx_replay.frames[ri]" in bt_src
+
+    br_start = bt_src.index("/* BEGIN GW_BB15_HOST_TESTABLE_POST_HANDOFF_BRIDGE */")
+    br_end = bt_src.index("/* END GW_BB15_HOST_TESTABLE_POST_HANDOFF_BRIDGE */") + len("/* END GW_BB15_HOST_TESTABLE_POST_HANDOFF_BRIDGE */")
+    adv_start = bt_src.index("/* BEGIN GW_A319_HOST_TESTABLE_BLE_ADV_PROFILE */")
+    adv_end = bt_src.index("/* END GW_A319_HOST_TESTABLE_BLE_ADV_PROFILE */") + len("/* END GW_A319_HOST_TESTABLE_BLE_ADV_PROFILE */")
+
+    harness = tmp_path / "test_v052_oaf_ble.c"
+    harness.write_text(
+        "#include <assert.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n\n"
+        + bt_src[br_start:br_end]
+        + "\n\n"
+        + bt_src[adv_start:adv_end]
+        + r"""
+
+static size_t wrap_frame(uint8_t* out, const uint8_t* body, size_t blen) {
+    out[0] = (uint8_t)((blen >> 8) & 0xffu);
+    out[1] = (uint8_t)(blen & 0xffu);
+    uint16_t hcrc = gw_bb15_br_crc16_arc(out, 2u);
+    out[2] = (uint8_t)((hcrc >> 8) & 0xffu);
+    out[3] = (uint8_t)(hcrc & 0xffu);
+    memcpy(out + 4u, body, blen);
+    uint16_t bcrc = gw_bb15_br_crc16_arc(body, blen);
+    out[4u + blen] = (uint8_t)((bcrc >> 8) & 0xffu);
+    out[5u + blen] = (uint8_t)(bcrc & 0xffu);
+    return blen + 6u;
+}
+
+static size_t make_s1(uint8_t* out, uint8_t frag, uint8_t mtype,
+                      uint16_t a, uint16_t b, const char* prof,
+                      const uint8_t* extra, size_t elen) {
+    uint8_t body[256];
+    size_t pos = 0u;
+    body[pos++] = 0x00u;
+    body[pos++] = (uint8_t)(0x04u | (frag & 0x03u));
+    body[pos++] = mtype;
+    body[pos++] = (uint8_t)((a >> 8) & 0xffu);
+    body[pos++] = (uint8_t)(a & 0xffu);
+    body[pos++] = (uint8_t)((b >> 8) & 0xffu);
+    body[pos++] = (uint8_t)(b & 0xffu);
+    size_t pl = strlen(prof);
+    memcpy(body + pos, prof, pl);
+    pos += pl;
+    body[pos++] = (uint8_t)';';
+    if (extra && elen > 0u) {
+        memcpy(body + pos, extra, elen);
+        pos += elen;
+    }
+    return wrap_frame(out, body, pos);
+}
+
+static size_t make_s1_raw(uint8_t* out, uint8_t frag, const uint8_t* pl, size_t plen) {
+    uint8_t body[256];
+    body[0] = 0x00u;
+    body[1] = (uint8_t)(0x04u | (frag & 0x03u));
+    if (pl && plen > 0u) memcpy(body + 2u, pl, plen);
+    return wrap_frame(out, body, 2u + plen);
+}
+
+static size_t make_data(uint8_t* out, uint16_t sess, uint8_t frag, int is_ctrl, const uint8_t* pl, size_t plen) {
+    uint8_t body[256];
+    body[0] = (uint8_t)(((sess >> 6) & 0x0Fu) | (is_ctrl ? 0x10u : 0x00u));
+    body[1] = (uint8_t)(((sess & 0x3Fu) << 2) | (frag & 0x03u));
+    if (pl && plen > 0u) memcpy(body + 2u, pl, plen);
+    return wrap_frame(out, body, 2u + plen);
+}
+
+int main(void) {
+    gw_bb15_bridge_state_t st;
+    memset(&st, 0, sizeof(st));
+
+    uint8_t f[256];
+    char prof[GW_BB15_BRIDGE_PROFILE_CAP];
+    uint16_t sid = 0u, wid_out = 0u, pid_out = 0u;
+    uint8_t mtype = 0u;
+    gw_bb15_rx_replay_t replay;
+    gw_bb15_tx_plan_t plan;
+    int64_t t = 1000LL;
+
+    /* 1. Pinned MCU channels (including :version and 2-suffix aliases) stay SC_REJECT;
+     *    unrelated sub-profiles like wear:health.game forward cleanly. */
+    const char* pinned[] = {
+        "wear:devicemanager", "wear:devicemanager2", "wear:devicemanager:1.0",
+        "wear:health", "wear:health2", "wear:health:1.0", "wear:health2:1.0",
+        "wear:sports", "wear:sports:1.0", "wear:oobe"
+    };
+    for (size_t i = 0; i < sizeof(pinned) / sizeof(pinned[0]); ++i) {
+        size_t n = make_s1(f, 0u, 1u, 5097u, 12999u, pinned[i], NULL, 0u);
+        assert(gw_bb15_bridge_on_rx(&st, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_SC_REJECT);
+        assert(wid_out == 5097u && pid_out == 12999u && strcmp(prof, pinned[i]) == 0);
+    }
+    size_t ng = make_s1(f, 0u, 1u, 36729u, 9999u, "wear:health.game", NULL, 0u);
+    assert(gw_bb15_bridge_on_rx(&st, 5, f, ng, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_FORWARD_AA15);
+    gw_bb15_bridge_reset(&st, 5);
+
+    /* 2. Full lifecycle: SC req -> AppAuth req/rsp -> failed SC rsp (no phantom route) ->
+     *    fragmented SC rsp (installs 3 sessions) -> data/ACK -> exclusive AA15 session reuse! */
+    size_t n = make_s1(f, 0u, 1u, 48837u, 10395u, "wear:schoolmode", NULL, 0u);
+    assert(gw_bb15_bridge_on_rx(&st, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_FORWARD_AA15);
+
+    /* TX AppAuth req (mtype=5) routes to BB15 */
+    n = make_s1(f, 0u, 5u, 10395u, 48837u, "wear:schoolmode", NULL, 0u);
+    gw_bb15_bridge_prepare_tx(&st, 5, f, n, t, &plan);
+    assert(plan.route_to_bb15 == 1 && plan.msg_type == 5u);
+    gw_bb15_bridge_commit_tx(&st, &plan);
+
+    /* Two-phase TX safety: if SC rsp send fails (no commit_tx), session 106 MUST NOT be installed */
+    uint8_t sc_extra[] = {0x00u, 0x00u, 0x03u, 0x00u, 106u, 0x00u, 107u, 0x00u, 108u};
+    n = make_s1(f, 0u, 2u, 10395u, 48837u, "wear:schoolmode", sc_extra, sizeof(sc_extra));
+    gw_bb15_bridge_prepare_tx(&st, 5, f, n, t, &plan);
+    assert(plan.route_to_bb15 == 1 && plan.mut_kind == GW_BB15_TX_MUT_INSTALL_SESSIONS);
+    /* Simulate orig_fn failure -> do NOT call commit_tx */
+    uint8_t chunk[8] = {1,2,3,4,5,6,7,8};
+    n = make_data(f, 106u, 0u, 0, chunk, 4u);
+    assert(gw_bb15_bridge_on_rx(&st, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_SWALLOW);
+
+    /* Fragmented TX SC rsp (frag=1 + frag=3) reassembles and installs sessions 106, 107, 108 */
+    n = make_s1(f, 1u, 2u, 10395u, 48837u, "wear:schoolmode", sc_extra, 3u);
+    gw_bb15_bridge_prepare_tx(&st, 5, f, n, t, &plan);
+    assert(plan.route_to_bb15 == 1);
+    gw_bb15_bridge_commit_tx(&st, &plan);
+    n = make_data(f, 1u, 3u, 0, sc_extra + 3u, sizeof(sc_extra) - 3u);
+    gw_bb15_bridge_prepare_tx(&st, 5, f, n, t, &plan);
+    assert(plan.route_to_bb15 == 1 && plan.mut_kind == GW_BB15_TX_MUT_INSTALL_SESSIONS && plan.sess_count == 3u);
+    gw_bb15_bridge_commit_tx(&st, &plan);
+
+    for (uint16_t s = 106u; s <= 108u; ++s) {
+        n = make_data(f, s, 0u, 0, chunk, 4u);
+        assert(gw_bb15_bridge_on_rx(&st, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_FORWARD_AA15);
+        gw_bb15_bridge_prepare_tx(&st, 5, f, n, t, &plan);
+        assert(plan.route_to_bb15 == 1);
+    }
+
+    /* Interleaved AA15 fragmented TX after BB15 frag=1 MUST NOT inherit BB15 route */
+    n = make_s1(f, 1u, 5u, 10395u, 48837u, "wear:schoolmode", chunk, 4u);
+    gw_bb15_bridge_prepare_tx(&st, 5, f, n, t, &plan);
+    assert(plan.route_to_bb15 == 1);
+    gw_bb15_bridge_commit_tx(&st, &plan);
+    n = make_s1(f, 1u, 5u, 18928u, 62509u, "wear:calendar", chunk, 4u); /* native AA15 */
+    gw_bb15_bridge_prepare_tx(&st, 5, f, n, t, &plan);
+    assert(plan.route_to_bb15 == 0);
+    gw_bb15_bridge_commit_tx(&st, &plan);
+    n = make_data(f, 1u, 3u, 0, chunk, 4u); /* AA15 final frag */
+    gw_bb15_bridge_prepare_tx(&st, 5, f, n, t, &plan);
+    assert(plan.route_to_bb15 == 0);
+    gw_bb15_bridge_commit_tx(&st, &plan);
+
+    /* Exclusive session ownership: unrelated native AA15 TX SC rsp reuses session 106 -> revokes BB15 */
+    uint8_t aa15_sc[] = {0x00u, 0x00u, 0x01u, 0x00u, 106u};
+    n = make_s1(f, 0u, 2u, 18928u, 62509u, "wear:calendar", aa15_sc, sizeof(aa15_sc));
+    gw_bb15_bridge_prepare_tx(&st, 5, f, n, t, &plan);
+    assert(plan.route_to_bb15 == 0 && plan.mut_kind == GW_BB15_TX_MUT_REVOKE_AA15_SESSIONS);
+    gw_bb15_bridge_commit_tx(&st, &plan);
+    n = make_data(f, 106u, 0u, 0, chunk, 4u);
+    gw_bb15_bridge_prepare_tx(&st, 5, f, n, t, &plan);
+    assert(plan.route_to_bb15 == 0); /* 106 now exclusively AA15 */
+    n = make_data(f, 107u, 0u, 0, chunk, 4u);
+    gw_bb15_bridge_prepare_tx(&st, 5, f, n, t, &plan);
+    assert(plan.route_to_bb15 == 1); /* 107 still BB15 */
+
+    /* Fragmented native AA15 RX SC rsp (frag=1 + frag=3) revokes session 108 */
+    uint8_t aa15_rx_sc[] = {0x00u, 0x00u, 0x01u, 0x00u, 108u};
+    n = make_s1(f, 1u, 2u, 62509u, 18928u, "wear:calendar", aa15_rx_sc, 2u);
+    gw_bb15_bridge_on_aa15_rx(&st, 5, f, n, t);
+    n = make_data(f, 1u, 3u, 0, aa15_rx_sc + 2u, sizeof(aa15_rx_sc) - 2u);
+    gw_bb15_bridge_on_aa15_rx(&st, 5, f, n, t);
+    n = make_data(f, 108u, 0u, 0, chunk, 4u);
+    gw_bb15_bridge_prepare_tx(&st, 5, f, n, t, &plan);
+    assert(plan.route_to_bb15 == 0); /* 108 revoked by fragmented AA15 RX SC rsp */
+    n = make_data(f, 107u, 0u, 0, chunk, 4u);
+    gw_bb15_bridge_prepare_tx(&st, 5, f, n, t, &plan);
+    assert(plan.route_to_bb15 == 1); /* 107 untouched */
+
+    /* Round-3 P1-01: Concurrent native AA15 claim during unlocked orig_fn MUST NOT be overwritten by older BB15 commit */
+    {
+        gw_bb15_bridge_state_t st_race;
+        memset(&st_race, 0, sizeof(st_race));
+        n = make_s1(f, 0u, 1u, 48837u, 10395u, "wear:schoolmode", NULL, 0u);
+        assert(gw_bb15_bridge_on_rx(&st_race, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_FORWARD_AA15);
+        uint8_t bb_sc[] = {0x00u, 0x00u, 0x02u, 0x00u, 106u, 0x00u, 107u};
+        n = make_s1(f, 0u, 2u, 10395u, 48837u, "wear:schoolmode", bb_sc, sizeof(bb_sc));
+        gw_bb15_bridge_prepare_tx(&st_race, 5, f, n, t, &plan);
+        assert(plan.route_to_bb15 == 1 && plan.mut_kind == GW_BB15_TX_MUT_INSTALL_SESSIONS);
+        /* While orig_fn is unlocked, native AA15 claims session 106 */
+        uint8_t cal_sc[] = {0x00u, 0x00u, 0x01u, 0x00u, 106u};
+        n = make_s1(f, 0u, 2u, 62509u, 18928u, "wear:calendar", cal_sc, sizeof(cal_sc));
+        gw_bb15_bridge_on_aa15_rx(&st_race, 5, f, n, t);
+        /* Now older BB15 commit runs -> 106 MUST stay native AA15, only 107 installed on BB15 */
+        gw_bb15_bridge_commit_tx(&st_race, &plan);
+        n = make_data(f, 106u, 0u, 0, chunk, 4u);
+        gw_bb15_bridge_prepare_tx(&st_race, 5, f, n, t, &plan);
+        assert(plan.route_to_bb15 == 0);
+        n = make_data(f, 107u, 0u, 0, chunk, 4u);
+        gw_bb15_bridge_prepare_tx(&st_race, 5, f, n, t, &plan);
+        assert(plan.route_to_bb15 == 1);
+    }
+
+    /* Round-3 P1-02: 20-session accepted SC rsp (>16!) installs and revokes ALL 20 sessions via 1024-bit bitmap */
+    {
+        gw_bb15_bridge_state_t st_big;
+        memset(&st_big, 0, sizeof(st_big));
+        n = make_s1(f, 0u, 1u, 48837u, 10395u, "wear:schoolmode", NULL, 0u);
+        assert(gw_bb15_bridge_on_rx(&st_big, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_FORWARD_AA15);
+        uint8_t sc20[3 + 40];
+        sc20[0] = 0x00u; sc20[1] = 0x00u; sc20[2] = 20u;
+        for (uint16_t k = 0; k < 20u; ++k) {
+            uint16_t s = (uint16_t)(300u + k);
+            sc20[3u + 2u * k] = (uint8_t)(s >> 8);
+            sc20[4u + 2u * k] = (uint8_t)(s & 0xffu);
+        }
+        n = make_s1(f, 0u, 2u, 10395u, 48837u, "wear:schoolmode", sc20, sizeof(sc20));
+        gw_bb15_bridge_prepare_tx(&st_big, 5, f, n, t, &plan);
+        assert(plan.route_to_bb15 == 1 && plan.sess_count == 20u);
+        gw_bb15_bridge_commit_tx(&st_big, &plan);
+        /* Verify 19th and 20th sessions (318, 319) are routed */
+        for (uint16_t s = 300u; s < 320u; ++s) {
+            n = make_data(f, s, 0u, 0, chunk, 4u);
+            gw_bb15_bridge_prepare_tx(&st_big, 5, f, n, t, &plan);
+            assert(plan.route_to_bb15 == 1);
+        }
+        /* Native AA15 20-session SC rsp reuses session 319 in slot #20 -> revokes 319 accurately */
+        uint8_t aa20[3 + 40];
+        aa20[0] = 0x00u; aa20[1] = 0x00u; aa20[2] = 20u;
+        for (uint16_t k = 0; k < 19u; ++k) {
+            uint16_t s = (uint16_t)(400u + k);
+            aa20[3u + 2u * k] = (uint8_t)(s >> 8);
+            aa20[4u + 2u * k] = (uint8_t)(s & 0xffu);
+        }
+        aa20[3u + 38u] = (uint8_t)(319u >> 8);
+        aa20[4u + 38u] = (uint8_t)(319u & 0xffu);
+        n = make_s1(f, 0u, 2u, 62509u, 18928u, "wear:calendar", aa20, sizeof(aa20));
+        gw_bb15_bridge_on_aa15_rx(&st_big, 5, f, n, t);
+        n = make_data(f, 319u, 0u, 0, chunk, 4u);
+        gw_bb15_bridge_prepare_tx(&st_big, 5, f, n, t, &plan);
+        assert(plan.route_to_bb15 == 0);
+        n = make_data(f, 318u, 0u, 0, chunk, 4u);
+        gw_bb15_bridge_prepare_tx(&st_big, 5, f, n, t, &plan);
+        assert(plan.route_to_bb15 == 1);
+    }
+
+    /* Round-3 P1-03 & P2-01: Tiny-MTU (23B ATT) RX holds pre-';' frames -> zero unnamed slots,
+     * wear:health.game forwards with replay, pinned wear:devicemanager returns SC_REJECT with full metadata,
+     * and retransmitted fragmented SC req never creates duplicate slots! */
+    {
+        /* (a) Pinned wear:devicemanager split at "wear:de" -> held on frag=1, SC_REJECT with metadata on frag=3 */
+        uint8_t pin_p1[] = {1u, 0x13u, 0xe9u, 0x32u, 0xc7u, 'w','e','a','r',':','d','e'};
+        const char* pin_p2 = "vicemanager;";
+        n = make_s1_raw(f, 1u, pin_p1, sizeof(pin_p1));
+        assert(gw_bb15_bridge_on_rx(&st, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_SWALLOW);
+        assert(replay.count == 0u);
+        n = make_s1_raw(f, 3u, (const uint8_t*)pin_p2, strlen(pin_p2));
+        assert(gw_bb15_bridge_on_rx(&st, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_SC_REJECT);
+        assert(wid_out == 0x13e9u && pid_out == 0x32c7u && strcmp(prof, "wear:devicemanager") == 0);
+
+        /* (b) Non-pinned wear:health.game split at "wear:he" (prefix of pinned wear:health!) -> held then replayed! */
+        uint8_t hg_p1[] = {1u, 0x8fu, 0x79u, 0x27u, 0x0fu, 'w','e','a','r',':','h','e'};
+        const char* hg_p2 = "alth.game;";
+        uint8_t f_hg1[64];
+        size_t n_hg1 = make_s1_raw(f_hg1, 1u, hg_p1, sizeof(hg_p1));
+        assert(gw_bb15_bridge_on_rx(&st, 5, f_hg1, n_hg1, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_SWALLOW);
+        n = make_s1_raw(f, 3u, (const uint8_t*)hg_p2, strlen(hg_p2));
+        assert(gw_bb15_bridge_on_rx(&st, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_FORWARD_AA15);
+        assert(replay.count == 1u && replay.lens[0] == n_hg1 && memcmp(replay.frames[0], f_hg1, n_hg1) == 0);
+        assert(strcmp(prof, "wear:health.game") == 0);
+
+        /* (c) Retransmitted tiny-MTU wear:soundRecorder SC req creates ONE slot (no duplicates -> TX prefix unambiguous) */
+        uint8_t rec_p1[] = {1u, 0x6bu, 0xeau, 0x29u, 0x01u, 'w','e','a','r',':','s','o'};
+        const char* rec_p2 = "undRecorder;";
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            n = make_s1_raw(f, 1u, rec_p1, sizeof(rec_p1));
+            assert(gw_bb15_bridge_on_rx(&st, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_SWALLOW);
+            n = make_s1_raw(f, 3u, (const uint8_t*)rec_p2, strlen(rec_p2));
+            assert(gw_bb15_bridge_on_rx(&st, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_FORWARD_AA15);
+            assert(replay.count == 1u);
+        }
+
+        /* Tiny-MTU TX AppAuth req (mtype=5) split before ';' matches uniquely and routes to BB15 */
+        uint8_t tx_aa1[] = {5u, 0x29u, 0x01u, 0x6bu, 0xeau, 'w','e','a','r',':','s','o'};
+        n = make_s1_raw(f, 1u, tx_aa1, sizeof(tx_aa1));
+        gw_bb15_bridge_prepare_tx(&st, 5, f, n, t, &plan);
+        assert(plan.route_to_bb15 == 1);
+        gw_bb15_bridge_commit_tx(&st, &plan);
+        n = make_s1_raw(f, 3u, (const uint8_t*)rec_p2, strlen(rec_p2));
+        gw_bb15_bridge_prepare_tx(&st, 5, f, n, t, &plan);
+        assert(plan.route_to_bb15 == 1);
+        gw_bb15_bridge_commit_tx(&st, &plan);
+
+        /* Tiny-MTU RX AppAuth rsp (mtype=6) split before ';' buffers and replays cleanly */
+        uint8_t rx_aa1[] = {6u, 0x6bu, 0xeau, 0x29u, 0x01u, 'w','e','a','r',':','s','o'};
+        n = make_s1_raw(f, 1u, rx_aa1, sizeof(rx_aa1));
+        assert(gw_bb15_bridge_on_rx(&st, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_SWALLOW);
+        n = make_s1_raw(f, 3u, (const uint8_t*)rec_p2, strlen(rec_p2));
+        assert(gw_bb15_bridge_on_rx(&st, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_FORWARD_AA15);
+        assert(replay.count == 1u);
+    }
+
+    /* Round-3 P1-04: Fragmented TX crossing initial 30s TTL boundary stays coherent */
+    {
+        gw_bb15_bridge_state_t st_ttl;
+        memset(&st_ttl, 0, sizeof(st_ttl));
+        n = make_s1(f, 0u, 1u, 0x6beau, 0x2901u, "wear:soundRecorder", NULL, 0u);
+        assert(gw_bb15_bridge_on_rx(&st_ttl, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_FORWARD_AA15);
+        /* Expired before frag=1 -> prepare_tx rejects cleanly */
+        uint8_t exp_sc[] = {0x00u, 0x00u, 0x01u, 0x00u, 115u};
+        n = make_s1(f, 0u, 2u, 0x2901u, 0x6beau, "wear:soundRecorder", exp_sc, sizeof(exp_sc));
+        gw_bb15_bridge_prepare_tx(&st_ttl, 5, f, n, t + 31000LL, &plan);
+        assert(plan.route_to_bb15 == 0);
+        /* Valid frag=1 at t+29999 refreshes lifetime -> frag=3 at t+30001 succeeds & installs session 115! */
+        n = make_s1(f, 1u, 2u, 0x2901u, 0x6beau, "wear:soundRecorder", exp_sc, 2u);
+        gw_bb15_bridge_prepare_tx(&st_ttl, 5, f, n, t + 29999LL, &plan);
+        assert(plan.route_to_bb15 == 1);
+        gw_bb15_bridge_commit_tx(&st_ttl, &plan);
+        n = make_data(f, 1u, 3u, 0, exp_sc + 2u, sizeof(exp_sc) - 2u);
+        gw_bb15_bridge_prepare_tx(&st_ttl, 5, f, n, t + 30001LL, &plan);
+        assert(plan.route_to_bb15 == 1 && plan.mut_kind == GW_BB15_TX_MUT_INSTALL_SESSIONS);
+        gw_bb15_bridge_commit_tx(&st_ttl, &plan);
+        n = make_data(f, 115u, 0u, 0, chunk, 4u);
+        assert(gw_bb15_bridge_on_rx(&st_ttl, 5, f, n, t + 30002LL, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_FORWARD_AA15);
+    }
+
+    /* Round-3 P1-05: Stale TX blocked on BOTH (a) reopened closing profile and (b) replaced slot across TX fragments */
+    {
+        gw_bb15_bridge_state_t st_gen;
+        memset(&st_gen, 0, sizeof(st_gen));
+        /* (a) Closing profile reopened while ST rsp is unlocked -> reopened profile survives stale ST commit! */
+        n = make_s1(f, 0u, 1u, 48837u, 10395u, "wear:schoolmode", NULL, 0u);
+        assert(gw_bb15_bridge_on_rx(&st_gen, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_FORWARD_AA15);
+        n = make_s1(f, 0u, 3u, 48837u, 10395u, "wear:schoolmode", NULL, 0u);
+        assert(gw_bb15_bridge_on_rx(&st_gen, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_FORWARD_AA15);
+        uint8_t st_ok0[] = {0x00u};
+        n = make_s1(f, 0u, 4u, 10395u, 48837u, "wear:schoolmode", st_ok0, sizeof(st_ok0));
+        gw_bb15_bridge_prepare_tx(&st_gen, 5, f, n, t, &plan);
+        assert(plan.route_to_bb15 == 1 && plan.mut_kind == GW_BB15_TX_MUT_CLEAR_PROFILE);
+        uint32_t old_gen = plan.profile_slot_gen;
+        /* New SC req reopens wear:schoolmode in same slot -> advances slot_gen */
+        n = make_s1(f, 0u, 1u, 48837u, 10395u, "wear:schoolmode", NULL, 0u);
+        assert(gw_bb15_bridge_on_rx(&st_gen, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_FORWARD_AA15);
+        assert(st_gen.profiles[0].slot_gen != old_gen);
+        /* Stale ST commit MUST NOT delete the reopened profile */
+        gw_bb15_bridge_commit_tx(&st_gen, &plan);
+        assert(st_gen.profiles[0].state == GW_BB15_PF_PENDING);
+
+        /* (b) Fragmented TX bound to gen A -> slot retired & recreated as gen B -> frag=3 fails closed */
+        uint8_t s111[] = {0x00u, 0x00u, 0x01u, 0x00u, 111u};
+        n = make_s1(f, 1u, 2u, 10395u, 48837u, "wear:schoolmode", s111, 2u);
+        gw_bb15_bridge_prepare_tx(&st_gen, 5, f, n, t, &plan);
+        assert(plan.route_to_bb15 == 1);
+        gw_bb15_bridge_commit_tx(&st_gen, &plan);
+        /* Reopen bumps slot_gen to gen B before frag=3 arrives */
+        n = make_s1(f, 0u, 1u, 48837u, 10395u, "wear:schoolmode", NULL, 0u);
+        assert(gw_bb15_bridge_on_rx(&st_gen, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_FORWARD_AA15);
+        n = make_data(f, 1u, 3u, 0, s111 + 2u, sizeof(s111) - 2u);
+        gw_bb15_bridge_prepare_tx(&st_gen, 5, f, n, t, &plan);
+        assert(plan.route_to_bb15 == 0 && plan.mut_kind == GW_BB15_TX_MUT_NONE);
+    }
+
+    /* Round-3 P1-06: Per-connection epoch isolates conn 5 from conn 6 reset AND blocks local CCCD-disable resurrection */
+    {
+        gw_bb15_bridge_state_t st_ep;
+        memset(&st_ep, 0, sizeof(st_ep));
+        n = make_s1(f, 0u, 1u, 48837u, 10395u, "wear:schoolmode", NULL, 0u);
+        assert(gw_bb15_bridge_on_rx(&st_ep, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_FORWARD_AA15);
+        uint8_t s120[] = {0x00u, 0x00u, 0x01u, 0x00u, 120u};
+        n = make_s1(f, 0u, 2u, 10395u, 48837u, "wear:schoolmode", s120, sizeof(s120));
+        gw_bb15_bridge_prepare_tx(&st_ep, 5, f, n, t, &plan);
+        /* Unrelated connection 6 disconnects/resets -> MUST NOT cancel conn 5 commit */
+        gw_bb15_bridge_reset(&st_ep, 6);
+        gw_bb15_bridge_commit_tx(&st_ep, &plan);
+        n = make_data(f, 120u, 0u, 0, chunk, 4u);
+        assert(gw_bb15_bridge_on_rx(&st_ep, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_FORWARD_AA15);
+
+        /* Local conn 5 CCCD disable (reset) while frag=1 is in flight -> commit MUST NOT recreate TX frag state */
+        n = make_s1(f, 1u, 5u, 10395u, 48837u, "wear:schoolmode", chunk, 4u);
+        gw_bb15_bridge_prepare_tx(&st_ep, 5, f, n, t, &plan);
+        gw_bb15_bridge_reset(&st_ep, 5);
+        gw_bb15_bridge_commit_tx(&st_ep, &plan);
+        assert(gw_bb15_br_find_frag(st_ep.tx_frags, 5) == NULL);
+    }
+
+    /* Failed ST rsp preserves closing route for retry; closing expires after 15s */
+    n = make_s1(f, 0u, 3u, 48837u, 10395u, "wear:schoolmode", NULL, 0u);
+    assert(gw_bb15_bridge_on_rx(&st, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_FORWARD_AA15);
+    uint8_t st_ok[] = {0x00u};
+    n = make_s1(f, 0u, 4u, 10395u, 48837u, "wear:schoolmode", st_ok, sizeof(st_ok));
+    gw_bb15_bridge_prepare_tx(&st, 5, f, n, t, &plan);
+    assert(plan.route_to_bb15 == 1 && plan.mut_kind == GW_BB15_TX_MUT_CLEAR_PROFILE);
+    /* Do NOT commit -> retry still routes to BB15 */
+    gw_bb15_bridge_prepare_tx(&st, 5, f, n, t + 1000LL, &plan);
+    assert(plan.route_to_bb15 == 1);
+    /* After 15s closing TTL without ST rsp -> auto-reclaimed */
+    n = make_data(f, 107u, 0u, 0, chunk, 4u);
+    assert(gw_bb15_bridge_on_rx(&st, 5, f, n, t + 16000LL, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_SWALLOW);
+
+    /* Capacity overflow: 32 ESTABLISHED profiles -> 33rd returns SC_REJECT without evicting any */
+    gw_bb15_bridge_reset(&st, -1);
+    for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_PROFILES; ++i) {
+        char pname[32];
+        snprintf(pname, sizeof(pname), "wear:svc_%u", i);
+        uint16_t wid = (uint16_t)(1000u + i);
+        uint16_t pid = (uint16_t)(2000u + i);
+        n = make_s1(f, 0u, 1u, wid, pid, pname, NULL, 0u);
+        assert(gw_bb15_bridge_on_rx(&st, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_FORWARD_AA15);
+        uint16_t sess = (uint16_t)(200u + i);
+        uint8_t ext[] = {0x00u, 0x00u, 0x01u, (uint8_t)(sess >> 8), (uint8_t)(sess & 0xffu)};
+        n = make_s1(f, 0u, 2u, pid, wid, pname, ext, sizeof(ext));
+        gw_bb15_bridge_prepare_tx(&st, 5, f, n, t, &plan);
+        assert(plan.route_to_bb15 == 1);
+        gw_bb15_bridge_commit_tx(&st, &plan);
+    }
+    n = make_s1(f, 0u, 1u, 9999u, 8888u, "wear:svc_overflow", NULL, 0u);
+    assert(gw_bb15_bridge_on_rx(&st, 5, f, n, t, prof, &sid, &mtype, &wid_out, &pid_out, &replay) == GW_BB15_POST_SC_REJECT);
+    n = make_data(f, 200u, 0u, 0, chunk, 4u);
+    gw_bb15_bridge_prepare_tx(&st, 5, f, n, t, &plan);
+    assert(plan.route_to_bb15 == 1); /* First established service intact */
+
+    /* 3. Production BLE advertising reducer regression matrix (Astra P1 #8, #9, #10 + P2 #12) */
+    gw_a319_adv_reducer_t adv;
+    memset(&adv, 0, sizeof(adv));
+    adv.adv_id = -1;
+    adv.gen = 10u;
+
+    /* P1 #8: Disconnect while display OFF -> worker starts LOW_POWER (want_low_power==0!) ->
+     *        start_cb commits active_low_power=1 -> GWDP 0 MUST upshift to FAST_60S! */
+    adv.display_off_known = 1;
+    adv.display_off_cached = 1;
+    adv.want_low_power = 0;
+    adv.in_flight = 1;
+    adv.in_flight_gen = 10u;
+    adv.in_flight_since_ms = 1000LL;
+    gw_bb15_adv_profile_t lp = gw_choose_bb15_adv_profile(1, 0);
+    assert(lp.is_low_power == 1 && lp.min_interval == 1364u && lp.max_interval == 1364u && lp.tx_power == 0);
+    int prev_id = -1;
+    assert(gw_a319_adv_reduce_start_cb(&adv, 10u, 2u, 0u, lp.is_low_power, 0u, 1, 1, 0, 0u, &prev_id) == GW_BLE_ADV_START_OK);
+    assert(adv.adv_id == 2 && adv.active_low_power == 1 && adv.active_gen == 10u);
+    int unreg_id = -1;
+    assert(gw_a319_adv_reduce_display_change(&adv, 0, 2000LL, 1, 1, 1, 0, 0u, &unreg_id) == GW_BLE_ADV_DISPLAY_UPSHIFT);
+    assert(unreg_id == 2 && adv.adv_id == -1 && adv.active_low_power == 0);
+
+    /* P1 #9: Wake arrives while LOW_POWER start is in-flight -> start_cb reconciles to FAST_60S! */
+    adv.gen = 20u;
+    adv.in_flight = 1;
+    adv.in_flight_gen = 20u;
+    adv.in_flight_since_ms = 5000LL;
+    adv.display_off_known = 1;
+    adv.display_off_cached = 1;
+    assert(gw_a319_adv_reduce_display_change(&adv, 0, 5300LL, 1, 1, 1, 0, 0u, &unreg_id) == GW_BLE_ADV_DISPLAY_NOOP);
+    assert(gw_a319_adv_reduce_start_cb(&adv, 20u, 3u, 0u, 1, 0u, 1, 1, 0, 0u, &prev_id) == GW_BLE_ADV_START_RECONCILE_UPSHIFT);
+    assert(adv.adv_id == -1);
+
+    /* P1 #9 opposite race: OFF arrives while FAST_60S start is in-flight -> reconciles to LOW_POWER! */
+    adv.gen = 25u;
+    adv.in_flight = 1;
+    adv.in_flight_gen = 25u;
+    adv.in_flight_since_ms = 6000LL;
+    assert(gw_a319_adv_reduce_display_change(&adv, 1, 6200LL, 1, 1, 1, 0, 0u, &unreg_id) == GW_BLE_ADV_DISPLAY_NOOP);
+    assert(gw_a319_adv_reduce_start_cb(&adv, 25u, 4u, 0u, 0, 0u, 1, 1, 0, 0u, &prev_id) == GW_BLE_ADV_START_RECONCILE_DOWNSHIFT);
+    assert(adv.adv_id == -1 && adv.want_low_power == 1);
+
+    /* P1 #10: Delayed timeout from gen=40 with reused adv_id=2 MUST NOT clear gen=42 advertiser! */
+    adv.gen = 42u;
+    adv.adv_id = 2;
+    adv.active_gen = 42u;
+    adv.active_low_power = 0;
+    int can_recheck = 0, entered_lp = 0;
+    assert(gw_a319_adv_reduce_timeout_cb(&adv, 40u, 2u, 0x3cu, 1, 1, 1, 0, 0u, &can_recheck, &entered_lp) == 0);
+    assert(adv.adv_id == 2 && adv.active_gen == 42u && can_recheck == 0);
+    /* Matching gen=42 timeout DOES clear & transition to low-power */
+    assert(gw_a319_adv_reduce_timeout_cb(&adv, 42u, 2u, 0x3cu, 1, 1, 1, 0, 0u, &can_recheck, &entered_lp) == 1);
+    assert(adv.adv_id == -1 && can_recheck == 1 && entered_lp == 1 && adv.want_low_power == 1);
+
+    /* Stuck in-flight >= 15s recovers on wake; RFCOMM/BLE-connected stay NOOP */
+    adv.in_flight = 1;
+    adv.in_flight_gen = 50u;
+    adv.in_flight_since_ms = 10000LL;
+    assert(gw_a319_adv_reduce_display_change(&adv, 0, 25000LL, 1, 1, 1, 0, 0u, &unreg_id) == GW_BLE_ADV_DISPLAY_RECOVER);
+    assert(adv.in_flight == 0);
+    assert(gw_a319_adv_reduce_display_change(&adv, 0, 26000LL, 1, 1, 1, 1, 0u, &unreg_id) == GW_BLE_ADV_DISPLAY_NOOP);
+    assert(gw_a319_adv_reduce_display_change(&adv, 0, 26000LL, 1, 1, 1, 0, 1u, &unreg_id) == GW_BLE_ADV_DISPLAY_NOOP);
+
+    printf("[PASS] v0.5.2 post-handoff bb15 OAF bridge + BLE display reconnect OK\n");
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "test_v052_oaf_ble"
+    cflags = [gcc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function"]
+    if "clang" in Path(gcc).name.lower():
+        cflags.append("-Wsometimes-uninitialized")
+    rc = subprocess.run(cflags + [str(harness), "-o", str(exe)],
+                        capture_output=True, text=True)
+    assert rc.returncode == 0, f"v0.5.2 host C11 test compile failed:\n{rc.stderr}"
+    run_out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
+    assert "[PASS] v0.5.2 post-handoff bb15 OAF bridge + BLE display reconnect OK" in run_out

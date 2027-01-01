@@ -55,6 +55,7 @@
 #include <sync/sync.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <xf86drm.h>
@@ -1329,11 +1330,49 @@ public:
         if (mLastWrittenDisplayState != want) {
             bool guardOk = false;
             {
-                std::ofstream guard("/dev/.oww251_display_off", std::ios::trunc);
-                if (guard) {
-                    guard << (displayOn ? "0\n" : "1\n");
-                    guard.flush();
-                    guardOk = guard.good();
+                /* Open without O_TRUNC so inotify watchers never observe an empty intermediate
+                 * file between truncation and write; overwrite fixed 2-byte state at offset 0. */
+                int gfd = -1;
+                do {
+                    gfd = open("/dev/.oww251_display_off",
+                               O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
+                } while (gfd < 0 && errno == EINTR);
+                if (gfd >= 0) {
+                    bool modeOk = true;
+                    struct stat st{};
+                    if (fstat(gfd, &st) != 0 || (st.st_mode & 0777) != 0644) {
+                        int crc = -1;
+                        do {
+                            crc = fchmod(gfd, 0644);
+                        } while (crc < 0 && errno == EINTR);
+                        if (crc != 0) {
+                            modeOk = false;
+                            ALOGW("fchmod(/dev/.oww251_display_off, 0644) failed errno=%d (%s)",
+                                  errno, strerror(errno));
+                        }
+                    }
+                    const char val[2] = {displayOn ? '0' : '1', '\n'};
+                    size_t written = 0;
+                    bool writeOk = true;
+                    while (written < sizeof(val)) {
+                        const ssize_t wn = pwrite(gfd, val + written, sizeof(val) - written,
+                                                  static_cast<off_t>(written));
+                        if (wn > 0) {
+                            written += static_cast<size_t>(wn);
+                        } else if (wn < 0 && errno == EINTR) {
+                            continue;
+                        } else {
+                            writeOk = false;
+                            ALOGW("pwrite(/dev/.oww251_display_off) failed errno=%d (%s)",
+                                  errno, strerror(errno));
+                            break;
+                        }
+                    }
+                    guardOk = modeOk && writeOk;
+                    close(gfd);
+                } else {
+                    ALOGW("open(/dev/.oww251_display_off) failed errno=%d (%s)",
+                          errno, strerror(errno));
                 }
             }
             {
@@ -1343,6 +1382,10 @@ public:
             }
             if (guardOk) {
                 mLastWrittenDisplayState = want;
+            } else {
+                /* Invalidate cached state on any partial/permission failure so the next
+                 * power transition (even back to the previous state) always rewrites and heals. */
+                mLastWrittenDisplayState = -1;
             }
         }
         /* Do NOT write /sys/class/sec/tsp/input/enabled here: Samsung exynos-drm's

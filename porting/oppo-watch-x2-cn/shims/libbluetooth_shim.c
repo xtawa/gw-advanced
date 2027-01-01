@@ -265,9 +265,10 @@ typedef struct {
     uint32_t gen;
     uint32_t retry;
     void (*free_fn)(void*);
+    uint32_t is_low_power;
 } gw_adv_bind_state_t;
 
-_Static_assert(sizeof(gw_adv_bind_state_t) == 28, "gw_adv_bind_state_t size must be 28");
+_Static_assert(sizeof(gw_adv_bind_state_t) == 32, "gw_adv_bind_state_t size must be 32");
 
 typedef void (*libchrome_bind_state_ctor_fn)(void* self, void (*invoke)(void), void (*dtor)(const void*));
 typedef void (*libchrome_cb_dtor_fn)(gw_base_callback_t* self);
@@ -488,10 +489,17 @@ static int g_gatt_ready = 0;
  *   and no BLE GATT client is connected.
  */
 static int g_a319_adv_id = -1;
+static uint32_t g_a319_adv_active_gen = 0;
+static int g_a319_adv_active_low_power = 0;
 static int g_a319_adv_in_flight = 0;
+static uint32_t g_a319_adv_in_flight_gen = 0;
+static int64_t g_a319_adv_in_flight_since_ms = 0;
 static uint32_t g_a319_adv_gen = 0;
 static int g_a319_adv_workers = 0;
 static int g_a319_adv_low_power = 0;
+static int g_display_off_known = 0;
+static int g_display_off_cached = 0;
+static uint32_t g_display_state_seq = 0u;
 static uint32_t g_ble_ind_fail_streak = 0u;
 static int g_ble_ind_fail_conn_id = -1;
 static struct {
@@ -599,6 +607,1286 @@ static gw_bb15_oaf_session_t g_bb15_sessions[GW_MAX_BB15_SESSIONS];
 static int g_bb15_capex_rsp_conn_id = -1;
 static size_t g_bb15_capex_rsp_len = 0;
 static uint8_t g_bb15_capex_rsp_body[GW_MAX_BB15_CAPEX_BODY];
+
+/* BEGIN GW_BB15_HOST_TESTABLE_POST_HANDOFF_BRIDGE */
+/*
+ * Generic post-handoff per-session 0000bb15 <-> HeyAccessory (0000aa15) OAF bridge:
+ *   - Single authoritative oaf_profile_matches() pins wear:devicemanager/health/sports/oobe
+ *     (including :version and 2-suffix aliases like wear:health2:1.0) to 0000aa15.
+ *   - Exclusive per-connection session ownership: 1024-bit session bitmaps cover ALL 10-bit
+ *     OAF session IDs (10..1023) with zero 16-session truncation; per-session ownership
+ *     revisions prevent an older unlocked BB15 TX commit from overriding a newer native AA15
+ *     session claim.
+ *   - Bounded per-connection RX/TX/AA15-RX session-1 fragment reassembly (1024 B) buffers
+ *     undecidable tiny-MTU RX fragments until ';' is observed so classification and upsert
+ *     happen once on the exact profile name (zero unnamed wildcard slots).
+ *   - Two-phase TX prepare/commit guarded by per-connection epoch AND per-slot generation
+ *     (bumped on every allocation or reopen, and bound across TX fragments).
+ *   - Explicit PENDING (30s) / ESTABLISHED / CLOSING (15s) lifecycle states with 32 profiles;
+ *     never evicts ESTABLISHED profiles on capacity overflow.
+ */
+#define GW_BB15_BRIDGE_MAX_PROFILES         32u
+#define GW_BB15_BRIDGE_SESS_WORDS           16u   /* 16 * 64 = 1024 bits (all 10-bit OAF sessions) */
+#define GW_BB15_BRIDGE_PROFILE_CAP          64u
+#define GW_BB15_BRIDGE_MAX_FRAG_CONNS       8u
+#define GW_BB15_BRIDGE_REASM_CAP            1024u
+#define GW_BB15_RX_HOLD_MAX_FRAMES          4u
+#define GW_BB15_RX_HOLD_FRAME_CAP           96u
+#define GW_BB15_BRIDGE_PENDING_TTL_MS       30000LL
+#define GW_BB15_BRIDGE_CLOSING_TTL_MS       15000LL
+
+typedef enum {
+    GW_BB15_POST_SWALLOW = 0,
+    GW_BB15_POST_SC_REJECT = 1,
+    GW_BB15_POST_FORWARD_AA15 = 2
+} gw_bb15_post_rx_action_t;
+
+typedef enum {
+    GW_BB15_PF_UNUSED = 0,
+    GW_BB15_PF_PENDING = 1,
+    GW_BB15_PF_ESTABLISHED = 2,
+    GW_BB15_PF_CLOSING = 3
+} gw_bb15_pf_state_t;
+
+typedef struct {
+    gw_bb15_pf_state_t state;
+    uint32_t slot_gen;
+    int conn_id;
+    uint16_t watch_agent_id;
+    uint16_t phone_agent_id;
+    int64_t state_ts_ms;
+    char profile[GW_BB15_BRIDGE_PROFILE_CAP];
+    uint16_t session_count;
+    uint64_t sess_mask[GW_BB15_BRIDGE_SESS_WORDS];
+} gw_bb15_bridged_profile_t;
+
+typedef struct {
+    int in_use;
+    int conn_id;
+    int decided;
+    int route_to_bb15;
+    int overflow;
+    int bound_profile_idx;
+    uint32_t bound_slot_gen;
+    size_t reasm_len;
+    uint8_t reasm_buf[GW_BB15_BRIDGE_REASM_CAP];
+    /* Tiny-MTU RX hold queue: buffers pre-';' fragments until full profile is known. */
+    uint8_t held_count;
+    uint16_t held_lens[GW_BB15_RX_HOLD_MAX_FRAMES];
+    uint8_t held_frames[GW_BB15_RX_HOLD_MAX_FRAMES][GW_BB15_RX_HOLD_FRAME_CAP];
+} gw_bb15_s1_frag_t;
+
+typedef struct {
+    uint8_t count;
+    uint16_t lens[GW_BB15_RX_HOLD_MAX_FRAMES];
+    uint8_t frames[GW_BB15_RX_HOLD_MAX_FRAMES][GW_BB15_RX_HOLD_FRAME_CAP];
+} gw_bb15_rx_replay_t;
+
+typedef struct {
+    int in_use;
+    int conn_id;
+    uint32_t epoch;
+} gw_bb15_conn_epoch_t;
+
+typedef struct {
+    gw_bb15_bridged_profile_t profiles[GW_BB15_BRIDGE_MAX_PROFILES];
+    gw_bb15_s1_frag_t rx_frags[GW_BB15_BRIDGE_MAX_FRAG_CONNS];
+    gw_bb15_s1_frag_t tx_frags[GW_BB15_BRIDGE_MAX_FRAG_CONNS];
+    gw_bb15_s1_frag_t aa15_rx_frags[GW_BB15_BRIDGE_MAX_FRAG_CONNS];
+    gw_bb15_conn_epoch_t conn_epochs[GW_BB15_BRIDGE_MAX_FRAG_CONNS];
+    uint32_t sess_claim_rev[1024];
+    unsigned frag_cursor;
+    unsigned epoch_cursor;
+    uint32_t next_slot_gen;
+    uint32_t next_conn_epoch;
+    uint32_t global_reset_epoch;
+    uint32_t next_owner_rev;
+} gw_bb15_bridge_state_t;
+
+typedef enum {
+    GW_BB15_TX_MUT_NONE = 0,
+    GW_BB15_TX_MUT_INSTALL_SESSIONS = 1,
+    GW_BB15_TX_MUT_CLEAR_PROFILE = 2,
+    GW_BB15_TX_MUT_MARK_CLOSING = 3,
+    GW_BB15_TX_MUT_REVOKE_AA15_SESSIONS = 4
+} gw_bb15_tx_mut_kind_t;
+
+typedef struct {
+    int route_to_bb15;
+    int conn_id;
+    uint32_t conn_epoch;
+    uint32_t owner_rev;
+    uint16_t sess_id;
+    uint8_t msg_type;
+    char profile[GW_BB15_BRIDGE_PROFILE_CAP];
+    /* Deferred TX fragment state update */
+    int update_tx_frag;
+    int tx_frag_finish;
+    int tx_frag_start;
+    int tx_frag_route_bb15;
+    int tx_frag_decided;
+    int tx_frag_overflow;
+    int touch_profile_ts;
+    size_t tx_frag_chunk_len;
+    uint8_t tx_frag_chunk[GW_BB15_BRIDGE_REASM_CAP];
+    /* Deferred profile/session mutation (committed ONLY after orig_fn == 0) */
+    gw_bb15_tx_mut_kind_t mut_kind;
+    int profile_idx;
+    uint32_t profile_slot_gen;
+    uint16_t sess_count;
+    uint64_t sess_mask[GW_BB15_BRIDGE_SESS_WORDS];
+    int64_t now_ms;
+} gw_bb15_tx_plan_t;
+
+static inline uint16_t gw_bb15_br_read_be16(const uint8_t* p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static inline void gw_bb15_mask_set(uint64_t mask[GW_BB15_BRIDGE_SESS_WORDS], uint16_t sid) {
+    if (sid < 1024u) {
+        mask[sid >> 6] |= (1ULL << (sid & 63u));
+    }
+}
+
+static inline int gw_bb15_mask_test(const uint64_t mask[GW_BB15_BRIDGE_SESS_WORDS], uint16_t sid) {
+    if (sid >= 1024u) {
+        return 0;
+    }
+    return (mask[sid >> 6] & (1ULL << (sid & 63u))) != 0ULL ? 1 : 0;
+}
+
+static uint16_t gw_bb15_mask_count(const uint64_t mask[GW_BB15_BRIDGE_SESS_WORDS]) {
+    uint16_t total = 0u;
+    for (unsigned w = 0; w < GW_BB15_BRIDGE_SESS_WORDS; ++w) {
+        uint64_t v = mask[w];
+        while (v != 0ULL) {
+            v &= (v - 1ULL);
+            total++;
+        }
+    }
+    return total;
+}
+
+static uint32_t gw_bb15_br_next_slot_gen(gw_bb15_bridge_state_t* st) {
+    uint32_t g = ++st->next_slot_gen;
+    if (g == 0u) {
+        g = ++st->next_slot_gen;
+    }
+    return g;
+}
+
+static uint32_t gw_bb15_br_next_conn_epoch(gw_bb15_bridge_state_t* st) {
+    uint32_t e = ++st->next_conn_epoch;
+    if (e == 0u) {
+        e = ++st->next_conn_epoch;
+    }
+    return e;
+}
+
+static uint32_t gw_bb15_br_get_conn_epoch(const gw_bb15_bridge_state_t* st, int conn_id) {
+    if (!st) {
+        return 0u;
+    }
+    for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_FRAG_CONNS; ++i) {
+        if (st->conn_epochs[i].in_use && st->conn_epochs[i].conn_id == conn_id) {
+            return st->conn_epochs[i].epoch;
+        }
+    }
+    return st->global_reset_epoch;
+}
+
+static void gw_bb15_br_bump_conn_epoch(gw_bb15_bridge_state_t* st, int conn_id) {
+    if (!st) {
+        return;
+    }
+    if (conn_id < 0) {
+        st->global_reset_epoch = gw_bb15_br_next_conn_epoch(st);
+        memset(st->conn_epochs, 0, sizeof(st->conn_epochs));
+        st->epoch_cursor = 0u;
+        return;
+    }
+    for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_FRAG_CONNS; ++i) {
+        if (st->conn_epochs[i].in_use && st->conn_epochs[i].conn_id == conn_id) {
+            st->conn_epochs[i].epoch = gw_bb15_br_next_conn_epoch(st);
+            return;
+        }
+    }
+    gw_bb15_conn_epoch_t* slot = NULL;
+    for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_FRAG_CONNS; ++i) {
+        if (!st->conn_epochs[i].in_use) {
+            slot = &st->conn_epochs[i];
+            break;
+        }
+    }
+    if (!slot) {
+        slot = &st->conn_epochs[st->epoch_cursor++ % GW_BB15_BRIDGE_MAX_FRAG_CONNS];
+    }
+    slot->in_use = 1;
+    slot->conn_id = conn_id;
+    slot->epoch = gw_bb15_br_next_conn_epoch(st);
+}
+
+static uint16_t gw_bb15_br_crc16_arc(const uint8_t* data, size_t len) {
+    uint16_t crc = 0x0000u;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= (uint16_t)data[i];
+        for (int b = 0; b < 8; ++b) {
+            if (crc & 0x0001u) {
+                crc = (uint16_t)((crc >> 1) ^ 0xA001u);
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    return crc;
+}
+
+static int oaf_profile_matches(const uint8_t* prof, size_t plen, const char* base) {
+    size_t blen = strlen(base);
+    if (plen < blen || memcmp(prof, base, blen) != 0) {
+        return 0;
+    }
+    if (plen == blen) {
+        return 1;
+    }
+    /* Accept optional version suffix (e.g. "wear:health:1.0"), never ".game" etc. */
+    if (prof[blen] == (uint8_t)':') {
+        return 1;
+    }
+    /* Also accept v2 profile alias ("wear:health2", "wear:health2:1.0", "wear:devicemanager2"). */
+    if (prof[blen] == (uint8_t)'2') {
+        if (plen == blen + 1u || prof[blen + 1u] == (uint8_t)':') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int gw_bb15_br_is_aa15_pinned(const char* prof, size_t plen) {
+    static const char* const kPinned[] = {
+        "wear:devicemanager",
+        "wear:health",
+        "wear:sports",
+        "wear:oobe"
+    };
+    for (size_t i = 0; i < sizeof(kPinned) / sizeof(kPinned[0]); ++i) {
+        if (oaf_profile_matches((const uint8_t*)prof, plen, kPinned[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void gw_bb15_bridge_reset(gw_bb15_bridge_state_t* st, int conn_id) {
+    if (!st) {
+        return;
+    }
+    for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_PROFILES; ++i) {
+        if (st->profiles[i].state != GW_BB15_PF_UNUSED &&
+            (conn_id < 0 || st->profiles[i].conn_id == conn_id)) {
+            memset(&st->profiles[i], 0, sizeof(st->profiles[i]));
+        }
+    }
+    for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_FRAG_CONNS; ++i) {
+        if (st->rx_frags[i].in_use && (conn_id < 0 || st->rx_frags[i].conn_id == conn_id)) {
+            memset(&st->rx_frags[i], 0, sizeof(st->rx_frags[i]));
+        }
+        if (st->tx_frags[i].in_use && (conn_id < 0 || st->tx_frags[i].conn_id == conn_id)) {
+            memset(&st->tx_frags[i], 0, sizeof(st->tx_frags[i]));
+        }
+        if (st->aa15_rx_frags[i].in_use && (conn_id < 0 || st->aa15_rx_frags[i].conn_id == conn_id)) {
+            memset(&st->aa15_rx_frags[i], 0, sizeof(st->aa15_rx_frags[i]));
+        }
+    }
+    if (conn_id < 0) {
+        st->frag_cursor = 0u;
+    }
+    gw_bb15_br_bump_conn_epoch(st, conn_id);
+}
+
+static int gw_bb15_br_is_entry_expired(const gw_bb15_bridged_profile_t* e, int64_t now_ms) {
+    if (!e || e->state == GW_BB15_PF_UNUSED || now_ms <= 0 || e->state_ts_ms <= 0) {
+        return 0;
+    }
+    if (e->state == GW_BB15_PF_PENDING &&
+        (now_ms - e->state_ts_ms) >= GW_BB15_BRIDGE_PENDING_TTL_MS) {
+        return 1;
+    }
+    if (e->state == GW_BB15_PF_CLOSING &&
+        (now_ms - e->state_ts_ms) >= GW_BB15_BRIDGE_CLOSING_TTL_MS) {
+        return 1;
+    }
+    return 0;
+}
+
+static void gw_bb15_br_expire_stale(gw_bb15_bridge_state_t* st, int64_t now_ms, int skip_idx) {
+    if (!st || now_ms <= 0) {
+        return;
+    }
+    for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_PROFILES; ++i) {
+        if ((int)i == skip_idx) {
+            continue;
+        }
+        if (gw_bb15_br_is_entry_expired(&st->profiles[i], now_ms)) {
+            memset(&st->profiles[i], 0, sizeof(st->profiles[i]));
+        }
+    }
+}
+
+static int gw_bb15_br_validate_frame(const uint8_t* buf, size_t total,
+                                     const uint8_t** out_body, uint16_t* out_flen,
+                                     uint16_t* out_sess_id, uint8_t* out_frag,
+                                     int* out_is_ctrl) {
+    if (!buf || total < 8u) {
+        return 0;
+    }
+    uint16_t flen = gw_bb15_br_read_be16(buf);
+    if (flen < 2u || total != (size_t)flen + 6u) {
+        return 0;
+    }
+    if (gw_bb15_br_crc16_arc(buf, 2u) != gw_bb15_br_read_be16(buf + 2u)) {
+        return 0;
+    }
+    const uint8_t* body = buf + 4u;
+    if (gw_bb15_br_crc16_arc(body, flen) != gw_bb15_br_read_be16(buf + 4u + flen)) {
+        return 0;
+    }
+    *out_body = body;
+    *out_flen = flen;
+    *out_sess_id = (uint16_t)((((uint16_t)(body[0] & 0x0Fu)) << 6) |
+                              ((uint16_t)(body[1] & 0xFCu) >> 2));
+    *out_frag = (uint8_t)(body[1] & 0x03u);
+    *out_is_ctrl = ((body[0] & 0x10u) != 0u) ? 1 : 0;
+    return 1;
+}
+
+/* Parse session-1 payload (starting AFTER the 2-byte OAF session header). */
+static int gw_bb15_br_parse_s1_payload(const uint8_t* pl, size_t plen_total,
+                                       uint8_t* out_msg_type,
+                                       uint16_t* out_a, uint16_t* out_b,
+                                       const char** out_prof, size_t* out_plen,
+                                       size_t* out_semi) {
+    if (!pl || plen_total < 7u) {
+        return 0;
+    }
+    uint8_t mtype = pl[0];
+    if (mtype < 1u || mtype > 6u) {
+        return 0;
+    }
+    size_t semi = 0u;
+    for (size_t i = 5u; i < plen_total; ++i) {
+        if (pl[i] == (uint8_t)';') {
+            semi = i;
+            break;
+        }
+    }
+    if (semi <= 5u || (semi - 5u) >= GW_BB15_BRIDGE_PROFILE_CAP) {
+        return 0;
+    }
+    *out_msg_type = mtype;
+    *out_a = gw_bb15_br_read_be16(pl + 1u);
+    *out_b = gw_bb15_br_read_be16(pl + 3u);
+    *out_prof = (const char*)(pl + 5u);
+    *out_plen = semi - 5u;
+    *out_semi = semi;
+    return 1;
+}
+
+static gw_bb15_s1_frag_t* gw_bb15_br_find_frag(gw_bb15_s1_frag_t* arr, int conn_id) {
+    for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_FRAG_CONNS; ++i) {
+        if (arr[i].in_use && arr[i].conn_id == conn_id) {
+            return &arr[i];
+        }
+    }
+    return NULL;
+}
+
+static gw_bb15_s1_frag_t* gw_bb15_br_alloc_frag(gw_bb15_bridge_state_t* st,
+                                                gw_bb15_s1_frag_t* arr, int conn_id) {
+    gw_bb15_s1_frag_t* f = gw_bb15_br_find_frag(arr, conn_id);
+    if (f) {
+        return f;
+    }
+    for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_FRAG_CONNS; ++i) {
+        if (!arr[i].in_use) {
+            f = &arr[i];
+            break;
+        }
+    }
+    if (!f) {
+        f = &arr[st->frag_cursor++ % GW_BB15_BRIDGE_MAX_FRAG_CONNS];
+    }
+    memset(f, 0, sizeof(*f));
+    f->in_use = 1;
+    f->conn_id = conn_id;
+    f->bound_profile_idx = -1;
+    return f;
+}
+
+static int gw_bb15_br_find_profile(const gw_bb15_bridge_state_t* st, int conn_id,
+                                   uint16_t a, uint16_t b,
+                                   const char* prof, size_t plen, int64_t now_ms) {
+    if (plen == 0u) {
+        return -1;
+    }
+    for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_PROFILES; ++i) {
+        const gw_bb15_bridged_profile_t* e = &st->profiles[i];
+        if (e->state == GW_BB15_PF_UNUSED || e->conn_id != conn_id ||
+            gw_bb15_br_is_entry_expired(e, now_ms)) {
+            continue;
+        }
+        int agents_ok = ((e->watch_agent_id == a && e->phone_agent_id == b) ||
+                         (e->watch_agent_id == b && e->phone_agent_id == a));
+        if (agents_ok && strlen(e->profile) == plen && memcmp(e->profile, prof, plen) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+/* Prefix match for tiny-MTU TX frag=1 frames split before ';':
+ * matches uniquely by (conn_id, agents) and non-empty profile prefix (never unnamed wildcards). */
+static int gw_bb15_br_find_profile_prefix(const gw_bb15_bridge_state_t* st, int conn_id,
+                                          uint16_t a, uint16_t b,
+                                          const char* prefix, size_t prefix_len,
+                                          int64_t now_ms) {
+    int match = -1;
+    for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_PROFILES; ++i) {
+        const gw_bb15_bridged_profile_t* e = &st->profiles[i];
+        if (e->state == GW_BB15_PF_UNUSED || e->conn_id != conn_id ||
+            gw_bb15_br_is_entry_expired(e, now_ms)) {
+            continue;
+        }
+        size_t elen = strlen(e->profile);
+        if (elen == 0u) {
+            continue;
+        }
+        int agents_ok = ((e->watch_agent_id == a && e->phone_agent_id == b) ||
+                         (e->watch_agent_id == b && e->phone_agent_id == a));
+        if (!agents_ok) {
+            continue;
+        }
+        if (prefix_len == 0u ||
+            (elen >= prefix_len && memcmp(e->profile, prefix, prefix_len) == 0)) {
+            if (match >= 0) {
+                return -1; /* Ambiguous across multiple entries */
+            }
+            match = (int)i;
+        }
+    }
+    return match;
+}
+
+static int gw_bb15_br_has_session(const gw_bb15_bridge_state_t* st, int conn_id,
+                                  uint16_t sess_id, int64_t now_ms) {
+    if (sess_id < 10u || sess_id > 1023u) {
+        return 0;
+    }
+    for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_PROFILES; ++i) {
+        const gw_bb15_bridged_profile_t* e = &st->profiles[i];
+        if ((e->state != GW_BB15_PF_ESTABLISHED && e->state != GW_BB15_PF_CLOSING) ||
+            e->conn_id != conn_id || gw_bb15_br_is_entry_expired(e, now_ms)) {
+            continue;
+        }
+        if (gw_bb15_mask_test(e->sess_mask, sess_id)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void gw_bb15_br_revoke_mask(gw_bb15_bridge_state_t* st, int conn_id,
+                                   const uint64_t mask[GW_BB15_BRIDGE_SESS_WORDS],
+                                   int skip_idx, int record_aa15_owner) {
+    if (!st || !mask) {
+        return;
+    }
+    if (record_aa15_owner) {
+        uint32_t rev = ++st->next_owner_rev;
+        if (rev == 0u) {
+            rev = ++st->next_owner_rev;
+        }
+        for (unsigned w = 0; w < GW_BB15_BRIDGE_SESS_WORDS; ++w) {
+            uint64_t bits = mask[w];
+            while (bits != 0ULL) {
+                uint64_t lsb = bits & (0ULL - bits);
+                unsigned bit = 0u;
+                while (((1ULL << bit) & lsb) == 0ULL) {
+                    bit++;
+                }
+                st->sess_claim_rev[(w << 6) | bit] = rev;
+                bits ^= lsb;
+            }
+        }
+    }
+    for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_PROFILES; ++i) {
+        if ((int)i == skip_idx) {
+            continue;
+        }
+        gw_bb15_bridged_profile_t* e = &st->profiles[i];
+        if (e->state == GW_BB15_PF_UNUSED || e->conn_id != conn_id || e->session_count == 0u) {
+            continue;
+        }
+        int changed = 0;
+        for (unsigned w = 0; w < GW_BB15_BRIDGE_SESS_WORDS; ++w) {
+            if ((e->sess_mask[w] & mask[w]) != 0ULL) {
+                e->sess_mask[w] &= ~mask[w];
+                changed = 1;
+            }
+        }
+        if (changed) {
+            e->session_count = gw_bb15_mask_count(e->sess_mask);
+            if (e->session_count == 0u && e->state != GW_BB15_PF_PENDING) {
+                memset(e, 0, sizeof(*e));
+            }
+        }
+    }
+}
+
+/* Parse ALL 10-bit session IDs from an accepted SC rsp into a 1024-bit bitmap.
+ * When allow_truncated == 1 (overflow recovery on native AA15 reconciliation),
+ * extracts every complete 2-byte session entry present in the buffered prefix. */
+static int gw_bb15_br_parse_sc_rsp_sessions(const uint8_t* pl, size_t plen_total, size_t semi,
+                                            int allow_truncated,
+                                            uint8_t* out_status,
+                                            uint64_t out_mask[GW_BB15_BRIDGE_SESS_WORDS],
+                                            uint16_t* out_cnt) {
+    if (out_mask) memset(out_mask, 0, sizeof(uint64_t) * GW_BB15_BRIDGE_SESS_WORDS);
+    if (out_cnt) *out_cnt = 0u;
+    if (!pl || plen_total < semi + 4u) {
+        return 0;
+    }
+    uint8_t status = pl[semi + 1u];
+    if (out_status) *out_status = status;
+    if (status != 0x00u) {
+        return 1;
+    }
+    uint16_t ns = gw_bb15_br_read_be16(pl + semi + 2u);
+    size_t avail_pairs = (plen_total - (semi + 4u)) / 2u;
+    if (!allow_truncated && avail_pairs < (size_t)ns) {
+        return 0;
+    }
+    size_t count_to_read = avail_pairs < (size_t)ns ? avail_pairs : (size_t)ns;
+    for (size_t k = 0u; k < count_to_read; ++k) {
+        uint16_t s = gw_bb15_br_read_be16(pl + semi + 4u + 2u * k);
+        if (s >= 10u && s <= 1023u && out_mask) {
+            gw_bb15_mask_set(out_mask, s);
+        }
+    }
+    if (out_cnt && out_mask) {
+        *out_cnt = gw_bb15_mask_count(out_mask);
+    }
+    return 1;
+}
+
+/* Returns slot index >= 0, or -1 if all GW_BB15_BRIDGE_MAX_PROFILES slots are ESTABLISHED.
+ * Always advances slot_gen on both new allocation and reopen so stale in-flight TX commits
+ * from an earlier negotiation on the same slot can never mutate the new negotiation. */
+static int gw_bb15_br_upsert_profile(gw_bb15_bridge_state_t* st, int conn_id,
+                                     uint16_t watch_id, uint16_t phone_id,
+                                     const char* prof, size_t plen, int64_t now_ms) {
+    if (!prof || plen == 0u || plen >= GW_BB15_BRIDGE_PROFILE_CAP) {
+        return -1;
+    }
+    gw_bb15_br_expire_stale(st, now_ms, -1);
+    int existing = gw_bb15_br_find_profile(st, conn_id, watch_id, phone_id, prof, plen, now_ms);
+    if (existing >= 0) {
+        st->profiles[existing].watch_agent_id = watch_id;
+        st->profiles[existing].phone_agent_id = phone_id;
+        st->profiles[existing].slot_gen = gw_bb15_br_next_slot_gen(st);
+        if (st->profiles[existing].state == GW_BB15_PF_CLOSING) {
+            st->profiles[existing].state = (st->profiles[existing].session_count > 0u)
+                                               ? GW_BB15_PF_ESTABLISHED
+                                               : GW_BB15_PF_PENDING;
+        }
+        st->profiles[existing].state_ts_ms = now_ms;
+        return existing;
+    }
+    int slot = -1;
+    int reclaim_slot = -1;
+    int64_t oldest_ts = 0;
+    for (unsigned i = 0; i < GW_BB15_BRIDGE_MAX_PROFILES; ++i) {
+        if (st->profiles[i].state == GW_BB15_PF_UNUSED) {
+            slot = (int)i;
+            break;
+        }
+        if (st->profiles[i].state == GW_BB15_PF_PENDING ||
+            st->profiles[i].state == GW_BB15_PF_CLOSING) {
+            if (reclaim_slot < 0 || st->profiles[i].state_ts_ms < oldest_ts) {
+                reclaim_slot = (int)i;
+                oldest_ts = st->profiles[i].state_ts_ms;
+            }
+        }
+    }
+    if (slot < 0) {
+        /* Never evict an ESTABLISHED profile; reject cleanly when full. */
+        slot = reclaim_slot;
+    }
+    if (slot < 0) {
+        return -1;
+    }
+    gw_bb15_bridged_profile_t* e = &st->profiles[slot];
+    memset(e, 0, sizeof(*e));
+    e->state = GW_BB15_PF_PENDING;
+    e->slot_gen = gw_bb15_br_next_slot_gen(st);
+    e->conn_id = conn_id;
+    e->watch_agent_id = watch_id;
+    e->phone_agent_id = phone_id;
+    e->state_ts_ms = now_ms;
+    memcpy(e->profile, prof, plen);
+    e->profile[plen] = '\0';
+    return slot;
+}
+
+static gw_bb15_post_rx_action_t gw_bb15_br_classify_rx_s1(
+    gw_bb15_bridge_state_t* st, int conn_id,
+    uint8_t mtype, uint16_t watch_id, uint16_t phone_id,
+    const char* prof, size_t plen, int64_t now_ms,
+    char out_prof[GW_BB15_BRIDGE_PROFILE_CAP],
+    uint8_t* out_msg_type, uint16_t* out_watch_id, uint16_t* out_phone_id) {
+    if (out_msg_type) *out_msg_type = mtype;
+    if (out_watch_id) *out_watch_id = watch_id;
+    if (out_phone_id) *out_phone_id = phone_id;
+    if (out_prof) {
+        memcpy(out_prof, prof, plen);
+        out_prof[plen] = '\0';
+    }
+    if (mtype == 1u) {
+        if (gw_bb15_br_is_aa15_pinned(prof, plen)) {
+            return GW_BB15_POST_SC_REJECT;
+        }
+        int slot = gw_bb15_br_upsert_profile(st, conn_id, watch_id, phone_id, prof, plen, now_ms);
+        if (slot < 0) {
+            return GW_BB15_POST_SC_REJECT;
+        }
+        return GW_BB15_POST_FORWARD_AA15;
+    }
+    int idx = gw_bb15_br_find_profile(st, conn_id, watch_id, phone_id, prof, plen, now_ms);
+    if (idx < 0) {
+        return GW_BB15_POST_SWALLOW;
+    }
+    if (mtype == 3u) {
+        st->profiles[idx].state = GW_BB15_PF_CLOSING;
+        st->profiles[idx].state_ts_ms = now_ms;
+    }
+    return GW_BB15_POST_FORWARD_AA15;
+}
+
+static gw_bb15_post_rx_action_t gw_bb15_bridge_on_rx(gw_bb15_bridge_state_t* st,
+                                                     int conn_id,
+                                                     const uint8_t* buf, size_t total,
+                                                     int64_t now_ms,
+                                                     char out_prof[GW_BB15_BRIDGE_PROFILE_CAP],
+                                                     uint16_t* out_sess_id,
+                                                     uint8_t* out_msg_type,
+                                                     uint16_t* out_watch_id,
+                                                     uint16_t* out_phone_id,
+                                                     gw_bb15_rx_replay_t* out_replay) {
+    if (out_prof) out_prof[0] = '\0';
+    if (out_sess_id) *out_sess_id = 0u;
+    if (out_msg_type) *out_msg_type = 0u;
+    if (out_watch_id) *out_watch_id = 0u;
+    if (out_phone_id) *out_phone_id = 0u;
+    if (out_replay) out_replay->count = 0u;
+    if (!st) {
+        return GW_BB15_POST_SWALLOW;
+    }
+    gw_bb15_br_expire_stale(st, now_ms, -1);
+    const uint8_t* body = NULL;
+    uint16_t flen = 0u;
+    uint16_t sess_id = 0u;
+    uint8_t frag = 0u;
+    int is_ctrl = 0;
+    if (!gw_bb15_br_validate_frame(buf, total, &body, &flen, &sess_id, &frag, &is_ctrl)) {
+        return GW_BB15_POST_SWALLOW;
+    }
+    if (out_sess_id) *out_sess_id = sess_id;
+
+    if (sess_id == 1u) {
+        if (is_ctrl || flen < 2u) {
+            return GW_BB15_POST_SWALLOW;
+        }
+        const uint8_t* pl = body + 2u;
+        size_t pl_len = (size_t)flen - 2u;
+        if (frag == 1u) {
+            gw_bb15_s1_frag_t* rf = gw_bb15_br_alloc_frag(st, st->rx_frags, conn_id);
+            memset(rf, 0, sizeof(*rf));
+            rf->in_use = 1;
+            rf->conn_id = conn_id;
+            rf->bound_profile_idx = -1;
+            size_t cp = pl_len <= GW_BB15_BRIDGE_REASM_CAP ? pl_len : GW_BB15_BRIDGE_REASM_CAP;
+            memcpy(rf->reasm_buf, pl, cp);
+            rf->reasm_len = cp;
+            rf->overflow = (pl_len > GW_BB15_BRIDGE_REASM_CAP) ? 1 : 0;
+
+            uint8_t mtype = 0u;
+            uint16_t watch_id = 0u, phone_id = 0u;
+            const char* prof = NULL;
+            size_t plen = 0u, semi = 0u;
+            if (!gw_bb15_br_parse_s1_payload(rf->reasm_buf, rf->reasm_len,
+                                             &mtype, &watch_id, &phone_id, &prof, &plen, &semi)) {
+                /* Tiny-MTU frag=1 split before ';': hold frame without creating any unnamed slot
+                 * until the continuation fragment supplies ';' and the exact profile name. */
+                if (!rf->overflow && total <= GW_BB15_RX_HOLD_FRAME_CAP) {
+                    memcpy(rf->held_frames[0], buf, total);
+                    rf->held_lens[0] = (uint16_t)total;
+                    rf->held_count = 1u;
+                } else {
+                    rf->decided = 1;
+                    rf->route_to_bb15 = 0;
+                }
+                return GW_BB15_POST_SWALLOW;
+            }
+            gw_bb15_post_rx_action_t act = gw_bb15_br_classify_rx_s1(
+                st, conn_id, mtype, watch_id, phone_id, prof, plen, now_ms,
+                out_prof, out_msg_type, out_watch_id, out_phone_id);
+            rf->decided = 1;
+            rf->route_to_bb15 = (act == GW_BB15_POST_FORWARD_AA15) ? 1 : 0;
+            return act;
+        }
+        if (frag == 2u || frag == 3u) {
+            gw_bb15_s1_frag_t* rf = gw_bb15_br_find_frag(st->rx_frags, conn_id);
+            if (!rf) {
+                return GW_BB15_POST_SWALLOW;
+            }
+            if (!rf->overflow && rf->reasm_len + pl_len <= GW_BB15_BRIDGE_REASM_CAP) {
+                memcpy(rf->reasm_buf + rf->reasm_len, pl, pl_len);
+                rf->reasm_len += pl_len;
+            } else {
+                rf->overflow = 1;
+            }
+            gw_bb15_post_rx_action_t act = GW_BB15_POST_SWALLOW;
+            if (!rf->decided) {
+                uint8_t mtype = 0u;
+                uint16_t watch_id = 0u, phone_id = 0u;
+                const char* prof = NULL;
+                size_t plen = 0u, semi = 0u;
+                if (!rf->overflow &&
+                    gw_bb15_br_parse_s1_payload(rf->reasm_buf, rf->reasm_len,
+                                                &mtype, &watch_id, &phone_id, &prof, &plen, &semi)) {
+                    act = gw_bb15_br_classify_rx_s1(
+                        st, conn_id, mtype, watch_id, phone_id, prof, plen, now_ms,
+                        out_prof, out_msg_type, out_watch_id, out_phone_id);
+                    rf->decided = 1;
+                    rf->route_to_bb15 = (act == GW_BB15_POST_FORWARD_AA15) ? 1 : 0;
+                    if (act == GW_BB15_POST_FORWARD_AA15 && out_replay && rf->held_count > 0u) {
+                        out_replay->count = rf->held_count;
+                        for (uint8_t h = 0u; h < rf->held_count; ++h) {
+                            out_replay->lens[h] = rf->held_lens[h];
+                            memcpy(out_replay->frames[h], rf->held_frames[h], rf->held_lens[h]);
+                        }
+                    }
+                    rf->held_count = 0u;
+                } else if (frag == 2u && !rf->overflow &&
+                           rf->held_count < GW_BB15_RX_HOLD_MAX_FRAMES &&
+                           total <= GW_BB15_RX_HOLD_FRAME_CAP) {
+                    uint8_t hi = rf->held_count++;
+                    memcpy(rf->held_frames[hi], buf, total);
+                    rf->held_lens[hi] = (uint16_t)total;
+                    return GW_BB15_POST_SWALLOW;
+                } else {
+                    rf->decided = 1;
+                    rf->route_to_bb15 = 0;
+                    rf->held_count = 0u;
+                }
+            } else {
+                act = rf->route_to_bb15 ? GW_BB15_POST_FORWARD_AA15 : GW_BB15_POST_SWALLOW;
+            }
+            if (frag == 3u) {
+                if (act == GW_BB15_POST_FORWARD_AA15 && !rf->overflow) {
+                    uint8_t mtype = 0u;
+                    uint16_t a = 0u, b = 0u;
+                    const char* prof = NULL;
+                    size_t plen = 0u, semi = 0u;
+                    if (gw_bb15_br_parse_s1_payload(rf->reasm_buf, rf->reasm_len,
+                                                    &mtype, &a, &b, &prof, &plen, &semi) && mtype == 4u) {
+                        int idx = gw_bb15_br_find_profile(st, conn_id, a, b, prof, plen, now_ms);
+                        if (idx >= 0) {
+                            memset(&st->profiles[idx], 0, sizeof(st->profiles[idx]));
+                        }
+                    }
+                }
+                memset(rf, 0, sizeof(*rf));
+            }
+            return act;
+        }
+        /* frag == 0 (unfragmented session-1 frame) */
+        uint8_t mtype = 0u;
+        uint16_t watch_id = 0u, phone_id = 0u;
+        const char* prof = NULL;
+        size_t plen = 0u, semi = 0u;
+        if (!gw_bb15_br_parse_s1_payload(pl, pl_len, &mtype, &watch_id, &phone_id,
+                                         &prof, &plen, &semi)) {
+            return GW_BB15_POST_SWALLOW;
+        }
+        gw_bb15_post_rx_action_t act = gw_bb15_br_classify_rx_s1(
+            st, conn_id, mtype, watch_id, phone_id, prof, plen, now_ms,
+            out_prof, out_msg_type, out_watch_id, out_phone_id);
+        if (act == GW_BB15_POST_FORWARD_AA15 && mtype == 4u) {
+            int idx = gw_bb15_br_find_profile(st, conn_id, watch_id, phone_id, prof, plen, now_ms);
+            if (idx >= 0) {
+                memset(&st->profiles[idx], 0, sizeof(st->profiles[idx]));
+            }
+        }
+        return act;
+    }
+
+    if (gw_bb15_br_has_session(st, conn_id, sess_id, now_ms)) {
+        return GW_BB15_POST_FORWARD_AA15;
+    }
+    return GW_BB15_POST_SWALLOW;
+}
+
+/* Reconcile incoming native 0000aa15 writes (both unfragmented and fragmented):
+ *  - On native 0000aa15 SC req (mtype=1): evict stale matching BB15 profile entry.
+ *  - On native 0000aa15 accepted SC rsp (mtype=2, status=0): record authoritative AA15 owner
+ *    revision and revoke ALL claimed session IDs from any stale BB15 profile entry. */
+static void gw_bb15_bridge_reconcile_aa15_s1(gw_bb15_bridge_state_t* st, int conn_id,
+                                             const uint8_t* pl, size_t pl_len,
+                                             int allow_truncated, int64_t now_ms) {
+    uint8_t mtype = 0u;
+    uint16_t a = 0u, b = 0u;
+    const char* prof = NULL;
+    size_t plen = 0u, semi = 0u;
+    if (!gw_bb15_br_parse_s1_payload(pl, pl_len, &mtype, &a, &b, &prof, &plen, &semi)) {
+        return;
+    }
+    if (mtype == 1u) {
+        int idx = gw_bb15_br_find_profile(st, conn_id, a, b, prof, plen, now_ms);
+        if (idx >= 0) {
+            memset(&st->profiles[idx], 0, sizeof(st->profiles[idx]));
+        }
+    } else if (mtype == 2u) {
+        uint8_t status = 0xffu;
+        uint64_t claimed[GW_BB15_BRIDGE_SESS_WORDS];
+        uint16_t cnt = 0u;
+        if (gw_bb15_br_parse_sc_rsp_sessions(pl, pl_len, semi, allow_truncated,
+                                             &status, claimed, &cnt) &&
+            status == 0x00u && cnt > 0u) {
+            gw_bb15_br_revoke_mask(st, conn_id, claimed, -1, 1);
+        }
+    }
+}
+
+static void gw_bb15_bridge_on_aa15_rx(gw_bb15_bridge_state_t* st, int conn_id,
+                                      const uint8_t* buf, size_t total, int64_t now_ms) {
+    if (!st) {
+        return;
+    }
+    const uint8_t* body = NULL;
+    uint16_t flen = 0u, sess_id = 0u;
+    uint8_t frag = 0u;
+    int is_ctrl = 0;
+    if (!gw_bb15_br_validate_frame(buf, total, &body, &flen, &sess_id, &frag, &is_ctrl)) {
+        return;
+    }
+    if (sess_id != 1u || is_ctrl || flen < 2u) {
+        return;
+    }
+    const uint8_t* pl = body + 2u;
+    size_t pl_len = (size_t)flen - 2u;
+    if (frag == 0u) {
+        gw_bb15_bridge_reconcile_aa15_s1(st, conn_id, pl, pl_len, 0, now_ms);
+        return;
+    }
+    if (frag == 1u) {
+        gw_bb15_s1_frag_t* af = gw_bb15_br_alloc_frag(st, st->aa15_rx_frags, conn_id);
+        memset(af, 0, sizeof(*af));
+        af->in_use = 1;
+        af->conn_id = conn_id;
+        af->bound_profile_idx = -1;
+        size_t cp = pl_len <= GW_BB15_BRIDGE_REASM_CAP ? pl_len : GW_BB15_BRIDGE_REASM_CAP;
+        memcpy(af->reasm_buf, pl, cp);
+        af->reasm_len = cp;
+        af->overflow = (pl_len > GW_BB15_BRIDGE_REASM_CAP) ? 1 : 0;
+        /* Also eagerly evict matching profile if mtype=1 header already complete in frag=1. */
+        uint8_t mtype = 0u;
+        uint16_t a = 0u, b = 0u;
+        const char* prof = NULL;
+        size_t plen = 0u, semi = 0u;
+        if (gw_bb15_br_parse_s1_payload(pl, pl_len, &mtype, &a, &b, &prof, &plen, &semi) && mtype == 1u) {
+            int idx = gw_bb15_br_find_profile(st, conn_id, a, b, prof, plen, now_ms);
+            if (idx >= 0) {
+                memset(&st->profiles[idx], 0, sizeof(st->profiles[idx]));
+            }
+        }
+        return;
+    }
+    if (frag == 2u || frag == 3u) {
+        gw_bb15_s1_frag_t* af = gw_bb15_br_find_frag(st->aa15_rx_frags, conn_id);
+        if (!af) {
+            return;
+        }
+        if (!af->overflow && af->reasm_len + pl_len <= GW_BB15_BRIDGE_REASM_CAP) {
+            memcpy(af->reasm_buf + af->reasm_len, pl, pl_len);
+            af->reasm_len += pl_len;
+        } else {
+            if (!af->overflow && af->reasm_len < GW_BB15_BRIDGE_REASM_CAP) {
+                size_t room = GW_BB15_BRIDGE_REASM_CAP - af->reasm_len;
+                size_t cp = pl_len < room ? pl_len : room;
+                memcpy(af->reasm_buf + af->reasm_len, pl, cp);
+                af->reasm_len += cp;
+            }
+            af->overflow = 1;
+        }
+        if (frag == 3u) {
+            gw_bb15_bridge_reconcile_aa15_s1(st, conn_id, af->reasm_buf, af->reasm_len,
+                                             af->overflow, now_ms);
+            memset(af, 0, sizeof(*af));
+        }
+    }
+}
+
+/* Read-only TX routing planner: decides whether an outgoing HeyAccessory indication
+ * should route to 0000bb15 and prepares a deferred commit plan. Does NOT mutate st
+ * until gw_bb15_bridge_commit_tx() is called after orig_fn() succeeds (rc == 0). */
+static void gw_bb15_bridge_prepare_tx(const gw_bb15_bridge_state_t* st, int conn_id,
+                                      const uint8_t* buf, size_t total, int64_t now_ms,
+                                      gw_bb15_tx_plan_t* plan) {
+    memset(plan, 0, sizeof(*plan));
+    plan->conn_id = conn_id;
+    plan->profile_idx = -1;
+    plan->now_ms = now_ms;
+    if (!st) {
+        return;
+    }
+    plan->conn_epoch = gw_bb15_br_get_conn_epoch(st, conn_id);
+    plan->owner_rev = st->next_owner_rev;
+    const uint8_t* body = NULL;
+    uint16_t flen = 0u, sess_id = 0u;
+    uint8_t frag = 0u;
+    int is_ctrl = 0;
+    if (!gw_bb15_br_validate_frame(buf, total, &body, &flen, &sess_id, &frag, &is_ctrl)) {
+        return;
+    }
+    plan->sess_id = sess_id;
+
+    if (sess_id == 1u) {
+        if (is_ctrl || flen < 2u) {
+            return;
+        }
+        const uint8_t* pl = body + 2u;
+        size_t pl_len = (size_t)flen - 2u;
+
+        if (frag == 1u) {
+            plan->update_tx_frag = 1;
+            plan->tx_frag_start = 1;
+            size_t cp = pl_len <= GW_BB15_BRIDGE_REASM_CAP ? pl_len : GW_BB15_BRIDGE_REASM_CAP;
+            memcpy(plan->tx_frag_chunk, pl, cp);
+            plan->tx_frag_chunk_len = cp;
+            plan->tx_frag_overflow = (pl_len > GW_BB15_BRIDGE_REASM_CAP) ? 1 : 0;
+
+            uint8_t mtype = 0u;
+            uint16_t a = 0u, b = 0u;
+            const char* prof = NULL;
+            size_t plen = 0u, semi = 0u;
+            if (gw_bb15_br_parse_s1_payload(pl, pl_len, &mtype, &a, &b, &prof, &plen, &semi)) {
+                plan->msg_type = mtype;
+                memcpy(plan->profile, prof, plen);
+                plan->profile[plen] = '\0';
+                plan->tx_frag_decided = 1;
+                if (mtype != 1u) {
+                    int idx = gw_bb15_br_find_profile(st, conn_id, a, b, prof, plen, now_ms);
+                    if (idx >= 0) {
+                        plan->route_to_bb15 = 1;
+                        plan->tx_frag_route_bb15 = 1;
+                        plan->profile_idx = idx;
+                        plan->profile_slot_gen = st->profiles[idx].slot_gen;
+                        plan->touch_profile_ts = 1;
+                        if (mtype == 3u) {
+                            plan->mut_kind = GW_BB15_TX_MUT_MARK_CLOSING;
+                        }
+                    }
+                }
+            } else if (pl_len >= 5u && pl[0] >= 2u && pl[0] <= 6u) {
+                /* Tiny-MTU frag=1 split before ';': resolve uniquely by (agents, profile_prefix). */
+                mtype = pl[0];
+                a = gw_bb15_br_read_be16(pl + 1u);
+                b = gw_bb15_br_read_be16(pl + 3u);
+                const char* pfx = (const char*)(pl + 5u);
+                size_t pfx_len = pl_len - 5u;
+                plan->msg_type = mtype;
+                plan->tx_frag_decided = 1;
+                int idx = gw_bb15_br_find_profile_prefix(st, conn_id, a, b, pfx, pfx_len, now_ms);
+                if (idx >= 0) {
+                    plan->route_to_bb15 = 1;
+                    plan->tx_frag_route_bb15 = 1;
+                    plan->profile_idx = idx;
+                    plan->profile_slot_gen = st->profiles[idx].slot_gen;
+                    plan->touch_profile_ts = 1;
+                    if (mtype == 3u) {
+                        plan->mut_kind = GW_BB15_TX_MUT_MARK_CLOSING;
+                    }
+                } else {
+                    plan->tx_frag_route_bb15 = 0;
+                }
+            } else {
+                plan->tx_frag_decided = 1;
+                plan->tx_frag_route_bb15 = 0;
+            }
+            return;
+        }
+
+        if (frag == 2u || frag == 3u) {
+            const gw_bb15_s1_frag_t* tf = gw_bb15_br_find_frag((gw_bb15_s1_frag_t*)st->tx_frags, conn_id);
+            if (!tf) {
+                return;
+            }
+            plan->update_tx_frag = 1;
+            plan->tx_frag_finish = (frag == 3u) ? 1 : 0;
+            int bound_valid = 0;
+            if (tf->decided && tf->route_to_bb15 &&
+                tf->bound_profile_idx >= 0 &&
+                tf->bound_profile_idx < (int)GW_BB15_BRIDGE_MAX_PROFILES) {
+                const gw_bb15_bridged_profile_t* be = &st->profiles[tf->bound_profile_idx];
+                if (be->state != GW_BB15_PF_UNUSED &&
+                    be->conn_id == conn_id &&
+                    be->slot_gen == tf->bound_slot_gen &&
+                    !gw_bb15_br_is_entry_expired(be, now_ms)) {
+                    bound_valid = 1;
+                    plan->profile_idx = tf->bound_profile_idx;
+                    plan->profile_slot_gen = tf->bound_slot_gen;
+                }
+            }
+            plan->route_to_bb15 = bound_valid;
+            plan->tx_frag_route_bb15 = bound_valid;
+            size_t cp = pl_len <= GW_BB15_BRIDGE_REASM_CAP ? pl_len : GW_BB15_BRIDGE_REASM_CAP;
+            memcpy(plan->tx_frag_chunk, pl, cp);
+            plan->tx_frag_chunk_len = cp;
+
+            if (frag == 3u) {
+                uint8_t full[GW_BB15_BRIDGE_REASM_CAP];
+                size_t full_len = tf->reasm_len;
+                memcpy(full, tf->reasm_buf, full_len);
+                int overflow = tf->overflow;
+                if (!overflow && full_len + pl_len <= GW_BB15_BRIDGE_REASM_CAP) {
+                    memcpy(full + full_len, pl, pl_len);
+                    full_len += pl_len;
+                } else {
+                    if (!overflow && full_len < GW_BB15_BRIDGE_REASM_CAP) {
+                        size_t room = GW_BB15_BRIDGE_REASM_CAP - full_len;
+                        size_t add = pl_len < room ? pl_len : room;
+                        memcpy(full + full_len, pl, add);
+                        full_len += add;
+                    }
+                    overflow = 1;
+                }
+                uint8_t mtype = 0u;
+                uint16_t a = 0u, b = 0u;
+                const char* prof = NULL;
+                size_t plen = 0u, semi = 0u;
+                if (gw_bb15_br_parse_s1_payload(full, full_len, &mtype, &a, &b, &prof, &plen, &semi)) {
+                    plan->msg_type = mtype;
+                    memcpy(plan->profile, prof, plen);
+                    plan->profile[plen] = '\0';
+                    if (plan->route_to_bb15) {
+                        const gw_bb15_bridged_profile_t* be = &st->profiles[plan->profile_idx];
+                        if (strlen(be->profile) != plen || memcmp(be->profile, prof, plen) != 0) {
+                            /* Profile mismatch vs bound slot -> fail closed */
+                            plan->route_to_bb15 = 0;
+                            plan->tx_frag_route_bb15 = 0;
+                        } else if (mtype == 2u) {
+                            if (overflow) {
+                                /* Never deliver a truncated/overflowing SC rsp to BB15 without full ownership */
+                                plan->route_to_bb15 = 0;
+                                plan->tx_frag_route_bb15 = 0;
+                                if (be->session_count == 0u) {
+                                    plan->mut_kind = GW_BB15_TX_MUT_CLEAR_PROFILE;
+                                }
+                            } else {
+                                uint8_t status = 0xffu;
+                                if (gw_bb15_br_parse_sc_rsp_sessions(full, full_len, semi, 0,
+                                                                     &status, plan->sess_mask,
+                                                                     &plan->sess_count)) {
+                                    if (status == 0x00u && plan->sess_count > 0u) {
+                                        plan->mut_kind = GW_BB15_TX_MUT_INSTALL_SESSIONS;
+                                    } else if (status != 0x00u && be->session_count == 0u) {
+                                        plan->mut_kind = GW_BB15_TX_MUT_CLEAR_PROFILE;
+                                    }
+                                }
+                            }
+                        } else if (mtype == 4u) {
+                            plan->mut_kind = GW_BB15_TX_MUT_CLEAR_PROFILE;
+                        }
+                    } else if (!tf->route_to_bb15 && mtype == 2u) {
+                        uint8_t status = 0xffu;
+                        if (gw_bb15_br_parse_sc_rsp_sessions(full, full_len, semi, overflow,
+                                                             &status, plan->sess_mask,
+                                                             &plan->sess_count) &&
+                            status == 0x00u && plan->sess_count > 0u) {
+                            plan->mut_kind = GW_BB15_TX_MUT_REVOKE_AA15_SESSIONS;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        /* frag == 0 (unfragmented session-1 TX frame) */
+        uint8_t mtype = 0u;
+        uint16_t a = 0u, b = 0u;
+        const char* prof = NULL;
+        size_t plen = 0u, semi = 0u;
+        if (!gw_bb15_br_parse_s1_payload(pl, pl_len, &mtype, &a, &b, &prof, &plen, &semi)) {
+            return;
+        }
+        plan->msg_type = mtype;
+        memcpy(plan->profile, prof, plen);
+        plan->profile[plen] = '\0';
+        if (mtype == 1u) {
+            return; /* Watch-initiated SC req stays on 0000aa15. */
+        }
+        int idx = gw_bb15_br_find_profile(st, conn_id, a, b, prof, plen, now_ms);
+        if (idx >= 0) {
+            plan->route_to_bb15 = 1;
+            plan->profile_idx = idx;
+            plan->profile_slot_gen = st->profiles[idx].slot_gen;
+            if (mtype == 2u) {
+                uint8_t status = 0xffu;
+                if (gw_bb15_br_parse_sc_rsp_sessions(pl, pl_len, semi, 0,
+                                                     &status, plan->sess_mask,
+                                                     &plan->sess_count)) {
+                    if (status == 0x00u && plan->sess_count > 0u) {
+                        plan->mut_kind = GW_BB15_TX_MUT_INSTALL_SESSIONS;
+                    } else if (status != 0x00u && st->profiles[idx].session_count == 0u) {
+                        plan->mut_kind = GW_BB15_TX_MUT_CLEAR_PROFILE;
+                    }
+                }
+            } else if (mtype == 3u) {
+                plan->mut_kind = GW_BB15_TX_MUT_MARK_CLOSING;
+            } else if (mtype == 4u) {
+                plan->mut_kind = GW_BB15_TX_MUT_CLEAR_PROFILE;
+            }
+            return;
+        }
+        if (mtype == 2u) {
+            uint8_t status = 0xffu;
+            if (gw_bb15_br_parse_sc_rsp_sessions(pl, pl_len, semi, 0,
+                                                 &status, plan->sess_mask,
+                                                 &plan->sess_count) &&
+                status == 0x00u && plan->sess_count > 0u) {
+                plan->mut_kind = GW_BB15_TX_MUT_REVOKE_AA15_SESSIONS;
+            }
+        }
+        return;
+    }
+
+    plan->route_to_bb15 = gw_bb15_br_has_session(st, conn_id, sess_id, now_ms);
+}
+
+static void gw_bb15_bridge_commit_tx(gw_bb15_bridge_state_t* st, const gw_bb15_tx_plan_t* plan) {
+    if (!st || !plan) {
+        return;
+    }
+    /* Per-connection epoch check: unrelated connection resets never abort this commit,
+     * while any local reset / BB15 CCCD disable / disconnect rejects stale commits. */
+    if (gw_bb15_br_get_conn_epoch(st, plan->conn_id) != plan->conn_epoch) {
+        return;
+    }
+    if (plan->update_tx_frag) {
+        if (plan->tx_frag_start) {
+            gw_bb15_s1_frag_t* tf = gw_bb15_br_alloc_frag(st, st->tx_frags, plan->conn_id);
+            memset(tf, 0, sizeof(*tf));
+            tf->in_use = 1;
+            tf->conn_id = plan->conn_id;
+            tf->decided = plan->tx_frag_decided;
+            tf->route_to_bb15 = plan->tx_frag_route_bb15;
+            tf->overflow = plan->tx_frag_overflow;
+            tf->bound_profile_idx = plan->profile_idx;
+            tf->bound_slot_gen = plan->profile_slot_gen;
+            memcpy(tf->reasm_buf, plan->tx_frag_chunk, plan->tx_frag_chunk_len);
+            tf->reasm_len = plan->tx_frag_chunk_len;
+        } else {
+            gw_bb15_s1_frag_t* tf = gw_bb15_br_find_frag(st->tx_frags, plan->conn_id);
+            if (tf) {
+                if (plan->tx_frag_finish) {
+                    memset(tf, 0, sizeof(*tf));
+                } else if (!tf->overflow && tf->reasm_len + plan->tx_frag_chunk_len <= GW_BB15_BRIDGE_REASM_CAP) {
+                    memcpy(tf->reasm_buf + tf->reasm_len, plan->tx_frag_chunk, plan->tx_frag_chunk_len);
+                    tf->reasm_len += plan->tx_frag_chunk_len;
+                } else {
+                    if (!tf->overflow && tf->reasm_len < GW_BB15_BRIDGE_REASM_CAP) {
+                        size_t room = GW_BB15_BRIDGE_REASM_CAP - tf->reasm_len;
+                        size_t cp = plan->tx_frag_chunk_len < room ? plan->tx_frag_chunk_len : room;
+                        memcpy(tf->reasm_buf + tf->reasm_len, plan->tx_frag_chunk, cp);
+                        tf->reasm_len += cp;
+                    }
+                    tf->overflow = 1;
+                }
+            }
+        }
+    }
+    int committed_idx = -1;
+    if (plan->touch_profile_ts &&
+        plan->profile_idx >= 0 && plan->profile_idx < (int)GW_BB15_BRIDGE_MAX_PROFILES) {
+        gw_bb15_bridged_profile_t* e = &st->profiles[plan->profile_idx];
+        if (e->state != GW_BB15_PF_UNUSED && e->conn_id == plan->conn_id &&
+            e->slot_gen == plan->profile_slot_gen) {
+            e->state_ts_ms = plan->now_ms;
+            committed_idx = plan->profile_idx;
+        }
+    }
+    if (plan->mut_kind == GW_BB15_TX_MUT_INSTALL_SESSIONS &&
+        plan->profile_idx >= 0 && plan->profile_idx < (int)GW_BB15_BRIDGE_MAX_PROFILES) {
+        gw_bb15_bridged_profile_t* e = &st->profiles[plan->profile_idx];
+        if (e->state != GW_BB15_PF_UNUSED && e->conn_id == plan->conn_id &&
+            e->slot_gen == plan->profile_slot_gen) {
+            /* Filter out any session claimed by a newer authoritative native AA15 SC rsp
+             * while orig_fn() was running unlocked. */
+            uint64_t filtered[GW_BB15_BRIDGE_SESS_WORDS];
+            memset(filtered, 0, sizeof(filtered));
+            for (unsigned w = 0; w < GW_BB15_BRIDGE_SESS_WORDS; ++w) {
+                uint64_t bits = plan->sess_mask[w];
+                while (bits != 0ULL) {
+                    uint64_t lsb = bits & (0ULL - bits);
+                    unsigned bit = 0u;
+                    while (((1ULL << bit) & lsb) == 0ULL) {
+                        bit++;
+                    }
+                    uint16_t sid = (uint16_t)((w << 6) | bit);
+                    if (st->sess_claim_rev[sid] == 0u ||
+                        (int32_t)(st->sess_claim_rev[sid] - plan->owner_rev) <= 0) {
+                        filtered[w] |= lsb;
+                    }
+                    bits ^= lsb;
+                }
+            }
+            uint16_t surviving = gw_bb15_mask_count(filtered);
+            if (surviving > 0u) {
+                gw_bb15_br_revoke_mask(st, plan->conn_id, filtered, plan->profile_idx, 0);
+                memcpy(e->sess_mask, filtered, sizeof(filtered));
+                e->session_count = surviving;
+                e->state = GW_BB15_PF_ESTABLISHED;
+                e->state_ts_ms = plan->now_ms;
+                committed_idx = plan->profile_idx;
+            } else if (e->session_count == 0u) {
+                memset(e, 0, sizeof(*e));
+            }
+        }
+    } else if (plan->mut_kind == GW_BB15_TX_MUT_CLEAR_PROFILE &&
+               plan->profile_idx >= 0 && plan->profile_idx < (int)GW_BB15_BRIDGE_MAX_PROFILES) {
+        gw_bb15_bridged_profile_t* e = &st->profiles[plan->profile_idx];
+        if (e->state != GW_BB15_PF_UNUSED && e->conn_id == plan->conn_id &&
+            e->slot_gen == plan->profile_slot_gen) {
+            memset(e, 0, sizeof(*e));
+        }
+    } else if (plan->mut_kind == GW_BB15_TX_MUT_MARK_CLOSING &&
+               plan->profile_idx >= 0 && plan->profile_idx < (int)GW_BB15_BRIDGE_MAX_PROFILES) {
+        gw_bb15_bridged_profile_t* e = &st->profiles[plan->profile_idx];
+        if (e->state != GW_BB15_PF_UNUSED && e->conn_id == plan->conn_id &&
+            e->slot_gen == plan->profile_slot_gen) {
+            e->state = GW_BB15_PF_CLOSING;
+            e->state_ts_ms = plan->now_ms;
+            committed_idx = plan->profile_idx;
+        }
+    } else if (plan->mut_kind == GW_BB15_TX_MUT_REVOKE_AA15_SESSIONS && plan->sess_count > 0u) {
+        gw_bb15_br_revoke_mask(st, plan->conn_id, plan->sess_mask, -1, 1);
+    }
+    gw_bb15_br_expire_stale(st, plan->now_ms, committed_idx);
+}
+/* END GW_BB15_HOST_TESTABLE_POST_HANDOFF_BRIDGE */
+
+static gw_bb15_bridge_state_t g_bb15_bridge;
 
 /*
  * Active 0000aa15 / RFCOMM OAF sessions & MCU->OAF multi-channel bridge:
@@ -1482,6 +2770,7 @@ static void clear_bb15_oaf_state_locked(int conn_id) {
         g_bb15_capex_rsp_conn_id = -1;
         g_bb15_capex_rsp_len = 0;
     }
+    gw_bb15_bridge_reset(&g_bb15_bridge, conn_id);
 }
 
 static void record_bb15_oaf_session_locked(int conn_id, uint16_t remote_id, uint16_t local_id,
@@ -2155,26 +3444,7 @@ static int gw_oaf_pending_q_pop_channel(gw_oaf_pending_queue_t* q, uint8_t chann
     return 0;
 }
 
-static int oaf_profile_matches(const uint8_t* prof, size_t plen, const char* base) {
-    size_t blen = strlen(base);
-    if (plen < blen || memcmp(prof, base, blen) != 0) {
-        return 0;
-    }
-    if (plen == blen) {
-        return 1;
-    }
-    /* Accept optional version suffix (e.g. "wear:health:1.0"), never ".game" etc. */
-    if (prof[blen] == (uint8_t)':') {
-        return 1;
-    }
-    /* Also accept v2 profile alias ("wear:health2", "wear:health2:1.0", "wear:devicemanager2"). */
-    if (prof[blen] == (uint8_t)'2') {
-        if (plen == blen + 1u || prof[blen + 1u] == (uint8_t)':') {
-            return 1;
-        }
-    }
-    return 0;
-}
+/* oaf_profile_matches() is defined once in GW_BB15_HOST_TESTABLE_POST_HANDOFF_BRIDGE above. */
 
 static const char* oaf_bridge_channel_name(uint8_t channel) {
     switch (channel) {
@@ -2472,57 +3742,6 @@ static void a319_bb15_adv_unregister_now(void* adv_iface, int adv_id, const char
     unreg_fn(adv_iface, (uint8_t)adv_id);
 }
 
-static void a319_adv_start_invoke(gw_adv_bind_state_t* bs, uint8_t adv_id,
-                                  int8_t tx_power, uint8_t status) {
-    void* unreg_iface = NULL;
-    int need_unreg_new = 0;
-    int prev_adv_id = -1;
-    void* prev_iface = NULL;
-    int need_retry = 0;
-    uint32_t next_retry = 0u;
-    uint32_t retry = bs ? bs->retry : 0u;
-
-    pthread_mutex_lock(&g_shim_lock);
-    uint32_t gen = bs ? bs->gen : 0u;
-    int stale = (gen != g_a319_adv_gen) || !g_bt_state_on || !g_bb15_shadow_ready ||
-                (aa15_live_conn_count_locked() > 0u);
-    if (gen == g_a319_adv_gen) {
-        g_a319_adv_in_flight = 0;
-    }
-    if (status == 0u) {
-        if (stale) {
-            need_unreg_new = 1;
-            unreg_iface = g_ble_advertiser;
-        } else {
-            if (g_a319_adv_id >= 0 && g_a319_adv_id != (int)adv_id) {
-                prev_adv_id = g_a319_adv_id;
-                prev_iface = g_ble_advertiser;
-            }
-            g_a319_adv_id = (int)adv_id;
-        }
-    } else if (!stale && retry < 6u) {
-        need_retry = 1;
-        next_retry = retry + 1u;
-    }
-    pthread_mutex_unlock(&g_shim_lock);
-
-    if (need_unreg_new) {
-        a319_bb15_adv_unregister_now(unreg_iface, (int)adv_id, "stale_start_cb");
-    } else if (status == 0u) {
-        if (prev_adv_id >= 0) {
-            a319_bb15_adv_unregister_now(prev_iface, prev_adv_id, "replaced_adv_id");
-        }
-        ALOGI("A.319 connectable 0000bb15 BLE adv STARTED (adv_id=%u, tx_power=%d dBm)",
-              (unsigned)adv_id, (int)tx_power);
-    } else {
-        ALOGE("A.319 connectable 0000bb15 BLE adv start FAILED (status=%u, retry=%u)",
-              (unsigned)status, (unsigned)retry);
-        if (need_retry) {
-            schedule_a319_bb15_adv_start("start_retry", 1000, next_retry);
-        }
-    }
-}
-
 /* BEGIN GW_A319_HOST_TESTABLE_BLE_ADV_PROFILE */
 typedef struct {
     uint32_t min_interval;
@@ -2535,13 +3754,14 @@ typedef struct {
 static gw_bb15_adv_profile_t gw_choose_bb15_adv_profile(int display_off, int low_power_phase) {
     gw_bb15_adv_profile_t p;
     if (display_off || low_power_phase) {
-        /* Low-power standby connectable advertising (~1000 ms, -7 dBm, continuous):
-         * cuts disconnected BLE TX duty cycle by ~10x overnight while remaining
-         * connectable by HeyTap Health / iOS without keeping AP awake. */
-        p.min_interval = 1600u;   /* 1000 ms (1600 * 0.625 ms, ADVERTISE_MODE_LOW_POWER) */
-        p.max_interval = 1680u;   /* 1050 ms */
-        p.tx_power = -7;          /* -7 dBm (ADVERTISE_TX_POWER_LOW) */
-        p.duration_10ms = 0u;     /* Continuous until connected or BT off */
+        /* Low-power standby connectable advertising (Apple QA1931 discrete recommended
+         * interval: exact 852.5 ms = 1364 * 0.625 ms at 0 dBm, continuous): avoids
+         * non-recommended intermediate intervals while maintaining reliable RF link margin
+         * across long screen-off (~10 uA average radio draw). */
+        p.min_interval = 1364u;   /* 852.5 ms exact (Apple QA1931 recommended) */
+        p.max_interval = 1364u;   /* 852.5 ms exact (discrete, no intermediate drift) */
+        p.tx_power = 0;           /* 0 dBm (reliable iOS reconnect margin vs -7 dBm) */
+        p.duration_10ms = 0u;     /* Continuous until connected, screen-on upshift, or BT off */
         p.is_low_power = 1;
     } else {
         /* Fast pairing/reconnect burst (100 ms, +1 dBm) bounded to 60 s, then
@@ -2555,6 +3775,35 @@ static gw_bb15_adv_profile_t gw_choose_bb15_adv_profile(int display_off, int low
     return p;
 }
 
+typedef enum {
+    GW_BLE_ADV_DISPLAY_NOOP = 0,
+    GW_BLE_ADV_DISPLAY_DOWNSHIFT = 1,
+    GW_BLE_ADV_DISPLAY_UPSHIFT = 2,
+    GW_BLE_ADV_DISPLAY_RECOVER = 3
+} gw_ble_adv_display_action_t;
+
+typedef enum {
+    GW_BLE_ADV_START_OK = 0,
+    GW_BLE_ADV_START_UNREG_STALE = 1,
+    GW_BLE_ADV_START_RETRY = 2,
+    GW_BLE_ADV_START_RECONCILE_UPSHIFT = 3,
+    GW_BLE_ADV_START_RECONCILE_DOWNSHIFT = 4,
+    GW_BLE_ADV_START_FAILED = 5
+} gw_ble_adv_start_action_t;
+
+typedef struct {
+    int adv_id;
+    uint32_t active_gen;
+    int active_low_power;
+    int in_flight;
+    uint32_t in_flight_gen;
+    int64_t in_flight_since_ms;
+    int want_low_power;
+    int display_off_known;
+    int display_off_cached;
+    uint32_t gen;
+} gw_a319_adv_reducer_t;
+
 static inline int gw_should_downshift_ble_adv_on_display_off(int display_off,
                                                              int adv_id,
                                                              int already_low_power,
@@ -2564,17 +3813,291 @@ static inline int gw_should_downshift_ble_adv_on_display_off(int display_off,
     return (display_off != 0 && adv_id >= 0 && !already_low_power &&
             bt_on != 0 && shadow_ready != 0 && live_conns == 0u) ? 1 : 0;
 }
-/* END GW_A319_HOST_TESTABLE_BLE_ADV_PROFILE */
 
-static int gw_read_display_off_flag(void) {
-    int fd = open("/dev/.oww251_display_off", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
+static inline gw_ble_adv_display_action_t gw_decide_ble_adv_on_display_change(
+    int display_off,
+    int adv_id,
+    int active_low_power,
+    int in_flight,
+    int64_t in_flight_elapsed_ms,
+    int bt_on,
+    int shadow_ready,
+    int has_bdaddr,
+    int rfcomm_ancs_active,
+    size_t live_conns) {
+    if (!bt_on || !shadow_ready || !has_bdaddr || rfcomm_ancs_active || live_conns != 0u) {
+        return GW_BLE_ADV_DISPLAY_NOOP;
+    }
+    if (display_off != 0) {
+        return (adv_id >= 0 && !active_low_power)
+                   ? GW_BLE_ADV_DISPLAY_DOWNSHIFT
+                   : GW_BLE_ADV_DISPLAY_NOOP;
+    }
+    if (adv_id >= 0) {
+        return active_low_power ? GW_BLE_ADV_DISPLAY_UPSHIFT : GW_BLE_ADV_DISPLAY_NOOP;
+    }
+    if (!in_flight || in_flight_elapsed_ms >= 15000LL) {
+        return GW_BLE_ADV_DISPLAY_RECOVER;
+    }
+    return GW_BLE_ADV_DISPLAY_NOOP;
+}
+
+static inline gw_ble_adv_start_action_t gw_a319_adv_reduce_start_cb(
+    gw_a319_adv_reducer_t* st,
+    uint32_t cb_gen,
+    uint8_t cb_adv_id,
+    uint8_t status,
+    int started_low_power,
+    uint32_t retry,
+    int bt_on,
+    int shadow_ready,
+    int rfcomm_ancs_active,
+    size_t live_conns,
+    int* out_prev_adv_id) {
+    if (out_prev_adv_id) *out_prev_adv_id = -1;
+    int stale = (cb_gen != st->gen) || !bt_on || !shadow_ready || rfcomm_ancs_active ||
+                (live_conns > 0u);
+    if (cb_gen == st->gen && st->in_flight && st->in_flight_gen == cb_gen) {
+        st->in_flight = 0;
+        st->in_flight_gen = 0u;
+        st->in_flight_since_ms = 0;
+    }
+    if (status == 0u) {
+        if (stale) {
+            return GW_BLE_ADV_START_UNREG_STALE;
+        }
+        if (st->adv_id >= 0 && st->adv_id != (int)cb_adv_id && out_prev_adv_id) {
+            *out_prev_adv_id = st->adv_id;
+        }
+        st->adv_id = (int)cb_adv_id;
+        st->active_gen = cb_gen;
+        st->active_low_power = started_low_power ? 1 : 0;
+        /* Reconcile if display state changed while StartAdvertisingSet was in flight. */
+        if (st->display_off_known) {
+            if (!st->display_off_cached && !st->want_low_power && st->active_low_power) {
+                st->adv_id = -1;
+                st->active_gen = 0u;
+                st->active_low_power = 0;
+                st->gen++;
+                return GW_BLE_ADV_START_RECONCILE_UPSHIFT;
+            }
+            if (st->display_off_cached && !st->active_low_power) {
+                st->adv_id = -1;
+                st->active_gen = 0u;
+                st->active_low_power = 0;
+                st->want_low_power = 1;
+                st->gen++;
+                return GW_BLE_ADV_START_RECONCILE_DOWNSHIFT;
+            }
+        }
+        return GW_BLE_ADV_START_OK;
+    }
+    if (!stale && retry < 6u) {
+        return GW_BLE_ADV_START_RETRY;
+    }
+    return GW_BLE_ADV_START_FAILED;
+}
+
+static inline int gw_a319_adv_reduce_timeout_cb(
+    gw_a319_adv_reducer_t* st,
+    uint32_t cb_gen,
+    uint8_t cb_adv_id,
+    uint8_t status,
+    int bt_on,
+    int shadow_ready,
+    int has_bdaddr,
+    int rfcomm_ancs_active,
+    size_t live_conns,
+    int* out_can_recheck,
+    int* out_entered_low_power) {
+    if (out_can_recheck) *out_can_recheck = 0;
+    if (out_entered_low_power) *out_entered_low_power = 0;
+    /* Require BOTH matching adv_id AND active_gen so a delayed timeout from an older
+     * generation can never clear or unregister a newer advertiser reusing the same adv_id. */
+    if (st->adv_id != (int)cb_adv_id || st->active_gen != cb_gen) {
         return 0;
     }
-    char ch = '0';
-    ssize_t n = read(fd, &ch, 1);
-    close(fd);
-    return (n == 1 && ch == '1') ? 1 : 0;
+    st->adv_id = -1;
+    st->active_gen = 0u;
+    st->active_low_power = 0;
+    if (cb_gen == st->gen && bt_on && shadow_ready && has_bdaddr &&
+        !rfcomm_ancs_active && live_conns == 0u) {
+        if (out_can_recheck) *out_can_recheck = 1;
+        if (status != 0u) {
+            st->want_low_power = 1;
+            if (out_entered_low_power) *out_entered_low_power = 1;
+        }
+    }
+    return 1;
+}
+
+static inline gw_ble_adv_display_action_t gw_a319_adv_reduce_display_change(
+    gw_a319_adv_reducer_t* st,
+    int display_off,
+    int64_t now_ms,
+    int bt_on,
+    int shadow_ready,
+    int has_bdaddr,
+    int rfcomm_ancs_active,
+    size_t live_conns,
+    int* out_unreg_adv_id) {
+    if (out_unreg_adv_id) *out_unreg_adv_id = -1;
+    st->display_off_known = 1;
+    st->display_off_cached = display_off ? 1 : 0;
+    if (!display_off) {
+        /* Clear previous timeout-induced fallback phase whenever user wakes the watch. */
+        st->want_low_power = 0;
+    }
+    int64_t elapsed = (st->in_flight && st->in_flight_since_ms > 0 && now_ms >= st->in_flight_since_ms)
+                          ? (now_ms - st->in_flight_since_ms)
+                          : 0LL;
+    gw_ble_adv_display_action_t act = gw_decide_ble_adv_on_display_change(
+        display_off, st->adv_id, st->active_low_power,
+        st->in_flight, elapsed, bt_on, shadow_ready, has_bdaddr,
+        rfcomm_ancs_active, live_conns);
+    if (act == GW_BLE_ADV_DISPLAY_DOWNSHIFT) {
+        if (out_unreg_adv_id) *out_unreg_adv_id = st->adv_id;
+        st->adv_id = -1;
+        st->active_gen = 0u;
+        st->active_low_power = 0;
+        st->want_low_power = 1;
+        st->gen++;
+    } else if (act == GW_BLE_ADV_DISPLAY_UPSHIFT) {
+        if (out_unreg_adv_id) *out_unreg_adv_id = st->adv_id;
+        st->adv_id = -1;
+        st->active_gen = 0u;
+        st->active_low_power = 0;
+        st->want_low_power = 0;
+        st->gen++;
+    } else if (act == GW_BLE_ADV_DISPLAY_RECOVER) {
+        st->in_flight = 0;
+        st->in_flight_gen = 0u;
+        st->in_flight_since_ms = 0;
+        st->want_low_power = 0;
+        st->gen++;
+    }
+    return act;
+}
+/* END GW_A319_HOST_TESTABLE_BLE_ADV_PROFILE */
+
+static void a319_adv_state_load_locked(gw_a319_adv_reducer_t* out) {
+    out->adv_id = g_a319_adv_id;
+    out->active_gen = g_a319_adv_active_gen;
+    out->active_low_power = g_a319_adv_active_low_power;
+    out->in_flight = g_a319_adv_in_flight;
+    out->in_flight_gen = g_a319_adv_in_flight_gen;
+    out->in_flight_since_ms = g_a319_adv_in_flight_since_ms;
+    out->want_low_power = g_a319_adv_low_power;
+    out->display_off_known = g_display_off_known;
+    out->display_off_cached = g_display_off_cached;
+    out->gen = g_a319_adv_gen;
+}
+
+static void a319_adv_state_store_locked(const gw_a319_adv_reducer_t* in) {
+    g_a319_adv_id = in->adv_id;
+    g_a319_adv_active_gen = in->active_gen;
+    g_a319_adv_active_low_power = in->active_low_power;
+    g_a319_adv_in_flight = in->in_flight;
+    g_a319_adv_in_flight_gen = in->in_flight_gen;
+    g_a319_adv_in_flight_since_ms = in->in_flight_since_ms;
+    g_a319_adv_low_power = in->want_low_power;
+    g_display_off_known = in->display_off_known;
+    g_display_off_cached = in->display_off_cached;
+    g_a319_adv_gen = in->gen;
+}
+
+static int gw_read_display_off_flag(void);
+
+static void a319_adv_start_invoke(gw_adv_bind_state_t* bs, uint8_t adv_id,
+                                  int8_t tx_power, uint8_t status) {
+    void* adv_iface = NULL;
+    int prev_adv_id = -1;
+    uint32_t retry = bs ? bs->retry : 0u;
+    uint32_t gen = bs ? bs->gen : 0u;
+    int started_lp = (bs && bs->is_low_power) ? 1 : 0;
+    gw_ble_adv_start_action_t act = GW_BLE_ADV_START_FAILED;
+
+    /* Sync cached display state with ground-truth /dev/.oww251_display_off before
+     * reconciling so a dropped GWDP datagram can never trigger a 150ms restart loop. */
+    (void)gw_read_display_off_flag();
+
+    pthread_mutex_lock(&g_shim_lock);
+    adv_iface = g_ble_advertiser;
+    gw_a319_adv_reducer_t st;
+    a319_adv_state_load_locked(&st);
+    act = gw_a319_adv_reduce_start_cb(&st, gen, adv_id, status, started_lp, retry,
+                                      g_bt_state_on, g_bb15_shadow_ready,
+                                      g_rfcomm_ancs_active, aa15_live_conn_count_locked(),
+                                      &prev_adv_id);
+    a319_adv_state_store_locked(&st);
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (act == GW_BLE_ADV_START_UNREG_STALE) {
+        a319_bb15_adv_unregister_now(adv_iface, (int)adv_id, "stale_start_cb");
+    } else if (act == GW_BLE_ADV_START_RECONCILE_UPSHIFT) {
+        if (prev_adv_id >= 0) {
+            a319_bb15_adv_unregister_now(adv_iface, prev_adv_id, "replaced_adv_id");
+        }
+        ALOGI("A.319 BLE adv started as LOW_POWER during wake (adv_id=%u) -> reconciling to FAST_60S",
+              (unsigned)adv_id);
+        a319_bb15_adv_unregister_now(adv_iface, (int)adv_id, "reconcile_display_on");
+        schedule_a319_bb15_adv_start("reconcile_display_on", 150, 0u);
+    } else if (act == GW_BLE_ADV_START_RECONCILE_DOWNSHIFT) {
+        if (prev_adv_id >= 0) {
+            a319_bb15_adv_unregister_now(adv_iface, prev_adv_id, "replaced_adv_id");
+        }
+        ALOGI("A.319 BLE adv started as FAST_60S during sleep (adv_id=%u) -> reconciling to LOW_POWER",
+              (unsigned)adv_id);
+        a319_bb15_adv_unregister_now(adv_iface, (int)adv_id, "reconcile_display_off");
+        schedule_a319_bb15_adv_start("low_power_fallback", 150, 0u);
+    } else if (act == GW_BLE_ADV_START_OK) {
+        if (prev_adv_id >= 0) {
+            a319_bb15_adv_unregister_now(adv_iface, prev_adv_id, "replaced_adv_id");
+        }
+        ALOGI("A.319 connectable 0000bb15 BLE adv STARTED (adv_id=%u, mode=%s, tx_power=%d dBm)",
+              (unsigned)adv_id, started_lp ? "LOW_POWER" : "FAST_60S", (int)tx_power);
+    } else {
+        ALOGE("A.319 connectable 0000bb15 BLE adv start FAILED (status=%u, retry=%u)",
+              (unsigned)status, (unsigned)retry);
+        if (act == GW_BLE_ADV_START_RETRY) {
+            schedule_a319_bb15_adv_start("start_retry", 1000, retry + 1u);
+        }
+    }
+}
+
+static int gw_read_display_off_flag(void) {
+    uint32_t seq_before = 0u;
+    pthread_mutex_lock(&g_shim_lock);
+    seq_before = g_display_state_seq;
+    pthread_mutex_unlock(&g_shim_lock);
+
+    int fd = open("/dev/.oww251_display_off", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        char ch = '0';
+        ssize_t n = read(fd, &ch, 1);
+        close(fd);
+        if (n == 1 && (ch == '0' || ch == '1')) {
+            int val = (ch == '1') ? 1 : 0;
+            pthread_mutex_lock(&g_shim_lock);
+            if (g_display_state_seq == seq_before) {
+                g_display_off_known = 1;
+                g_display_off_cached = val;
+                pthread_mutex_unlock(&g_shim_lock);
+                return val;
+            }
+            /* A newer GWDP notification arrived during the file read; keep its fresher state. */
+            int newer = g_display_off_known ? g_display_off_cached : val;
+            pthread_mutex_unlock(&g_shim_lock);
+            return newer;
+        }
+    }
+    int fallback = 0;
+    pthread_mutex_lock(&g_shim_lock);
+    if (g_display_off_known) {
+        fallback = g_display_off_cached;
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+    return fallback;
 }
 
 static void a319_adv_timeout_invoke(gw_adv_bind_state_t* bs, uint8_t adv_id, uint8_t status) {
@@ -2585,32 +4108,25 @@ static void a319_adv_timeout_invoke(gw_adv_bind_state_t* bs, uint8_t adv_id, uin
 
     pthread_mutex_lock(&g_shim_lock);
     uint32_t gen = bs ? bs->gen : 0u;
-    if (g_a319_adv_id == (int)adv_id) {
-        was_active = 1;
-        g_a319_adv_id = -1;
+    gw_a319_adv_reducer_t st;
+    a319_adv_state_load_locked(&st);
+    was_active = gw_a319_adv_reduce_timeout_cb(&st, gen, adv_id, status,
+                                               g_bt_state_on, g_bb15_shadow_ready,
+                                               g_has_bdaddr, g_rfcomm_ancs_active,
+                                               aa15_live_conn_count_locked(),
+                                               &can_recheck, &entered_low_power);
+    if (was_active) {
         unreg_iface = g_ble_advertiser;
     }
-    if (was_active && gen == g_a319_adv_gen && g_bt_state_on && g_bb15_shadow_ready &&
-        g_has_bdaddr && aa15_live_conn_count_locked() == 0u) {
-        can_recheck = 1;
-        /* Non-zero status (e.g. 0x3C HCI_ERR_ADVERTISING_TIMEOUT) means our 60 s fast
-         * discovery burst expired without a client; drop to low-power 1000 ms standby. */
-        if (status != 0u) {
-            g_a319_adv_low_power = 1;
-            entered_low_power = 1;
-        }
-    }
+    a319_adv_state_store_locked(&st);
     pthread_mutex_unlock(&g_shim_lock);
 
-    ALOGI("A.319 connectable 0000bb15 BLE adv terminated (adv_id=%u, status=%u, was_active=%d, low_power=%d)",
-          (unsigned)adv_id, (unsigned)status, was_active, entered_low_power);
+    ALOGI("A.319 connectable 0000bb15 BLE adv terminated (adv_id=%u, gen=%u, status=%u, was_active=%d, low_power=%d)",
+          (unsigned)adv_id, (unsigned)gen, (unsigned)status, was_active, entered_low_power);
     if (was_active) {
         a319_bb15_adv_unregister_now(unreg_iface, (int)adv_id, "adv_terminated");
     }
     if (can_recheck) {
-        /* If status==0 (peer connected via BLE AE), wait 800 ms: gatts_connection_cb(connected=1)
-         * bumps g_a319_adv_gen and cancels this recheck; if the connection aborted before GATT
-         * conn_cb, connectable advertising recovers automatically. */
         schedule_a319_bb15_adv_start(
             entered_low_power ? "low_power_fallback" : "terminated_recheck",
             status == 0u ? 800 : 250, 0u);
@@ -2629,6 +4145,7 @@ static void* a319_bb15_adv_worker_thread(void* arg) {
     if (!task) {
         return NULL;
     }
+    int recover_missing_cb = 0;
 
     int slices = task->delay_ms / 20;
     if (slices < 0) {
@@ -2644,6 +4161,7 @@ static void* a319_bb15_adv_worker_thread(void* arg) {
                   g_ble_advertiser != NULL &&
                   g_a319_adv_id < 0 &&
                   !g_a319_adv_in_flight &&
+                  !g_rfcomm_ancs_active &&
                   aa15_live_conn_count_locked() == 0u);
         pthread_mutex_unlock(&g_shim_lock);
         if (!ok) {
@@ -2665,8 +4183,11 @@ static void* a319_bb15_adv_worker_thread(void* arg) {
         g_ble_advertiser != NULL &&
         g_a319_adv_id < 0 &&
         !g_a319_adv_in_flight &&
+        !g_rfcomm_ancs_active &&
         aa15_live_conn_count_locked() == 0u) {
         g_a319_adv_in_flight = 1;
+        g_a319_adv_in_flight_gen = task->gen;
+        g_a319_adv_in_flight_since_ms = gw_monotonic_ms_now();
         adv_iface = g_ble_advertiser;
         aosp_handle = g_aosp_handle;
         memcpy(mac_copy, g_bdaddr, 6);
@@ -2687,6 +4208,8 @@ static void* a319_bb15_adv_worker_thread(void* arg) {
         pthread_mutex_lock(&g_shim_lock);
         if (g_a319_adv_gen == task->gen) {
             g_a319_adv_in_flight = 0;
+            g_a319_adv_in_flight_gen = 0u;
+            g_a319_adv_in_flight_since_ms = 0;
         }
         pthread_mutex_unlock(&g_shim_lock);
         goto done;
@@ -2739,6 +4262,8 @@ static void* a319_bb15_adv_worker_thread(void* arg) {
         pthread_mutex_lock(&g_shim_lock);
         if (g_a319_adv_gen == task->gen) {
             g_a319_adv_in_flight = 0;
+            g_a319_adv_in_flight_gen = 0u;
+            g_a319_adv_in_flight_since_ms = 0;
         }
         pthread_mutex_unlock(&g_shim_lock);
         goto done;
@@ -2759,12 +4284,17 @@ static void* a319_bb15_adv_worker_thread(void* arg) {
         timeout_bs->destructor = &a319_adv_bind_state_destroy;
         timeout_bs->query_cancellation_traits = &a319_adv_query_not_cancelled;
     }
+    const int display_off = gw_read_display_off_flag();
+    const gw_bb15_adv_profile_t prof = gw_choose_bb15_adv_profile(display_off, low_power_phase);
+
     start_bs->gen = task->gen;
     start_bs->retry = task->retry;
     start_bs->free_fn = free_fn;
+    start_bs->is_low_power = (uint32_t)(prof.is_low_power ? 1u : 0u);
     timeout_bs->gen = task->gen;
     timeout_bs->retry = task->retry;
     timeout_bs->free_fn = free_fn;
+    timeout_bs->is_low_power = (uint32_t)(prof.is_low_power ? 1u : 0u);
 
     gw_base_callback_t start_cb = { start_bs };
     gw_base_callback_t timeout_cb = { timeout_bs };
@@ -2776,9 +4306,6 @@ static void* a319_bb15_adv_worker_thread(void* arg) {
     gw_byte_vec_t scan_vec = { scan_buf, scan_buf + scan_len, scan_buf + scan_len };
 
     gw_byte_vec_t periodic_vec = { NULL, NULL, NULL };
-
-    const int display_off = gw_read_display_off_flag();
-    const gw_bb15_adv_profile_t prof = gw_choose_bb15_adv_profile(display_off, low_power_phase);
 
     gw_ble_adv_params_t params;
     memset(&params, 0, sizeof(params));
@@ -2816,13 +4343,63 @@ static void* a319_bb15_adv_worker_thread(void* arg) {
         free_fn(adv_vec.begin);
     }
 
+    /* Bounded generation-safe watchdog for missing StartAdvertisingSet callback (exits in
+     * <50 ms on normal start; self-heals stuck in-flight starts after 15 s without requiring
+     * another display transition). */
+    const int64_t deadline_ms = gw_monotonic_ms_now() + 15000LL;
+    for (;;) {
+        pthread_mutex_lock(&g_shim_lock);
+        int still_waiting = (g_a319_adv_gen == task->gen &&
+                             g_a319_adv_in_flight &&
+                             g_a319_adv_in_flight_gen == task->gen &&
+                             g_a319_adv_id < 0 &&
+                             g_bt_state_on && g_bb15_shadow_ready &&
+                             !g_rfcomm_ancs_active && aa15_live_conn_count_locked() == 0u);
+        if (!still_waiting) {
+            /* If we exited early (e.g. RFCOMM activated or BT toggled) while our start
+             * callback was still pending, clear our own in_flight slot so a future
+             * rfcomm_disconnect / display_on restart is never stranded. */
+            if (g_a319_adv_in_flight && g_a319_adv_in_flight_gen == task->gen) {
+                g_a319_adv_in_flight = 0;
+                g_a319_adv_in_flight_gen = 0u;
+                g_a319_adv_in_flight_since_ms = 0;
+            }
+            pthread_mutex_unlock(&g_shim_lock);
+            break;
+        }
+        if (gw_monotonic_ms_now() >= deadline_ms) {
+            g_a319_adv_in_flight = 0;
+            g_a319_adv_in_flight_gen = 0u;
+            g_a319_adv_in_flight_since_ms = 0;
+            /* Only auto-retry finite FAST_60S once so a lost callback on continuous LOW_POWER
+             * (duration=0) can never stack untracked controller-side advertisers. Leaving
+             * g_a319_adv_gen intact on LOW_POWER allows a late callback to be tracked & stopped,
+             * while clearing in_flight lets the next wake (GWDP 0) recover cleanly. */
+            if (!prof.is_low_power && task->retry == 0u) {
+                g_a319_adv_gen++;
+                recover_missing_cb = 1;
+            }
+            pthread_mutex_unlock(&g_shim_lock);
+            ALOGW("A.319 BLE adv StartAdvertisingSet callback missing after 15s (gen=%u, retry=%u, lp=%d) -> %s",
+                  (unsigned)task->gen, (unsigned)task->retry, prof.is_low_power,
+                  recover_missing_cb ? "retrying once" : "cleared in_flight");
+            break;
+        }
+        pthread_mutex_unlock(&g_shim_lock);
+        usleep(50000);
+    }
+
 done:
     pthread_mutex_lock(&g_shim_lock);
     if (g_a319_adv_workers > 0) {
         g_a319_adv_workers--;
     }
     pthread_mutex_unlock(&g_shim_lock);
+    uint32_t next_retry = task->retry + 1u;
     free(task);
+    if (recover_missing_cb) {
+        schedule_a319_bb15_adv_start("start_cb_timeout", 250, next_retry);
+    }
     return NULL;
 }
 
@@ -2835,7 +4412,7 @@ static void schedule_a319_bb15_adv_start(const char* reason, int delay_ms, uint3
     pthread_mutex_lock(&g_shim_lock);
     if (!g_bt_state_on || !g_bb15_shadow_ready || !g_has_bdaddr ||
         g_ble_advertiser == NULL || g_a319_adv_id >= 0 || g_a319_adv_in_flight ||
-        aa15_live_conn_count_locked() > 0u) {
+        g_rfcomm_ancs_active || aa15_live_conn_count_locked() > 0u) {
         pthread_mutex_unlock(&g_shim_lock);
         return;
     }
@@ -2849,9 +4426,15 @@ static void schedule_a319_bb15_adv_start(const char* reason, int delay_ms, uint3
         pthread_mutex_unlock(&g_shim_lock);
         return;
     }
-    /* Fresh triggers (BT on, shadow ready, peer disconnect) reset to fast 60 s burst when display is ON;
-     * low_power_fallback preserves g_a319_adv_low_power=1 so advertising stays in 1000 ms standby. */
-    if (!reason || strcmp(reason, "low_power_fallback") != 0) {
+    /* Fresh lifecycle triggers reset to FAST_60S when display is ON; preserve requested
+     * low-power phase across fallback/downshift AND failure/watchdog retries so failed
+     * LOW_POWER retries can never loop back into unbounded FAST_60S restarts. */
+    const int preserve_lp = (retry > 0u) ||
+                            (reason && (strcmp(reason, "low_power_fallback") == 0 ||
+                                        strcmp(reason, "display_off_downshift") == 0 ||
+                                        strcmp(reason, "start_retry") == 0 ||
+                                        strcmp(reason, "start_cb_timeout") == 0));
+    if (!preserve_lp) {
         g_a319_adv_low_power = 0;
     }
     g_a319_adv_gen++;
@@ -2888,7 +4471,11 @@ static void reset_bb15_shadow_locked(void) {
     g_bb15_shadow_cancel_on_add = 0;
     g_bb15_shadow_ready = 0;
     g_a319_adv_id = -1;
+    g_a319_adv_active_gen = 0u;
+    g_a319_adv_active_low_power = 0;
     g_a319_adv_in_flight = 0;
+    g_a319_adv_in_flight_gen = 0u;
+    g_a319_adv_in_flight_since_ms = 0;
     g_a319_adv_low_power = 0;
     g_a319_adv_gen++;
     memset(g_aa15_live_conns, 0, sizeof(g_aa15_live_conns));
@@ -3230,10 +4817,14 @@ static void shim_gatts_connection_cb(int conn_id, int server_if, int connected, 
             aa15_live_conn_set_locked(conn_id, 1, bda);
             g_a319_adv_gen++;
             g_a319_adv_in_flight = 0;
+            g_a319_adv_in_flight_gen = 0u;
+            g_a319_adv_in_flight_since_ms = 0;
             if (g_a319_adv_id >= 0) {
                 unreg_adv_id = g_a319_adv_id;
                 unreg_adv_iface = g_ble_advertiser;
                 g_a319_adv_id = -1;
+                g_a319_adv_active_gen = 0u;
+                g_a319_adv_active_low_power = 0;
             }
             if (g_bb15_shadow_ready && bda_uses_bb15_locked(bda)) {
                 conn_set_bb15_locked(conn_id, 1, 0);
@@ -4371,25 +5962,40 @@ static void* dm_bridge_listener_thread(void* arg) {
             const int display_off = (pkt[4] != 0u) ? 1 : 0;
             void* unreg_iface = NULL;
             int adv_id = -1;
-            int do_downshift = 0;
+            gw_ble_adv_display_action_t action = GW_BLE_ADV_DISPLAY_NOOP;
+            const int64_t now_ms = gw_monotonic_ms_now();
             pthread_mutex_lock(&g_shim_lock);
-            if (is_coloros17_multilink_dm() &&
-                gw_should_downshift_ble_adv_on_display_off(
-                    display_off, g_a319_adv_id, g_a319_adv_low_power,
-                    g_bt_state_on, g_bb15_shadow_ready, aa15_live_conn_count_locked())) {
-                adv_id = g_a319_adv_id;
-                unreg_iface = g_ble_advertiser;
-                g_a319_adv_id = -1;
-                g_a319_adv_gen++;
-                g_a319_adv_low_power = 1;
-                do_downshift = 1;
+            g_display_state_seq++;
+            if (is_coloros17_multilink_dm()) {
+                gw_a319_adv_reducer_t st;
+                a319_adv_state_load_locked(&st);
+                action = gw_a319_adv_reduce_display_change(
+                    &st, display_off, now_ms,
+                    g_bt_state_on, g_bb15_shadow_ready, g_has_bdaddr,
+                    g_rfcomm_ancs_active, aa15_live_conn_count_locked(),
+                    &adv_id);
+                if (adv_id >= 0) {
+                    unreg_iface = g_ble_advertiser;
+                }
+                a319_adv_state_store_locked(&st);
+            } else {
+                g_display_off_known = 1;
+                g_display_off_cached = display_off;
             }
             pthread_mutex_unlock(&g_shim_lock);
-            if (do_downshift) {
+            if (action == GW_BLE_ADV_DISPLAY_DOWNSHIFT) {
                 ALOGI("Display OFF mid-burst: downshifting 0000bb15 BLE adv (adv_id=%d) FAST_60S -> LOW_POWER",
                       adv_id);
                 a319_bb15_adv_unregister_now(unreg_iface, adv_id, "display_off_downshift");
                 schedule_a319_bb15_adv_start("low_power_fallback", 150, 0u);
+            } else if (action == GW_BLE_ADV_DISPLAY_UPSHIFT) {
+                ALOGI("Display ON while disconnected: upshifting 0000bb15 BLE adv (adv_id=%d) LOW_POWER -> FAST_60S",
+                      adv_id);
+                a319_bb15_adv_unregister_now(unreg_iface, adv_id, "display_on_upshift");
+                schedule_a319_bb15_adv_start("display_on_upshift", 150, 0u);
+            } else if (action == GW_BLE_ADV_DISPLAY_RECOVER) {
+                ALOGI("Display ON while disconnected with no active 0000bb15 BLE adv: recovering FAST_60S");
+                schedule_a319_bb15_adv_start("display_on_recover", 150, 0u);
             }
             continue;
         }
@@ -4567,51 +6173,14 @@ static gw_dm_reply_task_t* maybe_prepare_dm_work_mode_reply_locked(int conn_id,
     return task;
 }
 
-static gw_dm_reply_task_t* maybe_prepare_bb15_sc_reject_locked(int conn_id,
-                                                               const gw_byte_vec_t* vec) {
-    if (!vec || !vec->begin || vec->end <= vec->begin) {
-        return NULL;
-    }
-    size_t total = (size_t)(vec->end - vec->begin);
-    if (total < 16u || total > 256u) {
-        return NULL;
-    }
-    const uint8_t* buf = vec->begin;
-    uint16_t frame_len = read_be16(buf);
-    if (frame_len < 10u || total != (size_t)frame_len + 6u) {
-        return NULL;
-    }
-    if (oaf_crc16_arc(buf, 2u) != read_be16(buf + 2)) {
-        return NULL;
-    }
-    const uint8_t* body = buf + 4;
-    if (body[0] != 0x00u || body[1] != 0x04u || body[2] != 0x01u) {
-        return NULL; /* Not session-1 ServiceConnectionRequest */
-    }
-    if (oaf_crc16_arc(body, frame_len) != read_be16(buf + 4 + frame_len)) {
-        return NULL;
-    }
-    /* Incoming SC req from phone: body[3..4]=watch localAgentId, body[5..6]=phone remoteAgentId */
-    uint16_t watch_agent_id = read_be16(body + 3);
-    uint16_t phone_agent_id = read_be16(body + 5);
-    size_t semi = 0u;
-    for (size_t i = 7u; i < (size_t)frame_len; ++i) {
-        if (body[i] == (uint8_t)';') {
-            semi = i;
-            break;
-        }
-    }
-    if (semi <= 7u || (semi - 7u) >= GW_MAX_BB15_PROFILE_LEN) {
+static gw_dm_reply_task_t* maybe_prepare_bb15_sc_reject_locked(
+    int conn_id, uint16_t watch_agent_id, uint16_t phone_agent_id, const char* prof) {
+    if (!prof || prof[0] == '\0' || strlen(prof) >= GW_MAX_BB15_PROFILE_LEN) {
         return NULL;
     }
     if (g_dm_wm_active_workers >= GW_MAX_DM_WM_WORKERS) {
         return NULL;
     }
-    char prof[GW_MAX_BB15_PROFILE_LEN];
-    size_t plen = semi - 7u;
-    memcpy(prof, body + 7u, plen);
-    prof[plen] = '\0';
-
     gw_dm_reply_task_t* task = (gw_dm_reply_task_t*)calloc(1u, sizeof(*task));
     if (!task) {
         return NULL;
@@ -4756,6 +6325,8 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
     uint8_t gwor_cmd = 0u;
     size_t gwor_len = 0u;
     uint8_t gwor_buf[544];
+    gw_bb15_rx_replay_t rx_replay;
+    rx_replay.count = 0u;
 
     pthread_mutex_lock(&g_shim_lock);
     if (g_orig_gatts_cb_valid) {
@@ -4771,18 +6342,60 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
                                                                   (const gw_byte_vec_t*)value_vec);
             }
             if (conn_handed_off_locked(conn_id)) {
-                /* Once iOS switches to real 0000aa15, isolate 0000bb15 so unsubscribes/writes
-                 * on 0000bb15 never tear down HeyAccessory's live 0000aa15 AP OAF session.
-                 * If iOS sends a residual SC req on 0000bb15, explicitly reject it so iOS
-                 * routes the service to 0000aa15 immediately instead of stalling. */
+                /* Once iOS switches to real 0000aa15, keep 0000bb15 CCCD/Capex/DM35 isolated
+                 * so 0000bb15 never tears down HeyAccessory's live 0000aa15 AP OAF session.
+                 * For non-pinned AP services (wear:schoolmode, wear:soundRecorder, wear:calendar,
+                 * wear:familydevice, system:filetransfer, etc.), transparently bridge them into
+                 * HeyAccessory and route their replies/data back over 0000bb15. */
                 swallow_bb15 = 1;
                 orig_send_rsp = g_orig_gatts_send_response;
-                if (!dm_task &&
-                    slot == BT_GATTS_CB_SLOT_REQ_WRITE_CHAR &&
-                    mapped == g_aa15_handles[4] &&
+                if (slot == BT_GATTS_CB_SLOT_REQ_WRITE_DESC &&
+                    (mapped == g_aa15_handles[2] || mapped == g_aa15_handles[3]) &&
                     !is_prep && offset == 0 && value_vec != NULL) {
-                    dm_task = maybe_prepare_bb15_sc_reject_locked(conn_id,
-                                                                  (const gw_byte_vec_t*)value_vec);
+                    const gw_byte_vec_t* bv = (const gw_byte_vec_t*)value_vec;
+                    if (bv->begin && bv->end > bv->begin) {
+                        int any_nz = 0;
+                        for (const uint8_t* p = bv->begin; p < bv->end; ++p) {
+                            if (*p != 0u) {
+                                any_nz = 1;
+                                break;
+                            }
+                        }
+                        if (!any_nz) {
+                            /* Peer disabled 0000bb15 CCCD -> retire bridged 0000bb15 routes
+                             * while keeping 0000aa15 untouched. */
+                            gw_bb15_bridge_reset(&g_bb15_bridge, conn_id);
+                        }
+                    }
+                } else if (!dm_task &&
+                           slot == BT_GATTS_CB_SLOT_REQ_WRITE_CHAR &&
+                           mapped == g_aa15_handles[4] &&
+                           !is_prep && offset == 0 && value_vec != NULL) {
+                    const gw_byte_vec_t* bv = (const gw_byte_vec_t*)value_vec;
+                    size_t bv_len = (bv->begin && bv->end > bv->begin)
+                                        ? (size_t)(bv->end - bv->begin)
+                                        : 0u;
+                    char br_prof[GW_BB15_BRIDGE_PROFILE_CAP];
+                    uint16_t br_sess = 0u;
+                    uint8_t br_mtype = 0u;
+                    uint16_t br_watch_id = 0u, br_phone_id = 0u;
+                    gw_bb15_post_rx_action_t act = gw_bb15_bridge_on_rx(
+                        &g_bb15_bridge, conn_id, bv->begin, bv_len, gw_monotonic_ms_now(),
+                        br_prof, &br_sess, &br_mtype, &br_watch_id, &br_phone_id, &rx_replay);
+                    if (act == GW_BB15_POST_FORWARD_AA15) {
+                        swallow_bb15 = 0;
+                        if (need_rsp || is_prep) {
+                            trans_record_bb15_locked(conn_id, trans_id, (uint16_t)attr_handle);
+                        }
+                        fwd_handle = (int)mapped;
+                        if (br_sess == 1u && br_mtype != 0u) {
+                            ALOGI("Bridging post-handoff 0000bb15 -> HeyAccessory (conn_id=%d, mtype=%u, prof='%s', len=%zu, replay=%u)",
+                                  conn_id, (unsigned)br_mtype, br_prof, bv_len, (unsigned)rx_replay.count);
+                        }
+                    } else if (act == GW_BB15_POST_SC_REJECT) {
+                        dm_task = maybe_prepare_bb15_sc_reject_locked(
+                            conn_id, br_watch_id, br_phone_id, br_prof);
+                    }
                 }
             } else if (dm_task != NULL) {
                 /* Swallow MCU-only DM_WORK_MODE(35) on 0000bb15 so it never leaks into
@@ -4849,6 +6462,10 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
                                     : 0u;
                 if (bda) {
                     aa15_live_conn_set_locked(conn_id, 1, bda);
+                }
+                if (conn_handed_off_locked(conn_id)) {
+                    gw_bb15_bridge_on_aa15_rx(&g_bb15_bridge, conn_id, bv->begin, bv_len,
+                                              gw_monotonic_ms_now());
                 }
                 snoop_aa15_oaf_locked(conn_id, bv, "rx", &link_notify, &opened_mask);
 
@@ -5018,6 +6635,7 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
                 bda_set_bb15_locked(bda, 0);
                 if (is_unsub) {
                     conn_set_handed_off_locked(conn_id, 0);
+                    gw_bb15_bridge_reset(&g_bb15_bridge, conn_id);
                 }
             }
         }
@@ -5162,6 +6780,14 @@ static void dispatch_gatts_req_write(unsigned slot, int conn_id, int trans_id, c
         }
 
         if (orig_cb) {
+            for (uint8_t ri = 0u; ri < rx_replay.count; ++ri) {
+                gw_byte_vec_t rvec = {
+                    rx_replay.frames[ri],
+                    rx_replay.frames[ri] + rx_replay.lens[ri],
+                    rx_replay.frames[ri] + rx_replay.lens[ri]
+                };
+                orig_cb(conn_id, 0, bda, fwd_handle, 0, 0, 0, &rvec);
+            }
             orig_cb(conn_id, trans_id, bda, fwd_handle, offset, need_rsp, is_prep, fwd_value_vec);
         }
     }
@@ -5323,7 +6949,11 @@ static void shim_gatt_cleanup(void) {
     old_adv_id = g_a319_adv_id;
     adv_iface = g_ble_advertiser;
     g_a319_adv_id = -1;
+    g_a319_adv_active_gen = 0u;
+    g_a319_adv_active_low_power = 0;
     g_a319_adv_in_flight = 0;
+    g_a319_adv_in_flight_gen = 0u;
+    g_a319_adv_in_flight_since_ms = 0;
     g_a319_adv_gen++;
     pthread_mutex_unlock(&g_shim_lock);
 
@@ -5454,7 +7084,11 @@ static int shim_gatts_delete_service(int server_if, int service_handle) {
         old_adv_id = g_a319_adv_id;
         adv_iface = g_ble_advertiser;
         g_a319_adv_id = -1;
+        g_a319_adv_active_gen = 0u;
+        g_a319_adv_active_low_power = 0;
         g_a319_adv_in_flight = 0;
+        g_a319_adv_in_flight_gen = 0u;
+        g_a319_adv_in_flight_since_ms = 0;
         g_a319_adv_gen++;
         memset(g_bb15_conns, 0, sizeof(g_bb15_conns));
         g_bb15_conn_cursor = 0;
@@ -5520,6 +7154,8 @@ static int shim_gatts_send_indication(int server_if, int attribute_handle, int c
     int tracked = 0;
     int link_notify = -1;
     uint8_t opened_mask = 0u;
+    int has_tx_plan = 0;
+    gw_bb15_tx_plan_t tx_plan;
 
     pthread_mutex_lock(&g_gatts_ind_call_lock);
     pthread_mutex_lock(&g_shim_lock);
@@ -5537,7 +7173,26 @@ static int shim_gatts_send_indication(int server_if, int attribute_handle, int c
                 tracked = 1;
             }
         } else if (g_aa15_handles[1] != 0u && attribute_handle == (int)g_aa15_handles[1]) {
-            if (value_vec != NULL) {
+            int routed_bb15 = 0;
+            if (g_bb15_shadow_ready && g_bb15_handles[1] != 0u &&
+                conn_handed_off_locked(conn_id) && value_vec != NULL) {
+                const gw_byte_vec_t* bv = (const gw_byte_vec_t*)value_vec;
+                size_t bv_len = (bv->begin && bv->end > bv->begin)
+                                    ? (size_t)(bv->end - bv->begin)
+                                    : 0u;
+                gw_bb15_bridge_prepare_tx(&g_bb15_bridge, conn_id, bv->begin, bv_len,
+                                          gw_monotonic_ms_now(), &tx_plan);
+                has_tx_plan = 1;
+                if (tx_plan.route_to_bb15) {
+                    fwd_handle = (int)g_bb15_handles[1];
+                    routed_bb15 = 1;
+                    if (tx_plan.sess_id == 1u && tx_plan.msg_type != 0u) {
+                        ALOGI("Routing HeyAccessory -> 0000bb15 reply (conn_id=%d, mtype=%u, prof='%s', len=%zu)",
+                              conn_id, (unsigned)tx_plan.msg_type, tx_plan.profile, bv_len);
+                    }
+                }
+            }
+            if (!routed_bb15 && value_vec != NULL) {
                 snoop_aa15_oaf_locked(conn_id, (const gw_byte_vec_t*)value_vec, "tx",
                                       &link_notify, &opened_mask);
             }
@@ -5554,7 +7209,15 @@ static int shim_gatts_send_indication(int server_if, int attribute_handle, int c
     if (orig_fn) {
         rc = orig_fn(server_if, fwd_handle, conn_id, confirm, value_vec);
     }
-    if (tracked && rc != 0) {
+    if (rc == 0 && has_tx_plan) {
+        /* Commit bridge state mutation ONLY after GATT indication submission succeeds;
+         * gw_bb15_bridge_commit_tx validates per-connection epoch & per-slot generation. */
+        pthread_mutex_lock(&g_shim_lock);
+        if (conn_handed_off_locked(conn_id)) {
+            gw_bb15_bridge_commit_tx(&g_bb15_bridge, &tx_plan);
+        }
+        pthread_mutex_unlock(&g_shim_lock);
+    } else if (tracked && rc != 0) {
         pthread_mutex_lock(&g_shim_lock);
         gatts_ind_q_remove_last_locked(conn_id, 0);
         pthread_mutex_unlock(&g_shim_lock);
@@ -5785,7 +7448,9 @@ static int any_rfcomm_proxy_alive_locked(void) {
 static void snoop_rfcomm_oaf_frame_locked(gw_rfcomm_oaf_proxy_t* p,
                                           const uint8_t* buf, size_t total,
                                           const char* dir, int* out_link_notify,
-                                          uint8_t* out_opened_mask) {
+                                          uint8_t* out_opened_mask,
+                                          void** out_unreg_adv_iface,
+                                          int* out_unreg_adv_id) {
     if (!p || !buf || total < 16u || total > 1024u) {
         return;
     }
@@ -5830,6 +7495,19 @@ static void snoop_rfcomm_oaf_frame_locked(gw_rfcomm_oaf_proxy_t* p,
         }
         if (!g_rfcomm_ancs_active) {
             g_rfcomm_ancs_active = 1;
+            /* Retire any active or in-flight BLE advertiser (mirroring shim_gatts_connection_cb)
+             * so a short RFCOMM connection can never strand BLE advertising on disconnect. */
+            if (g_a319_adv_id >= 0) {
+                if (out_unreg_adv_iface) *out_unreg_adv_iface = g_ble_advertiser;
+                if (out_unreg_adv_id) *out_unreg_adv_id = g_a319_adv_id;
+                g_a319_adv_id = -1;
+            }
+            g_a319_adv_active_low_power = 0;
+            g_a319_adv_active_gen = 0u;
+            g_a319_adv_gen++;
+            g_a319_adv_in_flight = 0;
+            g_a319_adv_in_flight_gen = 0u;
+            g_a319_adv_in_flight_since_ms = 0;
             if (out_link_notify) {
                 *out_link_notify = 1;
             }
@@ -6098,12 +7776,18 @@ static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
                     uint8_t opened_mask = 0u;
                     uint16_t dm_sess = 0u;
                     uint16_t health_sess = 0u;
+                    void* unreg_adv_iface = NULL;
+                    int unreg_adv_id = -1;
                     pthread_mutex_lock(&g_shim_lock);
                     snoop_rfcomm_oaf_frame_locked(p, rx_buf, total_frame, "rx",
-                                                  &link_notify, &opened_mask);
+                                                  &link_notify, &opened_mask,
+                                                  &unreg_adv_iface, &unreg_adv_id);
                     dm_sess = p->dm_session_id;
                     health_sess = p->health_session_id;
                     pthread_mutex_unlock(&g_shim_lock);
+                    if (unreg_adv_id >= 0) {
+                        a319_bb15_adv_unregister_now(unreg_adv_iface, unreg_adv_id, "rfcomm_active");
+                    }
                     if (link_notify >= 0) {
                         notify_dcc_oaf_link_state(link_notify, 1);
                     }
@@ -6241,10 +7925,16 @@ static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
 
                     int link_notify = -1;
                     uint8_t opened_mask = 0u;
+                    void* unreg_adv_iface = NULL;
+                    int unreg_adv_id = -1;
                     pthread_mutex_lock(&g_shim_lock);
                     snoop_rfcomm_oaf_frame_locked(p, tx_buf, total_frame, "tx",
-                                                  &link_notify, &opened_mask);
+                                                  &link_notify, &opened_mask,
+                                                  &unreg_adv_iface, &unreg_adv_id);
                     pthread_mutex_unlock(&g_shim_lock);
+                    if (unreg_adv_id >= 0) {
+                        a319_bb15_adv_unregister_now(unreg_adv_iface, unreg_adv_id, "rfcomm_active");
+                    }
                     if (link_notify >= 0) {
                         notify_dcc_oaf_link_state(link_notify, 1);
                     }
