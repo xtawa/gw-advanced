@@ -1,0 +1,381 @@
+name: Build X3 A.318 DSU Packages (Zero-Wipe + Full One-Tap)
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_gdrive_id:
+        description: "Google Drive file ID (or direct https:// URL) for base X3 58774f1 Odin AP tar.md5 or DSU zip"
+        required: false
+        default: "1NHVXVOxq7WXWI9m4P_-JQsG6LWBotfLZ"
+        type: string
+      release_tag:
+        description: "Optional GitHub Release tag (defaults to x3-a318-<short-sha>)"
+        required: false
+        default: ""
+        type: string
+      publish_release:
+        description: "Publish flashable zip packages to a GitHub Release"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-x3-dsu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free initial disk space (keep Android NDK until libbluetooth.so builds)
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
+          df -h
+
+      - name: Install build & verification dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            autoconf automake build-essential clang curl gcc g++ git libtool \
+            liblz4-dev libselinux1-dev lz4 openssl pkg-config python3 python3-pip \
+            python3-pytest android-sdk-libsparse-utils uuid-dev zip zlib1g-dev
+          python3 -m pip install --break-system-packages -q gdown
+
+      - name: Run Linux host BT/OAF/RFCOMM & recorder unit tests
+        run: |
+          pytest tests/test_oww251_port.py \
+            -k "test_v054_rfcomm_bb15_to_aa15_handoff or test_v053_builtin_pairing_full_chain_log_recorder or test_v052_oaf_bb15_bridge_ble_reconnect_engmode_gnss or test_r3_tx_callback_settlement_late_st_and_conn_isolation or test_x3_v049_bt_ancs_dm_work_mode_and_oaf_shim" \
+            -v
+
+      - name: Cross-compile ARM32 libbluetooth.so (Android 11 API 30 via NDK)
+        run: |
+          set -euo pipefail
+          NDK_CLANG="$(find /usr/local/lib/android/sdk/ndk -maxdepth 6 -name 'armv7a-linux-androideabi30-clang' 2>/dev/null | sort -V | tail -n1 || true)"
+          if [ -z "$NDK_CLANG" ] || [ ! -x "$NDK_CLANG" ]; then
+            echo "[ERROR] Android NDK armv7a-linux-androideabi30-clang not found on runner!" >&2
+            ls -la /usr/local/lib/android/sdk/ndk 2>/dev/null || true
+            exit 1
+          fi
+          echo "[INFO] Using NDK compiler: $NDK_CLANG"
+          mkdir -p /tmp/x3_build/out_lib
+          "$NDK_CLANG" \
+            -march=armv7-a -mfpu=neon -mfloat-abi=softfp \
+            -fPIC -O2 -Wall -Wextra \
+            -c porting/oppo-watch-x2-cn/shims/libbluetooth_shim.c \
+            -o /tmp/x3_build/libbluetooth_shim.o
+          "$NDK_CLANG" \
+            -fuse-ld=lld -shared \
+            -Wl,-soname,libbluetooth.so \
+            -Wl,--hash-style=gnu -Wl,--no-undefined \
+            /tmp/x3_build/libbluetooth_shim.o \
+            -llog -lc -ldl \
+            -o /tmp/x3_build/out_lib/libbluetooth.so
+
+          echo "=== Verifying ARM32 ELF headers, SONAME, DT_NEEDED, bluetoothInterface ==="
+          file /tmp/x3_build/out_lib/libbluetooth.so
+          readelf -h /tmp/x3_build/out_lib/libbluetooth.so | grep -E 'Class:|Machine:|Type:'
+          readelf -d /tmp/x3_build/out_lib/libbluetooth.so | grep -E 'SONAME|NEEDED'
+          readelf -sW /tmp/x3_build/out_lib/libbluetooth.so | grep ' bluetoothInterface$'
+          readelf -h /tmp/x3_build/out_lib/libbluetooth.so | grep -q 'ELF32'
+          readelf -h /tmp/x3_build/out_lib/libbluetooth.so | grep -q 'ARM'
+          readelf -d /tmp/x3_build/out_lib/libbluetooth.so | grep -q 'SONAME.*\[libbluetooth\.so\]'
+          readelf -sW /tmp/x3_build/out_lib/libbluetooth.so | grep -q ' 152 OBJECT .* bluetoothInterface$'
+          # Ensure no unexpected DT_NEEDED libraries (only liblog.so, libc.so, libdl.so allowed)
+          BAD_NEEDED="$(readelf -d /tmp/x3_build/out_lib/libbluetooth.so | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | grep -Ev '^(liblog\.so|libc\.so|libdl\.so)$' || true)"
+          if [ -n "$BAD_NEEDED" ]; then
+            echo "[ERROR] Unexpected DT_NEEDED in libbluetooth.so: $BAD_NEEDED" >&2
+            exit 1
+          fi
+          sha256sum /tmp/x3_build/out_lib/libbluetooth.so
+
+      - name: Free Android SDK disk space now that NDK compile is done
+        run: |
+          sudo rm -rf /usr/local/lib/android
+          df -h
+
+      - name: Build erofs-utils v1.8.9 and fetch AOSP avbtool
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch v1.8.9 https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git /tmp/erofs-utils
+          cd /tmp/erofs-utils
+          ./autogen.sh
+          ./configure --enable-lz4 --with-zlib --prefix=/tmp/erofs-189
+          make -j"$(nproc)"
+          make install
+          /tmp/erofs-189/bin/mkfs.erofs -V
+          echo "/tmp/erofs-189/bin" >> "$GITHUB_PATH"
+
+          git clone --depth=1 --branch android14-release https://android.googlesource.com/platform/external/avb /tmp/aosp_avb
+          mkdir -p /tmp/avb_bin
+          cat > /tmp/avb_bin/avbtool <<'EOF'
+          #!/usr/bin/env bash
+          exec python3 /tmp/aosp_avb/avbtool.py "$@"
+          EOF
+          chmod +x /tmp/avb_bin/avbtool
+          /tmp/avb_bin/avbtool version
+          echo "/tmp/avb_bin" >> "$GITHUB_PATH"
+
+      - name: Download & extract base X3 A.318 images (system, system_ext, product)
+        env:
+          BASE_SPEC: ${{ inputs.base_gdrive_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/x3_build/base_archive /tmp/x3_build/base_imgs /tmp/x3_build/unpack_work
+          ARCHIVE="/tmp/x3_build/base_archive/base_input.bin"
+          if echo "$BASE_SPEC" | grep -qE '^https?://'; then
+            if echo "$BASE_SPEC" | grep -q 'drive\.google\.com'; then
+              gdown --fuzzy "$BASE_SPEC" -O "$ARCHIVE"
+            else
+              curl -fL "$BASE_SPEC" -o "$ARCHIVE"
+            fi
+          else
+            gdown --fuzzy "https://drive.google.com/file/d/${BASE_SPEC}/view" -O "$ARCHIVE"
+          fi
+          ls -lh "$ARCHIVE"
+
+          python3 porting/common/repack_x3_from_base.py extract \
+            --archive "$ARCHIVE" \
+            --out-dir /tmp/x3_build/base_imgs \
+            --work-dir /tmp/x3_build/unpack_work
+
+          rm -rf /tmp/x3_build/base_archive /tmp/x3_build/unpack_work
+          ls -lh /tmp/x3_build/base_imgs
+          df -h
+
+      - name: Losslessly overlay updated libbluetooth.so + OOBE recorder scripts & repack EROFS system.img
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/x3_build/stage_files /tmp/x3_build/mnt_sys /tmp/x3_build/new_imgs
+
+          cp /tmp/x3_build/out_lib/libbluetooth.so /tmp/x3_build/stage_files/libbluetooth.so
+          cp porting/oppo-watch-x2-cn/overlay_files/gw_oww251_diag.sh /tmp/x3_build/stage_files/gw_oww251_diag.sh
+          cp porting/oppo-watch-x2-cn/scripts/gw_pair_log_recorder.sh /tmp/x3_build/stage_files/gw_pair_log_recorder.sh
+          sed -i 's/\r$//' /tmp/x3_build/stage_files/gw_oww251_diag.sh /tmp/x3_build/stage_files/gw_pair_log_recorder.sh
+
+          cat > /tmp/x3_build/overlays.json <<'EOF'
+          [
+            {
+              "path": "system/lib/libbluetooth.so",
+              "source": "/tmp/x3_build/stage_files/libbluetooth.so",
+              "mode": "0644",
+              "uid": 0,
+              "gid": 0,
+              "selinux": "u:object_r:system_lib_file:s0"
+            },
+            {
+              "path": "system/bin/gw_oww251_diag.sh",
+              "source": "/tmp/x3_build/stage_files/gw_oww251_diag.sh",
+              "mode": "0755",
+              "uid": 0,
+              "gid": 2000,
+              "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+            },
+            {
+              "path": "system/bin/gw_pair_log_recorder.sh",
+              "source": "/tmp/x3_build/stage_files/gw_pair_log_recorder.sh",
+              "mode": "0755",
+              "uid": 0,
+              "gid": 2000,
+              "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+            }
+          ]
+          EOF
+
+          # Ensure erofs kernel module is loaded and mount base system.img read-only
+          sudo modprobe erofs || true
+          sudo mount -t erofs -o ro,loop /tmp/x3_build/base_imgs/system.img /tmp/x3_build/mnt_sys
+          trap 'sudo umount /tmp/x3_build/mnt_sys 2>/dev/null || true' EXIT
+
+          test -f /tmp/x3_build/mnt_sys/system/lib/libbluetooth.so
+          test -f /tmp/x3_build/mnt_sys/system/bin/gw_oww251_diag.sh
+
+          sudo env PATH="$PATH" python3 porting/common/repack_x3_from_base.py repack \
+            --mount-dir /tmp/x3_build/mnt_sys \
+            --out /tmp/x3_build/new_imgs/system.img \
+            --overlays-json /tmp/x3_build/overlays.json \
+            --label system \
+            --compress lz4hc,9
+
+          sudo chown "$(id -u):$(id -g)" /tmp/x3_build/new_imgs/system.img
+          sudo umount /tmp/x3_build/mnt_sys
+          trap - EXIT
+          rm -f /tmp/x3_build/base_imgs/system.img
+
+          # Independently mount the newly packed system.img and verify exact byte match of all 3 updated files
+          sudo mount -t erofs -o ro,loop /tmp/x3_build/new_imgs/system.img /tmp/x3_build/mnt_sys
+          trap 'sudo umount /tmp/x3_build/mnt_sys 2>/dev/null || true' EXIT
+          cmp /tmp/x3_build/stage_files/libbluetooth.so /tmp/x3_build/mnt_sys/system/lib/libbluetooth.so
+          cmp /tmp/x3_build/stage_files/gw_oww251_diag.sh /tmp/x3_build/mnt_sys/system/bin/gw_oww251_diag.sh
+          cmp /tmp/x3_build/stage_files/gw_pair_log_recorder.sh /tmp/x3_build/mnt_sys/system/bin/gw_pair_log_recorder.sh
+          echo "[PASS] Verified all 3 updated files inside newly packed EROFS system.img!"
+          sudo umount /tmp/x3_build/mnt_sys
+          trap - EXIT
+
+      - name: Append & verify AVB RSA-4096 + SHA-256 hashtree footers on all 3 DSU partitions
+        run: |
+          set -euo pipefail
+          mv /tmp/x3_build/base_imgs/system_ext.img /tmp/x3_build/new_imgs/system_ext.img
+          mv /tmp/x3_build/base_imgs/product.img /tmp/x3_build/new_imgs/product.img
+
+          KEY_PEM="/tmp/aosp_avb/test/data/testkey_rsa4096.pem"
+          for part in system system_ext product; do
+            img="/tmp/x3_build/new_imgs/${part}.img"
+            bash porting/common/add_avb_hashtree_footer.sh "$img" "$part" /tmp/aosp_avb "$KEY_PEM"
+            fsck.erofs --extract "$img" >/dev/null
+            sz="$(stat -c%s "$img")"
+            echo "[PASS] ${part}.img ready (${sz} B, AVB + fsck.erofs verified)"
+          done
+
+      - name: Assemble Zero-Wipe Incremental & Full One-Tap DSU Packages
+        run: |
+          set -euo pipefail
+          SHORT_SHA="$(git rev-parse --short=9 HEAD)"
+          echo "SHORT_SHA=${SHORT_SHA}" >> "$GITHUB_ENV"
+
+          DIST="/tmp/x3_build/dist"
+          ZW_NAME="oww261_a318_zerowipe_${SHORT_SHA}"
+          FULL_NAME="oww261_a318_full_dsu_${SHORT_SHA}"
+          ZW_DIR="/tmp/x3_build/stage_zw/${ZW_NAME}"
+          FULL_DIR="/tmp/x3_build/stage_full/${FULL_NAME}"
+          mkdir -p "$DIST" "$ZW_DIR" "$FULL_DIR"
+
+          SYS_IMG="/tmp/x3_build/new_imgs/system.img"
+          SEXT_IMG="/tmp/x3_build/new_imgs/system_ext.img"
+          PROD_IMG="/tmp/x3_build/new_imgs/product.img"
+          SYS_BYTES="$(stat -c%s "$SYS_IMG")"
+          SEXT_BYTES="$(stat -c%s "$SEXT_IMG")"
+          PROD_BYTES="$(stat -c%s "$PROD_IMG")"
+          SYS_SHA="$(sha256sum "$SYS_IMG" | awk '{print $1}')"
+          SEXT_SHA="$(sha256sum "$SEXT_IMG" | awk '{print $1}')"
+          PROD_SHA="$(sha256sum "$PROD_IMG" | awk '{print $1}')"
+
+          # --- 1. Zero-Wipe Incremental One-Tap Package (system_gsi only; preserves userdata_gsi) ---
+          ln "$SYS_IMG" "${ZW_DIR}/system.img"
+          cp porting/oppo-watch-x3-cn/upgrade_keep_data.sh "${ZW_DIR}/upgrade_keep_data.sh"
+          cp porting/oppo-watch-x2-cn/reboot_to_dsu.sh \
+             porting/oppo-watch-x2-cn/skip_oobe.sh \
+             porting/oppo-watch-x2-cn/scripts/gw_pair_log_recorder.sh \
+             porting/oppo-watch-x2-cn/scripts/grab_hw_touch_logs.sh \
+             "${ZW_DIR}/"
+          sed -i 's/\r$//' "${ZW_DIR}/"*.sh
+          chmod +x "${ZW_DIR}/"*.sh
+
+          printf '%s  system.img\n' "$SYS_SHA" > "${ZW_DIR}/SHA256SUMS.txt"
+          cat > "${ZW_DIR}/MANIFEST.env" <<EOF
+          DONOR=oppo-watch-x3-cn-oww261-11-a.318
+          TARGET=sm-l705f-l705fxxs3bzf4
+          VERSION=oww261-a318-stage2-v0.5.4-${SHORT_SHA}
+          MODE=ZERO_WIPE_INCREMENTAL_SYSTEM_ONLY
+          COMMIT=${SHORT_SHA}
+          FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-rsa4096
+          SYSTEM_BYTES=${SYS_BYTES}
+          EOF
+
+          (cd /tmp/x3_build/stage_zw && zip -0 -r "${DIST}/${ZW_NAME}.zip" "${ZW_NAME}")
+          rm -rf /tmp/x3_build/stage_zw
+
+          # --- 2. Full One-Tap DSU Package (system + system_ext + product + install.sh) ---
+          ln "$SYS_IMG" "${FULL_DIR}/system.img"
+          ln "$SEXT_IMG" "${FULL_DIR}/system_ext.img"
+          ln "$PROD_IMG" "${FULL_DIR}/product.img"
+          cp porting/oppo-watch-x3-cn/install.sh "${FULL_DIR}/install.sh"
+          cp porting/common/dsu_install_on_watch.sh "${FULL_DIR}/dsu_install_on_watch.sh"
+          cp porting/oppo-watch-x2-cn/wipe_dsu.sh \
+             porting/oppo-watch-x2-cn/reboot_to_dsu.sh \
+             porting/oppo-watch-x2-cn/skip_oobe.sh \
+             porting/oppo-watch-x2-cn/scripts/gw_pair_log_recorder.sh \
+             porting/oppo-watch-x2-cn/scripts/grab_hw_touch_logs.sh \
+             "${FULL_DIR}/"
+          sed -i 's/\r$//' "${FULL_DIR}/"*.sh
+          chmod +x "${FULL_DIR}/"*.sh
+
+          cat > "${FULL_DIR}/SHA256SUMS.txt" <<EOF
+          ${SYS_SHA}  system.img
+          ${SEXT_SHA}  system_ext.img
+          ${PROD_SHA}  product.img
+          EOF
+          cat > "${FULL_DIR}/MANIFEST.env" <<EOF
+          DONOR=oppo-watch-x3-cn-oww261-11-a.318
+          TARGET=sm-l705f-l705fxxs3bzf4
+          VERSION=oww261-a318-stage2-v0.5.4-${SHORT_SHA}
+          MODE=FULL_DSU_ONE_TAP
+          COMMIT=${SHORT_SHA}
+          FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-rsa4096
+          SYSTEM_BYTES=${SYS_BYTES}
+          SYSTEM_EXT_BYTES=${SEXT_BYTES}
+          PRODUCT_BYTES=${PROD_BYTES}
+          EOF
+
+          (cd /tmp/x3_build/stage_full && zip -0 -r "${DIST}/${FULL_NAME}.zip" "${FULL_NAME}")
+          rm -rf /tmp/x3_build/stage_full /tmp/x3_build/new_imgs
+
+          cp /tmp/x3_build/out_lib/libbluetooth.so "${DIST}/libbluetooth_${SHORT_SHA}.so"
+          (cd "$DIST" && sha256sum * > SHA256SUMS_PACKAGES.txt)
+          ls -lh "$DIST"
+          cat "${DIST}/SHA256SUMS_PACKAGES.txt"
+
+      - name: Upload packages as GitHub Actions Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: x3-a318-dsu-packages-${{ env.SHORT_SHA }}
+          path: /tmp/x3_build/dist/*
+          retention-days: 7
+
+      - name: Publish GitHub Release with direct download links
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-x3-a318-${SHORT_SHA}}"
+          DIST="/tmp/x3_build/dist"
+          REL_DIR="/tmp/x3_build/release_assets"
+          mkdir -p "$REL_DIR"
+
+          # GitHub Release asset hard cap is 2 GiB (2,147,483,648 B); split cleanly only if exceeded
+          MAX_ASSET_BYTES=2050000000
+          for f in "$DIST"/*; do
+            bn="$(basename "$f")"
+            sz="$(stat -c%s "$f")"
+            if [ "$sz" -le "$MAX_ASSET_BYTES" ]; then
+              ln "$f" "${REL_DIR}/${bn}"
+            else
+              echo "[INFO] Splitting ${bn} (${sz} B > 2 GiB release asset cap) into 1900 MiB parts..."
+              split -b 1900m -d -a 2 "$f" "${REL_DIR}/${bn}.part"
+            fi
+          done
+
+          NOTES="/tmp/x3_build/release_notes.md"
+          cat > "$NOTES" <<EOF
+          ## OPPO Watch X3 (OWW261_11_A.318) DSU Packages — \`${SHORT_SHA}\`
+
+          Built from commit \`${GITHUB_SHA}\` (includes Android RFCOMM \`a49ebb15 -> a49eaa15\` handoff + stale session \`ST REQ (0x03)\` / \`SC_REJECT (0x04)\` fix + zero-touch OOBE pairing log auto-recorder).
+
+          ### 1. 增量不清 data 一键刷入包 (\`oww261_a318_zerowipe_${SHORT_SHA}.zip\`)
+          - 适用于**已安装任意版本 X3 A.318 DSU** 的手表，仅替换 \`system_gsi\`，**100% 保留 \`userdata_gsi\`（配对/应用/表盘/设置）**。
+          - 使用方式：在三星原系统解压后，用 MT 管理器点击或 root 执行 \`upgrade_keep_data.sh\`，电量 >= 50% 后重启即可。
+
+          ### 2. 全量一键刷入包 (\`oww261_a318_full_dsu_${SHORT_SHA}.zip\`)
+          - 包含完整 \`system.img\` + \`system_ext.img\` + \`product.img\`。
+          - 使用方式：在三星原系统解压后，用 MT 管理器点击或 root 执行 \`install.sh\`（默认重建 4 GiB userdata 并开启 one-shot 安全重启），电量 >= 50% 后重启即可。
+
+          ### SHA-256
+          \`\`\`
+          $(cat "${DIST}/SHA256SUMS_PACKAGES.txt")
+          \`\`\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "OPPO Watch X3 A.318 DSU (${SHORT_SHA})" --notes-file "$NOTES"
+            gh release upload "$TAG" "$REL_DIR"/* --clobber
+          else
+            gh release create "$TAG" "$REL_DIR"/* \
+              --title "OPPO Watch X3 A.318 DSU (${SHORT_SHA})" \
+              --notes-file "$NOTES"
+          fi
+          gh release view "$TAG" --json url,assets --jq '{url: .url, assets: [.assets[] | {name, size, url}]}'
