@@ -437,7 +437,14 @@ struct ChargingThermalSample {
     bool blkTempValid = false;
     int blkTempDeciC = 0;
     int voltageMv = 0;
+    // True unless confirmed physically unplugged ("Discharging"), so transient
+    // "Not charging"/"Full"/"Unknown" or read errors never wipe thermal latches.
+    bool chargerStillAttached = false;
 };
+
+static bool isNonChargingLatchPreserved(bool hasStatus, const std::string& statusStr) {
+    return !(hasStatus && statusStr == "Discharging");
+}
 
 /* Closed-loop, fail-closed charging thermal relaxation controller for SM-L705F sec-battery.ko.
  *
@@ -449,22 +456,23 @@ struct ChargingThermalSample {
  * tx-off-high-temp (48 C), and s2mpw05 PMIC hardware protection intact.
  *
  * Safety invariants:
- * - Only engages while actively CHARGING in [40.5 C, 47.0 C) (never touches cold JEITA <= 18 C).
- * - Disengages immediately (writes "0") at batt_temp >= 47.0 C (3.0 C below kernel 50.0 C
- *   wireless_warm_overheat_thresh), blk_temp >= 48.0 C (1.0 C below forced-ept 49.0 C),
+ * - Only engages while actively CHARGING in [39.0 C, 48.0 C) (never touches cold JEITA <= 18 C).
+ * - Disengages immediately (writes "0") at batt_temp >= 48.0 C (2.0 C below kernel 50.0 C
+ *   wireless_warm_overheat_thresh), blk_temp >= 48.5 C (0.5 C below forced-ept 49.0 C),
  *   voltage >= 4480 mV, unplug/FULL, or any missing/corrupt temperature reading.
- * - Tightens batt ceiling to 46.0 C when blk_temp cannot be read.
- * - Applies 2.0 C cooldown hysteresis (45.0 C batt / 46.0 C blk) after any high-temp trip.
- * - Caps poller watchdog to 10 s ONLY while actively engaged (zero extra wakeups when idle). */
+ * - Tightens batt ceiling to 47.0 C when blk_temp cannot be read.
+ * - Applies 1.0 C cooldown hysteresis (47.0 C batt / 46.0 C no-blk / 47.5 C blk) after high-temp trip.
+ * - Caps poller watchdog to 10 s ONLY while actively engaged or pre-armed (zero extra wakeups when idle). */
 struct ChargingThermalGovernor {
-    static constexpr int kPreArmBattTempDeciC = 395;        // 39.5 C: pre-arm 10s poll before 40.5 C / 42.0 C WPC-PHM
-    static constexpr int kEngageBattTempDeciC = 405;        // 40.5 C
-    static constexpr int kDisengageLowBattTempDeciC = 395;  // 39.5 C (lower hysteresis)
-    static constexpr int kMaxSafeBattTempDeciC = 470;       // 47.0 C (hard ceiling; kernel overheat = 50.0 C)
-    static constexpr int kMaxSafeBattTempNoBlkDeciC = 460;  // 46.0 C (when blk_temp unavailable)
-    static constexpr int kReengageBattTempDeciC = 450;      // 45.0 C (2.0 C cooldown hysteresis)
-    static constexpr int kMaxSafeBlkTempDeciC = 480;        // 48.0 C (forced-ept = 49.0 C, tx-off = 48.0 C)
-    static constexpr int kReengageBlkTempDeciC = 460;       // 46.0 C (2.0 C cooldown hysteresis)
+    static constexpr int kPreArmBattTempDeciC = 380;        // 38.0 C: pre-arm 10s poll before 39.0 C engage / 42.0 C WPC-PHM
+    static constexpr int kEngageBattTempDeciC = 390;        // 39.0 C
+    static constexpr int kDisengageLowBattTempDeciC = 380;  // 38.0 C (1.0 C lower hysteresis)
+    static constexpr int kMaxSafeBattTempDeciC = 480;       // 48.0 C (hard ceiling; 2.0 C below kernel 50.0 C overheat)
+    static constexpr int kMaxSafeBattTempNoBlkDeciC = 470;  // 47.0 C (when blk_temp unavailable)
+    static constexpr int kReengageBattTempDeciC = 470;      // 47.0 C (1.0 C cooldown hysteresis)
+    static constexpr int kReengageBattTempNoBlkDeciC = 460; // 46.0 C (1.0 C cooldown hysteresis when blk_temp unavailable)
+    static constexpr int kMaxSafeBlkTempDeciC = 485;        // 48.5 C (0.5 C below sb-temp forced-ept = 49.0 C)
+    static constexpr int kReengageBlkTempDeciC = 475;       // 47.5 C (1.0 C cooldown hysteresis)
     static constexpr int kMinSafeVoltageMv = 2500;          // fail-closed on corrupt low/zero readings
     static constexpr int kMaxSafeVoltageMv = 4480;          // 50 mV above 4430 mV float voltage
     static constexpr int kMinPlausibleTempDeciC = -200;     // -20.0 C
@@ -476,6 +484,7 @@ struct ChargingThermalGovernor {
     bool battTripped = false;
     bool blkTripped = false;
     bool thermalTripped = false;
+    int battReengageTargetDeciC = kReengageBattTempDeciC;
 
     static bool isPlausibleTemp(int deciC) {
         return deciC >= kMinPlausibleTempDeciC && deciC <= kMaxPlausibleTempDeciC;
@@ -485,38 +494,52 @@ struct ChargingThermalGovernor {
         if (!s.activelyCharging) {
             relaxActive = false;
             preArmWatchdog = false;
-            battTripped = false;
-            blkTripped = false;
-            thermalTripped = false;
+            if (!s.chargerStillAttached) {
+                battTripped = false;
+                blkTripped = false;
+                thermalTripped = false;
+                battReengageTargetDeciC = kReengageBattTempDeciC;
+            }
             return false;
         }
-        if (!s.battTempValid || !isPlausibleTemp(s.battTempDeciC) ||
-            s.voltageMv < kMinSafeVoltageMv || s.voltageMv >= kMaxSafeVoltageMv) {
-            relaxActive = false;
-            preArmWatchdog = false;
-            return false;
-        }
-        if (s.blkTempValid && !isPlausibleTemp(s.blkTempDeciC)) {
-            relaxActive = false;
-            preArmWatchdog = false;
-            return false;
-        }
-        const int battCeiling = s.blkTempValid ? kMaxSafeBattTempDeciC : kMaxSafeBattTempNoBlkDeciC;
-        const bool battOver = (s.battTempDeciC >= battCeiling);
-        const bool blkOver = (s.blkTempValid && s.blkTempDeciC >= kMaxSafeBlkTempDeciC);
+        // Record plausible overtemperature trips before voltage validation so a simultaneous
+        // voltage fault cannot bypass thermal trip latching when voltage later recovers.
+        const bool battPlausible = s.battTempValid && isPlausibleTemp(s.battTempDeciC);
+        const bool blkPlausible = s.blkTempValid && isPlausibleTemp(s.blkTempDeciC);
+        const int battCeiling = blkPlausible ? kMaxSafeBattTempDeciC : kMaxSafeBattTempNoBlkDeciC;
+        const bool battOver = battPlausible && (s.battTempDeciC >= battCeiling);
+        const bool blkOver = blkPlausible && (s.blkTempDeciC >= kMaxSafeBlkTempDeciC);
         if (battOver || blkOver) {
-            if (battOver) battTripped = true;
+            if (battOver) {
+                const int reqReengage = blkPlausible ? kReengageBattTempDeciC : kReengageBattTempNoBlkDeciC;
+                battReengageTargetDeciC = battTripped
+                    ? std::min(battReengageTargetDeciC, reqReengage)
+                    : reqReengage;
+                battTripped = true;
+            }
             if (blkOver) blkTripped = true;
             thermalTripped = true;
             relaxActive = false;
             preArmWatchdog = false;
             return false;
         }
-        if (battTripped && s.battTempDeciC <= kReengageBattTempDeciC) {
+        if (!battPlausible || (s.blkTempValid && !blkPlausible) ||
+            s.voltageMv < kMinSafeVoltageMv || s.voltageMv >= kMaxSafeVoltageMv) {
+            relaxActive = false;
+            preArmWatchdog = false;
+            return false;
+        }
+        // Preserve the stricter cooldown target latched at trip time even if blk_temp recovers
+        // before cooling completes, and tighten further if blk_temp disappears mid-cooldown.
+        const int effBattReengage = blkPlausible
+            ? battReengageTargetDeciC
+            : std::min(battReengageTargetDeciC, kReengageBattTempNoBlkDeciC);
+        if (battTripped && s.battTempDeciC <= effBattReengage) {
             battTripped = false;
+            battReengageTargetDeciC = kReengageBattTempDeciC;
         }
         // Never clear a coil thermal trip if blk_temp is missing/unreadable.
-        if (blkTripped && s.blkTempValid && s.blkTempDeciC <= kReengageBlkTempDeciC) {
+        if (blkTripped && blkPlausible && s.blkTempDeciC <= kReengageBlkTempDeciC) {
             blkTripped = false;
         }
         thermalTripped = battTripped || blkTripped;
@@ -704,11 +727,14 @@ static bool writeSwellingControl(bool relax) {
 static ChargingThermalSample readChargingThermalSampleFromSysfs() {
     ChargingThermalSample s{};
     std::string status_str;
-    readSysfsString("/sys/class/power_supply/battery/status", &status_str);
-    const bool chargingStatus = (status_str == "Charging");
+    const bool hasStatus = readSysfsString("/sys/class/power_supply/battery/status", &status_str);
+    const bool chargingStatus = hasStatus && (status_str == "Charging");
     if (!chargingStatus) {
-        // Short-circuit while discharging/full: avoids sb-adc blk_temp 6x hardware ADC
-        // conversions + kernel printk spam and idle cps4019 HSI2C NO ACK errors.
+        // Short-circuit whenever not actively Charging: zero blk_temp ADC reads and zero
+        // HSI2C traffic. Preserve thermal latches until confirmed "Discharging" so transient
+        // "Not charging"/"Full"/read-error pauses (even with fleeting online=0) cannot bypass
+        // cooldown hysteresis.
+        s.chargerStillAttached = isNonChargingLatchPreserved(hasStatus, status_str);
         return s;
     }
     int ac_online = readSysfsInt("/sys/class/power_supply/ac/online", 0);
@@ -720,6 +746,8 @@ static ChargingThermalSample readChargingThermalSampleFromSysfs() {
                         (wireless_online != 0) || (wc_status != 0) ||
                         (wpc_online != 0);
     s.activelyCharging = online && chargingStatus;
+    // If status still reports Charging while online flags briefly race to 0, keep latches intact.
+    s.chargerStillAttached = true;
     if (!s.activelyCharging) return s;
     s.battTempValid = readSysfsIntOk("/sys/class/power_supply/battery/temp", &s.battTempDeciC);
     // SM-L705F sb-adc.ko exposes blk_temp under power_supply/battery (covered by sysfs_battery).
@@ -1158,7 +1186,7 @@ int main(int argc, char** argv) {
         ChargingThermalGovernor gov;
         ChargingThermalSample warm{true, true, 435, true, 440, 4200};
         if (!gov.evaluate(warm) || gov.effectivePollTimeoutMs(60000) != 10000) return 1;
-        ChargingThermalSample hot{true, true, 470, true, 440, 4200};
+        ChargingThermalSample hot{true, true, 480, true, 440, 4200};
         if (gov.evaluate(hot) || gov.effectivePollTimeoutMs(60000) != 60000) return 1;
         gw_wpc_auth::BoringSslWpcCrypto wpcCrypto;
         if (!wpcCrypto.isValidPublicKeyPoint(gw_wpc_auth::kSamsungRootPubKey1) ||

@@ -298,10 +298,12 @@ struct CpuProfileApplyResult {
 
 class CpuPowerProfileController {
 public:
-    static constexpr long long kDefaultInteractivePolicy4CapKhz = 1200000LL;
-    // Verified SM-L705F Exynos W1000 policy0 OPP (676..1500 MHz): capping LITTLE cluster
-    // to 1014 MHz while screen is OFF eliminates high-voltage 1105-1500 MHz wake spikes
-    // and cuts SoC/PCB charging heat while preserving ample headroom for BT/OAF/audio.
+    // Full Exynos W1000 Cortex-A78 interactive ceiling (1600 MHz); kernel TMU thermal_zone
+    // handles active thermal throttling on demand while screen-off still clamps to cpuinfo_min.
+    static constexpr long long kDefaultInteractivePolicy4CapKhz = 1600000LL;
+    // Verified SM-L705F Exynos W1000 policy0 OPP (208..1500 MHz, scaling_min 676 MHz): capping
+    // LITTLE cluster to 1014 MHz while screen is OFF eliminates high-voltage 1105-1500 MHz wake
+    // spikes and cuts SoC/PCB charging heat while preserving ample headroom for BT/OAF/audio.
     static constexpr long long kDefaultScreenOffPolicy0CapKhz = 1014000LL;
 
     explicit CpuPowerProfileController(CpuProfilePaths paths = CpuProfilePaths{})

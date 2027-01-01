@@ -139,15 +139,15 @@ static ThermalThresholds getThermalThresholds(TemperatureType type) {
     switch (type) {
         case TemperatureType::CPU:
         case TemperatureType::GPU:
-            return ThermalThresholds{75.0f, 80.0f, 85.0f, 92.0f, 96.0f, 100.0f};
+            return ThermalThresholds{78.0f, 83.0f, 88.0f, 92.0f, 96.0f, 100.0f};
         case TemperatureType::BATTERY:
-            return ThermalThresholds{46.0f, 50.0f, 54.0f, 58.0f, 62.0f, 66.0f};
+            return ThermalThresholds{48.5f, 52.0f, 55.0f, 58.0f, 62.0f, 66.0f};
         case TemperatureType::USB_PORT:
-            return ThermalThresholds{48.0f, 52.0f, 56.0f, 60.0f, 64.0f, 68.0f};
+            return ThermalThresholds{50.0f, 54.0f, 57.0f, 60.0f, 64.0f, 68.0f};
         case TemperatureType::SKIN:
         case TemperatureType::POWER_AMPLIFIER:
         default:
-            return ThermalThresholds{47.0f, 51.0f, 55.0f, 59.0f, 63.0f, 67.0f};
+            return ThermalThresholds{49.0f, 53.0f, 56.0f, 59.0f, 63.0f, 67.0f};
     }
 }
 
@@ -377,10 +377,12 @@ int main(int argc, char** argv) {
             std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 120) - 12.0f) > 0.01f ||
             std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 80) - 8.0f) > 0.01f ||
             std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 1000) - 100.0f) > 0.01f ||
-            computeSeverity(TemperatureType::CPU, 45.0f) != ThrottlingSeverity::NONE ||
-            computeSeverity(TemperatureType::CPU, 86.0f) != ThrottlingSeverity::SEVERE ||
-            computeSeverity(TemperatureType::BATTERY, 45.0f) != ThrottlingSeverity::NONE ||
-            computeSeverity(TemperatureType::BATTERY, 46.5f) != ThrottlingSeverity::LIGHT ||
+            computeSeverity(TemperatureType::CPU, 77.5f) != ThrottlingSeverity::NONE ||
+            computeSeverity(TemperatureType::CPU, 88.5f) != ThrottlingSeverity::SEVERE ||
+            computeSeverity(TemperatureType::CPU, 92.0f) != ThrottlingSeverity::CRITICAL ||
+            computeSeverity(TemperatureType::BATTERY, 48.0f) != ThrottlingSeverity::NONE ||
+            computeSeverity(TemperatureType::BATTERY, 48.5f) != ThrottlingSeverity::LIGHT ||
+            computeSeverity(TemperatureType::BATTERY, 58.0f) != ThrottlingSeverity::CRITICAL ||
             computeSeverity(TemperatureType::BATTERY, 66.0f) != ThrottlingSeverity::SHUTDOWN) {
             std::fprintf(stderr, "[FAIL] thermal classification/severity self-test failed\n");
             return 1;

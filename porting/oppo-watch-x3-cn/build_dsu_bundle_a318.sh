@@ -538,7 +538,9 @@ EOF
         qemu-arm-static -L "$QROOT" "$BRIDGES_DIR/bin/android.hardware.light@2.0-service.bridge" --self-test
     unshare -Urpf env LD_LIBRARY_PATH=/system/lib \
         qemu-arm-static -L "$QROOT" "$BRIDGES_DIR/bin/android.hardware.health@2.1-service.bridge" --self-test
-    echo "[PASS] Focused ARM32 QEMU composer + sensors + dccservice_stub + gw_bezel_daemon + light/lmvibrator + health/wpc-adt --self-test OK"
+    unshare -Urpf env LD_LIBRARY_PATH=/system/lib \
+        qemu-arm-static -L "$QROOT" "$BRIDGES_DIR/bin/android.hardware.thermal@2.0-service.bridge" --self-test
+    echo "[PASS] Focused ARM32 QEMU composer + sensors + dccservice_stub + gw_bezel_daemon + light/lmvibrator + health/wpc-adt + thermal --self-test OK"
 fi
 
 echo "========================================================================"

@@ -273,7 +273,7 @@ on boot
     # Safe Samsung sec-battery wireless charging baseline:
     # Keep hardware PMIC (s2mpw05), CPS4019 wireless IC (48 C tx-off), sb-temp forced-ept (49 C),
     # and kernel sec-battery OVP/OCP/cold-JEITA cutoffs 100% intact. Expose batt_swelling_control
-    # to oww_health_bridge (user system) for closed-loop fail-safe [40.5 C, 47.0 C) Warm-zone
+    # to oww_health_bridge (user system) for closed-loop fail-safe [39.0 C, 48.0 C) Warm-zone
     # relaxation, initialized safely to 0 on boot.
     chmod 0664 /sys/class/power_supply/battery/lcd
     chown system system /sys/class/power_supply/battery/lcd
@@ -289,11 +289,12 @@ on boot
     write /sys/class/power_supply/battery/siop_level 100
 
     # Exynos W1000 (s5e5535: 4x Cortex-A55 cpu0..3 + 1x Cortex-A78 cpu4, EMS energy_aware)
-    # power & heat tuning: preserves all kernel/PMIC thermal, battery, and JEITA cutoffs intact.
+    # power & heat tuning: full 1600 MHz interactive Cortex-A78 headroom (kernel TMU handles
+    # active thermal throttling; screen-off still clamps cpu4 to min and cpu0..3 to 1014 MHz).
     write /dev/cpuset/background/cpus 0-1
     write /dev/cpuset/system-background/cpus 0-2
     write /dev/cpuset/restricted/cpus 0-1
-    write /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq 1200000
+    write /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq 1600000
     write /sys/module/workqueue/parameters/power_efficient Y
     write /proc/sys/vm/dirty_writeback_centisecs 3000
     write /proc/sys/vm/dirty_expire_centisecs 3000
