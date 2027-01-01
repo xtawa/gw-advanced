@@ -9192,6 +9192,9 @@ def test_v054_rfcomm_bb15_to_aa15_handoff(tmp_path):
         "detach_rfcomm_proxy_app_fd_on_thread",
         "has_attached_rfcomm_aa15_for_peer",
         "maybe_handle_detached_rfcomm_s1",
+        "terminate_detached_rfcomm_sessions",
+        "gw_rfcomm_detached_should_reject_sc",
+        "gw_rfcomm_sc_rsp_agent_ids",
         "build_oaf_sc_accept_rsp",
         "build_oaf_st_accept_rsp",
         "shutdown(afd, SHUT_WR)",
@@ -9225,6 +9228,7 @@ def test_v054_rfcomm_bb15_to_aa15_handoff(tmp_path):
             extract_fn(shim_src, "static void write_be16("),
             extract_fn(shim_src, "static uint16_t oaf_crc16_arc("),
             extract_fn(shim_src, "static size_t oaf_wrap_frame("),
+            extract_fn(shim_src, "static size_t build_oaf_service_termination_req("),
             extract_fn(shim_src, "static size_t build_oaf_sc_accept_rsp("),
             extract_fn(shim_src, "static size_t build_oaf_st_accept_rsp("),
             extract_fn(shim_src, "static size_t build_oaf_sc_reject_rsp("),
@@ -9272,7 +9276,25 @@ int main(void) {
     int p_det  = gw_rfcomm_proxy_priority(1, 1, 11u, 0u);
     assert(p_pref > p_aa15 && p_aa15 > p_bb15 && p_bb15 > p_det);
 
-    /* 4. Byte-exact OAF session-1 SC RSP match against watch btsnoop_hci.log capture:
+    /* 4. Post-handoff detached a49ebb15 SC REQ reject gating + TX/RX SC RSP agent ID extraction */
+    assert(gw_rfcomm_detached_should_reject_sc(1, 20000LL, 1000LL) == 1);
+    assert(gw_rfcomm_detached_should_reject_sc(0, 3500LL, 1000LL) == 1);
+    assert(gw_rfcomm_detached_should_reject_sc(0, 7000LL, 1000LL) == 0);
+    uint16_t ph = 0u, wt = 0u;
+    gw_rfcomm_sc_rsp_agent_ids(1, 26853u, 64727u, &ph, &wt); /* TX SC RSP (phone-initiated DM) */
+    assert(ph == 26853u && wt == 64727u);
+    gw_rfcomm_sc_rsp_agent_ids(0, 6692u, 37753u, &ph, &wt);  /* RX SC RSP (watch-initiated sports) */
+    assert(ph == 37753u && wt == 6692u);
+
+    /* 5. Outward ST REQ (mtype=3) on detached a49ebb15 has phone_id first, watch_id second, valid CRC */
+    uint8_t st_req[128];
+    size_t st_req_len = build_oaf_service_termination_req(st_req, 26853u, 64727u, "wear:devicemanager");
+    assert(st_req_len == 32u);
+    assert(st_req[4] == 0x00u && st_req[5] == 0x04u && st_req[6] == 0x03u);
+    assert(read_be16(st_req + 7u) == 26853u && read_be16(st_req + 9u) == 64727u);
+    assert(oaf_crc16_arc(st_req + 4u, st_req_len - 6u) == read_be16(st_req + st_req_len - 2u));
+
+    /* 6. Byte-exact OAF session-1 SC RSP match against watch btsnoop_hci.log capture:
      *    TX mtype=2 phone_id=26853 watch_id=64727 wear:devicemanager; status=0 nSess=1 sess=424 */
     uint8_t sc_out[128];
     size_t sc_len = build_oaf_sc_accept_rsp(sc_out, 26853u, 64727u, "wear:devicemanager", 424u);
@@ -9284,7 +9306,7 @@ int main(void) {
     assert(sc_len == sizeof(expected_sc));
     assert(memcmp(sc_out, expected_sc, sizeof(expected_sc)) == 0);
 
-    /* 5. ST RSP (mtype=4, status=0) and SC REJECT (mtype=2, status=4, nSess=0) CRC validity */
+    /* 7. ST RSP (mtype=4, status=0) and SC REJECT (mtype=2, status=4, nSess=0) CRC validity */
     uint8_t st_out[128];
     size_t st_len = build_oaf_st_accept_rsp(st_out, 26853u, 64727u, "wear:devicemanager");
     assert(st_len == 33u);

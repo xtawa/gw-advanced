@@ -482,7 +482,45 @@ static inline int gw_rfcomm_proxy_priority(int is_bb15, int detached_mcu,
     }
     return 1;     /* post-handoff detached a49ebb15 MCU responder */
 }
+
+static inline int gw_rfcomm_detached_should_reject_sc(int aa15_attached,
+                                                      int64_t now_ms,
+                                                      int64_t detached_since_ms) {
+    if (aa15_attached) {
+        return 1;
+    }
+    if (detached_since_ms > 0 && now_ms >= detached_since_ms &&
+        (now_ms - detached_since_ms) < 5000LL) {
+        return 1; /* handoff settle window while a49eaa15 finishes EPI/CapEx */
+    }
+    return 0;
+}
+
+static inline void gw_rfcomm_sc_rsp_agent_ids(int is_tx, uint16_t id1, uint16_t id2,
+                                              uint16_t* out_phone_id,
+                                              uint16_t* out_watch_id) {
+    /* OAF s1 packets put destination agent first (id1) and source second (id2):
+     *   TX (Watch->Phone) SC RSP: id1 = phone, id2 = watch.
+     *   RX (Phone->Watch) SC RSP: id1 = watch, id2 = phone. */
+    if (is_tx) {
+        if (out_phone_id) *out_phone_id = id1;
+        if (out_watch_id) *out_watch_id = id2;
+    } else {
+        if (out_phone_id) *out_phone_id = id2;
+        if (out_watch_id) *out_watch_id = id1;
+    }
+}
 /* END GW_V054_HOST_TESTABLE_RFCOMM_HANDOFF */
+
+#define GW_MAX_RFCOMM_OPEN_SESSIONS 16u
+
+typedef struct {
+    int in_use;
+    uint16_t phone_id;
+    uint16_t watch_id;
+    uint16_t session_id;
+    char profile[64];
+} gw_rfcomm_open_sess_t;
 
 typedef struct {
     int lock_inited;
@@ -492,6 +530,7 @@ typedef struct {
     int tx_alive;
     int detached_mcu;  /* shadow a49ebb15 detached from HeyAccessory after a49eaa15 arrived */
     int detach_requested;
+    int64_t detached_since_ms;
     int ctrl_pipe[2];  /* non-blocking self-pipe owned by slot to wake poll() safely */
     uint64_t gen;
     uint64_t tx_gen;
@@ -506,6 +545,7 @@ typedef struct {
     uint16_t sports_session_id;
     uint16_t oobe_session_id;
     uint32_t dm_wm_seq;
+    gw_rfcomm_open_sess_t open_sessions[GW_MAX_RFCOMM_OPEN_SESSIONS];
     gw_bt_link_health_t link_health;
     pthread_mutex_t tx_lock;
 } gw_rfcomm_oaf_proxy_t;
@@ -3982,6 +4022,50 @@ static void snoop_aa15_oaf_locked(int conn_id, const gw_byte_vec_t* vec, const c
 
     const uint8_t* prof = body + 7u;
     size_t plen = semi - 7u;
+
+    /* Track ALL open OAF sessions on this RFCOMM proxy (for clean ST REQ teardown on handoff). */
+    if (plen > 0u && plen < sizeof(p->open_sessions[0].profile)) {
+        if (msg_type == 0x03u || msg_type == 0x04u) {
+            for (unsigned i = 0; i < GW_MAX_RFCOMM_OPEN_SESSIONS; ++i) {
+                if (p->open_sessions[i].in_use &&
+                    strlen(p->open_sessions[i].profile) == plen &&
+                    memcmp(p->open_sessions[i].profile, prof, plen) == 0) {
+                    memset(&p->open_sessions[i], 0, sizeof(p->open_sessions[i]));
+                }
+            }
+        } else if (is_live_sc_rsp) {
+            uint16_t n_sess = read_be16(body + semi + 2u);
+            uint16_t s_id = (n_sess >= 1u && (size_t)frame_len >= semi + 4u + 2u * (size_t)n_sess)
+                                ? read_be16(body + semi + 4u)
+                                : 0u;
+            uint16_t id1 = read_be16(body + 3u);
+            uint16_t id2 = read_be16(body + 5u);
+            uint16_t phone_id = 0u, watch_id = 0u;
+            int is_tx = (dir != NULL && strcmp(dir, "tx") == 0);
+            gw_rfcomm_sc_rsp_agent_ids(is_tx, id1, id2, &phone_id, &watch_id);
+            int slot = -1;
+            for (unsigned i = 0; i < GW_MAX_RFCOMM_OPEN_SESSIONS; ++i) {
+                if (p->open_sessions[i].in_use &&
+                    strlen(p->open_sessions[i].profile) == plen &&
+                    memcmp(p->open_sessions[i].profile, prof, plen) == 0) {
+                    slot = (int)i;
+                    break;
+                }
+                if (!p->open_sessions[i].in_use && slot < 0) {
+                    slot = (int)i;
+                }
+            }
+            if (slot >= 0) {
+                p->open_sessions[slot].in_use = 1;
+                p->open_sessions[slot].phone_id = phone_id;
+                p->open_sessions[slot].watch_id = watch_id;
+                p->open_sessions[slot].session_id = s_id;
+                memcpy(p->open_sessions[slot].profile, prof, plen);
+                p->open_sessions[slot].profile[plen] = '\0';
+            }
+        }
+    }
+
     uint16_t* slot_sess = NULL;
     int* slot_conn = NULL;
     const char* chan_name = NULL;
@@ -8532,6 +8616,50 @@ static void snoop_rfcomm_oaf_frame_locked(gw_rfcomm_oaf_proxy_t* p,
 
     const uint8_t* prof = body + 7u;
     size_t plen = semi - 7u;
+
+    /* Track ALL open OAF sessions on this RFCOMM proxy (for clean ST REQ teardown on handoff). */
+    if (plen > 0u && plen < sizeof(p->open_sessions[0].profile)) {
+        if (msg_type == 0x03u || msg_type == 0x04u) {
+            for (unsigned i = 0; i < GW_MAX_RFCOMM_OPEN_SESSIONS; ++i) {
+                if (p->open_sessions[i].in_use &&
+                    strlen(p->open_sessions[i].profile) == plen &&
+                    memcmp(p->open_sessions[i].profile, prof, plen) == 0) {
+                    memset(&p->open_sessions[i], 0, sizeof(p->open_sessions[i]));
+                }
+            }
+        } else if (is_live_sc_rsp) {
+            uint16_t n_sess = read_be16(body + semi + 2u);
+            uint16_t s_id = (n_sess >= 1u && (size_t)frame_len >= semi + 4u + 2u * (size_t)n_sess)
+                                ? read_be16(body + semi + 4u)
+                                : 0u;
+            uint16_t id1 = read_be16(body + 3u);
+            uint16_t id2 = read_be16(body + 5u);
+            uint16_t phone_id = 0u, watch_id = 0u;
+            int is_tx = (dir != NULL && strcmp(dir, "tx") == 0);
+            gw_rfcomm_sc_rsp_agent_ids(is_tx, id1, id2, &phone_id, &watch_id);
+            int slot = -1;
+            for (unsigned i = 0; i < GW_MAX_RFCOMM_OPEN_SESSIONS; ++i) {
+                if (p->open_sessions[i].in_use &&
+                    strlen(p->open_sessions[i].profile) == plen &&
+                    memcmp(p->open_sessions[i].profile, prof, plen) == 0) {
+                    slot = (int)i;
+                    break;
+                }
+                if (!p->open_sessions[i].in_use && slot < 0) {
+                    slot = (int)i;
+                }
+            }
+            if (slot >= 0) {
+                p->open_sessions[slot].in_use = 1;
+                p->open_sessions[slot].phone_id = phone_id;
+                p->open_sessions[slot].watch_id = watch_id;
+                p->open_sessions[slot].session_id = s_id;
+                memcpy(p->open_sessions[slot].profile, prof, plen);
+                p->open_sessions[slot].profile[plen] = '\0';
+            }
+        }
+    }
+
     uint16_t* slot_sess = NULL;
     const char* chan_name = NULL;
     uint8_t chan_idx = 0xffu;
@@ -8678,6 +8806,21 @@ static void rfcomm_wake_ctrl_pipe(int fd) {
  *   - SC REQ (0x01) for other profiles: reject (status=0x04) so phone routes them
  *     to AP a49eaa15 instead of stalling 30 s.
  */
+static int has_attached_rfcomm_aa15_for_peer_locked(const uint8_t* peer_bda) {
+    for (unsigned i = 0; i < GW_MAX_RFCOMM_PROXIES; ++i) {
+        gw_rfcomm_oaf_proxy_t* p = g_rfcomm_proxies[i];
+        if (!p) {
+            continue;
+        }
+        if (gw_rfcomm_proxy_blocks_bb15_attach(p->in_use, p->alive, p->is_bb15,
+                                               p->detached_mcu, p->app_fd,
+                                               p->has_bt_bda, p->bt_bda, peer_bda)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int maybe_handle_detached_rfcomm_s1(gw_rfcomm_oaf_proxy_t* p,
                                            const uint8_t* buf, size_t total) {
     if (!p || !buf || total < 16u || total > 1024u) {
@@ -8720,22 +8863,37 @@ static int maybe_handle_detached_rfcomm_s1(gw_rfcomm_oaf_proxy_t* p,
 
     uint8_t reply[128];
     size_t rlen = 0u;
+    int rejected = 0;
     if (msg_type == 0x03u) {
         rlen = build_oaf_st_accept_rsp(reply, phone_id, watch_id, prof);
-    } else if (oaf_profile_matches((const uint8_t*)prof, plen, "wear:devicemanager")) {
-        uint16_t req_sess = 0u;
-        if ((size_t)frame_len >= semi + 5u && read_be16(body + semi + 1u) >= 1u) {
-            req_sess = read_be16(body + semi + 3u);
-        }
-        pthread_mutex_lock(&g_shim_lock);
-        if (req_sess == 0u || req_sess > 0x3fffu) {
-            req_sess = (p->dm_session_id != 0u) ? p->dm_session_id : 424u;
-        }
-        p->dm_session_id = req_sess;
-        pthread_mutex_unlock(&g_shim_lock);
-        rlen = build_oaf_sc_accept_rsp(reply, phone_id, watch_id, prof, req_sess);
     } else {
-        rlen = build_oaf_sc_reject_rsp(reply, phone_id, watch_id, prof);
+        int aa15_live = 0;
+        int64_t det_since = 0;
+        pthread_mutex_lock(&g_shim_lock);
+        aa15_live = has_attached_rfcomm_aa15_for_peer_locked(p->has_bt_bda ? p->bt_bda : NULL);
+        det_since = p->detached_since_ms;
+        pthread_mutex_unlock(&g_shim_lock);
+
+        int reject_sc = gw_rfcomm_detached_should_reject_sc(
+            aa15_live, gw_monotonic_ms_now(), det_since);
+        if (!reject_sc && oaf_profile_matches((const uint8_t*)prof, plen, "wear:devicemanager")) {
+            uint16_t req_sess = 0u;
+            if ((size_t)frame_len >= semi + 5u && read_be16(body + semi + 1u) >= 1u) {
+                req_sess = read_be16(body + semi + 3u);
+            }
+            pthread_mutex_lock(&g_shim_lock);
+            if (req_sess == 0u || req_sess > 0x3fffu) {
+                req_sess = (p->dm_session_id != 0u) ? p->dm_session_id : 424u;
+            }
+            p->dm_session_id = req_sess;
+            pthread_mutex_unlock(&g_shim_lock);
+            rlen = build_oaf_sc_accept_rsp(reply, phone_id, watch_id, prof, req_sess);
+        } else {
+            /* While a49eaa15 is active/handing off, reject SC REQ on a49ebb15 so phone
+             * opens wear:devicemanager (cmd=7 bind) and AP profiles on a49eaa15. */
+            rlen = build_oaf_sc_reject_rsp(reply, phone_id, watch_id, prof);
+            rejected = 1;
+        }
     }
     if (rlen == 0u) {
         return 0;
@@ -8746,9 +8904,47 @@ static int maybe_handle_detached_rfcomm_s1(gw_rfcomm_oaf_proxy_t* p,
         wrc = rfcomm_write_all(p->bt_fd, reply, rlen);
     }
     pthread_mutex_unlock(&p->tx_lock);
-    ALOGI("Detached a49ebb15 MCU responder answered s1 mtype=%u prof='%s' (rc=%d)",
-          (unsigned)msg_type, prof, wrc);
+    ALOGI("Detached a49ebb15 MCU responder answered s1 mtype=%u prof='%s' (rejected=%d, rc=%d)",
+          (unsigned)msg_type, prof, rejected, wrc);
     return 1;
+}
+
+static void terminate_detached_rfcomm_sessions(gw_rfcomm_oaf_proxy_t* p) {
+    if (!p) {
+        return;
+    }
+    gw_rfcomm_open_sess_t snap[GW_MAX_RFCOMM_OPEN_SESSIONS];
+    unsigned cnt = 0u;
+    pthread_mutex_lock(&g_shim_lock);
+    for (unsigned i = 0; i < GW_MAX_RFCOMM_OPEN_SESSIONS; ++i) {
+        if (p->open_sessions[i].in_use) {
+            snap[cnt++] = p->open_sessions[i];
+            memset(&p->open_sessions[i], 0, sizeof(p->open_sessions[i]));
+        }
+    }
+    p->dm_session_id = 0u;
+    p->health_session_id = 0u;
+    p->sports_session_id = 0u;
+    p->oobe_session_id = 0u;
+    pthread_mutex_unlock(&g_shim_lock);
+
+    for (unsigned i = 0; i < cnt; ++i) {
+        uint8_t frame[128];
+        size_t flen = build_oaf_service_termination_req(
+            frame, snap[i].phone_id, snap[i].watch_id, snap[i].profile);
+        if (flen == 0u) {
+            continue;
+        }
+        int wrc = -1;
+        pthread_mutex_lock(&p->tx_lock);
+        if (p->tx_alive && p->bt_fd >= 0) {
+            wrc = rfcomm_write_all(p->bt_fd, frame, flen);
+        }
+        pthread_mutex_unlock(&p->tx_lock);
+        ALOGI("Sent RFCOMM ST REQ (0x03) on detached a49ebb15 for '%s' (phone=%u, watch=%u, sess=%u, rc=%d)",
+              snap[i].profile, (unsigned)snap[i].phone_id, (unsigned)snap[i].watch_id,
+              (unsigned)snap[i].session_id, wrc);
+    }
 }
 
 static void detach_rfcomm_proxy_app_fd_on_thread(gw_rfcomm_oaf_proxy_t* p,
@@ -8757,7 +8953,9 @@ static void detach_rfcomm_proxy_app_fd_on_thread(gw_rfcomm_oaf_proxy_t* p,
         pthread_mutex_lock(&g_shim_lock);
         p->detached_mcu = 1;
         p->detach_requested = 0;
+        p->detached_since_ms = gw_monotonic_ms_now();
         pthread_mutex_unlock(&g_shim_lock);
+        terminate_detached_rfcomm_sessions(p);
         return;
     }
 
@@ -8803,12 +9001,18 @@ static void detach_rfcomm_proxy_app_fd_on_thread(gw_rfcomm_oaf_proxy_t* p,
     }
 
     close(afd);
-    int64_t elapsed_ms = gw_monotonic_ms_now() - t0;
+    int64_t now_ms = gw_monotonic_ms_now();
+    int64_t elapsed_ms = now_ms - t0;
     pthread_mutex_lock(&g_shim_lock);
     p->app_fd = -1;
     p->detached_mcu = 1;
     p->detach_requested = 0;
+    p->detached_since_ms = now_ms;
     pthread_mutex_unlock(&g_shim_lock);
+
+    /* Close all stale OAF sessions (especially wear:devicemanager) on a49ebb15 so phone
+     * immediately opens wear:devicemanager (cmd=7 bind request) on AP a49eaa15 instead! */
+    terminate_detached_rfcomm_sessions(p);
 
     pthread_mutex_lock(&p->tx_lock);
     gw_bt_link_health_reset(&p->link_health, gw_monotonic_ms_now());
@@ -9256,12 +9460,14 @@ cleanup: {
     p->sc_confirmed = 0;
     p->detached_mcu = 0;
     p->detach_requested = 0;
+    p->detached_since_ms = 0;
     afd = p->app_fd;
     p->app_fd = -1;
     p->dm_session_id = 0u;
     p->health_session_id = 0u;
     p->sports_session_id = 0u;
     p->oobe_session_id = 0u;
+    memset(p->open_sessions, 0, sizeof(p->open_sessions));
     for (unsigned c = 0; c < 4u; ++c) {
         if (g_last_gwor_rfcomm_gen[c] == p->gen) {
             g_last_gwor_rfcomm_gen[c] = 0u;
@@ -9346,6 +9552,7 @@ static int spawn_oaf_rfcomm_stream_proxy(int bt_fd, int app_fd, int is_bb15,
             slot->sc_confirmed = 0;
             slot->detached_mcu = (app_fd < 0) ? 1 : 0;
             slot->detach_requested = 0;
+            slot->detached_since_ms = (app_fd < 0) ? now_ms : 0;
             slot->gen = new_gen;
             slot->is_bb15 = is_bb15;
             slot->has_connect_sig = has_connect_sig;
@@ -9355,6 +9562,7 @@ static int spawn_oaf_rfcomm_stream_proxy(int bt_fd, int app_fd, int is_bb15,
             slot->sports_session_id = 0u;
             slot->oobe_session_id = 0u;
             slot->dm_wm_seq = 0u;
+            memset(slot->open_sessions, 0, sizeof(slot->open_sessions));
             rfcomm_drain_ctrl_pipe(slot->ctrl_pipe[0]);
             if (peer_bda) {
                 memcpy(slot->bt_bda, peer_bda, 6u);
@@ -9567,18 +9775,7 @@ static unsigned detach_rfcomm_bb15_for_aa15_handoff(const uint8_t* peer_bda) {
 static int has_attached_rfcomm_aa15_for_peer(const uint8_t* peer_bda) {
     int found = 0;
     pthread_mutex_lock(&g_shim_lock);
-    for (unsigned i = 0; i < GW_MAX_RFCOMM_PROXIES; ++i) {
-        gw_rfcomm_oaf_proxy_t* p = g_rfcomm_proxies[i];
-        if (!p) {
-            continue;
-        }
-        if (gw_rfcomm_proxy_blocks_bb15_attach(p->in_use, p->alive, p->is_bb15,
-                                               p->detached_mcu, p->app_fd,
-                                               p->has_bt_bda, p->bt_bda, peer_bda)) {
-            found = 1;
-            break;
-        }
-    }
+    found = has_attached_rfcomm_aa15_for_peer_locked(peer_bda);
     pthread_mutex_unlock(&g_shim_lock);
     return found;
 }
