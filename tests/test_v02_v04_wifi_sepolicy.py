@@ -188,6 +188,16 @@ def test_wifi_and_adb_security():
     assert "service.adb.tcp.port 5555" in props
     assert "ctl.start gw_httpd" in props
 
+    assert not st["ADB_LISTEN"]  # missing adbd, even if a socket exists
+    rc, st, _, _ = run_wifiadb_scenario("listen", {}, {
+        "pidof": 'test "$1" = adbd'
+    })
+    assert rc == 0 and st["ADB_LISTEN"] == "5555" and st["ADB_CLIENTS"] == "1"
+    rc, st, _, _ = run_wifiadb_scenario("other_port", {"GW_ADB_PORT": "5560"}, {
+        "pidof": 'test "$1" = adbd'
+    })
+    assert rc == 0 and not st["ADB_LISTEN"] and st["ADB_CLIENTS"] == "0"
+
     # STA mode WITH adb_keys -> KEY+PROMPT READY + TCP 5555 enabled
     rc, st, props, _ = run_wifiadb_scenario(
         "sta_with_key",

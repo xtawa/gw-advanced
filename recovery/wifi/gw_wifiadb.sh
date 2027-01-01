@@ -15,6 +15,8 @@ GW_CACHE_DEV="${GW_CACHE_DEV:-/dev/block/by-name/cache}"
 GW_MISC_DEV="${GW_MISC_DEV:-/dev/block/by-name/misc}"
 GW_PROC_CMDLINE="${GW_PROC_CMDLINE:-/proc/cmdline}"
 GW_PROC_TCP="${GW_PROC_TCP:-/proc/net/tcp}"
+GW_PROC_TCP6="${GW_PROC_TCP6:-${GW_PROC_TCP}6}"
+ADB_LISTEN=""
 GW_SYS_NET="${GW_SYS_NET:-/sys/class/net}"
 GW_AP_CONF_BASE="${GW_AP_CONF_BASE:-/vendor/etc/wifi/gw_ap.conf}"
 GW_DHCPD_CONF_BASE="${GW_DHCPD_CONF_BASE:-/vendor/etc/wifi/gw_dhcpd.conf}"
@@ -31,9 +33,9 @@ echo "gw_wifiadb: start $(date 2>/dev/null || echo boot)"
 
 # Atomic key=value state file read by gw_ui & TWRP (use printf, never heredoc: Android mksh heredocs require /data/local/tmp)
 write_net_state() {
-    printf 'STATE=%s\nMODE=%s\nIFACE=%s\nSSID=%s\nIP=%s\nRSSI=%s\nAP_PASS=%s\nADB_STATE=%s\nADB_PORT=%s\nADB_AUTH=%s\nADB_CLIENTS=%s\nNOTE=%s\n' \
+    printf 'STATE=%s\nMODE=%s\nIFACE=%s\nSSID=%s\nIP=%s\nRSSI=%s\nAP_PASS=%s\nADB_STATE=%s\nADB_PORT=%s\nADB_LISTEN=%s\nADB_AUTH=%s\nADB_CLIENTS=%s\nNOTE=%s\n' \
         "$NET_STATE" "$NET_MODE" "$NET_IFACE" "$NET_SSID" "$NET_IP" "$NET_RSSI" \
-        "$NET_AP_PASS" "$ADB_STATE" "$GW_ADB_PORT" "$ADB_AUTH" "$ADB_CLIENTS" "$NET_NOTE" \
+        "$NET_AP_PASS" "$ADB_STATE" "$GW_ADB_PORT" "$ADB_LISTEN" "$ADB_AUTH" "$ADB_CLIENTS" "$NET_NOTE" \
         > "${GW_NET_STATE}.new"
     mv "${GW_NET_STATE}.new" "$GW_NET_STATE"
     # Persist only bounded, non-secret state changes on an already mounted cache.
@@ -364,6 +366,7 @@ ap_identity() {
 # (DENY / ALLOW ONCE / ALWAYS ALLOW) for any host not yet in adb_keys, on both STA & AP.
 start_adb() {
     mode="$1"
+    ADB_LISTEN=""
     if ! setprop service.adb.tcp.port "$GW_ADB_PORT"; then
         echo "gw_wifiadb: ERROR setprop service.adb.tcp.port=$GW_ADB_PORT failed (check SELinux adbd_config_prop)"
         ADB_STATE="PORT_ERR"
@@ -386,6 +389,7 @@ start_adb() {
         ADB_AUTH="INTERACTIVE"
         ADB_STATE="PROMPT_READY"
     fi
+    refresh_adb_endpoint
     echo "gw_wifiadb: adbd TCP $GW_ADB_PORT started on $mode (auth=$ADB_AUTH state=$ADB_STATE)"
     return 0
 }
@@ -394,14 +398,29 @@ get_ipv4() {
     ip -4 addr show "$1" 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -n 1
 }
 
-# Pure toybox-compatible TCP 5555 (0x15B3) ESTABLISHED (01) counter (NO awk!)
-count_adb_clients() {
-    if [ -r "$GW_PROC_TCP" ]; then
-        cnt="$(grep -cE '^[[:space:]]*[0-9]+:[[:space:]]+[0-9A-Fa-f]+:15B3[[:space:]]+[0-9A-Fa-f]+:[0-9A-Fa-f]+[[:space:]]+01[[:space:]]' "$GW_PROC_TCP" 2>/dev/null)"
-        echo "${cnt:-0}"
-    else
-        echo "0"
-    fi
+# This recovery requests a classic TCP endpoint. A phone's mDNS discovery
+# result can instead refer to the phone's own wireless debugging daemon.
+refresh_adb_endpoint() {
+    ADB_LISTEN=""
+    ADB_CLIENTS=0
+    case "$ADB_STATE" in STOPPED|PORT_ERR|START_ERR) return ;; esac
+    case "$GW_ADB_PORT" in ''|0*|*[!0-9]*) return ;; esac
+    [ "$GW_ADB_PORT" -le 65535 ] || return
+    pidof adbd >/dev/null 2>&1 || return
+    port_hex="$(printf '%04X' "$GW_ADB_PORT")"
+    for table in "$GW_PROC_TCP" "$GW_PROC_TCP6"; do
+        [ -r "$table" ] || continue
+        while read -r idx local_addr remote_addr tcp_state rest; do
+            [ "${local_addr##*:}" = "$port_hex" ] || continue
+            case "$tcp_state" in
+                0A)
+                    case "${local_addr%:*}" in
+                        00000000|00000000000000000000000000000000) ADB_LISTEN="$GW_ADB_PORT" ;;
+                    esac ;;
+                01) ADB_CLIENTS=$((ADB_CLIENTS + 1)) ;;
+            esac
+        done < "$table"
+    done
 }
 
 start_sta() {
@@ -681,7 +700,7 @@ while :; do
             setprop ctl.restart adbd || echo "gw_wifiadb: WARN failed restarting adbd"
         fi
     fi
-    ADB_CLIENTS="$(count_adb_clients)"
+    refresh_adb_endpoint
     write_net_state
     sleep 3
 done

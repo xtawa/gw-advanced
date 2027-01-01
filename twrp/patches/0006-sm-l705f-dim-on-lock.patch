@@ -1,0 +1,173 @@
+diff --git a/gui/blanktimer.cpp b/gui/blanktimer.cpp
+index 61356d3..ed437fb 100755
+--- a/gui/blanktimer.cpp
++++ b/gui/blanktimer.cpp
+@@ -35,11 +35,13 @@ blanktimer::blanktimer(void) {
+ 	pthread_mutex_init(&mutex, NULL);
+ 	setTime(0); // no timeout
+ 	state = kOn;
+-	orig_brightness = getBrightness();
++	setTimer();
+ }
+ 
+ bool blanktimer::isScreenOff() {
+-	return state >= kOff;
++	// SM-L705F keeps scanout active so the lock overlay can render and
++	// touch events can restore brightness even without a power-key event.
++	return false;
+ }
+ 
+ void blanktimer::setTime(int newtime) {
+@@ -52,100 +54,65 @@ void blanktimer::setTimer(void) {
+ 	clock_gettime(CLOCK_MONOTONIC, &btimer);
+ }
+ 
++// SM-L705F: avoid a zero backlight and DRM teardown on both entry paths.
++// Caller owns mutex. Never run overlay callbacks while holding it.
++void blanktimer::dimLocked() {
++	orig_brightness = getBrightness();
++	state = kDim;
++	TWFunc::Set_Brightness("12");
++}
++
+ void blanktimer::checkForTimeout() {
+ #ifndef TW_NO_SCREEN_TIMEOUT
+ 	pthread_mutex_lock(&mutex);
+-	timespec curTime, diff;
++	timespec curTime;
+ 	clock_gettime(CLOCK_MONOTONIC, &curTime);
+-	diff = TWFunc::timespec_diff(btimer, curTime);
+-	if (sleepTimer > 2 && diff.tv_sec > (sleepTimer - 2) && state == kOn) {
+-		orig_brightness = getBrightness();
+-		state = kDim;
+-		TWFunc::Set_Brightness("5");
+-	}
+-	if (sleepTimer && diff.tv_sec > sleepTimer && state < kOff) {
+-		state = kOff;
+-		TWFunc::Set_Brightness("0");
+-		TWFunc::check_and_run_script("/system/bin/postscreenblank.sh", "blank");
+-		PageManager::ChangeOverlay("lock");
+-	}
+-#ifndef TW_NO_SCREEN_BLANK
+-	if (state == kOff) {
+-		gr_fb_blank(true);
+-		state = kBlanked;
+-	}
+-#endif
++	const bool expired = state == kOn && sleepTimer > 0 &&
++		TWFunc::timespec_diff(btimer, curTime).tv_sec >= sleepTimer;
++	if (expired)
++		dimLocked();
+ 	pthread_mutex_unlock(&mutex);
++	if (expired)
++		PageManager::ChangeOverlay("lock");
+ #endif
+ }
+ 
+ string blanktimer::getBrightness(void) {
+ 	string result;
+-
+-	if (DataManager::GetIntValue("tw_has_brightnesss_file")) {
+-		DataManager::GetValue("tw_brightness", result);
+-		if (result.empty())
+-			result = "255";
+-	}
++	DataManager::GetValue("tw_brightness", result);
++	if (result.empty() || result == "0")
++		return "140";
+ 	return result;
+ }
+ 
+ void blanktimer::resetTimerAndUnblank(void) {
+-#ifndef TW_NO_SCREEN_TIMEOUT
+ 	pthread_mutex_lock(&mutex);
+ 	setTimer();
+-	switch (state) {
+-		case kBlanked:
+-#ifndef TW_NO_SCREEN_BLANK
+-			gr_fb_blank(false);
+-#endif
+-			// TODO: this is asymmetric with postscreenblank.sh - shouldn't it be under the next case label?
+-			TWFunc::check_and_run_script("/system/bin/postscreenunblank.sh", "unblank");
+-			// No break here, we want to keep going
+-		case kOff:
+-			gui_forceRender();
+-			// No break here, we want to keep going
+-		case kDim:
+-			if (!orig_brightness.empty())
+-				TWFunc::Set_Brightness(orig_brightness);
+-			state = kOn;
+-		case kOn:
+-			break;
++	const bool dimmed = state == kDim;
++	if (dimmed) {
++		TWFunc::Set_Brightness(orig_brightness);
++		state = kOn;
+ 	}
+ 	pthread_mutex_unlock(&mutex);
+-#endif
++	if (dimmed)
++		gui_forceRender();
+ }
+ 
+ void blanktimer::blank(void) {
+-/*  1) No need for timer handling since checkForTimeout() verifies
+- *     state of screen before performing screen-off
+- *  2) Assume screen-off causes issues for devices that set
+- *     TW_NO_SCREEN_TIMEOUT and do not blank screen here either
+- */
+-
+-#ifndef TW_NO_SCREEN_TIMEOUT
+ 	pthread_mutex_lock(&mutex);
+-	if (state == kOn) {
+-		orig_brightness = getBrightness();
+-		state = kOff;
+-		TWFunc::Set_Brightness("0");
+-		TWFunc::check_and_run_script("/system/bin/postscreenblank.sh", "blank");
+-	}
+-#ifndef TW_NO_SCREEN_BLANK
+-	if (state == kOff) {
+-		gr_fb_blank(true);
+-		state = kBlanked;
+-	}
+-#endif
++	if (state == kOn)
++		dimLocked();
+ 	pthread_mutex_unlock(&mutex);
+-#endif
+ }
+ 
+ void blanktimer::toggleBlank(void) {
+-	if (state == kOn) {
+-		blank();
+-		PageManager::ChangeOverlay("lock");
+-	} else {
++	pthread_mutex_lock(&mutex);
++	const bool waking = state == kDim;
++	if (!waking)
++		dimLocked();
++	pthread_mutex_unlock(&mutex);
++	if (waking)
+ 		resetTimerAndUnblank();
+-	}
++	else
++		PageManager::ChangeOverlay("lock");
+ }
+diff --git a/gui/blanktimer.hpp b/gui/blanktimer.hpp
+index 6aca270..395d31b 100644
+--- a/gui/blanktimer.hpp
++++ b/gui/blanktimer.hpp
+@@ -45,11 +45,12 @@ public:
+ 	void blank(void);
+ 
+ private:
++	void dimLocked();
+ 	void setTimer(void);
+ 	string getBrightness(void);
+ 
+ 	pthread_mutex_t mutex;
+-	enum State { kOn = 0, kDim = 1, kOff = 2, kBlanked = 3 };
++	enum State { kOn = 0, kDim = 1 };
+ 	State state;
+ 	timespec btimer;
+ 	long sleepTimer;

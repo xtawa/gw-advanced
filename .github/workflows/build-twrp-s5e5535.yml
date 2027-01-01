@@ -128,6 +128,7 @@ jobs:
       - name: Post-process ramdisk (NetOdin dispatch + /charger + bootimg_v2 parity), AVB sign & Odin wrap
         env:
           SIGN_AVB: ${{ inputs.sign_avb }}
+          GW_ADB_PUBLIC_KEYS: ${{ secrets.GW_ADB_PUBLIC_KEYS }}
         run: |
           set -euo pipefail
           chmod +x gw-advanced/twrp/tools/package_twrp_image.sh

@@ -1,0 +1,268 @@
+diff --git a/gui/action.cpp b/gui/action.cpp
+index 0d09400..254c34f 100755
+--- a/gui/action.cpp
++++ b/gui/action.cpp
+@@ -206,6 +206,7 @@ GUIAction::GUIAction(xml_node<>* node)
+ 		ADD_ACTION(setlanguage);
+ 		ADD_ACTION(checkforapp);
+ 		ADD_ACTION(togglebacklight);
++		ADD_ACTION(gwctl);
+ 		ADD_ACTION(enableadb);
+ 		ADD_ACTION(enablefastboot);
+ 		ADD_ACTION(changeterminal);
+@@ -1380,6 +1381,21 @@ int GUIAction::partitionsd(std::string arg __unused)
+ 
+ }
+ 
++// Short, local controls only. Do not use the background flash/command
++// worker or emit tw_operation_state / twrp.action_complete on this page.
++int GUIAction::gwctl(std::string arg)
++{
++	if (simulate || arg == "approve_flash" || arg == "deny_flash")
++		return 1;
++	if (arg != "arm_web" && arg != "disarm_web" && arg != "rotate_pin" &&
++	    arg != "reconnect_wifi" && arg != "toggle_ap")
++		return 1;
++	LOGINFO("GW control: %s\n", arg.c_str());
++	int rc = TWFunc::Exec_Cmd("/system/bin/sh /system/bin/gw_twrp_ctl.sh " + arg);
++	LOGINFO("GW control finished: %d\n", rc);
++	return rc;
++}
++
+ int GUIAction::cmd(std::string arg)
+ {
+ 	int op_status = 0;
+diff --git a/gui/gui.cpp b/gui/gui.cpp
+index 874cdd9..cbff001 100755
+--- a/gui/gui.cpp
++++ b/gui/gui.cpp
+@@ -32,6 +32,8 @@
+ #include <sys/ioctl.h>
+ #include <sys/mount.h>
+ #include <time.h>
++#include <map>
++#include <mutex>
+ #include <unistd.h>
+ 
+ extern "C"
+@@ -554,6 +556,31 @@ static void loopTimer(int input_timeout_ms)
+ 	} while (1);
+ }
+ 
++// Sensor and Web updates arrive outside the GUI thread. SetValue notifies
++// page elements synchronously, so coalesce them and deliver between frames.
++static std::mutex gwTelemetryLock;
++static std::map<std::string, std::string> gwPending;
++
++void gwQueueValue(const std::string& name, const std::string& value)
++{
++	std::lock_guard<std::mutex> lock(gwTelemetryLock);
++	gwPending[name] = value;
++}
++
++static void gwApplyTelemetry()
++{
++	std::map<std::string, std::string> batch;
++	{
++		std::lock_guard<std::mutex> lock(gwTelemetryLock);
++		batch.swap(gwPending);
++	}
++	for (const auto& item : batch) {
++		std::string old;
++		if (DataManager::GetValue(item.first, old) != 0 || old != item.second)
++			DataManager::SetValue(item.first, item.second);
++	}
++}
++
+ static int runPages(const char *page_name, const int stop_on_page_done)
+ {
+ 	DataManager::SetValue("tw_page_done", 0);
+@@ -578,6 +605,7 @@ static int runPages(const char *page_name, const int stop_on_page_done)
+ 	for (;;)
+ 	{
+ 		loopTimer(input_timeout_ms);
++		gwApplyTelemetry();
+ 		FD_ZERO(&fdset);
+ 		timeout.tv_sec = 0;
+ 		timeout.tv_usec = 1;
+diff --git a/gui/objects.hpp b/gui/objects.hpp
+index 7ca15ed..d191d1c 100755
+--- a/gui/objects.hpp
++++ b/gui/objects.hpp
+@@ -347,6 +347,7 @@ protected:
+ 	int dd(std::string arg);
+ 	int partitionsd(std::string arg);
+ 	int cmd(std::string arg);
++	int gwctl(std::string arg);
+ 	int terminalcommand(std::string arg);
+ 	int killterminal(std::string arg);
+ 	int reinjecttwrp(std::string arg);
+diff --git a/gui/theme/common/watch.xml b/gui/theme/common/watch.xml
+index 2a77209..bbcb551 100755
+--- a/gui/theme/common/watch.xml
++++ b/gui/theme/common/watch.xml
+@@ -272,7 +272,7 @@
+ 
+ 			<text style="text_m">
+ 				<placement x="%center_x%" y="%row5_y%" placement="5"/>
+-				<text>ADB:%tw_gw_adb_state% PIN:%tw_gw_web_pin%</text>
++				<text>ADB:%tw_gw_adb_state% Web:%tw_gw_web_pin%</text>
+ 			</text>
+ 
+ 			<text style="text_s">
+@@ -294,7 +294,7 @@
+ 				<condition var1="tw_gw_web_armed" var2="0"/>
+ 				<placement x="%col1_x_left%" y="%row8_y%"/>
+ 				<text>Arm Web</text>
+-				<action function="cmd">/system/bin/gw_twrp_ctl.sh arm_web</action>
++				<action function="gwctl">arm_web</action>
+ 			</button>
+ 
+ 			<button style="main_button">
+@@ -302,28 +302,28 @@
+ 				<condition var1="tw_gw_web_armed" var2="1"/>
+ 				<placement x="%col1_x_left%" y="%row8_y%"/>
+ 				<text>Disarm Web</text>
+-				<action function="cmd">/system/bin/gw_twrp_ctl.sh disarm_web</action>
++				<action function="gwctl">disarm_web</action>
+ 			</button>
+ 
+ 			<button style="main_button">
+ 				<condition var1="tw_gw_flash_pending" op="!=" var2="1"/>
+ 				<placement x="%col1_x_right%" y="%row8_y%"/>
+ 				<text>New PIN</text>
+-				<action function="cmd">/system/bin/gw_twrp_ctl.sh rotate_pin</action>
++				<action function="gwctl">rotate_pin</action>
+ 			</button>
+ 
+ 			<button style="main_button">
+ 				<condition var1="tw_gw_flash_pending" op="!=" var2="1"/>
+ 				<placement x="%col1_x_left%" y="%row11_y%"/>
+ 				<text>Wi-Fi Reconn</text>
+-				<action function="cmd">/system/bin/gw_twrp_ctl.sh reconnect_wifi</action>
++				<action function="gwctl">reconnect_wifi</action>
+ 			</button>
+ 
+ 			<button style="main_button">
+ 				<condition var1="tw_gw_flash_pending" op="!=" var2="1"/>
+ 				<placement x="%col1_x_right%" y="%row11_y%"/>
+ 				<text>AP Mode</text>
+-				<action function="cmd">/system/bin/gw_twrp_ctl.sh toggle_ap</action>
++				<action function="gwctl">toggle_ap</action>
+ 			</button>
+ 
+ 			<!-- Physical on-watch approval controls when Web Portal requests partition flash -->
+diff --git a/twrp.cpp b/twrp.cpp
+index 1caaa91..77c0e77 100644
+--- a/twrp.cpp
++++ b/twrp.cpp
+@@ -344,6 +344,8 @@ static void reboot() {
+ 		TWFunc::tw_reboot(rb_system);
+ }
+ 
++extern void gwQueueValue(const std::string&, const std::string&);
++
+ int main(int argc, char **argv) {
+ 	// Recovery needs to install world-readable files, so clear umask
+ 	// set by init
+@@ -476,8 +478,8 @@ int main(int argc, char **argv) {
+ 			else
+ 				charging = ' ';
+ 
+-			DataManager::SetValue("tw_wpc_online", wpc_online ? "1" : "0");
+-			DataManager::SetValue("tw_charge_src", wpc_online ? "WPC" : (charging == '+' ? "CHG" : "BAT"));
++			gwQueueValue("tw_wpc_online", wpc_online ? "1" : "0");
++			gwQueueValue("tw_charge_src", wpc_online ? "WPC" : (charging == '+' ? "CHG" : "BAT"));
+ 
+ 			int raw_temp = readSysfsInt((batt_dir + "/temp").c_str(), -9999);
+ 			char temp_buf[24] = "N/A";
+@@ -485,18 +487,18 @@ int main(int argc, char **argv) {
+ 				int abs_t = raw_temp < 0 ? -raw_temp : raw_temp;
+ 				snprintf(temp_buf, sizeof(temp_buf), "%s%d.%dC",
+ 				         raw_temp < 0 ? "-" : "", abs_t / 10, abs_t % 10);
+-				DataManager::SetValue("tw_temp_alert", raw_temp >= 440 ? "1" : "0");
++				gwQueueValue("tw_temp_alert", raw_temp >= 440 ? "1" : "0");
+ 			} else {
+-				DataManager::SetValue("tw_temp_alert", "0");
++				gwQueueValue("tw_temp_alert", "0");
+ 			}
+-			DataManager::SetValue("tw_battery_temp", temp_buf);
++			gwQueueValue("tw_battery_temp", temp_buf);
+ 			char detail_buf[48];
+ 			snprintf(detail_buf, sizeof(detail_buf), "%d%%%s%s %s",
+ 			         lastVal < 0 ? 0 : lastVal,
+ 			         charging == '+' ? "+" : "",
+ 			         wpc_online ? " WPC" : "",
+ 			         temp_buf);
+-			DataManager::SetValue("tw_battery_detail", detail_buf);
++			gwQueueValue("tw_battery_detail", detail_buf);
+ #else
+ 			auto battery_info = GetBatteryInfo();
+ 			if (battery_info.charging) {
+@@ -508,7 +510,7 @@ int main(int argc, char **argv) {
+ #endif
+ 			// Format the value based on the background updates
+ 			value = std::to_string(lastVal) + "%" + charging;
+-			DataManager::SetValue("tw_battery", value);
++			gwQueueValue("tw_battery", value);
+ 
+ 			// Sync GW-Advanced Wi-Fi / Wi-Fi ADB / Web Flash portal telemetry for TWRP UI
+ 			auto readKvFile = [](const char* path, const char* key, std::string& out) {
+@@ -533,6 +535,8 @@ int main(int argc, char **argv) {
+ 			static int net_tick = 0;
+ 			if ((net_tick++ & 1) == 0) {
+ 				std::string wmode = "OFF", wip = "0.0.0.0", wssid = "-", wpass = "-", wadb = "WAIT";
++				std::string adbPort;
++				readKvFile("/tmp/gw_net.state", "ADB_LISTEN", adbPort);
+ 				std::string warm = "0", wpin = "------", wport = "8080";
+ 				readKvFile("/tmp/gw_net.state", "MODE", wmode);
+ 				readKvFile("/tmp/gw_net.state", "IP", wip);
+@@ -542,14 +546,14 @@ int main(int argc, char **argv) {
+ 				readKvFile("/tmp/gw_web.state", "ARMED", warm);
+ 				readKvFile("/tmp/gw_web.state", "PIN", wpin);
+ 				readKvFile("/tmp/gw_web.state", "PORT", wport);
+-				DataManager::SetValue("tw_gw_wifi_mode", wmode);
+-				DataManager::SetValue("tw_gw_wifi_ip", wip);
+-				DataManager::SetValue("tw_gw_wifi_ssid", wssid);
+-				DataManager::SetValue("tw_gw_ap_pass", wpass);
+-				DataManager::SetValue("tw_gw_adb_state", wadb);
+-				DataManager::SetValue("tw_gw_web_armed", warm);
+-				DataManager::SetValue("tw_gw_web_pin", wpin);
+-				DataManager::SetValue("tw_gw_web_url", "http://" + wip + ":" + wport);
++				gwQueueValue("tw_gw_wifi_mode", wmode);
++				gwQueueValue("tw_gw_wifi_ip", wip);
++				gwQueueValue("tw_gw_wifi_ssid", wssid);
++				gwQueueValue("tw_gw_ap_pass", wpass);
++				gwQueueValue("tw_gw_adb_state", adbPort.empty() ? "WAIT" : (wadb == "READY" ? "KEY" : "ON"));
++				gwQueueValue("tw_gw_web_armed", warm);
++				gwQueueValue("tw_gw_web_pin", wpin);
++				gwQueueValue("tw_gw_web_url", "http://" + wip + ":" + wport);
+ 				std::string phase, note;
+ 				readKvFile("/tmp/gw_net.state", "STATE", phase);
+ 				readKvFile("/tmp/gw_net.state", "NOTE", note);
+@@ -558,10 +562,10 @@ int main(int argc, char **argv) {
+ 				else if (phase == "WIRELESS_DOWNLOAD") wsum = "NetOdin";
+ 				else if (phase == "ERROR") wsum = note.empty() ? "Wi-Fi error" : note;
+ 				else if ((phase == "AP_ACTIVE" || phase == "CONNECTED") &&
+-				         !wip.empty() && wip != "0.0.0.0") wsum = wmode + " " + wip;
++				         !wip.empty() && wip != "0.0.0.0") wsum = wip + (adbPort.empty() ? "" : ":" + adbPort);
+ 				else if (phase == "STARTING") wsum = "Wi-Fi init";
+ 				else wsum = note.empty() ? phase : note;
+-				DataManager::SetValue("tw_gw_wifi_summary", wsum);
++				gwQueueValue("tw_gw_wifi_summary", wsum);
+ 			}
+ 			// Poll pending Web Portal flash confirmation every 1s so watch UI pops APPROVE/DENY immediately
+ 			std::string fstatus, fpart, ftier;
+@@ -571,9 +575,9 @@ int main(int argc, char **argv) {
+ 				readKvFile("/tmp/gw_flash_req.state", "TIER", ftier);
+ 				fpending = !fpart.empty();
+ 			}
+-			DataManager::SetValue("tw_gw_flash_pending", fpending ? "1" : "0");
+-			DataManager::SetValue("tw_gw_flash_part", fpending ? fpart : "");
+-			DataManager::SetValue("tw_gw_flash_tier", fpending ? ftier : "");
++			gwQueueValue("tw_gw_flash_pending", fpending ? "1" : "0");
++			gwQueueValue("tw_gw_flash_part", fpending ? fpart : "");
++			gwQueueValue("tw_gw_flash_tier", fpending ? ftier : "");
+ 
+ 			// Sleep for a specified interval (e.g., 1 second) before checking again
+ 			std::this_thread::sleep_for(std::chrono::seconds(1));

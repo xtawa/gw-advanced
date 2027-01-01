@@ -20,7 +20,7 @@ STOCK_RECOVERY="${STOCK_RECOVERY:-/home/antigravity/.gemini/jetski/brain/v1/defa
 PREBUILT="${PREBUILT:-$REPO_ROOT/twrp/device/samsung/projectx2ul/prebuilt}"
 OUT_DIST="${OUT_DIST:-/tmp/twrp_dist}"
 SIGN_AVB="${SIGN_AVB:-1}"
-VERSION="${VERSION:-v1.0-rc5}"
+VERSION="${VERSION:-v1.0-rc6}"
 DSU_FSTAB="$TWRP_SRC/device/samsung/projectx2ul/dsu-fbe.fstab"
 if [ -f "$DSU_FSTAB" ]; then
     VERSION="$VERSION-dsu-fbe-lab"
@@ -91,6 +91,30 @@ fi
 # Preserve stock /adb_keys -> /product/etc/security/adb_keys symlink for adbd
 rm -f "$STAGE/adb_keys"
 ln -s /product/etc/security/adb_keys "$STAGE/adb_keys"
+
+# Optional trusted ADB *public* keys. Never put a host private key in a build.
+if [ -n "${GW_ADB_PUBLIC_KEYS:-}" ]; then
+    mkdir -p "$STAGE/product/etc/security"
+    python3 - "$STAGE/product/etc/security/adb_keys" <<'PYKEY'
+import base64, os, sys
+from pathlib import Path
+keys = []
+for line in os.environ["GW_ADB_PUBLIC_KEYS"].splitlines():
+    if not line.strip():
+        continue
+    key = line.split()[0]
+    raw = base64.b64decode(key, validate=True)
+    if len(raw) != 524 or raw[:4] != bytes([64, 0, 0, 0]):
+        raise SystemExit("Expected Android adbkey.pub, one public key per line")
+    keys.append(key + " recovery-host")
+if not keys:
+    raise SystemExit("No ADB public keys")
+out = Path(sys.argv[1])
+out.write_text("\n".join(keys) + "\n")
+out.chmod(0o644)
+PYKEY
+    unset GW_ADB_PUBLIC_KEYS
+fi
 
 # Preserve stock udhcp_script.mf for NetOdin wirelessd
 if [ -f "$STAGE/system/stock16/bin/udhcp_script.mf" ]; then
