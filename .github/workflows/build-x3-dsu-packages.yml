@@ -128,12 +128,12 @@ jobs:
           ARCHIVE="/tmp/x3_build/base_archive/base_input.bin"
           if echo "$BASE_SPEC" | grep -qE '^https?://'; then
             if echo "$BASE_SPEC" | grep -q 'drive\.google\.com'; then
-              gdown --fuzzy "$BASE_SPEC" -O "$ARCHIVE"
+              gdown "$BASE_SPEC" -O "$ARCHIVE"
             else
               curl -fL "$BASE_SPEC" -o "$ARCHIVE"
             fi
           else
-            gdown --fuzzy "https://drive.google.com/file/d/${BASE_SPEC}/view" -O "$ARCHIVE"
+            gdown "$BASE_SPEC" -O "$ARCHIVE"
           fi
           ls -lh "$ARCHIVE"
 
