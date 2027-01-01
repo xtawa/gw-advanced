@@ -9173,3 +9173,141 @@ def test_v053_builtin_pairing_full_chain_log_recorder(tmp_path):
         )
         out = subprocess.run([sh_bin, str(test_sh)], capture_output=True, text=True, check=True).stdout
         assert "PASS_PAIR_BUDGET" in out
+
+
+def test_v054_rfcomm_bb15_to_aa15_handoff(tmp_path):
+    """Verify Android RFCOMM shadow a49ebb15 -> AP a49eaa15 handoff fix:
+    detaching HeyAccessory from a49ebb15 when a49eaa15 connects while keeping
+    a49ebb15 bt_fd alive in MCU-responder mode, proxy priority ordering, and
+    byte-exact OAF session-1 SC/ST response builders."""
+    import os, shutil, subprocess
+
+    shim_src = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
+    for required in (
+        "GW_V054_HOST_TESTABLE_RFCOMM_HANDOFF",
+        "gw_rfcomm_proxy_needs_bb15_detach",
+        "gw_rfcomm_proxy_blocks_bb15_attach",
+        "gw_rfcomm_proxy_priority",
+        "detach_rfcomm_bb15_for_aa15_handoff",
+        "detach_rfcomm_proxy_app_fd_on_thread",
+        "has_attached_rfcomm_aa15_for_peer",
+        "maybe_handle_detached_rfcomm_s1",
+        "build_oaf_sc_accept_rsp",
+        "build_oaf_st_accept_rsp",
+        "shutdown(afd, SHUT_WR)",
+        "g_last_gwor_rfcomm_gen",
+    ):
+        assert required in shim_src, f"Missing {required!r} in libbluetooth_shim.c"
+
+    def extract_fn(src: str, sig: str) -> str:
+        start = src.index(sig)
+        depth = 0
+        i = src.index("{", start)
+        while i < len(src):
+            if src[i] == "{":
+                depth += 1
+            elif src[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    return src[start : i + 1]
+            i += 1
+        raise AssertionError(f"Unbalanced braces for {sig}")
+
+    h_start = shim_src.index("/* BEGIN GW_V054_HOST_TESTABLE_RFCOMM_HANDOFF */")
+    h_end = shim_src.index("/* END GW_V054_HOST_TESTABLE_RFCOMM_HANDOFF */") + len(
+        "/* END GW_V054_HOST_TESTABLE_RFCOMM_HANDOFF */"
+    )
+    handoff_block = shim_src[h_start:h_end]
+
+    oaf_helpers = "\n\n".join(
+        [
+            extract_fn(shim_src, "static uint16_t read_be16("),
+            extract_fn(shim_src, "static void write_be16("),
+            extract_fn(shim_src, "static uint16_t oaf_crc16_arc("),
+            extract_fn(shim_src, "static size_t oaf_wrap_frame("),
+            extract_fn(shim_src, "static size_t build_oaf_sc_accept_rsp("),
+            extract_fn(shim_src, "static size_t build_oaf_st_accept_rsp("),
+            extract_fn(shim_src, "static size_t build_oaf_sc_reject_rsp("),
+        ]
+    )
+
+    cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+    if not cc and os.name == "nt":
+        for cand in (
+            r"G:\data\WearOS_ClassingTimeTable\apple\.tools\Swift\Toolchains\6.4.2+NoAsserts\usr\bin\clang.exe",
+        ):
+            if os.path.isfile(cand):
+                cc = cand
+                break
+    assert cc, "Need a C compiler (cc/clang/gcc) to run test_v054_rfcomm_bb15_to_aa15_handoff"
+
+    c_src = (
+        "#include <assert.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+        "#define GW_MAX_BB15_PROFILE_LEN 64u\n"
+        "#define GW_OAF_SC_REJECT_STATUS 0x04u\n\n"
+        + handoff_block
+        + "\n\n"
+        + oaf_helpers
+        + r"""
+int main(void) {
+    const uint8_t phone_a[6] = {0xdc, 0xc4, 0x9c, 0x2c, 0xd0, 0x5c};
+    const uint8_t phone_b[6] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+
+    /* 1. Detach predicate: live attached shadow a49ebb15 for same peer must detach */
+    assert(gw_rfcomm_proxy_needs_bb15_detach(1, 1, 1, 0, 175, 1, phone_a, phone_a) == 1);
+    assert(gw_rfcomm_proxy_needs_bb15_detach(1, 1, 1, 1, -1, 1, phone_a, phone_a) == 0);
+    assert(gw_rfcomm_proxy_needs_bb15_detach(1, 1, 0, 0, 175, 1, phone_a, phone_a) == 0);
+    assert(gw_rfcomm_proxy_needs_bb15_detach(1, 1, 1, 0, 175, 1, phone_b, phone_a) == 0);
+    assert(gw_rfcomm_proxy_needs_bb15_detach(1, 0, 1, 0, 175, 1, phone_a, phone_a) == 0);
+
+    /* 2. Late shadow a49ebb15 must not disrupt already-attached AP a49eaa15 */
+    assert(gw_rfcomm_proxy_blocks_bb15_attach(1, 1, 0, 0, 207, 1, phone_a, phone_a) == 1);
+    assert(gw_rfcomm_proxy_blocks_bb15_attach(1, 1, 1, 0, 175, 1, phone_a, phone_a) == 0);
+    assert(gw_rfcomm_proxy_blocks_bb15_attach(1, 1, 0, 0, 207, 1, phone_b, phone_a) == 0);
+
+    /* 3. Channel routing priority: preferred GWOR > live a49eaa15 > attached a49ebb15 > detached a49ebb15 */
+    int p_pref = gw_rfcomm_proxy_priority(1, 1, 11u, 11u);
+    int p_aa15 = gw_rfcomm_proxy_priority(0, 0, 12u, 0u);
+    int p_bb15 = gw_rfcomm_proxy_priority(1, 0, 11u, 0u);
+    int p_det  = gw_rfcomm_proxy_priority(1, 1, 11u, 0u);
+    assert(p_pref > p_aa15 && p_aa15 > p_bb15 && p_bb15 > p_det);
+
+    /* 4. Byte-exact OAF session-1 SC RSP match against watch btsnoop_hci.log capture:
+     *    TX mtype=2 phone_id=26853 watch_id=64727 wear:devicemanager; status=0 nSess=1 sess=424 */
+    uint8_t sc_out[128];
+    size_t sc_len = build_oaf_sc_accept_rsp(sc_out, 26853u, 64727u, "wear:devicemanager", 424u);
+    const uint8_t expected_sc[37] = {
+        0x00, 0x1f, 0xc8, 0x41, 0x00, 0x04, 0x02, 0x68, 0xe5, 0xfc, 0xd7,
+        'w','e','a','r',':','d','e','v','i','c','e','m','a','n','a','g','e','r',';',
+        0x00, 0x00, 0x01, 0x01, 0xa8, 0xa5, 0x41
+    };
+    assert(sc_len == sizeof(expected_sc));
+    assert(memcmp(sc_out, expected_sc, sizeof(expected_sc)) == 0);
+
+    /* 5. ST RSP (mtype=4, status=0) and SC REJECT (mtype=2, status=4, nSess=0) CRC validity */
+    uint8_t st_out[128];
+    size_t st_len = build_oaf_st_accept_rsp(st_out, 26853u, 64727u, "wear:devicemanager");
+    assert(st_len == 33u);
+    assert(st_out[4] == 0x00u && st_out[5] == 0x04u && st_out[6] == 0x04u);
+    assert(st_out[st_len - 3u] == 0x00u);
+    assert(oaf_crc16_arc(st_out + 4u, st_len - 6u) == read_be16(st_out + st_len - 2u));
+
+    uint8_t rej_out[128];
+    size_t rej_len = build_oaf_sc_reject_rsp(rej_out, 43365u, 60914u, "wear:oobe");
+    assert(rej_len > 16u);
+    assert(rej_out[6] == 0x02u && rej_out[rej_len - 5u] == 0x04u);
+    assert(rej_out[rej_len - 4u] == 0x00u && rej_out[rej_len - 3u] == 0x00u);
+    assert(oaf_crc16_arc(rej_out + 4u, rej_len - 6u) == read_be16(rej_out + rej_len - 2u));
+
+    puts("PASS_V054_RFCOMM_HANDOFF");
+    return 0;
+}
+"""
+    )
+    c_file = tmp_path / "test_v054_rfcomm_handoff.c"
+    exe_file = tmp_path / ("test_v054_rfcomm_handoff.exe" if os.name == "nt" else "test_v054_rfcomm_handoff")
+    c_file.write_text(c_src, encoding="utf-8")
+    comp = subprocess.run([cc, "-O2", "-Wall", "-Wextra", str(c_file), "-o", str(exe_file)], capture_output=True, text=True)
+    assert comp.returncode == 0, f"Compile failed:\n{comp.stderr}"
+    run = subprocess.run([str(exe_file)], capture_output=True, text=True)
+    assert run.returncode == 0 and "PASS_V054_RFCOMM_HANDOFF" in run.stdout, f"Run failed:\n{run.stderr}\n{run.stdout}"

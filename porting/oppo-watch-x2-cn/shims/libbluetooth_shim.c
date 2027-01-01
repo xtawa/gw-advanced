@@ -438,12 +438,61 @@ static inline int gw_bt_link_poll_timeout_ms(const gw_bt_link_health_t* h, int64
 }
 /* END GW_V045_HOST_TESTABLE_BT_LINK_HEALTH */
 
+/* BEGIN GW_V054_HOST_TESTABLE_RFCOMM_HANDOFF */
+static inline int gw_rfcomm_bda_matches(int has_a, const uint8_t a[6],
+                                        const uint8_t* b) {
+    if (!b || !has_a) {
+        return 1;
+    }
+    return memcmp(a, b, 6u) == 0;
+}
+
+static inline int gw_rfcomm_proxy_needs_bb15_detach(int in_use, int alive,
+                                                    int is_bb15, int detached_mcu,
+                                                    int app_fd, int has_bda,
+                                                    const uint8_t bda[6],
+                                                    const uint8_t* incoming_bda) {
+    if (!in_use || !alive || !is_bb15 || detached_mcu || app_fd < 0) {
+        return 0;
+    }
+    return gw_rfcomm_bda_matches(has_bda, bda, incoming_bda);
+}
+
+static inline int gw_rfcomm_proxy_blocks_bb15_attach(int in_use, int alive,
+                                                     int is_bb15, int detached_mcu,
+                                                     int app_fd, int has_bda,
+                                                     const uint8_t bda[6],
+                                                     const uint8_t* incoming_bda) {
+    if (!in_use || !alive || is_bb15 || detached_mcu || app_fd < 0) {
+        return 0;
+    }
+    return gw_rfcomm_bda_matches(has_bda, bda, incoming_bda);
+}
+
+static inline int gw_rfcomm_proxy_priority(int is_bb15, int detached_mcu,
+                                           uint64_t gen, uint64_t preferred_gen) {
+    if (preferred_gen != 0u && gen == preferred_gen) {
+        return 4;
+    }
+    if (!detached_mcu && !is_bb15) {
+        return 3; /* live AP a49eaa15 attached to HeyAccessory */
+    }
+    if (!detached_mcu) {
+        return 2; /* pre-handoff shadow a49ebb15 attached to HeyAccessory */
+    }
+    return 1;     /* post-handoff detached a49ebb15 MCU responder */
+}
+/* END GW_V054_HOST_TESTABLE_RFCOMM_HANDOFF */
+
 typedef struct {
     int lock_inited;
     int in_use;
     int alive;
     int sc_confirmed;  /* a socket is not yet a negotiated OAF link */
     int tx_alive;
+    int detached_mcu;  /* shadow a49ebb15 detached from HeyAccessory after a49eaa15 arrived */
+    int detach_requested;
+    int ctrl_pipe[2];  /* non-blocking self-pipe owned by slot to wake poll() safely */
     uint64_t gen;
     uint64_t tx_gen;
     int is_bb15;
@@ -464,6 +513,7 @@ typedef struct {
 static gw_rfcomm_oaf_proxy_t g_rfcomm_proxy_pool[GW_MAX_RFCOMM_PROXIES];
 static gw_rfcomm_oaf_proxy_t* g_rfcomm_proxies[GW_MAX_RFCOMM_PROXIES];
 static uint64_t g_rfcomm_proxy_gen = 0u;
+static uint64_t g_last_gwor_rfcomm_gen[4];
 static int g_rfcomm_ancs_active = 0;
 static uint8_t g_rfcomm_bt_bda[6];
 static int g_rfcomm_has_bt = 0;
@@ -3187,6 +3237,61 @@ static size_t build_oaf_service_termination_req(uint8_t out[128], uint16_t remot
     return oaf_wrap_frame(out, body, pos);
 }
 
+static size_t build_oaf_sc_accept_rsp(uint8_t out[128], uint16_t remote_id,
+                                      uint16_t local_id, const char* prof,
+                                      uint16_t session_id) {
+    if (!prof || session_id == 0u || session_id > 0x3fffu) {
+        return 0u;
+    }
+    size_t plen = strlen(prof);
+    if (plen == 0u || plen >= GW_MAX_BB15_PROFILE_LEN) {
+        return 0u;
+    }
+    uint8_t body[96];
+    size_t pos = 0u;
+    body[pos++] = 0x00u;
+    body[pos++] = 0x04u;
+    body[pos++] = 0x02u; /* messageType = 2 (ServiceConnectionResponse) */
+    write_be16(body + pos, remote_id);
+    pos += 2u;
+    write_be16(body + pos, local_id);
+    pos += 2u;
+    memcpy(body + pos, prof, plen);
+    pos += plen;
+    body[pos++] = (uint8_t)';';
+    body[pos++] = 0x00u; /* statusCode = 0 (SUCCESS) */
+    body[pos++] = 0x00u;
+    body[pos++] = 0x01u; /* nSessions = 1 */
+    write_be16(body + pos, session_id);
+    pos += 2u;
+    return oaf_wrap_frame(out, body, pos);
+}
+
+static size_t build_oaf_st_accept_rsp(uint8_t out[128], uint16_t remote_id,
+                                      uint16_t local_id, const char* prof) {
+    if (!prof) {
+        return 0u;
+    }
+    size_t plen = strlen(prof);
+    if (plen == 0u || plen >= GW_MAX_BB15_PROFILE_LEN) {
+        return 0u;
+    }
+    uint8_t body[96];
+    size_t pos = 0u;
+    body[pos++] = 0x00u;
+    body[pos++] = 0x04u;
+    body[pos++] = 0x04u; /* messageType = 4 (ServiceTerminationResponse) */
+    write_be16(body + pos, remote_id);
+    pos += 2u;
+    write_be16(body + pos, local_id);
+    pos += 2u;
+    memcpy(body + pos, prof, plen);
+    pos += plen;
+    body[pos++] = (uint8_t)';';
+    body[pos++] = 0x00u; /* statusCode = 0 (SUCCESS) */
+    return oaf_wrap_frame(out, body, pos);
+}
+
 /*
  * Build OAF session-1 ServiceConnectionResponse rejection (HeyAccessory Lg2/f.d):
  *   [0x00, 0x04] (sessionId=1) | 0x02 (SC rsp) | be16(remoteAgentId) |
@@ -5825,6 +5930,11 @@ static int lookup_rfcomm_channel_locked(uint8_t channel,
                                         gw_rfcomm_oaf_proxy_t** out_proxy,
                                         uint16_t* out_sess,
                                         uint64_t* out_gen) {
+    uint64_t pref_gen = (channel < 4u) ? g_last_gwor_rfcomm_gen[channel] : 0u;
+    gw_rfcomm_oaf_proxy_t* best = NULL;
+    uint16_t best_sess = 0u;
+    int best_prio = 0;
+
     for (unsigned i = 0; i < GW_MAX_RFCOMM_PROXIES; ++i) {
         gw_rfcomm_oaf_proxy_t* p = g_rfcomm_proxies[i];
         if (!p || !p->in_use || !p->alive) {
@@ -5840,14 +5950,23 @@ static int lookup_rfcomm_channel_locked(uint8_t channel,
         } else if (channel == GW_OAF_BRIDGE_CHAN_OOBE) {
             sess = p->oobe_session_id;
         }
-        if (sess != 0u) {
-            *out_proxy = p;
-            *out_sess = sess;
-            if (out_gen) {
-                *out_gen = p->gen;
-            }
-            return 1;
+        if (sess == 0u) {
+            continue;
         }
+        int prio = gw_rfcomm_proxy_priority(p->is_bb15, p->detached_mcu, p->gen, pref_gen);
+        if (prio > best_prio) {
+            best_prio = prio;
+            best = p;
+            best_sess = sess;
+        }
+    }
+    if (best != NULL && best_sess != 0u) {
+        *out_proxy = best;
+        *out_sess = best_sess;
+        if (out_gen) {
+            *out_gen = best->gen;
+        }
+        return 1;
     }
     return 0;
 }
@@ -8532,6 +8651,173 @@ static int maybe_handle_rfcomm_dm_work_mode(gw_rfcomm_oaf_proxy_t* p,
     return 1;
 }
 
+static void rfcomm_drain_ctrl_pipe(int fd) {
+    if (fd < 0) {
+        return;
+    }
+    uint8_t tmp[32];
+    while (read(fd, tmp, sizeof(tmp)) > 0) {
+    }
+}
+
+static void rfcomm_wake_ctrl_pipe(int fd) {
+    if (fd < 0) {
+        return;
+    }
+    uint8_t b = 1u;
+    ssize_t rc = write(fd, &b, 1u);
+    (void)rc;
+}
+
+/*
+ * Handle OAF session-1 SC REQ (0x01) / ST REQ (0x03) on a detached shadow a49ebb15
+ * MCU-responder RFCOMM socket (no HeyAccessory app_fd attached):
+ *   - ST REQ (0x03): reply ST RSP (0x04, status=0x00) cleanly.
+ *   - SC REQ (0x01) for wear:devicemanager: accept with echoed sessionId so phone
+ *     can keep sending DM_WORK_MODE(35) on a49ebb15 even after handoff.
+ *   - SC REQ (0x01) for other profiles: reject (status=0x04) so phone routes them
+ *     to AP a49eaa15 instead of stalling 30 s.
+ */
+static int maybe_handle_detached_rfcomm_s1(gw_rfcomm_oaf_proxy_t* p,
+                                           const uint8_t* buf, size_t total) {
+    if (!p || !buf || total < 16u || total > 1024u) {
+        return 0;
+    }
+    uint16_t frame_len = read_be16(buf);
+    if (frame_len < 10u || total != (size_t)frame_len + 6u) {
+        return 0;
+    }
+    if (oaf_crc16_arc(buf, 2u) != read_be16(buf + 2u)) {
+        return 0;
+    }
+    const uint8_t* body = buf + 4u;
+    if (body[0] != 0x00u || body[1] != 0x04u) {
+        return 0;
+    }
+    uint8_t msg_type = body[2];
+    if (msg_type != 0x01u && msg_type != 0x03u) {
+        return 0;
+    }
+    if (oaf_crc16_arc(body, frame_len) != read_be16(buf + 4u + frame_len)) {
+        return 0;
+    }
+    size_t semi = 0u;
+    for (size_t i = 7u; i < (size_t)frame_len; ++i) {
+        if (body[i] == (uint8_t)';') {
+            semi = i;
+            break;
+        }
+    }
+    if (semi <= 7u || (semi - 7u) >= GW_MAX_BB15_PROFILE_LEN) {
+        return 0;
+    }
+    uint16_t watch_id = read_be16(body + 3u);
+    uint16_t phone_id = read_be16(body + 5u);
+    char prof[GW_MAX_BB15_PROFILE_LEN];
+    size_t plen = semi - 7u;
+    memcpy(prof, body + 7u, plen);
+    prof[plen] = '\0';
+
+    uint8_t reply[128];
+    size_t rlen = 0u;
+    if (msg_type == 0x03u) {
+        rlen = build_oaf_st_accept_rsp(reply, phone_id, watch_id, prof);
+    } else if (oaf_profile_matches((const uint8_t*)prof, plen, "wear:devicemanager")) {
+        uint16_t req_sess = 0u;
+        if ((size_t)frame_len >= semi + 5u && read_be16(body + semi + 1u) >= 1u) {
+            req_sess = read_be16(body + semi + 3u);
+        }
+        pthread_mutex_lock(&g_shim_lock);
+        if (req_sess == 0u || req_sess > 0x3fffu) {
+            req_sess = (p->dm_session_id != 0u) ? p->dm_session_id : 424u;
+        }
+        p->dm_session_id = req_sess;
+        pthread_mutex_unlock(&g_shim_lock);
+        rlen = build_oaf_sc_accept_rsp(reply, phone_id, watch_id, prof, req_sess);
+    } else {
+        rlen = build_oaf_sc_reject_rsp(reply, phone_id, watch_id, prof);
+    }
+    if (rlen == 0u) {
+        return 0;
+    }
+    int wrc = -1;
+    pthread_mutex_lock(&p->tx_lock);
+    if (p->tx_alive && p->bt_fd >= 0) {
+        wrc = rfcomm_write_all(p->bt_fd, reply, rlen);
+    }
+    pthread_mutex_unlock(&p->tx_lock);
+    ALOGI("Detached a49ebb15 MCU responder answered s1 mtype=%u prof='%s' (rc=%d)",
+          (unsigned)msg_type, prof, wrc);
+    return 1;
+}
+
+static void detach_rfcomm_proxy_app_fd_on_thread(gw_rfcomm_oaf_proxy_t* p,
+                                                 const char* reason) {
+    if (!p || p->app_fd < 0) {
+        pthread_mutex_lock(&g_shim_lock);
+        p->detached_mcu = 1;
+        p->detach_requested = 0;
+        pthread_mutex_unlock(&g_shim_lock);
+        return;
+    }
+
+    int afd = p->app_fd;
+    int64_t t0 = gw_monotonic_ms_now();
+    int peer_closed = 0;
+    /* Send EOF to HeyAccessory's InputStream.read() so it releases AccessoryMap & BtServerListener. */
+    (void)shutdown(afd, SHUT_WR);
+
+    for (;;) {
+        int64_t elapsed = gw_monotonic_ms_now() - t0;
+        if (elapsed >= 800LL) {
+            break;
+        }
+        struct pollfd apfd;
+        apfd.fd = afd;
+        apfd.events = POLLIN;
+        apfd.revents = 0;
+        int rem = (int)(800LL - elapsed);
+        int prc = poll(&apfd, 1u, rem);
+        if (prc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            peer_closed = 1;
+            break;
+        }
+        if (prc == 0) {
+            break;
+        }
+        if ((apfd.revents & POLLIN) != 0) {
+            uint8_t drain[512];
+            ssize_t r = recv(afd, drain, sizeof(drain), MSG_DONTWAIT);
+            if (r == 0 || (r < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+                peer_closed = 1;
+                break;
+            }
+        }
+        if ((apfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+            peer_closed = 1;
+            break;
+        }
+    }
+
+    close(afd);
+    int64_t elapsed_ms = gw_monotonic_ms_now() - t0;
+    pthread_mutex_lock(&g_shim_lock);
+    p->app_fd = -1;
+    p->detached_mcu = 1;
+    p->detach_requested = 0;
+    pthread_mutex_unlock(&g_shim_lock);
+
+    pthread_mutex_lock(&p->tx_lock);
+    gw_bt_link_health_reset(&p->link_health, gw_monotonic_ms_now());
+    pthread_mutex_unlock(&p->tx_lock);
+
+    ALOGI("Shadow a49ebb15 RFCOMM proxy detached from HeyAccessory -> MCU-responder mode (reason=%s, bt_fd=%d, peer_closed=%d, wait=%lld ms)",
+          reason ? reason : "?", p->bt_fd, peer_closed, (long long)elapsed_ms);
+}
+
 static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
     gw_rfcomm_oaf_proxy_t* p = (gw_rfcomm_oaf_proxy_t*)arg;
     if (!p) {
@@ -8550,7 +8836,7 @@ static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
     }
 
     /* Outbound connect() sockets start with 4B channel + sock_connect_signal_t from Fluoride. */
-    if (p->has_connect_sig) {
+    if (p->has_connect_sig && p->app_fd >= 0) {
         uint8_t ch_bytes[4];
         if (rfcomm_read_exact(p->bt_fd, ch_bytes, 4u, 15000) != 0 ||
             rfcomm_write_all(p->app_fd, ch_bytes, 4u) != 0) {
@@ -8578,19 +8864,46 @@ static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
         }
     }
 
-    ALOGI("RFCOMM OAF stream proxy active (bb15=%d, outbound=%d, bt_fd=%d, app_fd=%d)",
-          p->is_bb15, p->has_connect_sig, p->bt_fd, p->app_fd);
+    ALOGI("RFCOMM OAF stream proxy active (bb15=%d, detached=%d, outbound=%d, bt_fd=%d, app_fd=%d)",
+          p->is_bb15, p->detached_mcu, p->has_connect_sig, p->bt_fd, p->app_fd);
 
     size_t rx_len = 0u;
     size_t tx_len = 0u;
     for (;;) {
-        struct pollfd pfds[2];
-        pfds[0].fd = p->bt_fd;
-        pfds[0].events = POLLIN;
-        pfds[0].revents = 0;
-        pfds[1].fd = p->app_fd;
-        pfds[1].events = POLLIN;
-        pfds[1].revents = 0;
+        int want_detach = 0;
+        pthread_mutex_lock(&g_shim_lock);
+        want_detach = (p->detach_requested && !p->detached_mcu && p->app_fd >= 0);
+        pthread_mutex_unlock(&g_shim_lock);
+        if (want_detach) {
+            rfcomm_drain_ctrl_pipe(p->ctrl_pipe[0]);
+            detach_rfcomm_proxy_app_fd_on_thread(p, "aa15_handoff");
+            tx_len = 0u;
+        }
+
+        struct pollfd pfds[3];
+        nfds_t nfds = 0u;
+        pfds[nfds].fd = p->bt_fd;
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        nfds++;
+
+        int app_idx = -1;
+        if (p->app_fd >= 0) {
+            app_idx = (int)nfds;
+            pfds[nfds].fd = p->app_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+
+        int ctrl_idx = -1;
+        if (p->ctrl_pipe[0] >= 0) {
+            ctrl_idx = (int)nfds;
+            pfds[nfds].fd = p->ctrl_pipe[0];
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
 
         int64_t poll_now_ms = gw_monotonic_ms_now();
         pthread_mutex_lock(&p->tx_lock);
@@ -8605,7 +8918,7 @@ static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
             break;
         }
 
-        int prc = poll(pfds, 2u, poll_to);
+        int prc = poll(pfds, nfds, poll_to);
         if (prc < 0) {
             if (errno == EINTR) {
                 continue;
@@ -8628,11 +8941,25 @@ static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
             continue;
         }
 
+        if (ctrl_idx >= 0 && (pfds[ctrl_idx].revents & POLLIN) != 0) {
+            rfcomm_drain_ctrl_pipe(p->ctrl_pipe[0]);
+            pthread_mutex_lock(&g_shim_lock);
+            want_detach = (p->detach_requested && !p->detached_mcu && p->app_fd >= 0);
+            pthread_mutex_unlock(&g_shim_lock);
+            if (want_detach) {
+                detach_rfcomm_proxy_app_fd_on_thread(p, "aa15_handoff_wake");
+                tx_len = 0u;
+                continue;
+            }
+        }
+
         /* 1. Peer phone -> watch app (RX) */
         if ((pfds[0].revents & POLLIN) != 0) {
             if (rx_len >= GW_RFCOMM_STREAM_BUF_CAP) {
-                if (rfcomm_write_all(p->app_fd, rx_buf, rx_len) != 0) {
-                    break;
+                if (p->app_fd >= 0) {
+                    if (rfcomm_write_all(p->app_fd, rx_buf, rx_len) != 0) {
+                        break;
+                    }
                 }
                 rx_len = 0u;
             }
@@ -8654,9 +8981,11 @@ static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
                     uint16_t flen = read_be16(rx_buf);
                     uint16_t lcrc = read_be16(rx_buf + 2u);
                     if (flen < 2u || oaf_crc16_arc(rx_buf, 2u) != lcrc) {
-                        /* Non-OAF bytes: pass straight through without stalling. */
-                        if (rfcomm_write_all(p->app_fd, rx_buf, rx_len) != 0) {
-                            goto done_buffers;
+                        /* Non-OAF bytes: pass straight through when attached, drop when detached. */
+                        if (p->app_fd >= 0) {
+                            if (rfcomm_write_all(p->app_fd, rx_buf, rx_len) != 0) {
+                                goto done_buffers;
+                            }
                         }
                         rx_len = 0u;
                         break;
@@ -8698,12 +9027,36 @@ static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
                                                                 &hcmd, &hpl, &hplen) &&
                             is_mcu_health_sync_cid(hcmd) &&
                             hplen <= GW_OAF_INBOUND_REQ_MAX_PAYLOAD) {
+                            pthread_mutex_lock(&g_shim_lock);
+                            g_last_gwor_rfcomm_gen[GW_OAF_BRIDGE_CHAN_HEALTH] = p->gen;
+                            pthread_mutex_unlock(&g_shim_lock);
                             if (send_oaf_inbound_to_dcc(GW_OAF_BRIDGE_CHAN_HEALTH, hcmd, hpl, hplen) != 0) {
                                 ALOGE("RFCOMM->DCC GWOR health sync drop (sess=%u, cid=%u, len=%zu)",
                                       (unsigned)health_sess, (unsigned)hcmd, hplen);
                             }
                             swallowed = 1;
                         }
+                    }
+
+                    if (!swallowed && p->app_fd < 0) {
+                        /* Detached MCU-responder mode: persist DM perms and answer s1 SC/ST locally. */
+                        if (dm_sess != 0u) {
+                            uint8_t dcmd = 0u;
+                            const uint8_t* dpl = NULL;
+                            size_t dplen = 0u;
+                            if (maybe_extract_oaf_unfrag_data_frame(rx_buf, total_frame, dm_sess,
+                                                                    &dcmd, &dpl, &dplen) &&
+                                (dcmd == (uint8_t)GW_OAF_DM_CMD_PERM_NOTIFY_MCU ||
+                                 dcmd == (uint8_t)GW_OAF_DM_CMD_PERM_NOTIFY_AP) &&
+                                dplen > 0u && dplen <= GW_OAF_INBOUND_REQ_MAX_PAYLOAD && dpl) {
+                                (void)send_oaf_inbound_to_dcc(GW_OAF_BRIDGE_CHAN_DM, dcmd, dpl, dplen);
+                                swallowed = 1;
+                            }
+                        }
+                        if (!swallowed) {
+                            swallowed = maybe_handle_detached_rfcomm_s1(p, rx_buf, total_frame);
+                        }
+                        swallowed = 1; /* Never write to app_fd < 0 */
                     }
 
                     if (!swallowed) {
@@ -8761,7 +9114,15 @@ static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
                             }
                         }
                         if (rfcomm_write_all(p->app_fd, out_ptr, out_len) != 0) {
-                            goto done_buffers;
+                            pthread_mutex_lock(&g_shim_lock);
+                            want_detach = (p->detach_requested && !p->detached_mcu);
+                            pthread_mutex_unlock(&g_shim_lock);
+                            if (want_detach) {
+                                detach_rfcomm_proxy_app_fd_on_thread(p, "rx_write_detach");
+                                tx_len = 0u;
+                            } else {
+                                goto done_buffers;
+                            }
                         }
                     }
 
@@ -8774,7 +9135,7 @@ static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
         }
 
         /* 2. Watch app -> peer phone (TX), serialized per OAF frame under p->tx_lock */
-        if ((pfds[1].revents & POLLIN) != 0) {
+        if (app_idx >= 0 && p->app_fd >= 0 && (pfds[app_idx].revents & POLLIN) != 0) {
             if (tx_len >= GW_RFCOMM_STREAM_BUF_CAP) {
                 int wrc = 0;
                 int64_t tx_now_ms = gw_monotonic_ms_now();
@@ -8792,6 +9153,14 @@ static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
                 if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
                     /* spurious wakeup */
                 } else {
+                    pthread_mutex_lock(&g_shim_lock);
+                    want_detach = (p->detach_requested && !p->detached_mcu);
+                    pthread_mutex_unlock(&g_shim_lock);
+                    if (want_detach) {
+                        detach_rfcomm_proxy_app_fd_on_thread(p, "app_eof_detach");
+                        tx_len = 0u;
+                        continue;
+                    }
                     break;
                 }
             } else {
@@ -8856,8 +9225,19 @@ static void* oaf_rfcomm_stream_proxy_thread(void* arg) {
             }
         }
 
-        if ((pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 ||
-            (pfds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+        if ((pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            break;
+        }
+        if (app_idx >= 0 && p->app_fd >= 0 &&
+            (pfds[app_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            pthread_mutex_lock(&g_shim_lock);
+            want_detach = (p->detach_requested && !p->detached_mcu);
+            pthread_mutex_unlock(&g_shim_lock);
+            if (want_detach) {
+                detach_rfcomm_proxy_app_fd_on_thread(p, "app_hup_detach");
+                tx_len = 0u;
+                continue;
+            }
             break;
         }
     }
@@ -8870,13 +9250,23 @@ done_buffers:
 cleanup: {
     int notify_link_off = 0;
     int need_restart_adv = 0;
+    int afd = -1;
     pthread_mutex_lock(&g_shim_lock);
     p->alive = 0;
     p->sc_confirmed = 0;
+    p->detached_mcu = 0;
+    p->detach_requested = 0;
+    afd = p->app_fd;
+    p->app_fd = -1;
     p->dm_session_id = 0u;
     p->health_session_id = 0u;
     p->sports_session_id = 0u;
     p->oobe_session_id = 0u;
+    for (unsigned c = 0; c < 4u; ++c) {
+        if (g_last_gwor_rfcomm_gen[c] == p->gen) {
+            g_last_gwor_rfcomm_gen[c] = 0u;
+        }
+    }
     int any_rf_alive = any_rfcomm_link_confirmed_locked();
     if (g_rfcomm_ancs_active && !any_rf_alive) {
         g_rfcomm_ancs_active = 0;
@@ -8903,8 +9293,6 @@ cleanup: {
     p->bt_fd = -1;
     pthread_mutex_unlock(&p->tx_lock);
 
-    int afd = p->app_fd;
-    p->app_fd = -1;
     if (bfd >= 0) {
         close(bfd);
     }
@@ -8938,6 +9326,15 @@ static int spawn_oaf_rfcomm_stream_proxy(int bt_fd, int app_fd, int is_bb15,
         gw_rfcomm_oaf_proxy_t* cand = &g_rfcomm_proxy_pool[i];
         if (!cand->lock_inited) {
             pthread_mutex_init(&cand->tx_lock, NULL);
+            cand->ctrl_pipe[0] = -1;
+            cand->ctrl_pipe[1] = -1;
+            if (pipe(cand->ctrl_pipe) == 0) {
+                for (int k = 0; k < 2; ++k) {
+                    int fl = fcntl(cand->ctrl_pipe[k], F_GETFL, 0);
+                    if (fl >= 0) (void)fcntl(cand->ctrl_pipe[k], F_SETFL, fl | O_NONBLOCK);
+                    (void)fcntl(cand->ctrl_pipe[k], F_SETFD, FD_CLOEXEC);
+                }
+            }
             cand->lock_inited = 1;
             g_rfcomm_proxies[i] = cand;
         }
@@ -8947,6 +9344,8 @@ static int spawn_oaf_rfcomm_stream_proxy(int bt_fd, int app_fd, int is_bb15,
             slot->in_use = 1;
             slot->alive = 0;
             slot->sc_confirmed = 0;
+            slot->detached_mcu = (app_fd < 0) ? 1 : 0;
+            slot->detach_requested = 0;
             slot->gen = new_gen;
             slot->is_bb15 = is_bb15;
             slot->has_connect_sig = has_connect_sig;
@@ -8956,6 +9355,7 @@ static int spawn_oaf_rfcomm_stream_proxy(int bt_fd, int app_fd, int is_bb15,
             slot->sports_session_id = 0u;
             slot->oobe_session_id = 0u;
             slot->dm_wm_seq = 0u;
+            rfcomm_drain_ctrl_pipe(slot->ctrl_pipe[0]);
             if (peer_bda) {
                 memcpy(slot->bt_bda, peer_bda, 6u);
                 slot->has_bt_bda = 1;
@@ -9088,6 +9488,101 @@ static int send_accept_fd_with_signal(int mux_fd, const uint8_t* sig_buf,
     }
 }
 
+/*
+ * Android HeyTap Health connects BOTH shadow a49ebb15 (MCU OAF) first to query
+ * DM_WORK_MODE(35) -> SMART(1), and THEN connects a49eaa15 (AP OAF) in parallel
+ * while keeping a49ebb15 open. HeyAccessory's BtServerListener/AccessoryMap can
+ * only attach ONE Classic BT RFCOMM transport per phone MAC, so leaving a49ebb15
+ * attached starves a49eaa15 of EPI Offer and causes 3x 30s pairing timeouts.
+ *
+ * Before handing a49eaa15 to HeyAccessory, detach any live shadow a49ebb15 proxy
+ * for this peer from HeyAccessory (keeping its phone-side bt_fd open in detached
+ * MCU-responder mode for DM_WORK_MODE(35) / health / ST/SC) and allow HeyAccessory's
+ * ConnectionCore to release the old peer slot.
+ */
+static unsigned detach_rfcomm_bb15_for_aa15_handoff(const uint8_t* peer_bda) {
+    uint64_t wait_gens[GW_MAX_RFCOMM_PROXIES];
+    unsigned wait_cnt = 0u;
+    int wake_fds[GW_MAX_RFCOMM_PROXIES];
+    unsigned wake_cnt = 0u;
+
+    pthread_mutex_lock(&g_shim_lock);
+    for (unsigned i = 0; i < GW_MAX_RFCOMM_PROXIES; ++i) {
+        gw_rfcomm_oaf_proxy_t* p = g_rfcomm_proxies[i];
+        if (!p) {
+            continue;
+        }
+        if (gw_rfcomm_proxy_needs_bb15_detach(p->in_use, p->alive, p->is_bb15,
+                                              p->detached_mcu, p->app_fd,
+                                              p->has_bt_bda, p->bt_bda, peer_bda)) {
+            p->detach_requested = 1;
+            wait_gens[wait_cnt++] = p->gen;
+            if (p->ctrl_pipe[1] >= 0) {
+                wake_fds[wake_cnt++] = p->ctrl_pipe[1];
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+
+    if (wait_cnt == 0u) {
+        return 0u;
+    }
+
+    for (unsigned i = 0; i < wake_cnt; ++i) {
+        rfcomm_wake_ctrl_pipe(wake_fds[i]);
+    }
+
+    int64_t t0 = gw_monotonic_ms_now();
+    for (;;) {
+        unsigned still_attached = 0u;
+        pthread_mutex_lock(&g_shim_lock);
+        for (unsigned k = 0; k < wait_cnt; ++k) {
+            for (unsigned i = 0; i < GW_MAX_RFCOMM_PROXIES; ++i) {
+                gw_rfcomm_oaf_proxy_t* p = g_rfcomm_proxies[i];
+                if (p && p->in_use && p->alive && p->gen == wait_gens[k] &&
+                    !p->detached_mcu && p->app_fd >= 0) {
+                    still_attached++;
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_shim_lock);
+        if (still_attached == 0u) {
+            break;
+        }
+        if ((gw_monotonic_ms_now() - t0) >= 1000LL) {
+            ALOGW("Timed out waiting for %u shadow a49ebb15 proxy(ies) to detach for a49eaa15 handoff",
+                  still_attached);
+            break;
+        }
+        usleep(10000);
+    }
+
+    int64_t wait_ms = gw_monotonic_ms_now() - t0;
+    ALOGI("Detached %u shadow a49ebb15 RFCOMM proxy(ies) for a49eaa15 handoff (wait=%lld ms; settling 250 ms)",
+          wait_cnt, (long long)wait_ms);
+    usleep(250000);
+    return wait_cnt;
+}
+
+static int has_attached_rfcomm_aa15_for_peer(const uint8_t* peer_bda) {
+    int found = 0;
+    pthread_mutex_lock(&g_shim_lock);
+    for (unsigned i = 0; i < GW_MAX_RFCOMM_PROXIES; ++i) {
+        gw_rfcomm_oaf_proxy_t* p = g_rfcomm_proxies[i];
+        if (!p) {
+            continue;
+        }
+        if (gw_rfcomm_proxy_blocks_bb15_attach(p->in_use, p->alive, p->is_bb15,
+                                               p->detached_mcu, p->app_fd,
+                                               p->has_bt_bda, p->bt_bda, peer_bda)) {
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_shim_lock);
+    return found;
+}
+
 static int handle_rfcomm_listen_ready(int src_fd, int mux_fd, int is_bb15) {
     uint8_t sig_buf[64];
     struct iovec iov;
@@ -9149,6 +9644,16 @@ static int handle_rfcomm_listen_ready(int src_fd, int mux_fd, int is_bb15) {
     }
 
     const uint8_t* peer_bda = (n >= 8) ? (sig_buf + 2u) : NULL;
+    if (!is_bb15) {
+        (void)detach_rfcomm_bb15_for_aa15_handoff(peer_bda);
+    } else if (has_attached_rfcomm_aa15_for_peer(peer_bda)) {
+        ALOGW("Shadow a49ebb15 RFCOMM arrived while a49eaa15 is already active; parking a49ebb15 in detached MCU-responder mode");
+        if (spawn_oaf_rfcomm_stream_proxy(accepted_fd, -1, 1, 0, peer_bda) != 0) {
+            close(accepted_fd);
+        }
+        return 0;
+    }
+
     int sp[2] = { -1, -1 };
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) != 0) {
         /* Fallback: pass raw Fluoride client fd through untouched rather than dropping link. */
@@ -9545,6 +10050,7 @@ static int shim_init(void* callbacks, uintptr_t a1, uintptr_t a2,
     g_pending_mcu_ping_reply = 0;
     g_mcu_ping_seq = 0;
     g_rfcomm_ancs_active = 0;
+    memset(g_last_gwor_rfcomm_gen, 0, sizeof(g_last_gwor_rfcomm_gen));
     reset_bb15_shadow_locked();
     pthread_mutex_unlock(&g_shim_lock);
 
