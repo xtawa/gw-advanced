@@ -356,7 +356,65 @@ def generate_bridge(
         ]
     )
 
-    all_known_types = existing_types | {"gw_oww251_bridge"}
+    all_known_types = existing_types | {"gw_oww251_bridge", "gw_oww251_health"}
+    # Dedicated SELinux domain for android.hardware.health@2.1-service.bridge so ccic_device
+    # (/dev/batt_misc) access is scoped ONLY to the genuine WPC ADT authenticator, never shared
+    # with unrelated HAL bridges in gw_oww251_bridge.
+    lines.extend(
+        [
+            "; --- 4b. Dedicated Health + WPC ADT Authenticator domain ---",
+            "(type gw_oww251_health)",
+            "(type gw_oww251_health_exec)",
+            "(roletype r gw_oww251_health)",
+            "(roletype object_r gw_oww251_health)",
+            "(roletype object_r gw_oww251_health_exec)",
+            "(typeattributeset domain (gw_oww251_health))",
+            "(typeattributeset file_type (gw_oww251_health_exec))",
+            "(typeattributeset exec_type (gw_oww251_health_exec))",
+            "(typeattributeset system_file_type (gw_oww251_health_exec))",
+            "(typeattributeset mlstrustedsubject (gw_oww251_health))",
+            "(typeattributeset binder_in_vendor_violators (gw_oww251_health))",
+            "(typeattributeset coredomain (gw_oww251_health))",
+            "(typetransition init gw_oww251_health_exec process gw_oww251_health)",
+            "(allow init gw_oww251_health_exec (file (read getattr map execute open)))",
+            "(allow init gw_oww251_health (process (transition rlimitinh siginh noatsecure)))",
+            "(allow gw_oww251_health gw_oww251_health_exec (file (read getattr map execute entrypoint open)))",
+            "; Backward-compatibility for legacy x2 RC files still launching health under gw_oww251_bridge",
+            "(allow gw_oww251_bridge gw_oww251_health_exec (file (read getattr map execute entrypoint open)))",
+            "(allow gw_oww251_health hwservicemanager (binder (call transfer)))",
+            "(allow hwservicemanager gw_oww251_health (binder (call transfer)))",
+            "(allow hwservicemanager gw_oww251_health (dir (search)))",
+            "(allow hwservicemanager gw_oww251_health (file (read open getattr)))",
+            "(allow hwservicemanager gw_oww251_health (process (getattr)))",
+            "(allow gw_oww251_health hal_health_hwservice (hwservice_manager (add find)))",
+            "(allow gw_oww251_health hidl_base_hwservice (hwservice_manager (add)))",
+            "(allow gw_oww251_health system_server (binder (call transfer)))",
+            "(allow system_server gw_oww251_health (binder (call transfer)))",
+            "(allow gw_oww251_health self (capability2 (wake_alarm)))",
+            "(allow gw_oww251_health self (netlink_kobject_uevent_socket (create bind getattr setopt read)))",
+            "(allow gw_oww251_health device (dir (search open read getattr)))",
+            "(allow gw_oww251_health device (file (read open getattr)))",
+            "(allow gw_oww251_health sysfs (dir (search read open getattr)))",
+            "(allow gw_oww251_health sysfs (file (read write open getattr)))",
+            "(allow gw_oww251_health sysfs (lnk_file (read getattr)))",
+        ]
+    )
+    if "storaged" in all_known_types:
+        lines.append("(allow gw_oww251_health storaged (binder (call transfer)))")
+        lines.append("(allow storaged gw_oww251_health (binder (call transfer)))")
+    for h_sysfs in ("sysfs_battery", "sysfs_batteryinfo", "sysfs_power"):
+        if h_sysfs in all_known_types:
+            lines.append(f"(allow gw_oww251_health {h_sysfs} (dir (search read open getattr)))")
+            lines.append(f"(allow gw_oww251_health {h_sysfs} (file (read write open getattr)))")
+            lines.append(f"(allow gw_oww251_health {h_sysfs} (lnk_file (read getattr)))")
+    for h_prop in ("hwservicemanager_prop", "default_prop", "vendor_default_prop", "system_prop", "proc_uptime"):
+        if h_prop in all_known_types:
+            lines.append(f"(allow gw_oww251_health {h_prop} (file (read open getattr map)))")
+    if "hwbinder_device" in all_known_types:
+        lines.append("(allow gw_oww251_health hwbinder_device (chr_file (ioctl read write map open)))")
+    if "ccic_device" in all_known_types:
+        lines.append("(allow gw_oww251_health ccic_device (chr_file (ioctl read write open getattr)))")
+        lines.append("(allowx gw_oww251_health ccic_device (ioctl chr_file (0x4200)))")
     if "sysfs_lcd_writable" in all_known_types:
         lines.append("(allow gw_oww251_bridge sysfs_lcd_writable (file (open read write getattr)))")
     if "input_device" in all_known_types:
@@ -675,7 +733,7 @@ def main() -> None:
                 "/system/bin/hw/android\\.hardware\\.graphics\\.allocator@4\\.0-service\\.bridge   u:object_r:gw_oww251_bridge_exec:s0",
                 "/system/bin/hw/android\\.hardware\\.graphics\\.composer@2\\.1-service\\.bridge    u:object_r:gw_oww251_bridge_exec:s0",
                 "/system/bin/hw/android\\.hardware\\.keymaster@4\\.0-service\\.soft               u:object_r:gw_oww251_bridge_exec:s0",
-                "/system/bin/hw/android\\.hardware\\.health@2\\.1-service\\.bridge                u:object_r:gw_oww251_bridge_exec:s0",
+                "/system/bin/hw/android\\.hardware\\.health@2\\.1-service\\.bridge                u:object_r:gw_oww251_health_exec:s0",
                 "/system/bin/hw/android\\.hardware\\.sensors@2\\.1-service\\.bridge               u:object_r:gw_oww251_bridge_exec:s0",
                 "/system/bin/hw/android\\.hardware\\.audio@6\\.0-service\\.bridge                 u:object_r:gw_oww251_bridge_exec:s0",
                 "/system/bin/hw/android\\.hardware\\.wifi@1\\.4-service\\.bridge                  u:object_r:gw_oww251_bridge_exec:s0",

@@ -437,7 +437,7 @@ link_exe "$OBJ/health21_bridge.o" "$BIN_OUT/android.hardware.health@2.1-service.
     -l:android.hardware.health@2.1.so \
     -l:android.hardware.health@2.0.so \
     -l:android.hardware.health@1.0.so \
-    -lhidlbase -lutils -llog
+    -lhidlbase -lcrypto -lutils -llog
 
 "$CLANGPP" "${CXX_BASE_FLAGS[@]}" -c "$SCRIPT_DIR/hal_bridges/dcc_stub/dccservice_stub.cpp" -o "$OBJ/dccservice_stub.o"
 link_exe "$OBJ/dccservice_stub.o" "$BIN_OUT/dccservice_stub" \

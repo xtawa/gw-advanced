@@ -536,7 +536,9 @@ EOF
         qemu-arm-static -L "$QROOT" "$BRIDGES_DIR/bin/gw_bezel_daemon" --self-test
     unshare -Urpf env LD_LIBRARY_PATH=/system/lib \
         qemu-arm-static -L "$QROOT" "$BRIDGES_DIR/bin/android.hardware.light@2.0-service.bridge" --self-test
-    echo "[PASS] Focused ARM32 QEMU composer + sensors + dccservice_stub + gw_bezel_daemon + light/lmvibrator --self-test OK"
+    unshare -Urpf env LD_LIBRARY_PATH=/system/lib \
+        qemu-arm-static -L "$QROOT" "$BRIDGES_DIR/bin/android.hardware.health@2.1-service.bridge" --self-test
+    echo "[PASS] Focused ARM32 QEMU composer + sensors + dccservice_stub + gw_bezel_daemon + light/lmvibrator + health/wpc-adt --self-test OK"
 fi
 
 echo "========================================================================"
@@ -614,6 +616,7 @@ if [ -x "$HOST_INIT_VERIFIER" ]; then
        "${X2_SHARED_DIR}/overlay_files/hwservicemanager.rc" \
        "${X2_SHARED_DIR}/overlay_files/servicemanager.rc" \
        "${X2_SHARED_DIR}/overlay_files/bpfloader.rc" \
+       "${X2_SHARED_DIR}/overlay_files/logd.rc" \
        "$HIV_DIR/system/etc/init/"
     debugfs -R "dump /system/etc/passwd ${HIV_DIR}/passwd" "$SYS_SRC" >/dev/null 2>&1 || true
     debugfs -R "dump /system/etc/group ${HIV_DIR}/group" "$SYS_SRC" >/dev/null 2>&1 || true
@@ -621,10 +624,10 @@ if [ -x "$HOST_INIT_VERIFIER" ]; then
     HIV_ARGS=(--property-contexts="${HIV_DIR}/plat_property_contexts")
     [ -s "${HIV_DIR}/passwd" ] && HIV_ARGS+=(-p "${HIV_DIR}/passwd")
     [ -s "${HIV_DIR}/group" ] && HIV_ARGS+=(-g "${HIV_DIR}/group")
-    for rc in gw_oww251_port.rc gw_oww251_diag.rc hwservicemanager.rc servicemanager.rc bpfloader.rc; do
+    for rc in gw_oww251_port.rc gw_oww251_diag.rc hwservicemanager.rc servicemanager.rc bpfloader.rc logd.rc; do
         "$HOST_INIT_VERIFIER" "${HIV_ARGS[@]}" "$HIV_DIR/system/etc/init/$rc"
     done
-    echo "[PASS] host_init_verifier verified all 5 X3 init .rc scripts with 0 errors"
+    echo "[PASS] host_init_verifier verified all 6 X3 init .rc scripts with 0 errors"
 fi
 
 echo "========================================================================"

@@ -2028,6 +2028,32 @@ int64_t uptimeMs() {
     return static_cast<int64_t>(ts.tv_sec) * 1000LL + static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
 }
 
+// BEGIN GW_V051_HOST_TESTABLE_WALL_JUMP_FILTER
+// Exynos W1000 s2mpw05-rtc injects 1s-quantized sleeptime on every s2idle resume, which cancels
+// CLOCK_REALTIME TFD_TIMER_CANCEL_ON_SET timerfds (ECANCELED) every ~1.5-20s even when neither
+// wall-clock nor timezone changed. Require either a timezone offset change or >=60s wall-vs-boot
+// discontinuity before logging/recalculating sleep window boundaries, and disarm the timerfd while
+// screen-off after a spurious cancel (re-arming automatically on screen-on).
+struct WallJumpDecision {
+    bool genuineJump = false;
+    bool keepArmed = true;
+};
+
+static inline WallJumpDecision evaluateWallJumpEvent(
+    int64_t prevWallSec, int64_t prevBootMs, long prevGmtoffSec,
+    int64_t nowWallSec, int64_t nowBootMs, long nowGmtoffSec,
+    bool displayOff) {
+    WallJumpDecision d{};
+    const int64_t wallDeltaSec = nowWallSec - prevWallSec;
+    const int64_t bootDeltaSec = (nowBootMs - prevBootMs) / 1000LL;
+    const int64_t driftSec = wallDeltaSec - bootDeltaSec;
+    const int64_t absDriftSec = (driftSec < 0) ? -driftSec : driftSec;
+    d.genuineJump = (nowGmtoffSec != prevGmtoffSec) || (absDriftSec >= 60LL);
+    d.keepArmed = !displayOff;
+    return d;
+}
+// END GW_V051_HOST_TESTABLE_WALL_JUMP_FILTER
+
 uint32_t wallClockSec() {
     const time_t now = std::time(nullptr);
     return (now > 0) ? static_cast<uint32_t>(now) : 0u;
@@ -7004,14 +7030,36 @@ private:
         }
 
         const int wallJumpFd = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK | TFD_CLOEXEC);
+        bool wallJumpArmed = false;
+        auto currentLocalGmtoffSec = []() -> long {
+            const time_t now = std::time(nullptr);
+            struct tm lt {};
+            if (localtime_r(&now, &lt) == nullptr) return 0L;
+            return lt.tm_gmtoff;
+        };
         auto armWallJumpWatcher = [&]() {
             if (wallJumpFd < 0) return;
             struct itimerspec its {};
             its.it_value.tv_sec = static_cast<time_t>(0x7fffffff);  // safe on 32-bit ARM32 time_t
             if (timerfd_settime(wallJumpFd, TFD_TIMER_ABSTIME | kTfdCancelOnSet, &its, nullptr) != 0) {
                 ALOGW("SensorHubBridge: wallJumpFd timerfd_settime failed errno=%d", errno);
+                wallJumpArmed = false;
+            } else {
+                wallJumpArmed = true;
             }
         };
+        auto disarmWallJumpWatcher = [&]() {
+            if (wallJumpFd < 0 || !wallJumpArmed) return;
+            struct itimerspec its {};
+            if (timerfd_settime(wallJumpFd, 0, &its, nullptr) != 0) {
+                ALOGW("SensorHubBridge: wallJumpFd disarm failed errno=%d", errno);
+                return;
+            }
+            wallJumpArmed = false;
+        };
+        int64_t lastWallJumpWallSec = static_cast<int64_t>(wallClockSec());
+        int64_t lastWallJumpBootMs = monotonicMs();
+        long lastWallJumpGmtoffSec = currentLocalGmtoffSec();
         armWallJumpWatcher();
 
         // Keep SemSensor optical hardware state OUTSIDE the SensorEventQueue reconnect loop so
@@ -7161,6 +7209,21 @@ private:
                 mSensorLoopRunning = true;
                 mOpticalHwActualOn = semCtrl.anyActualOn() || stHr.actual;
             }
+            auto readActivelyChargingSysfs = []() -> bool {
+                int fd = open("/sys/class/power_supply/battery/status", O_RDONLY | O_CLOEXEC);
+                if (fd < 0) return false;
+                char buf[32] = {};
+                const ssize_t n = read(fd, buf, sizeof(buf) - 1);
+                close(fd);
+                if (n <= 0) return false;
+                buf[n] = '\0';
+                return std::strncmp(buf, "Charging", 8) == 0 ||
+                       std::strncmp(buf, "Full", 4) == 0;
+            };
+            bool prevDisplayOff = false;
+            bool cachedChargingOnPuck = false;
+            bool prevPauseForChargingPuck = false;
+            int64_t lastChargingCheckMs = 0;
             ASensorEvent evBuf[32];
             for (;;) {
                 dispWatch.ensureWatch();
@@ -7169,6 +7232,34 @@ private:
                 const uint32_t nowSec = wallClockSec();
                 const bool displayOff = isDisplayOffGuardActive();
                 const bool bgAllowed = isBgHealthProbesAllowed();
+                if (!displayOff) {
+                    cachedChargingOnPuck = false;
+                    lastChargingCheckMs = 0;
+                    if (!wallJumpArmed) {
+                        const int64_t curWallSec = static_cast<int64_t>(nowSec);
+                        const long curGmtoffSec = currentLocalGmtoffSec();
+                        const WallJumpDecision resumeWjd = evaluateWallJumpEvent(
+                            lastWallJumpWallSec, lastWallJumpBootMs, lastWallJumpGmtoffSec,
+                            curWallSec, nowMs, curGmtoffSec, /*displayOff=*/false);
+                        lastWallJumpWallSec = curWallSec;
+                        lastWallJumpBootMs = nowMs;
+                        lastWallJumpGmtoffSec = curGmtoffSec;
+                        armWallJumpWatcher();
+                        if (resumeWjd.genuineJump) {
+                            ALOGI("SensorHubBridge: detected wall-clock/timezone change during screen-off; recalculating sleep window boundaries");
+                        }
+                    }
+                } else {
+                    if (wallJumpArmed) {
+                        disarmWallJumpWatcher();
+                    }
+                    if (!prevDisplayOff || (nowMs - lastChargingCheckMs) >= 30000LL) {
+                        cachedChargingOnPuck = readActivelyChargingSysfs();
+                        lastChargingCheckMs = nowMs;
+                    }
+                }
+                prevDisplayOff = displayOff;
+                const bool chargingOnPuck = displayOff && cachedChargingOnPuck;
 
                 bool confirmDebouncedOffWrist = false;
                 {
@@ -7366,10 +7457,22 @@ private:
                         }
                     }
 
+                    const bool pauseForChargingPuck = chargingOnPuck && !mSportActive;
+                    if (prevPauseForChargingPuck && !pauseForChargingPuck) {
+                        // Resuming from charging-puck pause: invalidate pre-dock wear state BEFORE
+                        // evaluating background probes so the first unplug iteration cannot fire
+                        // a probe against stale pre-dock on-wrist state.
+                        mHasOffbody = false;
+                        mOnWristState = 0u;
+                        mOnWristSinceMs = 0;
+                        mOffbodyPendingZeroDeadlineMs = 0;
+                    }
+                    prevPauseForChargingPuck = pauseForChargingPuck;
+
                     // Opt-in low-duty-cycle background health scheduler (ALL switches default OFF;
                     // requires confirmed sustained ON-WRIST wear >= 60s, single probe at a time,
-                    // respects native OPPO Health Settings 16129 + optional persist.gw.bg_health_probes=0 opt-out).
-                    if (bgAllowed && mHasOffbody && mOnWristState == 1u) {
+                    // suppressed while docked on wireless charging puck to prevent stale pre-dock probes).
+                    if (bgAllowed && !chargingOnPuck && mHasOffbody && mOnWristState == 1u) {
                         const bool nightHour = isNighttimeHour();
                         const int64_t boundaryMs = msUntilNextSleepWindowBoundary();
                         BgSensorScheduleInput schedIn{};
@@ -7446,18 +7549,22 @@ private:
                     }
 
                     // Pause CHUB WOM (3-second optical proximity bursts) during Sleep/Theater screen-off
-                    // when no workout or user-opted-in overnight background monitor needs wear-state tracking.
+                    // (when no workout or user-opted-in overnight monitor needs wear-state tracking),
+                    // AND while actively charging on the wireless puck with display off (watch is
+                    // physically off-wrist; unplugging wakes the screen and restores Offbody in 0ms).
                     const bool anyBgOvernightEnabled =
                         bgAllowed && (mBgHrEnabled || mBgTempEnabled || mBgSpo2Enabled || mBgOsaEnabled);
-                    wantOffbody = !(displayOff && (mSleepModeActive || mTheaterModeActive) &&
+                    wantOffbody = !pauseForChargingPuck &&
+                                  !(displayOff && (mSleepModeActive || mTheaterModeActive) &&
                                     !mSportActive && !anyBgOvernightEnabled);
-                    // Pause CHUB StepCounter while confirmed off-wrist (e.g. charging puck / nightstand)
+                    // Pause CHUB StepCounter while confirmed off-wrist or actively charging on puck
                     // with display off so idle/charging watch takes zero step wakeups, while keeping
                     // on-wrist step counting intact even in Theater/Sleep mode.
                     const bool confirmedOffWrist =
                         mHasOffbody && (mOnWristState == 0u) && (mOffbodyPendingZeroDeadlineMs == 0);
-                    wantStepCounter = !(displayOff && confirmedOffWrist && !mSportActive);
-                    wantWristTilt = isLiftWristAllowedLocked();
+                    wantStepCounter = !pauseForChargingPuck &&
+                                      !(displayOff && confirmedOffWrist && !mSportActive);
+                    wantWristTilt = !pauseForChargingPuck && isLiftWristAllowedLocked();
                     // Never keep wrist_down (69655, LibType 58) active while display is already OFF.
                     wantWristDown = wantWristTilt && !displayOff;
                     // Unified single-optical-sensor arbitration: ECG > SpO2 > HRV/Stress > HR (off-wrist workout HR paused).
@@ -7788,7 +7895,17 @@ private:
                 pollIn.sportOwnerCheckIntervalMs = kSportOwnerCheckIntervalMs;
                 pollIn.hrRealtimeNeeds1sWatch = hrRealtimeSnap;
                 pollIn.earliestActiveDeadlineMs = earliestActiveDeadlineMs;
-                const int pollTimeoutMs = computeNextSensorPollTimeoutMs(pollIn);
+                int pollTimeoutMs = computeNextSensorPollTimeoutMs(pollIn);
+                if (prevPauseForChargingPuck) {
+                    // Use remaining deadline until next 30s charging-status recheck so intervening
+                    // wakeups never push unplug detection past 30s in Theater/Sleep mode.
+                    int64_t remMs = (lastChargingCheckMs + 30000LL) - nowMs;
+                    if (remMs < 1000LL) remMs = 1000LL;
+                    if (remMs > 30000LL) remMs = 30000LL;
+                    if (pollTimeoutMs < 0 || pollTimeoutMs > static_cast<int>(remMs)) {
+                        pollTimeoutMs = static_cast<int>(remMs);
+                    }
+                }
 
                 struct pollfd pfds[5];
                 nfds_t nfds = 0;
@@ -7822,8 +7939,23 @@ private:
                 if (wallJumpSlot >= 0 && (pfds[wallJumpSlot].revents & (POLLIN | POLLERR))) {
                     uint64_t dummy = 0;
                     (void)read(wallJumpFd, &dummy, sizeof(dummy));
-                    armWallJumpWatcher();
-                    ALOGI("SensorHubBridge: detected wall-clock/timezone change; recalculating sleep window boundaries");
+                    const int64_t curWallSec = static_cast<int64_t>(wallClockSec());
+                    const int64_t curBootMs = monotonicMs();
+                    const long curGmtoffSec = currentLocalGmtoffSec();
+                    const WallJumpDecision wjd = evaluateWallJumpEvent(
+                        lastWallJumpWallSec, lastWallJumpBootMs, lastWallJumpGmtoffSec,
+                        curWallSec, curBootMs, curGmtoffSec, displayOff);
+                    lastWallJumpWallSec = curWallSec;
+                    lastWallJumpBootMs = curBootMs;
+                    lastWallJumpGmtoffSec = curGmtoffSec;
+                    if (wjd.keepArmed) {
+                        armWallJumpWatcher();
+                    } else {
+                        disarmWallJumpWatcher();
+                    }
+                    if (wjd.genuineJump) {
+                        ALOGI("SensorHubBridge: detected wall-clock/timezone change; recalculating sleep window boundaries");
+                    }
                 }
                 if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
                     ALOGW("SensorHubBridge: SensorEventQueue fd hangup/err (0x%x); reconnecting",

@@ -188,6 +188,7 @@ struct NfcRuntimeState {
     jmethodID midNotifyEeUpdated = nullptr;
     jmethodID midNotifyHwErrorReported = nullptr;
 
+    std::mutex discoveryMtx;
     std::mutex mtx;
     std::condition_variable cv;
 
@@ -201,6 +202,7 @@ struct NfcRuntimeState {
     bool routingDirty = false;
 
     bool rfDiscoveryStarted = false;
+    bool discoveryRequested = false;
     bool rfDiscoveryPausedForScreenOff = false;
     bool pollingPausedForScreenOff = false;
     bool pollingEnabled = false;
@@ -771,6 +773,7 @@ jboolean mgr_doInitialize(JNIEnv*, jobject) {
         gState.dmEnableStatus = 0xff;
         gState.eeRegDone = false;
         gState.rfDiscoveryStarted = false;
+        gState.discoveryRequested = false;
         gState.rfDiscoveryPausedForScreenOff = false;
         gState.pollingEnabled = false;
         gState.listeningEnabled = false;
@@ -868,6 +871,7 @@ jboolean mgr_doDeinitialize(JNIEnv*, jobject) {
         std::lock_guard<std::mutex> lk(gState.mtx);
         gState.nfcEnabled = false;
         gState.rfDiscoveryStarted = false;
+        gState.discoveryRequested = false;
         gState.rfDiscoveryPausedForScreenOff = false;
         gState.pollingEnabled = false;
         gState.listeningEnabled = false;
@@ -972,13 +976,70 @@ jboolean mgr_doClearRoutingEntry(JNIEnv*, jobject, jint type) {
     return JNI_TRUE;
 }
 
+// BEGIN GW_V051_HOST_TESTABLE_NFC_DISCOVERY_POLICY
+static inline uint8_t screenStateMaskToNciSubState(int stateMask) {
+    /* NCI 2.0 CORE_SET_POWER_SUB_STATE: 0=SCREEN_ON_UNLOCKED, 1=SCREEN_OFF_UNLOCKED,
+     * 2=SCREEN_ON_LOCKED, 3=SCREEN_OFF_LOCKED. */
+    if ((stateMask & 0x08) != 0) return 0u;
+    if ((stateMask & 0x04) != 0) return 2u;
+    if ((stateMask & 0x02) != 0) return 3u;
+    return 1u;
+}
+
+static inline bool isScreenOffStateMask(int stateMask) {
+    const uint8_t nci = screenStateMaskToNciSubState(stateMask);
+    return nci == 1u || nci == 3u;
+}
+
+struct ScreenOffDiscoveryPlan {
+    bool enablePolling = false;
+    uint16_t effectivePollMask = 0u;
+    bool enableListening = false;
+    bool startRfDiscovery = false;
+    bool pollingPausedForScreenOff = false;
+    bool rfDiscoveryPausedForScreenOff = false;
+};
+
+static inline ScreenOffDiscoveryPlan planDiscoveryForScreenState(
+    int screenStateMask, uint16_t requestedPollMask, bool enableReaderMode,
+    bool enableHostRouting, bool hasOffHostEe) {
+    ScreenOffDiscoveryPlan plan{};
+    const bool wantListen = !(enableReaderMode && !enableHostRouting);
+    plan.enableListening = wantListen;
+    if (!isScreenOffStateMask(screenStateMask)) {
+        plan.enablePolling = (requestedPollMask != 0u);
+        plan.effectivePollMask = requestedPollMask;
+        plan.startRfDiscovery = true;
+        return plan;
+    }
+    // Screen OFF: never re-enable active 13.56 MHz polling TX (causes ~24 mA overnight drain
+    // and pn547 wakeups whenever NfcService.applyRouting() calls doEnableDiscovery while asleep).
+    // Preserve passive Listen-only Card Emulation / HCE when host/off-host routing is active.
+    plan.enablePolling = false;
+    plan.effectivePollMask = 0u;
+    plan.pollingPausedForScreenOff = (requestedPollMask != 0u);
+    const bool keepPassiveCardEmu =
+        wantListen && !enableReaderMode && (enableHostRouting || hasOffHostEe);
+    plan.startRfDiscovery = keepPassiveCardEmu;
+    plan.rfDiscoveryPausedForScreenOff = !keepPassiveCardEmu;
+    return plan;
+}
+// END GW_V051_HOST_TESTABLE_NFC_DISCOVERY_POLICY
+
 jboolean mgr_commitRouting(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> dlk(gState.discoveryMtx);
     bool wasStarted = false;
+    bool allowRestart = false;
     {
         std::lock_guard<std::mutex> lk(gState.mtx);
         if (!gState.nfcEnabled) return JNI_FALSE;
         wasStarted = gState.rfDiscoveryStarted;
         gState.eeUpdateDone = false;
+        const auto plan = planDiscoveryForScreenState(
+            gState.lastScreenState, gState.savedPollMask, gState.readerModeActive,
+            gState.hostRoutingEnabled, gState.hasOffHostEe);
+        allowRestart = wasStarted && gState.discoveryRequested && plan.startRfDiscovery &&
+                       (!isScreenOffStateMask(gState.lastScreenState) || !gState.pollingEnabled);
     }
 
     if (wasStarted) {
@@ -995,7 +1056,7 @@ jboolean mgr_commitRouting(JNIEnv*, jobject) {
         gState.cv.wait_for(lk, std::chrono::milliseconds(800), [] { return gState.eeUpdateDone; });
     }
 
-    if (wasStarted) {
+    if (allowRestart) {
         if (NFA_StartRfDiscovery() == kNfaStatusOk) {
             std::unique_lock<std::mutex> lk(gState.mtx);
             gState.cv.wait_for(lk, std::chrono::milliseconds(500),
@@ -1064,44 +1125,69 @@ bool startRfDiscoveryIfNeeded() {
 void mgr_doEnableDiscovery(JNIEnv*, jobject, jint techMask, jboolean /*enableLowPower*/,
                            jboolean enableReaderMode, jboolean enableHostRouting,
                            jboolean /*enableP2p*/, jboolean /*restart*/) {
+    std::lock_guard<std::mutex> dlk(gState.discoveryMtx);
     uint16_t pollMask = (techMask >= 0)
         ? static_cast<uint16_t>(techMask & 0xff)
         : static_cast<uint16_t>(kNfaTechMaskA | kNfaTechMaskB | kNfaTechMaskF | kNfaTechMaskV);
+    jint curScreenState = 8;
+    bool hasOffHostEe = false;
+    ScreenOffDiscoveryPlan plan{};
     {
         std::lock_guard<std::mutex> lk(gState.mtx);
         if (!gState.nfcEnabled) return;
-        gState.rfDiscoveryPausedForScreenOff = false;
-        gState.pollingPausedForScreenOff = false;
+        curScreenState = gState.lastScreenState;
+        hasOffHostEe = gState.hasOffHostEe;
+        plan = planDiscoveryForScreenState(
+            curScreenState, pollMask, enableReaderMode != 0, enableHostRouting != 0, hasOffHostEe);
         gState.readerModeActive = (enableReaderMode != 0);
         gState.hostRoutingEnabled = (enableHostRouting != 0);
         gState.savedPollMask = pollMask;
+        gState.discoveryRequested = true;
     }
 
     if (!stopRfDiscoveryIfNeeded()) {
         ALOGW("mgr_doEnableDiscovery: stopRfDiscoveryIfNeeded failed before reconfiguring polling");
     }
 
-    if (pollMask != 0u) {
-        const uint8_t st = NFA_EnablePolling(pollMask);
+    bool pollTransitionOk = false;
+    if (plan.enablePolling && plan.effectivePollMask != 0u) {
+        const uint8_t st = NFA_EnablePolling(plan.effectivePollMask);
         if (st == kNfaStatusOk) {
             std::unique_lock<std::mutex> lk(gState.mtx);
-            gState.cv.wait_for(lk, std::chrono::milliseconds(500),
-                              [] { return gState.pollingEnabled; });
+            pollTransitionOk = gState.cv.wait_for(
+                lk, std::chrono::milliseconds(500), [] { return gState.pollingEnabled; });
         } else {
-            ALOGW("mgr_doEnableDiscovery: NFA_EnablePolling(0x%04x) failed: st=0x%02x", pollMask, st);
+            ALOGW("mgr_doEnableDiscovery: NFA_EnablePolling(0x%04x) failed: st=0x%02x",
+                  plan.effectivePollMask, st);
+        }
+        if (pollTransitionOk) {
+            std::lock_guard<std::mutex> lk(gState.mtx);
+            gState.pollingPausedForScreenOff = false;
         }
     } else {
-        const uint8_t st = NFA_DisablePolling();
-        if (st == kNfaStatusOk) {
-            std::unique_lock<std::mutex> lk(gState.mtx);
-            gState.cv.wait_for(lk, std::chrono::milliseconds(500),
-                              [] { return !gState.pollingEnabled; });
-        } else {
-            ALOGW("mgr_doEnableDiscovery: NFA_DisablePolling() failed: st=0x%02x", st);
+        bool alreadyDisabled = false;
+        {
+            std::lock_guard<std::mutex> lk(gState.mtx);
+            alreadyDisabled = !gState.pollingEnabled;
         }
+        if (alreadyDisabled) {
+            pollTransitionOk = true;
+        } else {
+            const uint8_t st = NFA_DisablePolling();
+            if (st == kNfaStatusOk) {
+                std::unique_lock<std::mutex> lk(gState.mtx);
+                pollTransitionOk = gState.cv.wait_for(
+                    lk, std::chrono::milliseconds(500), [] { return !gState.pollingEnabled; });
+            } else {
+                ALOGW("mgr_doEnableDiscovery: NFA_DisablePolling() failed: st=0x%02x", st);
+            }
+        }
+        std::lock_guard<std::mutex> lk(gState.mtx);
+        // Only mark pollingPausedForScreenOff after hardware confirms polling is OFF.
+        gState.pollingPausedForScreenOff = pollTransitionOk && plan.pollingPausedForScreenOff;
     }
 
-    if (enableReaderMode && !enableHostRouting) {
+    if (!plan.enableListening) {
         const uint8_t st = NFA_DisableListening();
         if (st == kNfaStatusOk) {
             std::lock_guard<std::mutex> lk(gState.mtx);
@@ -1130,19 +1216,49 @@ void mgr_doEnableDiscovery(JNIEnv*, jobject, jint techMask, jboolean /*enableLow
         gState.cv.wait_for(lk, std::chrono::milliseconds(600), [] { return gState.eeUpdateDone; });
     }
 
-    if (!startRfDiscoveryIfNeeded()) {
-        ALOGW("mgr_doEnableDiscovery: startRfDiscoveryIfNeeded failed");
+    // Never restart RF discovery while screen-off if NFA_DisablePolling failed/timed out!
+    const bool safeToStartRf =
+        plan.startRfDiscovery && (!isScreenOffStateMask(curScreenState) || pollTransitionOk);
+    if (safeToStartRf) {
+        if (startRfDiscoveryIfNeeded()) {
+            std::lock_guard<std::mutex> lk(gState.mtx);
+            gState.rfDiscoveryPausedForScreenOff = false;
+        } else {
+            ALOGW("mgr_doEnableDiscovery: startRfDiscoveryIfNeeded failed");
+            if (!isScreenOffStateMask(curScreenState)) {
+                std::lock_guard<std::mutex> lk(gState.mtx);
+                gState.rfDiscoveryPausedForScreenOff = true;
+            }
+        }
+    } else {
+        std::lock_guard<std::mutex> lk(gState.mtx);
+        gState.rfDiscoveryPausedForScreenOff =
+            plan.rfDiscoveryPausedForScreenOff || (isScreenOffStateMask(curScreenState) && !pollTransitionOk);
+    }
+    if (isScreenOffStateMask(curScreenState)) {
+        const uint8_t nciState = screenStateMaskToNciSubState(curScreenState);
+        const uint8_t pwrSt = NFA_SetPowerSubStateForScreenState(nciState);
+        if (pwrSt != kNfaStatusOk) {
+            ALOGW("mgr_doEnableDiscovery(screenOff): NFA_SetPowerSubStateForScreenState(%u) failed: st=0x%02x",
+                  nciState, pwrSt);
+        }
     }
 }
 
 void mgr_doStartStopPolling(JNIEnv*, jobject, jboolean start) {
+    std::lock_guard<std::mutex> dlk(gState.discoveryMtx);
+    bool screenOff = false;
+    bool keepPassiveCardEmu = false;
     {
         std::lock_guard<std::mutex> lk(gState.mtx);
         if (!gState.nfcEnabled) return;
-        gState.pollingPausedForScreenOff = false;
+        screenOff = isScreenOffStateMask(gState.lastScreenState);
+        keepPassiveCardEmu = gState.listeningEnabled && !gState.readerModeActive &&
+                             (gState.hostRoutingEnabled || gState.hasOffHostEe);
     }
     (void)stopRfDiscoveryIfNeeded();
-    if (start) {
+    bool pollConfirmed = false;
+    if (start && !screenOff) {
         const uint16_t mask = static_cast<uint16_t>(
             kNfaTechMaskA | kNfaTechMaskB | kNfaTechMaskF | kNfaTechMaskV);
         {
@@ -1152,26 +1268,51 @@ void mgr_doStartStopPolling(JNIEnv*, jobject, jboolean start) {
         const uint8_t st = NFA_EnablePolling(mask);
         if (st == kNfaStatusOk) {
             std::unique_lock<std::mutex> lk(gState.mtx);
-            gState.cv.wait_for(lk, std::chrono::milliseconds(500),
-                              [] { return gState.pollingEnabled; });
+            pollConfirmed = gState.cv.wait_for(
+                lk, std::chrono::milliseconds(500), [] { return gState.pollingEnabled; });
         } else {
             ALOGW("mgr_doStartStopPolling(true): NFA_EnablePolling failed: st=0x%02x", st);
         }
+        if (pollConfirmed) {
+            std::lock_guard<std::mutex> lk(gState.mtx);
+            gState.pollingPausedForScreenOff = false;
+        }
     } else {
+        bool alreadyDisabled = false;
         {
             std::lock_guard<std::mutex> lk(gState.mtx);
-            gState.savedPollMask = 0u;
+            gState.savedPollMask = (start && screenOff)
+                ? static_cast<uint16_t>(kNfaTechMaskA | kNfaTechMaskB | kNfaTechMaskF | kNfaTechMaskV)
+                : 0u;
+            alreadyDisabled = !gState.pollingEnabled;
         }
-        const uint8_t st = NFA_DisablePolling();
-        if (st == kNfaStatusOk) {
-            std::unique_lock<std::mutex> lk(gState.mtx);
-            gState.cv.wait_for(lk, std::chrono::milliseconds(500),
-                              [] { return !gState.pollingEnabled; });
+        if (alreadyDisabled) {
+            pollConfirmed = true;
         } else {
-            ALOGW("mgr_doStartStopPolling(false): NFA_DisablePolling failed: st=0x%02x", st);
+            const uint8_t st = NFA_DisablePolling();
+            if (st == kNfaStatusOk) {
+                std::unique_lock<std::mutex> lk(gState.mtx);
+                pollConfirmed = gState.cv.wait_for(
+                    lk, std::chrono::milliseconds(500), [] { return !gState.pollingEnabled; });
+            } else {
+                ALOGW("mgr_doStartStopPolling(false): NFA_DisablePolling failed: st=0x%02x", st);
+            }
         }
+        std::lock_guard<std::mutex> lk(gState.mtx);
+        gState.pollingPausedForScreenOff = (start && screenOff && pollConfirmed);
     }
-    (void)startRfDiscoveryIfNeeded();
+    if (!screenOff || (keepPassiveCardEmu && pollConfirmed)) {
+        if (startRfDiscoveryIfNeeded()) {
+            std::lock_guard<std::mutex> lk(gState.mtx);
+            gState.rfDiscoveryPausedForScreenOff = false;
+        } else if (!screenOff) {
+            std::lock_guard<std::mutex> lk(gState.mtx);
+            gState.rfDiscoveryPausedForScreenOff = true;
+        }
+    } else {
+        std::lock_guard<std::mutex> lk(gState.mtx);
+        gState.rfDiscoveryPausedForScreenOff = true;
+    }
 }
 
 jboolean mgr_doCheckLlcp(JNIEnv*, jobject) { return JNI_FALSE; }
@@ -1182,9 +1323,12 @@ jobject mgr_doCreateLlcpSocket(JNIEnv*, jobject, jint, jint, jint, jint) { retur
 jint mgr_doGetLastError(JNIEnv*, jobject) { return 0; }
 
 void mgr_disableDiscovery(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> dlk(gState.discoveryMtx);
     {
         std::lock_guard<std::mutex> lk(gState.mtx);
         if (!gState.nfcEnabled) return;
+        gState.discoveryRequested = false;
+        gState.savedPollMask = 0u;
         gState.rfDiscoveryPausedForScreenOff = false;
         gState.pollingPausedForScreenOff = false;
     }
@@ -1220,6 +1364,7 @@ void mgr_doSetP2pTargetModes(JNIEnv*, jobject, jint) {}
 void mgr_doEnableScreenOffSuspend(JNIEnv*, jobject) {}
 
 void mgr_doSetScreenState(JNIEnv*, jobject, jint stateMask) {
+    std::lock_guard<std::mutex> dlk(gState.discoveryMtx);
     bool enabled = false;
     {
         std::lock_guard<std::mutex> lk(gState.mtx);
@@ -1246,16 +1391,14 @@ void mgr_doSetScreenState(JNIEnv*, jobject, jint stateMask) {
         {
             std::lock_guard<std::mutex> lk(gState.mtx);
             const bool keepPassiveCardEmu =
-                gState.listeningEnabled && !gState.readerModeActive &&
+                gState.discoveryRequested && gState.listeningEnabled && !gState.readerModeActive &&
                 (gState.hostRoutingEnabled || gState.hasOffHostEe);
-            if (gState.rfDiscoveryStarted) {
-                if (keepPassiveCardEmu) {
-                    if (gState.pollingEnabled && !gState.pollingPausedForScreenOff) {
-                        needDisablePollKeepListen = true;
-                    }
-                } else if (!gState.rfDiscoveryPausedForScreenOff) {
-                    needFullStop = true;
+            if (keepPassiveCardEmu) {
+                if (gState.pollingEnabled && !gState.pollingPausedForScreenOff) {
+                    needDisablePollKeepListen = true;
                 }
+            } else if (gState.rfDiscoveryStarted && !gState.rfDiscoveryPausedForScreenOff) {
+                needFullStop = true;
             }
         }
         if (needDisablePollKeepListen) {
@@ -1274,10 +1417,13 @@ void mgr_doSetScreenState(JNIEnv*, jobject, jint stateMask) {
                 if (pollStopped) {
                     std::lock_guard<std::mutex> lk(gState.mtx);
                     gState.pollingPausedForScreenOff = true;
+                    // Passive Listen-only RF restart ONLY after hardware confirms polling OFF.
                 } else {
-                    ALOGW("mgr_doSetScreenState(off): polling did not confirm OFF — keeping pollingPausedForScreenOff=false");
+                    ALOGW("mgr_doSetScreenState(off): polling did not confirm OFF — keeping RF stopped and pollingPausedForScreenOff=false");
+                    std::lock_guard<std::mutex> lk(gState.mtx);
+                    gState.rfDiscoveryPausedForScreenOff = true;
                 }
-                if (!startRfDiscoveryIfNeeded()) {
+                if (pollStopped && !startRfDiscoveryIfNeeded()) {
                     ALOGW("mgr_doSetScreenState(off): passive Listen RF restart failed");
                 }
             } else {
@@ -1308,12 +1454,16 @@ void mgr_doSetScreenState(JNIEnv*, jobject, jint stateMask) {
         uint16_t restoreMask = 0u;
         {
             std::lock_guard<std::mutex> lk(gState.mtx);
-            if (gState.pollingPausedForScreenOff) {
-                needResumePoll = true;
-                restoreMask = gState.savedPollMask;
-            }
-            if (gState.rfDiscoveryPausedForScreenOff) {
-                needResumeFull = true;
+            // Reconcile requested polling/RF state against confirmed hardware state ONLY when
+            // discovery is still requested (never restart after explicit mgr_disableDiscovery()).
+            if (gState.discoveryRequested) {
+                if (gState.pollingPausedForScreenOff || (!gState.pollingEnabled && gState.savedPollMask != 0u)) {
+                    needResumePoll = true;
+                    restoreMask = gState.savedPollMask;
+                }
+                if (gState.rfDiscoveryPausedForScreenOff || !gState.rfDiscoveryStarted) {
+                    needResumeFull = true;
+                }
             }
         }
         if (needResumePoll) {
@@ -1343,7 +1493,9 @@ void mgr_doSetScreenState(JNIEnv*, jobject, jint stateMask) {
                         gState.rfDiscoveryPausedForScreenOff = false;
                     }
                 } else {
-                    ALOGW("mgr_doSetScreenState(on): RF discovery restart failed after polling resume");
+                    ALOGW("mgr_doSetScreenState(on): RF discovery restart failed after polling resume — retaining rfDiscoveryPausedForScreenOff=true");
+                    std::lock_guard<std::mutex> lk(gState.mtx);
+                    gState.rfDiscoveryPausedForScreenOff = true;
                 }
             } else {
                 ALOGW("mgr_doSetScreenState(on): stopRfDiscoveryIfNeeded failed before EnablePolling — retaining paused flag");
@@ -1468,8 +1620,54 @@ jint mgr_doNfcSelfTest(JNIEnv*, jobject, jint) { return 0; }
 jint mgr_doEnableDebugNtf(JNIEnv*, jobject, jbyte) { return 0; }
 
 void mgr_doRestartRFDiscovery(JNIEnv*, jobject) {
-    stopRfDiscoveryIfNeeded();
-    startRfDiscoveryIfNeeded();
+    std::lock_guard<std::mutex> dlk(gState.discoveryMtx);
+    jint curScreenState = 8;
+    ScreenOffDiscoveryPlan plan{};
+    bool needDisablePoll = false;
+    bool discoveryRequested = false;
+    {
+        std::lock_guard<std::mutex> lk(gState.mtx);
+        if (!gState.nfcEnabled) return;
+        curScreenState = gState.lastScreenState;
+        discoveryRequested = gState.discoveryRequested;
+        plan = planDiscoveryForScreenState(
+            curScreenState, gState.savedPollMask, gState.readerModeActive,
+            gState.hostRoutingEnabled, gState.hasOffHostEe);
+        needDisablePoll = isScreenOffStateMask(curScreenState) && gState.pollingEnabled;
+    }
+    if (!stopRfDiscoveryIfNeeded()) {
+        ALOGW("mgr_doRestartRFDiscovery: stopRfDiscoveryIfNeeded failed");
+        return;
+    }
+    if (needDisablePoll) {
+        bool pollStopped = false;
+        const uint8_t disSt = NFA_DisablePolling();
+        if (disSt == kNfaStatusOk) {
+            std::unique_lock<std::mutex> lk(gState.mtx);
+            pollStopped = gState.cv.wait_for(
+                lk, std::chrono::milliseconds(500), [] { return !gState.pollingEnabled; });
+        }
+        if (!pollStopped) {
+            ALOGW("mgr_doRestartRFDiscovery(screenOff): NFA_DisablePolling unconfirmed — keeping RF stopped");
+            std::lock_guard<std::mutex> lk(gState.mtx);
+            gState.rfDiscoveryPausedForScreenOff = true;
+            return;
+        }
+        std::lock_guard<std::mutex> lk(gState.mtx);
+        gState.pollingPausedForScreenOff = true;
+    }
+    if (!discoveryRequested || !plan.startRfDiscovery) {
+        std::lock_guard<std::mutex> lk(gState.mtx);
+        gState.rfDiscoveryPausedForScreenOff = discoveryRequested && !plan.startRfDiscovery;
+        return;
+    }
+    if (startRfDiscoveryIfNeeded()) {
+        std::lock_guard<std::mutex> lk(gState.mtx);
+        gState.rfDiscoveryPausedForScreenOff = false;
+    } else if (!isScreenOffStateMask(curScreenState)) {
+        std::lock_guard<std::mutex> lk(gState.mtx);
+        gState.rfDiscoveryPausedForScreenOff = true;
+    }
 }
 
 jboolean mgr_doSetULPDetMode(JNIEnv*, jobject, jboolean) { return JNI_TRUE; }

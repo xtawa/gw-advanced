@@ -98,12 +98,15 @@ service oww_composer_bridge /system/bin/hw/android.hardware.graphics.composer@2.
     onrestart restart surfaceflinger
     seclabel u:r:gw_oww251_bridge:s0
 
-# HIDL health@2.1 -> /sys/class/power_supply/* sysfs bridge
+# HIDL health@2.1 -> /sys/class/power_supply/* sysfs bridge + genuine Samsung WPC ADT auth
+# Dedicated supplementary group 2910 grants exclusive non-root DAC access to /dev/batt_misc (0660);
+# WAKE_ALARM enables suspend-safe 10s CLOCK_BOOTTIME_ALARM charging thermal watchdog.
 service oww_health_bridge /system/bin/hw/android.hardware.health@2.1-service.bridge
     class hal
     user system
-    group system
-    seclabel u:r:gw_oww251_bridge:s0
+    group system 2910
+    capabilities WAKE_ALARM
+    seclabel u:r:gw_oww251_health:s0
 
 # SensorHub / MCU Binder bridge (replaces OWW261 /system/etc/init/dccservice.rc)
 service oww_dcc_stub /system/bin/dccservice_stub
@@ -278,24 +281,24 @@ on boot
     chown system system /sys/class/power_supply/battery/siop_level
     chmod 0664 /sys/class/power_supply/battery/batt_swelling_control
     chown system system /sys/class/power_supply/battery/batt_swelling_control
+    chmod 0660 /dev/batt_misc
+    chown root 2910 /dev/batt_misc
     write /sys/class/power_supply/battery/batt_swelling_control 0
     write /sys/class/power_supply/battery/store_mode 0
     write /sys/class/power_supply/battery/batt_slate_mode 0
     write /sys/class/power_supply/battery/siop_level 100
 
-    # Exynos W1000 (s5e5535: 4x Cortex-A55 cpu0..3 + 1x Cortex-A78 cpu4) power & heat tuning:
-    # Preserves all kernel/PMIC thermal, battery, and JEITA safety cutoffs intact.
+    # Exynos W1000 (s5e5535: 4x Cortex-A55 cpu0..3 + 1x Cortex-A78 cpu4, EMS energy_aware)
+    # power & heat tuning: preserves all kernel/PMIC thermal, battery, and JEITA cutoffs intact.
     write /dev/cpuset/background/cpus 0-1
     write /dev/cpuset/system-background/cpus 0-2
     write /dev/cpuset/restricted/cpus 0-1
     write /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq 1200000
-    write /sys/devices/system/cpu/cpufreq/policy0/schedutil/up_rate_limit_us 5000
-    write /sys/devices/system/cpu/cpufreq/policy0/schedutil/down_rate_limit_us 500
-    write /sys/devices/system/cpu/cpufreq/policy4/schedutil/up_rate_limit_us 10000
-    write /sys/devices/system/cpu/cpufreq/policy4/schedutil/down_rate_limit_us 500
     write /sys/module/workqueue/parameters/power_efficient Y
     write /proc/sys/vm/dirty_writeback_centisecs 3000
+    write /proc/sys/vm/dirty_expire_centisecs 3000
     write /proc/sys/vm/laptop_mode 5
+    write /proc/sys/vm/stat_interval 15
     # Quiet verbose kernel/CHUB info printk spam from waking logd continuously in standby
     write /proc/sys/kernel/printk "3 4 1 3"
     setprop vendor.perf.iop_v3.enable false
@@ -320,7 +323,13 @@ on boot
     setprop sys.usb.config adb
     start adbd
 
+on property:vendor.all.modules.ready=1
+    chmod 0660 /dev/batt_misc
+    chown root 2910 /dev/batt_misc
+
 on property:sys.boot_completed=1
+    chmod 0660 /dev/batt_misc
+    chown root 2910 /dev/batt_misc
     write /sys/class/power_supply/battery/siop_level 100
     write /proc/sys/kernel/printk "3 4 1 3"
     setprop persist.adb.tcp.port 5555

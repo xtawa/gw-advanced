@@ -340,7 +340,7 @@
           "mode": "0755",
           "uid": 0,
           "gid": 2000,
-          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+          "selinux": "u:object_r:gw_oww251_health_exec:s0"
         },
         {
           "path": "system/bin/hw/android.hardware.sensors@2.1-service.bridge",
@@ -457,6 +457,14 @@
         {
           "path": "system/etc/init/bpfloader.rc",
           "source": "@X2_SHARED_DIR@/overlay_files/bpfloader.rc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/init/logd.rc",
+          "source": "@X2_SHARED_DIR@/overlay_files/logd.rc",
           "mode": "0644",
           "uid": 0,
           "gid": 0,

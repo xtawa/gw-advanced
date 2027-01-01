@@ -7262,3 +7262,476 @@ migrate_x3_density
 test "$override" = 320
 """
     subprocess.run(["sh", "-c", script], cwd=tmp_path, check=True)
+
+
+def test_v051_real_watch_power_and_charging_fixes(tmp_path: Path) -> None:
+    """Verify v0.5.1 power & charging fixes derived from 2027-01-01 real SM-L705F telemetry:
+    1. health21_bridge_service: screen-off discharging uevent filtering (UeventPlugTracker),
+       discharging blk_temp/ADC short-circuit, and ChargingThermalGovernor 39.5 C pre-arm 10s poll.
+    2. nfc_nci_jni_bridge: screen-off doEnableDiscovery / doStartStopPolling never re-enable active
+       13.56 MHz polling while preserving passive Listen-only HCE card emulation.
+    3. composer_drm_bridge: CpuPowerProfileController optional policy0 screen-off 1014 MHz cap,
+       screen-on restore, restart-while-screen-off recovery, and rollback.
+    4. dccservice_stub: pause CHUB Offbody/StepCounter/WristTilt while charging on puck + screen off.
+    5. gw_oww251_diag.sh + gw_oww261_port_a318.rc: enable Light+Deep Doze (`cmd deviceidle enable all`),
+       Wi-Fi idle/scan-throttle settings, remove dead schedutil writes, add vm idle tuning.
+    """
+    import os
+    import shutil
+    import subprocess
+
+    gxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
+    assert gxx is not None, "g++ or clang++ (or CXX) is required for v0.5.1 host C++17 unit tests"
+
+    # 1. health21_bridge_service: UeventPlugTracker battery dedup + ChargingThermalGovernor pre-arm
+    health_src = (BRIDGES_DIR / "health_bridge" / "health21_bridge_service.cpp").read_text(encoding="utf-8")
+    h_start = health_src.index("// BEGIN GW_A319_HOST_TESTABLE_TELEMETRY")
+    h_end = health_src.index("// END GW_A319_HOST_TESTABLE_TELEMETRY") + len("// END GW_A319_HOST_TESTABLE_TELEMETRY")
+    h_harness = tmp_path / "test_v051_health.cpp"
+    h_harness.write_text(
+        "#include <algorithm>\n#include <cassert>\n#include <cerrno>\n#include <climits>\n"
+        "#include <cstdint>\n#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#include <string>\n\n"
+        + health_src[h_start:h_end]
+        + "\n\nint main() {\n"
+        "    UeventPlugTracker tr;\n"
+        "    const char b55[] = \"ACTION=change\\0SUBSYSTEM=power_supply\\0POWER_SUPPLY_NAME=battery\\0POWER_SUPPLY_STATUS=Discharging\\0POWER_SUPPLY_CAPACITY=55\\0POWER_SUPPLY_TEMP=300\\0POWER_SUPPLY_VOLTAGE_NOW=4000000\\0\";\n"
+        "    const char b55Hot[] = \"ACTION=change\\0SUBSYSTEM=power_supply\\0POWER_SUPPLY_NAME=battery\\0POWER_SUPPLY_STATUS=Discharging\\0POWER_SUPPLY_CAPACITY=55\\0POWER_SUPPLY_TEMP=315\\0POWER_SUPPLY_VOLTAGE_NOW=4000000\\0\";\n"
+        "    const char b55DropV[] = \"ACTION=change\\0SUBSYSTEM=power_supply\\0POWER_SUPPLY_NAME=battery\\0POWER_SUPPLY_STATUS=Discharging\\0POWER_SUPPLY_CAPACITY=55\\0POWER_SUPPLY_TEMP=315\\0POWER_SUPPLY_VOLTAGE_NOW=3850000\\0\";\n"
+        "    const char b54[] = \"ACTION=change\\0SUBSYSTEM=power_supply\\0POWER_SUPPLY_NAME=battery\\0POWER_SUPPLY_STATUS=Discharging\\0POWER_SUPPLY_CAPACITY=54\\0POWER_SUPPLY_TEMP=315\\0POWER_SUPPLY_VOLTAGE_NOW=3850000\\0\";\n"
+        "    const char bChg[] = \"ACTION=change\\0SUBSYSTEM=power_supply\\0POWER_SUPPLY_NAME=battery\\0POWER_SUPPLY_STATUS=Charging\\0POWER_SUPPLY_CAPACITY=54\\0\";\n"
+        "    const char wpcIncomplete[] = \"ACTION=change\\0SUBSYSTEM=power_supply\\0POWER_SUPPLY_NAME=wpc\\0\";\n"
+        "    auto r1 = tr.observeUeventDetailed(b55, sizeof(b55) - 1u);\n"
+        "    assert(!r1.plugChanged && r1.isBatteryTick && r1.batteryStateChanged);\n"
+        "    auto r2 = tr.observeUeventDetailed(b55, sizeof(b55) - 1u);\n"
+        "    assert(!r2.plugChanged && r2.isBatteryTick && !r2.batteryStateChanged);\n"
+        "    auto rTemp = tr.observeUeventDetailed(b55Hot, sizeof(b55Hot) - 1u);\n"
+        "    assert(rTemp.isBatteryTick && rTemp.batteryStateChanged); // >=1.0 C temp jump preserved\n"
+        "    auto rVolt = tr.observeUeventDetailed(b55DropV, sizeof(b55DropV) - 1u);\n"
+        "    assert(rVolt.isBatteryTick && rVolt.batteryStateChanged); // >=100 mV drop preserved\n"
+        "    auto r3 = tr.observeUeventDetailed(b54, sizeof(b54) - 1u);\n"
+        "    assert(!r3.plugChanged && r3.isBatteryTick && r3.batteryStateChanged);\n"
+        "    auto r4 = tr.observeUeventDetailed(b54, sizeof(b54) - 1u);\n"
+        "    assert(!r4.plugChanged && r4.isBatteryTick && !r4.batteryStateChanged);\n"
+        "    auto r5 = tr.observeUeventDetailed(bChg, sizeof(bChg) - 1u);\n"
+        "    assert(!r5.plugChanged && r5.isBatteryTick && r5.batteryStateChanged);\n"
+        "    auto rInc = tr.observeUeventDetailed(wpcIncomplete, sizeof(wpcIncomplete) - 1u);\n"
+        "    assert(rInc.incompleteSupplyEvent);\n\n"
+        "    // Wireless negotiated current upgrade (240 mA -> 680 mA) must notify callbacks immediately\n"
+        "    HealthSnapshotSummary s240{}; s240.valid = true; s240.chargerWirelessOnline = true; s240.batteryLevel = 50; s240.maxChargingCurrent = 240000; s240.maxChargingVoltage = 5000000;\n"
+        "    HealthSnapshotSummary s680 = s240; s680.maxChargingCurrent = 680000;\n"
+        "    assert(healthTelemetryMateriallyChanged(s240, s680, 1000, true));\n\n"
+        "    ChargingThermalGovernor gov;\n"
+        "    assert(!gov.evaluate({true, true, 394, true, 400, 4200}));\n"
+        "    assert(!gov.preArmWatchdog && gov.effectivePollTimeoutMs(60000) == 60000);\n"
+        "    assert(!gov.evaluate({true, true, 395, true, 405, 4250}));\n"
+        "    assert(gov.preArmWatchdog && gov.effectivePollTimeoutMs(60000) == 10000);\n"
+        "    assert(!gov.evaluate({true, true, 404, true, 415, 4280}));\n"
+        "    assert(gov.preArmWatchdog && gov.effectivePollTimeoutMs(60000) == 10000);\n"
+        "    assert(gov.evaluate({true, true, 405, true, 420, 4300}));\n"
+        "    assert(gov.relaxActive && !gov.preArmWatchdog && gov.effectivePollTimeoutMs(60000) == 10000);\n"
+        "    assert(!gov.evaluate({true, true, 470, true, 450, 4350}));\n"
+        "    assert(!gov.relaxActive && !gov.preArmWatchdog && gov.effectivePollTimeoutMs(60000) == 60000);\n"
+        "    std::printf(\"[PASS] v0.5.1 health uevent dedup + pre-arm governor OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    h_exe = tmp_path / "test_v051_health"
+    rh = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(h_harness), "-o", str(h_exe)],
+                        capture_output=True, text=True)
+    assert rh.returncode == 0, f"v0.5.1 health test compile failed:\n{rh.stderr}"
+    assert "[PASS] v0.5.1 health uevent dedup + pre-arm governor OK" in subprocess.run([str(h_exe)], capture_output=True, text=True, check=True).stdout
+    # Verify blk_temp short-circuit when not charging (on code lines, not comments)
+    ts_blk = health_src[health_src.index("readChargingThermalSampleFromSysfs()"):health_src.index("drainPowerSupplyUevents(")]
+    ts_code = "\n".join(l for l in ts_blk.splitlines() if not l.lstrip().startswith("//"))
+    assert ts_code.index("if (!chargingStatus)") < ts_code.index("blk_temp")
+    # Verify suspend-safe CLOCK_BOOTTIME_ALARM watchdog + thermal-first shutdown order
+    assert "timerfd_create(CLOCK_BOOTTIME_ALARM" in health_src
+    shut_blk = health_src[health_src.index("wpcAuth.requestStop();"):]
+    assert shut_blk.index("wpcAuth.requestStop();") < shut_blk.index("resetSwellingControlAsyncSafe();") < shut_blk.index("wpcAuth.stop();")
+
+    # 2. nfc_nci_jni_bridge: screen-off discovery policy never enables active polling
+    nfc_src = (BRIDGES_DIR / "nfc_bridge" / "nfc_nci_jni_bridge.cpp").read_text(encoding="utf-8")
+    n_start = nfc_src.index("// BEGIN GW_V051_HOST_TESTABLE_NFC_DISCOVERY_POLICY")
+    n_end = nfc_src.index("// END GW_V051_HOST_TESTABLE_NFC_DISCOVERY_POLICY") + len("// END GW_V051_HOST_TESTABLE_NFC_DISCOVERY_POLICY")
+    n_harness = tmp_path / "test_v051_nfc_policy.cpp"
+    n_harness.write_text(
+        "#include <cassert>\n#include <cstdint>\n#include <cstdio>\n\n"
+        + nfc_src[n_start:n_end]
+        + "\n\nint main() {\n"
+        "    // Screen ON unlocked (8): normal polling + listening + RF discovery\n"
+        "    auto pOn = planDiscoveryForScreenState(8, 0xEF, false, true, false);\n"
+        "    assert(pOn.enablePolling && pOn.effectivePollMask == 0xEF && pOn.enableListening && pOn.startRfDiscovery);\n"
+        "    assert(!pOn.pollingPausedForScreenOff && !pOn.rfDiscoveryPausedForScreenOff);\n"
+        "    // Screen OFF unlocked (1) with HCE hostRouting: NEVER enable active polling; keep passive Listen RF\n"
+        "    auto pOffHce = planDiscoveryForScreenState(1, 0xEF, false, true, false);\n"
+        "    assert(!pOffHce.enablePolling && pOffHce.effectivePollMask == 0u);\n"
+        "    assert(pOffHce.enableListening && pOffHce.startRfDiscovery);\n"
+        "    assert(pOffHce.pollingPausedForScreenOff && !pOffHce.rfDiscoveryPausedForScreenOff);\n"
+        "    // Screen OFF locked (2) without card emulation routing: stop RF discovery completely\n"
+        "    auto pOffNoCe = planDiscoveryForScreenState(2, 0xEF, false, false, false);\n"
+        "    assert(!pOffNoCe.enablePolling && !pOffNoCe.startRfDiscovery);\n"
+        "    assert(pOffNoCe.pollingPausedForScreenOff && pOffNoCe.rfDiscoveryPausedForScreenOff);\n"
+        "    // Screen OFF reader mode: stop RF discovery completely\n"
+        "    auto pOffReader = planDiscoveryForScreenState(1, 0xEF, true, true, false);\n"
+        "    assert(!pOffReader.enablePolling && !pOffReader.startRfDiscovery && pOffReader.rfDiscoveryPausedForScreenOff);\n"
+        "    std::printf(\"[PASS] v0.5.1 NFC screen-off discovery policy OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    n_exe = tmp_path / "test_v051_nfc_policy"
+    rn = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(n_harness), "-o", str(n_exe)],
+                        capture_output=True, text=True)
+    assert rn.returncode == 0, f"v0.5.1 NFC policy compile failed:\n{rn.stderr}"
+    assert "[PASS] v0.5.1 NFC screen-off discovery policy OK" in subprocess.run([str(n_exe)], capture_output=True, text=True, check=True).stdout
+
+    # 3. composer_drm_bridge: CpuPowerProfileController policy0 screen-off 1014 MHz cap + restore + rollback
+    comp_src = (BRIDGES_DIR / "composer_drm_bridge" / "composer_drm_bridge.cpp").read_text(encoding="utf-8")
+    cp_start = comp_src.index("// BEGIN GW_V045_HOST_TESTABLE_CPU_PROFILE")
+    cp_end = comp_src.index("// END GW_V045_HOST_TESTABLE_CPU_PROFILE", cp_start) + len("// END GW_V045_HOST_TESTABLE_CPU_PROFILE")
+    c_harness = tmp_path / "test_v051_policy0_cap.cpp"
+    c_harness.write_text(
+        "#include <algorithm>\n#include <cassert>\n#include <cerrno>\n#include <cstdio>\n"
+        "#include <cstdlib>\n#include <fcntl.h>\n#include <fstream>\n#include <string>\n"
+        "#include <sys/stat.h>\n#include <unistd.h>\n#include <vector>\n\n"
+        + comp_src[cp_start:cp_end]
+        + "\n\nstatic void wf(const std::string& p, const std::string& s) { std::ofstream o(p, std::ios::out | std::ios::trunc); o << s << \"\\n\"; }\n"
+        "static std::string rf(const std::string& p) { std::string out; assert(CpuPowerProfileController::readToken(p, &out)); return out; }\n"
+        "int main(int argc, char** argv) {\n"
+        "    assert(argc == 2);\n"
+        "    const std::string d = argv[1];\n"
+        "    CpuProfilePaths p;\n"
+        "    p.policy4ScalingMax = d + \"/p4_max\"; p.policy4CpuinfoMax = d + \"/p4_hwmax\"; p.policy4CpuinfoMin = d + \"/p4_hwmin\";\n"
+        "    p.policy0ScalingMax = d + \"/p0_max\"; p.policy0CpuinfoMax = d + \"/p0_hwmax\"; p.policy0CpuinfoMin = d + \"/p0_hwmin\";\n"
+        "    p.policy0RelatedCpus = d + \"/p0_rel\"; p.cpuPresent = d + \"/present\";\n"
+        "    p.topAppCpus = d + \"/top\"; p.foregroundCpus = d + \"/fg\"; p.baselineCache = d + \"/cache\";\n"
+        "    wf(p.policy4ScalingMax, \"1200000\"); wf(p.policy4CpuinfoMax, \"1600000\"); wf(p.policy4CpuinfoMin, \"507000\");\n"
+        "    wf(p.policy0ScalingMax, \"1500000\"); wf(p.policy0CpuinfoMax, \"1500000\"); wf(p.policy0CpuinfoMin, \"676000\");\n"
+        "    wf(p.policy0RelatedCpus, \"0 1 2 3\"); wf(p.cpuPresent, \"0-4\"); wf(p.topAppCpus, \"0-4\"); wf(p.foregroundCpus, \"0-4\");\n"
+        "    CpuPowerProfileController ctrl(p);\n"
+        "    assert(ctrl.apply(false).ok);\n"
+        "    assert(rf(p.policy4ScalingMax) == \"507000\" && rf(p.policy0ScalingMax) == \"1014000\");\n"
+        "    assert(rf(p.topAppCpus) == \"0-3\" && rf(p.foregroundCpus) == \"0-3\");\n"
+        "    // Restart while screen OFF without baseline cache must NOT latch 1014000 as active max!\n"
+        "    assert(unlink(p.baselineCache.c_str()) == 0);\n"
+        "    CpuPowerProfileController ctrl2(p);\n"
+        "    assert(ctrl2.apply(true).ok);\n"
+        "    assert(rf(p.policy0ScalingMax) == \"1500000\" && rf(p.policy4ScalingMax) == \"1200000\");\n"
+        "    // Fault injection via hook: OFF succeeds, then policy0 fails on ON -> policy4 & cpusets MUST still restore!\n"
+        "    assert(ctrl2.apply(false).ok);\n"
+        "    struct FailP0Ctx { std::string p0; bool fail = true; } fctx{p.policy0ScalingMax, true};\n"
+        "    ctrl2.setWriteVerifyHookForTest([](const std::string& path, const std::string& val, std::string* rb, int* err, void* ctx) -> bool {\n"
+        "        auto* c = static_cast<FailP0Ctx*>(ctx);\n"
+        "        if (c->fail && path == c->p0) { if (err) *err = EIO; if (rb) *rb = \"1014000\"; return false; }\n"
+        "        return CpuPowerProfileController::writeAndVerify(path, val, rb, err);\n"
+        "    }, &fctx);\n"
+        "    auto rOnFailP0 = ctrl2.apply(true);\n"
+        "    assert(!rOnFailP0.ok && rOnFailP0.failedPath == p.policy0ScalingMax && !rOnFailP0.rolledBack);\n"
+        "    assert(rf(p.policy4ScalingMax) == \"1200000\" && rf(p.topAppCpus) == \"0-4\" && rf(p.foregroundCpus) == \"0-4\");\n"
+        "    // Next ON retry recovers policy0 cleanly\n"
+        "    fctx.fail = false;\n"
+        "    assert(ctrl2.apply(true).ok && rf(p.policy0ScalingMax) == \"1500000\");\n"
+        "    // External lower policy0 limit (676000 < 1014000) must be preserved across OFF/ON!\n"
+        "    wf(p.policy0ScalingMax, \"676000\");\n"
+        "    assert(ctrl2.apply(false).ok && rf(p.policy0ScalingMax) == \"676000\");\n"
+        "    assert(ctrl2.apply(true).ok && rf(p.policy0ScalingMax) == \"676000\");\n"
+        "    // Rollback on policy0 write failure during OFF restores policy4/top-app/foreground!\n"
+        "    wf(p.policy0ScalingMax, \"1500000\");\n"
+        "    fctx.fail = true;\n"
+        "    auto rFail = ctrl2.apply(false);\n"
+        "    assert(!rFail.ok && rFail.failedPath == p.policy0ScalingMax && rFail.rolledBack && rFail.rollbackOk);\n"
+        "    assert(rf(p.policy4ScalingMax) == \"1200000\" && rf(p.topAppCpus) == \"0-4\");\n"
+        "    std::printf(\"[PASS] v0.5.1 CpuPowerProfileController policy0 cap & rollback OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    c_exe = tmp_path / "test_v051_policy0_cap"
+    c_dir = tmp_path / "p0_sim"
+    c_dir.mkdir()
+    rc = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(c_harness), "-o", str(c_exe)], capture_output=True, text=True)
+    assert rc.returncode == 0, f"v0.5.1 policy0 compile failed:\n{rc.stderr}"
+    assert "[PASS] v0.5.1 CpuPowerProfileController policy0 cap & rollback OK" in subprocess.run([str(c_exe), str(c_dir)], capture_output=True, text=True, check=True).stdout
+
+    # 4. dccservice_stub: WallJumpFilter suppresses spurious s2idle RTC sleeptime cancels (<60s)
+    #    while preserving genuine wall-clock (>=60s) and timezone (tm_gmtoff) jumps.
+    dcc_src = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    wj_start = dcc_src.index("// BEGIN GW_V051_HOST_TESTABLE_WALL_JUMP_FILTER")
+    wj_end = dcc_src.index("// END GW_V051_HOST_TESTABLE_WALL_JUMP_FILTER") + len("// END GW_V051_HOST_TESTABLE_WALL_JUMP_FILTER")
+    wj_harness = tmp_path / "test_v051_wall_jump.cpp"
+    wj_harness.write_text(
+        "#include <cassert>\n#include <cstdint>\n#include <cstdio>\n#include <cstdlib>\n\n"
+        + dcc_src[wj_start:wj_end]
+        + "\n\nint main() {\n"
+        "    // Spurious s2idle resume cancel (+2s wall, +1900ms boot -> 1s drift, same tz): ignore & disarm while screen-off\n"
+        "    auto s1 = evaluateWallJumpEvent(10000, 5000000, 28800, 10002, 5001900, 28800, true);\n"
+        "    assert(!s1.genuineJump && !s1.keepArmed);\n"
+        "    // Small NTP slew (+12s drift) while screen-on: ignore, keep armed\n"
+        "    auto s2 = evaluateWallJumpEvent(10000, 5000000, 28800, 10022, 5010000, 28800, false);\n"
+        "    assert(!s2.genuineJump && s2.keepArmed);\n"
+        "    // Genuine manual clock jump (+120s drift) while screen-on: trigger recalculation & keep armed\n"
+        "    auto s3 = evaluateWallJumpEvent(10000, 5000000, 28800, 10125, 5005000, 28800, false);\n"
+        "    assert(s3.genuineJump && s3.keepArmed);\n"
+        "    // Timezone change (UTC+8 -> UTC+9) with zero wall drift: trigger recalculation\n"
+        "    auto s4 = evaluateWallJumpEvent(10000, 5000000, 28800, 10005, 5005000, 32400, false);\n"
+        "    assert(s4.genuineJump && s4.keepArmed);\n"
+        "    std::printf(\"[PASS] v0.5.1 dcc WallJumpFilter OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    wj_exe = tmp_path / "test_v051_wall_jump"
+    rwj = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(wj_harness), "-o", str(wj_exe)],
+                         capture_output=True, text=True)
+    assert rwj.returncode == 0, f"v0.5.1 wall jump compile failed:\n{rwj.stderr}"
+    assert "[PASS] v0.5.1 dcc WallJumpFilter OK" in subprocess.run([str(wj_exe)], capture_output=True, text=True, check=True).stdout
+    assert "pauseForChargingPuck" in dcc_src and "readActivelyChargingSysfs" in dcc_src
+    assert "disarmWallJumpWatcher" in dcc_src
+
+    # 5. Static invariants across logd.rc, preadapt_config_a318.json, build_dsu_bundle_a318.sh,
+    #    gw_oww251_diag.sh, and gw_oww261_port_a318.rc
+    logd_rc = (OVERLAY_DIR / "logd.rc").read_text(encoding="utf-8")
+    logd_rc_active = "\n".join(l for l in logd_rc.splitlines() if not l.lstrip().startswith("#"))
+    assert "file /proc/kmsg r" not in logd_rc_active, "logd.rc must drop /proc/kmsg to stop 992s LogKlog CPU storm"
+    assert "file /dev/kmsg w" in logd_rc_active
+    assert "group logd package_info readproc" in logd_rc_active and "group logd system" not in logd_rc_active
+    assert "capabilities SYSLOG AUDIT_CONTROL" in logd_rc_active, "logd calls cap_set_proc(CAP_SYSLOG) at startup"
+    x3_dir = REPO_ROOT / "porting" / "oppo-watch-x3-cn"
+    cfg_x3 = json.loads((x3_dir / "preadapt_config_a318.json").read_text(encoding="utf-8"))
+    add_paths = {f["path"]: f["source"] for f in cfg_x3["partitions"]["system"]["add_files"]}
+    add_meta = {f["path"]: f for f in cfg_x3["partitions"]["system"]["add_files"]}
+    assert add_paths.get("system/etc/init/logd.rc") == "@X2_SHARED_DIR@/overlay_files/logd.rc"
+    assert add_meta["system/bin/hw/android.hardware.health@2.1-service.bridge"]["selinux"] == "u:object_r:gw_oww251_health_exec:s0"
+    build_sh = (x3_dir / "build_dsu_bundle_a318.sh").read_text(encoding="utf-8")
+    assert "overlay_files/logd.rc" in build_sh and "bpfloader.rc logd.rc" in build_sh
+
+    diag_txt = (OVERLAY_DIR / "gw_oww251_diag.sh").read_text(encoding="utf-8")
+    assert "cmd deviceidle enable all" in diag_txt
+    assert "deviceidle_ok=1" in diag_txt
+    assert "wifi_scan_throttle_enabled 1" in diag_txt
+    assert "wifi_idle_ms 300000" in diag_txt
+    assert "tune_scsc_wlan_power" in diag_txt
+    assert "/sys/module/scsc_wlan/parameters/lls_disabled" in diag_txt
+    assert "/sys/module/scsc_wlan/parameters/llslogs_disabled" in diag_txt
+    rc_x3 = (x3_dir / "overlay_files" / "gw_oww261_port_a318.rc").read_text(encoding="utf-8")
+    assert "schedutil/up_rate_limit_us" not in rc_x3
+    assert "write /proc/sys/vm/dirty_expire_centisecs 3000" in rc_x3
+    assert "write /proc/sys/vm/stat_interval 15" in rc_x3
+    assert "chmod 0660 /dev/batt_misc" in rc_x3
+    assert "chown root 2910 /dev/batt_misc" in rc_x3
+    assert "group system 2910" in rc_x3
+    assert "capabilities WAKE_ALARM" in rc_x3
+    assert "seclabel u:r:gw_oww251_health:s0" in rc_x3
+    assert "android.hardware.health@2.1-service.bridge\" --self-test" in build_sh
+
+    # 6. Legitimate Samsung WPC ADT wireless charger authenticator invariants + host tests
+    wpc_hdr = BRIDGES_DIR / "health_bridge" / "wpc_adt_auth.h"
+    assert wpc_hdr.is_file(), "wpc_adt_auth.h must exist"
+    wpc_txt = wpc_hdr.read_text(encoding="utf-8")
+    assert "0xc00c4200UL" in wpc_txt
+    assert "EC_GROUP_new_curve_GFp" in wpc_txt and "ECDSA_do_verify" in wpc_txt
+    assert "kSamsungRootPubKey1" in wpc_txt and "kSamsungRootPubKey3" in wpc_txt
+    assert "kAuthResultPassByte = 0x01" in wpc_txt and "kAuthResultFailByte = 0x02" in wpc_txt
+    assert "WpcAdtAuthService" in health_src and "wpc_adt_auth.h" in health_src
+    bridges_sh = (PORT_DIR / "build_bridges.sh").read_text(encoding="utf-8")
+    h_link_idx = bridges_sh.index('link_exe "$OBJ/health21_bridge.o"')
+    h_link_blk = bridges_sh[h_link_idx : h_link_idx + 260]
+    assert "-lcrypto" in h_link_blk, "health21_bridge link command must link -lcrypto"
+    selinux_py = (PORT_DIR / "selinux" / "generate_202504_bridge.py").read_text(encoding="utf-8")
+    assert '(allow gw_oww251_health ccic_device (chr_file (ioctl read write open getattr)))' in selinux_py
+    assert '(allowx gw_oww251_health ccic_device (ioctl chr_file (0x4200)))' in selinux_py
+    assert '(allow gw_oww251_bridge ccic_device' not in selinux_py
+    assert '"gw_oww251_health"' not in selinux_py[selinux_py.index("STAGE1_PERMISSIVE_DOMAINS"):selinux_py.index("STAGE2_PERMISSIVE_DOMAINS")]
+
+    # Check if host compiler has OpenSSL headers/libcrypto to exercise real ECDSA-SHA1-secp160r1
+    probe_ssl = tmp_path / "probe_ssl.cpp"
+    probe_ssl.write_text("#include <openssl/ec.h>\n#include <openssl/ecdsa.h>\nint main(){return 0;}\n", encoding="utf-8")
+    has_openssl = subprocess.run([gxx, str(probe_ssl), "-lcrypto", "-o", str(tmp_path / "probe_ssl")],
+                                 capture_output=True, text=True).returncode == 0
+    wpc_harness = tmp_path / "test_v051_wpc_adt_auth.cpp"
+    wpc_harness.write_text(
+        "#include <atomic>\n#include <cassert>\n#include <chrono>\n#include <cstdint>\n#include <cstdio>\n"
+        "#include <cstring>\n#include <memory>\n#include <mutex>\n#include <thread>\n#include <vector>\n"
+        f"#include \"{wpc_hdr.as_posix()}\"\n\n"
+        "using namespace gw_wpc_auth;\n\n"
+        "struct MockTransport final : public IWpcAdtTransport {\n"
+        "    std::vector<std::vector<uint8_t>> sentCmds;\n"
+        "    std::vector<std::vector<uint8_t>> responses;\n"
+        "    size_t respIdx = 0;\n"
+        "    bool openOk = true;\n"
+        "    bool sessionValid = true;\n"
+        "    bool reportOk = true;\n"
+        "    int closeCount = 0;\n"
+        "    int resultCalls = 0;\n"
+        "    bool lastResult = false;\n"
+        "    bool openSession() override { return openOk; }\n"
+        "    void closeSession() override { ++closeCount; }\n"
+        "    bool isSessionStillValid() const override { return sessionValid; }\n"
+        "    int transceiveApdu(const uint8_t* cmd, size_t cmdLen, uint8_t* out, size_t cap) override {\n"
+        "        sentCmds.emplace_back(cmd, cmd + cmdLen);\n"
+        "        if (respIdx >= responses.size()) return -1;\n"
+        "        const auto& r = responses[respIdx++];\n"
+        "        if (r.empty() || r.size() > cap) return -1;\n"
+        "        std::memcpy(out, r.data(), r.size());\n"
+        "        return static_cast<int>(r.size());\n"
+        "    }\n"
+        "    bool reportVerificationResult(bool verified) override {\n"
+        "        ++resultCalls;\n"
+        "        lastResult = verified;\n"
+        "        return reportOk;\n"
+        "    }\n"
+        "};\n\n"
+        "#if !defined(GW_WPC_AUTH_NO_OPENSSL)\n"
+        "static void bnToFixed21(const BIGNUM* bn, uint8_t out[21]) {\n"
+        "    std::memset(out, 0, 21);\n"
+        "    int n = BN_num_bytes(bn);\n"
+        "    assert(n > 0 && n <= 21);\n"
+        "    BN_bn2bin(bn, out + (21 - n));\n"
+        "}\n"
+        "static EC_KEY* makeKeyOnSecp160r1(const EC_GROUP* g, uint8_t pub41Out[41]) {\n"
+        "    EC_KEY* k = EC_KEY_new();\n"
+        "    assert(k && EC_KEY_set_group(k, g) == 1 && EC_KEY_generate_key(k) == 1);\n"
+        "    size_t n = EC_POINT_point2oct(g, EC_KEY_get0_public_key(k), POINT_CONVERSION_UNCOMPRESSED, pub41Out, 41, nullptr);\n"
+        "    assert(n == 41 && pub41Out[0] == 0x04);\n"
+        "    return k;\n"
+        "}\n"
+        "static void signSha1(EC_KEY* k, const uint8_t* msg, size_t len, uint8_t r21[21], uint8_t s21[21]) {\n"
+        "    uint8_t digest[20] = {};\n"
+        "    assert(BoringSslWpcCrypto::computeSha1(msg, len, digest));\n"
+        "    ECDSA_SIG* sig = ECDSA_do_sign(digest, 20, k);\n"
+        "    assert(sig != nullptr);\n"
+        "    const BIGNUM *br = nullptr, *bs = nullptr;\n"
+        "    ECDSA_SIG_get0(sig, &br, &bs);\n"
+        "    bnToFixed21(br, r21); bnToFixed21(bs, s21);\n"
+        "    ECDSA_SIG_free(sig);\n"
+        "}\n"
+        "struct DeterministicCrypto final : public IWpcCryptoVerifier {\n"
+        "    BoringSslWpcCrypto real;\n"
+        "    uint8_t fixedRand[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};\n"
+        "    std::function<void()> onChallengeVerify;\n"
+        "    bool fillRandom(uint8_t* out, size_t len) const override {\n"
+        "        assert(len == 16); std::memcpy(out, fixedRand, 16); return true;\n"
+        "    }\n"
+        "    bool verifyEcdsaSha1Secp160r1(const uint8_t pk[41], const uint8_t* m, size_t ml, const uint8_t r[21], const uint8_t s[21]) const override {\n"
+        "        if (ml == 16 && onChallengeVerify) onChallengeVerify();\n"
+        "        return real.verifyEcdsaSha1Secp160r1(pk, m, ml, r, s);\n"
+        "    }\n"
+        "    bool isValidPublicKeyPoint(const uint8_t pk[41]) const override { return real.isValidPublicKeyPoint(pk); }\n"
+        "};\n"
+        "#endif\n\n"
+        "int main() {\n"
+        "    assert(extractAuthMiscState(0x0200) == WpcAuthMiscState::Start);\n"
+        "    assert(extractAuthMiscState(0x0400) == WpcAuthMiscState::Received);\n"
+        "    assert(extractAuthMiscState(0x0600) == WpcAuthMiscState::Sent);\n"
+        "    assert(extractAuthMiscState(0x0c00) == WpcAuthMiscState::Timeout);\n"
+        "    assert(extractAuthMiscState(0x1000) == WpcAuthMiscState::Pass);\n"
+        "    assert(extractAuthMiscState(0x1200) == WpcAuthMiscState::Retry);\n"
+        "    assert(!isAuthTerminalAbortState(WpcAuthMiscState::None));\n"
+        "    assert(isAuthTerminalAbortState(WpcAuthMiscState::Fail) && isAuthTerminalAbortState(WpcAuthMiscState::Timeout));\n"
+        "#if !defined(GW_WPC_AUTH_NO_OPENSSL)\n"
+        "    BoringSslWpcCrypto realCrypto;\n"
+        "    assert(realCrypto.isValidPublicKeyPoint(kSamsungRootPubKey1));\n"
+        "    assert(realCrypto.isValidPublicKeyPoint(kSamsungRootPubKey3));\n"
+        "    auto grp = BoringSslWpcCrypto::createSecp160r1Group();\n"
+        "    assert(grp != nullptr);\n"
+        "    uint8_t rootPub41[41], chipPub41[41];\n"
+        "    EC_KEY* rootKey = makeKeyOnSecp160r1(grp.get(), rootPub41);\n"
+        "    EC_KEY* chipKey = makeKeyOnSecp160r1(grp.get(), chipPub41);\n"
+        "    auto detCrypto = std::make_shared<DeterministicCrypto>();\n"
+        "    std::vector<uint8_t> certResp(84, 0);\n"
+        "    std::memcpy(certResp.data(), chipPub41 + 1, 40);\n"
+        "    signSha1(rootKey, chipPub41 + 1, 40, certResp.data() + 40, certResp.data() + 61);\n"
+        "    certResp[82] = 0x90; certResp[83] = 0x00;\n"
+        "    std::vector<uint8_t> chalResp(44, 0);\n"
+        "    signSha1(chipKey, detCrypto->fixedRand, 16, chalResp.data(), chalResp.data() + 21);\n"
+        "    chalResp[42] = 0x90; chalResp[43] = 0x00;\n"
+        "    { MockTransport t; t.responses = {certResp, chalResp};\n"
+        "      auto rep = runWpcAdtAuthentication(t, *detCrypto, rootPub41);\n"
+        "      assert(rep.outcome == WpcAuthOutcome::Verified && rep.resultDelivered && t.lastResult); }\n"
+        "    { MockTransport t; t.responses = {certResp, chalResp}; t.sessionValid = false;\n"
+        "      auto rep = runWpcAdtAuthentication(t, *detCrypto, rootPub41);\n"
+        "      assert(rep.outcome == WpcAuthOutcome::Aborted && rep.resultDiscardedStale && t.resultCalls == 0); }\n"
+        "    { MockTransport t; t.responses = {certResp, chalResp}; t.reportOk = false;\n"
+        "      auto rep = runWpcAdtAuthentication(t, *detCrypto, rootPub41);\n"
+        "      assert(rep.outcome == WpcAuthOutcome::Verified && !rep.resultDelivered && t.resultCalls == 1); }\n"
+        "    { MockTransport t; auto badCert = certResp; badCert[50] ^= 0x80; t.responses = {badCert, chalResp};\n"
+        "      auto rep = runWpcAdtAuthentication(t, *detCrypto, rootPub41);\n"
+        "      assert(rep.outcome == WpcAuthOutcome::Rejected && rep.resultDelivered && !t.lastResult); }\n"
+        "    { MockTransport t; t.responses = {certResp, chalResp};\n"
+        "      auto rep = runWpcAdtAuthentication(t, *detCrypto, nullptr);\n"
+        "      assert(rep.outcome == WpcAuthOutcome::Rejected && !t.lastResult); }\n"
+        "    { MockTransport t; auto badChal = chalResp; badChal[25] ^= 0x01; t.responses = {certResp, badChal};\n"
+        "      auto rep = runWpcAdtAuthentication(t, *detCrypto, rootPub41);\n"
+        "      assert(rep.outcome == WpcAuthOutcome::Rejected && !t.lastResult); }\n"
+        "    // Exercise real async WpcAdtAuthService worker with synchronized fake device (no detached threads)\n"
+        "    struct FakeDevIo final : public IBattMiscDeviceIo {\n"
+        "        std::mutex mu; std::condition_variable cv; std::vector<uint8_t> writtenResults;\n"
+        "        std::vector<std::thread> ioWorkers;\n"
+        "        std::vector<uint8_t> cert, chal; WpcAdtAuthService* svc = nullptr;\n"
+        "        std::atomic<int>* misc = nullptr; std::atomic<bool>* attached = nullptr;\n"
+        "        int step = 0;\n"
+        "        ~FakeDevIo() override { joinWorkers(); }\n"
+        "        void joinWorkers() { std::vector<std::thread> ws; { std::lock_guard<std::mutex> lk(mu); ws.swap(ioWorkers); } for (auto& t : ws) if (t.joinable()) t.join(); }\n"
+        "        int openDev() override { return 42; }\n"
+        "        void closeDev(int) override {}\n"
+        "        int ioctlWrite(int, const uint8_t* d, size_t len) override {\n"
+        "            if (len == 1) { std::lock_guard<std::mutex> lk(mu); writtenResults.push_back(d[0]); cv.notify_all(); return 1; }\n"
+        "            step = (len == 5) ? 1 : 2;\n"
+        "            std::lock_guard<std::mutex> lk(mu);\n"
+        "            ioWorkers.emplace_back([this]() {\n"
+        "                misc->store(0x000); svc->notifyMiscEvent(0x000, attached->load());\n"
+        "                std::this_thread::sleep_for(std::chrono::milliseconds(5));\n"
+        "                misc->store(0x600); svc->notifyMiscEvent(0x600, attached->load());\n"
+        "                std::this_thread::sleep_for(std::chrono::milliseconds(5));\n"
+        "                misc->store(0x400); svc->notifyMiscEvent(0x400, attached->load());\n"
+        "            });\n"
+        "            return static_cast<int>(len);\n"
+        "        }\n"
+        "        int ioctlRead(int, uint8_t* buf, size_t cap) override {\n"
+        "            const auto& src = (step == 1) ? cert : chal;\n"
+        "            assert(src.size() <= cap); std::memcpy(buf, src.data(), src.size());\n"
+        "            return static_cast<int>(src.size());\n"
+        "        }\n"
+        "    };\n"
+        "    auto io = std::make_shared<FakeDevIo>(); io->cert = certResp; io->chal = chalResp;\n"
+        "    std::atomic<int> liveMisc{0x200}; std::atomic<bool> liveAttached{true};\n"
+        "    io->misc = &liveMisc; io->attached = &liveAttached;\n"
+        "    WpcAdtAuthService::Timings fastT{1, 1000, 20, 200, 20};\n"
+        "    WpcAdtAuthService svc([&]() { return liveMisc.load(); }, [&]() { return liveAttached.load(); },\n"
+        "                          nullptr, io, detCrypto, rootPub41, fastT);\n"
+        "    io->svc = &svc; svc.start();\n"
+        "    svc.notifyMiscEvent(0x200, true);\n"
+        "    { std::unique_lock<std::mutex> lk(io->mu);\n"
+        "      assert(io->cv.wait_for(lk, std::chrono::seconds(2), [&]() { return !io->writtenResults.empty(); }));\n"
+        "      assert(io->writtenResults.size() == 1 && io->writtenResults[0] == 0x01); }\n"
+        "    io->joinWorkers();\n"
+        "    // Detach -> reattach -> detach DURING challenge verify MUST discard 0x01 (assert callback actually ran)!\n"
+        "    std::atomic<bool> verifyHookRan{false};\n"
+        "    liveAttached.store(false); svc.notifyMiscEvent(0, false);\n"
+        "    detCrypto->onChallengeVerify = [&]() { verifyHookRan.store(true); liveAttached.store(false); svc.notifyMiscEvent(0, false); };\n"
+        "    liveAttached.store(true); liveMisc.store(0x200); svc.notifyMiscEvent(0x200, true);\n"
+        "    for (int i = 0; i < 200 && (!verifyHookRan.load() || svc.isRunningAuth()); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));\n"
+        "    assert(verifyHookRan.load() && !svc.isRunningAuth());\n"
+        "    { std::lock_guard<std::mutex> lk(io->mu); assert(io->writtenResults.size() == 1); }\n"
+        "    detCrypto->onChallengeVerify = nullptr;\n"
+        "    svc.requestStop(); svc.stop(); io->joinWorkers();\n"
+        "    EC_KEY_free(rootKey); EC_KEY_free(chipKey);\n"
+        "    std::printf(\"[PASS] v0.5.1 WPC ADT ECDSA-SHA1-secp160r1 + async worker OK\\n\");\n"
+        "#else\n"
+        "    std::printf(\"[PASS] v0.5.1 WPC ADT protocol framing OK (no host openssl)\\n\");\n"
+        "#endif\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    wpc_exe = tmp_path / "test_v051_wpc_adt_auth"
+    wpc_cmd = [gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-deprecated-declarations", "-pthread", str(wpc_harness), "-o", str(wpc_exe)]
+    if has_openssl:
+        wpc_cmd.append("-lcrypto")
+    else:
+        wpc_cmd.insert(1, "-DGW_WPC_AUTH_NO_OPENSSL")
+    rwpc = subprocess.run(wpc_cmd, capture_output=True, text=True)
+    assert rwpc.returncode == 0, f"v0.5.1 WPC ADT compile failed:\n{rwpc.stderr}"
+    wpc_out = subprocess.run([str(wpc_exe)], capture_output=True, text=True, check=True).stdout
+    assert "[PASS] v0.5.1 WPC ADT" in wpc_out

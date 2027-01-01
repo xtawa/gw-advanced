@@ -261,9 +261,41 @@ ensure_virtual_bezel() {
     return 1
 }
 
+SCSC_POWER_DONE_FLAG="/dev/.gw_scsc_power_done"
+
+tune_scsc_wlan_power() {
+    # Disable scsc_wlan Link Layer Statistics (LLS) firmware polling and LLS logring traffic
+    # once scsc_wlan.ko is loaded (kernel dev.c: lls_disabled=1, llslogs_disabled=1).
+    # Verify actual readback and track completion independently of WIFI_MODS_FLAG.
+    [ -f "$SCSC_POWER_DONE_FLAG" ] && return 0
+    [ -d /sys/module/scsc_wlan/parameters ] || return 1
+    local ok=1
+    local p val
+    for p in /sys/module/scsc_wlan/parameters/lls_disabled /sys/module/scsc_wlan/parameters/llslogs_disabled; do
+        if [ -w "$p" ]; then
+            echo 1 > "$p" 2>/dev/null || ok=0
+        fi
+        if [ -r "$p" ]; then
+            val="$(cat "$p" 2>/dev/null | tr -d '\r\n ')"
+            [ "$val" = "1" ] || [ "$val" = "Y" ] || ok=0
+        else
+            ok=0
+        fi
+    done
+    if [ "$ok" = "1" ]; then
+        touch "$SCSC_POWER_DONE_FLAG" 2>/dev/null || true
+        return 0
+    fi
+    return 1
+}
+
 ensure_wifi_modules() {
-    [ -f "$WIFI_MODS_FLAG" ] && return 0
+    if [ -f "$WIFI_MODS_FLAG" ]; then
+        [ -f "$SCSC_POWER_DONE_FLAG" ] || tune_scsc_wlan_power || true
+        return 0
+    fi
     if [ -d /sys/class/net/wlan0 ]; then
+        tune_scsc_wlan_power || true
         touch "$WIFI_MODS_FLAG" 2>/dev/null || true
         return 0
     fi
@@ -283,6 +315,7 @@ ensure_wifi_modules() {
             setprop vendor.system_dlkm.modules.ready true 2>/dev/null || true
         fi
         if [ -d /sys/class/net/wlan0 ]; then
+            tune_scsc_wlan_power || true
             echo "--- [Wi-Fi] Loaded rfkill/cfg80211/scsc_wlan; wlan0 is up, restarting wificond ---" >> "$LOG"
             restart wificond 2>/dev/null || true
             touch "$WIFI_MODS_FLAG" 2>/dev/null || true
@@ -489,6 +522,8 @@ ensure_bt_doze_keepalive() {
     # - Enter Light Doze in 45s and Deep Doze in 3m with sensing_to=0,locating_to=0,motion_inactive_to=0
     #   so DeviceIdleController never opens CHUB motion/GNSS sensors and turning over in bed never aborts Deep Doze
     /system/bin/cmd settings put global wifi_scan_always_enabled 0 >/dev/null 2>&1 || true
+    /system/bin/cmd settings put global wifi_scan_throttle_enabled 1 >/dev/null 2>&1 || true
+    /system/bin/cmd settings put global wifi_idle_ms 300000 >/dev/null 2>&1 || true
     /system/bin/cmd settings put global ble_scan_always_enabled 0 >/dev/null 2>&1 || true
     /system/bin/cmd settings put global wifi_wakeup_enabled 0 >/dev/null 2>&1 || true
     /system/bin/cmd settings put global wifi_networks_available_notification_on 0 >/dev/null 2>&1 || true
@@ -498,6 +533,19 @@ ensure_bt_doze_keepalive() {
     /system/bin/cmd settings put system accelerometer_rotation 0 >/dev/null 2>&1 || true
     /system/bin/cmd settings put global device_idle_constants \
         "light_after_inactive_to=45000,light_pre_idle_to=15000,light_idle_to=300000,light_idle_factor=2.0,light_max_idle_to=900000,inactive_to=180000,sensing_to=0,locating_to=0,location_accuracy=20.0,motion_inactive_to=0,idle_after_inactive_to=0,idle_pending_to=60000,max_idle_pending_to=120000,idle_pending_factor=2.0,idle_to=1800000,max_idle_to=7200000,idle_factor=2.0" >/dev/null 2>&1 || true
+    # X3 donor framework-res ships with config_enableAutoPowerModes=false (expecting BES2700 MCU
+    # sleep), leaving DeviceIdleController permanently disabled (0ms Light/Deep Doze across 34h).
+    # Explicitly enable Light + Deep Doze on every boot once DeviceIdleController is up, and
+    # verify both modes report enabled.
+    deviceidle_ok=1
+    /system/bin/cmd deviceidle enable all >/dev/null 2>&1 || deviceidle_ok=0
+    if [ "$deviceidle_ok" = "1" ]; then
+        di_deep="$(/system/bin/cmd deviceidle enabled deep 2>/dev/null | tr -d '\r\n ')"
+        di_light="$(/system/bin/cmd deviceidle enabled light 2>/dev/null | tr -d '\r\n ')"
+        if [ "$di_deep" != "1" ] || [ "$di_light" != "1" ]; then
+            deviceidle_ok=0
+        fi
+    fi
     # Keep BMManager in SMART mode (0), never dormant BALANCE mode (1).
     /system/bin/cmd settings put system smart_mode_switch 0 >/dev/null 2>&1 || true
     # Disable BES2700 nighttime DeepinSleepManager (23:00-05:30 default) which acquires
@@ -547,12 +595,15 @@ ensure_bt_doze_keepalive() {
     /system/bin/pm grant com.oplus.wearable.safety android.permission.BODY_SENSORS >/dev/null 2>&1 || true
     /system/bin/pm grant com.oplus.wearable.safety android.permission.ACCESS_COARSE_LOCATION >/dev/null 2>&1 || true
     /system/bin/pm grant com.oplus.wearable.safety android.permission.ACCESS_FINE_LOCATION >/dev/null 2>&1 || true
-    # Enable 802.11 Wi-Fi PSM (keeps Wi-Fi connected at low idle current without dropping links).
-    if [ -d /sys/class/net/wlan0 ] && command -v iw >/dev/null 2>&1; then
-        iw dev wlan0 set power_save on >/dev/null 2>&1 || true
+    # Apply Samsung SCSC Wi-Fi low-power module parameters (LLS off) with readback verification.
+    if [ -d /sys/class/net/wlan0 ]; then
+        tune_scsc_wlan_power || echo "--- [Wi-Fi] scsc_wlan LLS low-power readback pending ---" >> "$LOG"
+        if command -v iw >/dev/null 2>&1; then
+            iw dev wlan0 set power_save on >/dev/null 2>&1 || true
+        fi
     fi
-    [ "$thermal_ok" = "1" ] || return 1
-    echo "--- [BT/Power/WiFi] Trimmed Doze whitelist (OAF/BT only), motion-immune Wear Doze + scan-off, smart_mode=0, deep_sleep=0, AOD-guard, hidden_api=1, CN captive_portal=0, camera_ability=1, 60s-checkup/health/safety grants ---" >> "$LOG"
+    [ "$thermal_ok" = "1" ] && [ "$deviceidle_ok" = "1" ] || return 1
+    echo "--- [BT/Power/WiFi] Enabled Light+Deep Doze (cmd deviceidle enable all), trimmed whitelist (OAF/BT only), motion-immune Wear Doze + wifi_idle_ms=300s + scan-off/throttle, smart_mode=0, deep_sleep=0, AOD-guard, hidden_api=1, CN captive_portal=0, camera_ability=1, 60s-checkup/health/safety grants ---" >> "$LOG"
     touch "$BT_KEEPALIVE_DONE_FLAG" 2>/dev/null || true
     return 0
 }

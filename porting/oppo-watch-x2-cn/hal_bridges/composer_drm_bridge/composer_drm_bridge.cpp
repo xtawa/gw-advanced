@@ -250,6 +250,9 @@ struct CpuProfilePaths {
     std::string policy4ScalingMax = "/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq";
     std::string policy4CpuinfoMax = "/sys/devices/system/cpu/cpufreq/policy4/cpuinfo_max_freq";
     std::string policy4CpuinfoMin = "/sys/devices/system/cpu/cpufreq/policy4/cpuinfo_min_freq";
+    std::string policy0ScalingMax = "/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq";
+    std::string policy0CpuinfoMax = "/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq";
+    std::string policy0CpuinfoMin = "/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_min_freq";
     std::string policy0RelatedCpus = "/sys/devices/system/cpu/cpufreq/policy0/related_cpus";
     std::string cpuPresent = "/sys/devices/system/cpu/present";
     std::string topAppCpus = "/dev/cpuset/top-app/cpus";
@@ -260,12 +263,17 @@ struct CpuProfilePaths {
 struct CpuProfileBaseline {
     std::string policy4ActiveMax;
     std::string policy4IdleMin;
+    std::string policy0ActiveMax;
+    std::string policy0ScreenOffCap;
     std::string topAppCpus;
     std::string foregroundCpus;
     std::string screenOffCpus;
     bool valid() const {
         return !policy4ActiveMax.empty() && !policy4IdleMin.empty() &&
                !topAppCpus.empty() && !foregroundCpus.empty() && !screenOffCpus.empty();
+    }
+    bool policy0Managed() const {
+        return !policy0ActiveMax.empty() && !policy0ScreenOffCap.empty();
     }
 };
 
@@ -291,6 +299,10 @@ struct CpuProfileApplyResult {
 class CpuPowerProfileController {
 public:
     static constexpr long long kDefaultInteractivePolicy4CapKhz = 1200000LL;
+    // Verified SM-L705F Exynos W1000 policy0 OPP (676..1500 MHz): capping LITTLE cluster
+    // to 1014 MHz while screen is OFF eliminates high-voltage 1105-1500 MHz wake spikes
+    // and cuts SoC/PCB charging heat while preserving ample headroom for BT/OAF/audio.
+    static constexpr long long kDefaultScreenOffPolicy0CapKhz = 1014000LL;
 
     explicit CpuPowerProfileController(CpuProfilePaths paths = CpuProfilePaths{})
         : mPaths(std::move(paths)) {}
@@ -431,6 +443,19 @@ public:
         mWriteVerifyHookCtx = ctx;
     }
 
+    bool isPolicy0PathEnabled() const {
+        if (mPaths.policy0ScalingMax.empty()) return false;
+        static constexpr const char* kDefaultP4 = "/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq";
+        static constexpr const char* kDefaultP0 = "/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq";
+        // If caller redirected policy4 to a mock temp dir but left policy0 at the default
+        // host sysfs path, do not touch the host kernel's real policy0 node.
+        if (mPaths.policy4ScalingMax != kDefaultP4 && mPaths.policy0ScalingMax == kDefaultP0) {
+            return false;
+        }
+        std::string probe;
+        return readToken(mPaths.policy0ScalingMax, &probe);
+    }
+
     bool loadPersistedBaseline() {
         std::ifstream ifs(mPaths.baselineCache);
         if (!ifs) return false;
@@ -444,6 +469,8 @@ public:
             const std::string v = line.substr(eq + 1);
             if (k == "policy4_active_max") b.policy4ActiveMax = v;
             else if (k == "policy4_idle_min") b.policy4IdleMin = v;
+            else if (k == "policy0_active_max") b.policy0ActiveMax = v;
+            else if (k == "policy0_screen_off_cap") b.policy0ScreenOffCap = v;
             else if (k == "top_app_cpus") b.topAppCpus = v;
             else if (k == "foreground_cpus") b.foregroundCpus = v;
             else if (k == "screen_off_cpus") b.screenOffCpus = v;
@@ -452,6 +479,28 @@ public:
         if (!b.valid() || !parsePositiveLL(b.policy4ActiveMax, &actKhz) ||
             !parsePositiveLL(b.policy4IdleMin, &minKhz) || actKhz <= minKhz) {
             return false;
+        }
+        if (b.policy0Managed()) {
+            long long p0Act = 0, p0Cap = 0;
+            long long p0HwMin = 0, p0HwMax = 0;
+            std::string tok;
+            if (readToken(mPaths.policy0CpuinfoMin, &tok)) (void)parsePositiveLL(tok, &p0HwMin);
+            if (readToken(mPaths.policy0CpuinfoMax, &tok)) (void)parsePositiveLL(tok, &p0HwMax);
+            if (!parsePositiveLL(b.policy0ActiveMax, &p0Act) ||
+                !parsePositiveLL(b.policy0ScreenOffCap, &p0Cap) || p0Act <= p0Cap) {
+                b.policy0ActiveMax.clear();
+                b.policy0ScreenOffCap.clear();
+            } else {
+                if (p0HwMax > 0 && p0Act > p0HwMax) p0Act = p0HwMax;
+                if (p0HwMin > 0 && p0Cap < p0HwMin) p0Cap = p0HwMin;
+                if (p0Act <= p0Cap) {
+                    b.policy0ActiveMax.clear();
+                    b.policy0ScreenOffCap.clear();
+                } else {
+                    b.policy0ActiveMax = std::to_string(p0Act);
+                    b.policy0ScreenOffCap = std::to_string(p0Cap);
+                }
+            }
         }
         mBaseline = std::move(b);
         return true;
@@ -468,15 +517,68 @@ public:
                 << "top_app_cpus=" << mBaseline.topAppCpus << "\n"
                 << "foreground_cpus=" << mBaseline.foregroundCpus << "\n"
                 << "screen_off_cpus=" << mBaseline.screenOffCpus << "\n";
+            if (mBaseline.policy0Managed()) {
+                ofs << "policy0_active_max=" << mBaseline.policy0ActiveMax << "\n"
+                    << "policy0_screen_off_cap=" << mBaseline.policy0ScreenOffCap << "\n";
+            }
             ofs.flush();
             if (!ofs.good()) return;
         }
         (void)rename(tmpPath.c_str(), mPaths.baselineCache.c_str());
     }
 
+    void initPolicy0BaselineIfAvailable() {
+        if (mBaseline.policy0Managed() || !isPolicy0PathEnabled()) return;
+        long long p0MinKhz = 0;
+        std::string p0MinStr;
+        if (readToken(mPaths.policy0CpuinfoMin, &p0MinStr)) {
+            (void)parsePositiveLL(p0MinStr, &p0MinKhz);
+        }
+        long long p0HwMaxKhz = 0;
+        std::string p0HwMaxStr;
+        if (readToken(mPaths.policy0CpuinfoMax, &p0HwMaxStr)) {
+            (void)parsePositiveLL(p0HwMaxStr, &p0HwMaxKhz);
+        }
+        long long p0CurMaxKhz = 0;
+        std::string p0CurMaxStr;
+        const bool hasCur = readToken(mPaths.policy0ScalingMax, &p0CurMaxStr) &&
+                            parsePositiveLL(p0CurMaxStr, &p0CurMaxKhz);
+        // Never latch our own screen-off cap (== kDefaultScreenOffPolicy0CapKhz) as active baseline
+        // if Composer restarted while screen was OFF without cache, while preserving any lower
+        // externally-imposed limit (< kDefaultScreenOffPolicy0CapKhz) untouched.
+        long long p0ActiveKhz = 0;
+        if (hasCur && p0CurMaxKhz > kDefaultScreenOffPolicy0CapKhz) {
+            p0ActiveKhz = p0CurMaxKhz;
+        } else if (hasCur && p0CurMaxKhz == kDefaultScreenOffPolicy0CapKhz &&
+                   p0HwMaxKhz > kDefaultScreenOffPolicy0CapKhz) {
+            p0ActiveKhz = p0HwMaxKhz;
+        } else if (!hasCur && p0HwMaxKhz > kDefaultScreenOffPolicy0CapKhz) {
+            p0ActiveKhz = p0HwMaxKhz;
+        } else {
+            return;  // Externally capped below screen-off cap or cluster max <= cap; leave untouched.
+        }
+        long long p0CapKhz = kDefaultScreenOffPolicy0CapKhz;
+        if (p0MinKhz > 0 && p0CapKhz < p0MinKhz) p0CapKhz = p0MinKhz;
+        if (p0ActiveKhz <= p0CapKhz) return;
+        mBaseline.policy0ActiveMax = std::to_string(p0ActiveKhz);
+        mBaseline.policy0ScreenOffCap = std::to_string(p0CapKhz);
+    }
+
     void ensureBaselineInitialized() {
-        if (mBaseline.valid()) return;
-        if (loadPersistedBaseline()) return;
+        if (mBaseline.valid()) {
+            if (!mBaseline.policy0Managed() && isPolicy0PathEnabled()) {
+                initPolicy0BaselineIfAvailable();
+                if (mBaseline.policy0Managed()) persistBaseline();
+            }
+            return;
+        }
+        if (loadPersistedBaseline()) {
+            if (!mBaseline.policy0Managed() && isPolicy0PathEnabled()) {
+                initPolicy0BaselineIfAvailable();
+                if (mBaseline.policy0Managed()) persistBaseline();
+            }
+            return;
+        }
 
         std::string idleMinStr;
         if (!readToken(mPaths.policy4CpuinfoMin, &idleMinStr)) {
@@ -541,10 +643,12 @@ public:
         mBaseline.screenOffCpus = screenOffMask;
         mBaseline.topAppCpus = readOrigCpuset(mPaths.topAppCpus);
         mBaseline.foregroundCpus = readOrigCpuset(mPaths.foregroundCpus);
+        initPolicy0BaselineIfAvailable();
         persistBaseline();
     }
 
     bool anyNodePending() const {
+        if (mBaseline.policy0Managed() && mPolicy0MaxState.pending()) return true;
         return mPolicy4MaxState.pending() || mTopAppState.pending() || mForegroundState.pending();
     }
 
@@ -560,6 +664,9 @@ public:
 
         // Update requested targets upfront (clearly separated from `actual`).
         mPolicy4MaxState.requested = displayOn ? mBaseline.policy4ActiveMax : mBaseline.policy4IdleMin;
+        if (mBaseline.policy0Managed()) {
+            mPolicy0MaxState.requested = displayOn ? mBaseline.policy0ActiveMax : mBaseline.policy0ScreenOffCap;
+        }
         mTopAppState.requested = displayOn ? mBaseline.topAppCpus : mBaseline.screenOffCpus;
         mForegroundState.requested = displayOn ? mBaseline.foregroundCpus : mBaseline.screenOffCpus;
 
@@ -569,7 +676,7 @@ public:
             CpuNodeState* state;
         };
         std::vector<AppliedStep> doneSteps;
-        doneSteps.reserve(3);
+        doneSteps.reserve(4);
 
         auto doWriteVerify = [&](const std::string& path, const std::string& val,
                                  std::string* readbackOut, int* errOut) -> bool {
@@ -633,6 +740,7 @@ public:
 
         auto fallbackActiveBaselineFor = [&](const CpuNodeState* st) -> std::string {
             if (st == &mPolicy4MaxState) return mBaseline.policy4ActiveMax;
+            if (st == &mPolicy0MaxState) return mBaseline.policy0ActiveMax;
             if (st == &mTopAppState) return mBaseline.topAppCpus;
             if (st == &mForegroundState) return mBaseline.foregroundCpus;
             return std::string();
@@ -667,15 +775,79 @@ public:
         };
 
         if (displayOn) {
-            // Restore dynamically saved interactive cluster headroom & original cpusets BEFORE first frame.
+            // Restore critical interactive headroom & original cpusets FIRST BEFORE first frame.
+            // Never allow an optional policy0 failure to abort or roll back policy4/cpusets!
             if (!applyStep(mPaths.policy4ScalingMax, mBaseline.policy4ActiveMax, &mPolicy4MaxState)) return res;
             if (!applyStep(mPaths.topAppCpus, mBaseline.topAppCpus, &mTopAppState)) return res;
             if (!applyStep(mPaths.foregroundCpus, mBaseline.foregroundCpus, &mForegroundState)) return res;
+            if (mBaseline.policy0Managed()) {
+                const std::string restoreTarget =
+                    !mPolicy0PreCapVal.empty() ? mPolicy0PreCapVal : mBaseline.policy0ActiveMax;
+                std::string curP0;
+                long long curP0Khz = 0, capP0Khz = 0;
+                const bool haveCur = readToken(mPaths.policy0ScalingMax, &curP0) &&
+                                     parsePositiveLL(curP0, &curP0Khz);
+                const bool haveCap = parsePositiveLL(mBaseline.policy0ScreenOffCap, &capP0Khz);
+                // Restore policy0 ONLY when the live frequency still equals our managed cap
+                // (never override a newer external thermal limit lowered or changed during sleep,
+                // nor overwrite an unreadable node).
+                const bool shouldRestoreP0 = haveCur && haveCap && (curP0Khz == capP0Khz);
+                if (shouldRestoreP0) {
+                    mPolicy0MaxState.requested = restoreTarget;
+                    std::string rb;
+                    int err = 0;
+                    if (doWriteVerify(mPaths.policy0ScalingMax, restoreTarget, &rb, &err)) {
+                        mPolicy0MaxState.actual = rb;
+                        mPolicy0MaxState.known = true;
+                        mPolicy0CappedByUs = false;
+                        mPolicy0PreCapVal.clear();
+                    } else {
+                        // Preserve restored policy4/top-app/foreground; mark only policy0 pending for retry.
+                        mPolicy0MaxState.actual = rb;
+                        mPolicy0MaxState.known = !rb.empty();
+                        mLastAppliedDisplayOn = -1;
+                        res.ok = false;
+                        res.failedPath = mPaths.policy0ScalingMax;
+                        res.wantedVal = restoreTarget;
+                        res.readbackVal = rb;
+                        res.errNo = err;
+                        return res;
+                    }
+                } else {
+                    mPolicy0MaxState.requested = haveCur ? curP0 : restoreTarget;
+                    mPolicy0MaxState.actual = curP0;
+                    mPolicy0MaxState.known = haveCur;
+                    mPolicy0CappedByUs = false;
+                    mPolicy0PreCapVal.clear();
+                }
+            }
         } else {
-            // Screen OFF: confine top-app/foreground to LITTLE cores and clamp big core to cpuinfo_min_freq.
+            // Screen OFF: confine top-app/foreground to LITTLE cores, clamp big core to cpuinfo_min_freq,
+            // and cap LITTLE cluster to 1014 MHz (only when currently above cap) to cut wake spikes.
             if (!applyStep(mPaths.topAppCpus, mBaseline.screenOffCpus, &mTopAppState)) return res;
             if (!applyStep(mPaths.foregroundCpus, mBaseline.screenOffCpus, &mForegroundState)) return res;
             if (!applyStep(mPaths.policy4ScalingMax, mBaseline.policy4IdleMin, &mPolicy4MaxState)) return res;
+            if (mBaseline.policy0Managed()) {
+                std::string curP0;
+                long long curP0Khz = 0, capP0Khz = 0;
+                const bool haveCur = readToken(mPaths.policy0ScalingMax, &curP0) &&
+                                     parsePositiveLL(curP0, &curP0Khz);
+                const bool haveCap = parsePositiveLL(mBaseline.policy0ScreenOffCap, &capP0Khz);
+                if (haveCur && haveCap && curP0Khz < capP0Khz) {
+                    // Preserve externally-imposed lower limit (e.g. thermal cap 676000) untouched.
+                    mPolicy0CappedByUs = false;
+                    mPolicy0PreCapVal.clear();
+                    mPolicy0MaxState.requested = curP0;
+                    mPolicy0MaxState.actual = curP0;
+                    mPolicy0MaxState.known = true;
+                } else {
+                    const std::string prevBeforeCap =
+                        (haveCur && (!haveCap || curP0Khz > capP0Khz)) ? curP0 : mBaseline.policy0ActiveMax;
+                    if (!applyStep(mPaths.policy0ScalingMax, mBaseline.policy0ScreenOffCap, &mPolicy0MaxState)) return res;
+                    mPolicy0CappedByUs = true;
+                    mPolicy0PreCapVal = prevBeforeCap;
+                }
+            }
         }
 
         // ONLY update cached state after ALL sysfs writes + readbacks succeed!
@@ -684,9 +856,15 @@ public:
         return res;
     }
 
+private:
+    bool mPolicy0CappedByUs = false;
+    std::string mPolicy0PreCapVal;
+public:
+
     int lastAppliedDisplayOn() const { return mLastAppliedDisplayOn; }
     const CpuProfileBaseline& baseline() const { return mBaseline; }
     const CpuNodeState& policy4MaxState() const { return mPolicy4MaxState; }
+    const CpuNodeState& policy0MaxState() const { return mPolicy0MaxState; }
     const CpuNodeState& topAppState() const { return mTopAppState; }
     const CpuNodeState& foregroundState() const { return mForegroundState; }
 
@@ -694,6 +872,7 @@ private:
     CpuProfilePaths mPaths;
     CpuProfileBaseline mBaseline;
     CpuNodeState mPolicy4MaxState;
+    CpuNodeState mPolicy0MaxState;
     CpuNodeState mTopAppState;
     CpuNodeState mForegroundState;
     int mLastAppliedDisplayOn = -1;
