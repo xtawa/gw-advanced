@@ -19,8 +19,10 @@
 #   sh /sdcard/gw_pair_log_recorder.sh                # 1-tap: pack if running, else start
 #
 # Storage:
-#   Active sessions : /data/local/tmp/gw_pair_logs/session_<ts>_<pid>/
+#   Active sessions : /data/local/tmp/gw_pair_logs/session_<ts>_<pid>/ (up to 512 MiB)
 #                     (fallback: /cache/gw_pair_logs)
+#   Auto OOBE mirror: /cache/gw_pair_logs/ + /cache/gw_pair_logs_latest.tar.gz
+#                     (survives reboot back to TWRP or stock One UI Watch with ZERO taps!)
 #   Packed archives : /sdcard/Download/gw_pair_logs_<ts>.tar.gz
 #                     + /sdcard/Download/gw_pair_logs_latest.tar.gz
 # ==============================================================================
@@ -49,7 +51,8 @@ LOCK_DIR="/dev/.gw_pair_log_lock"
 
 # Generous multi-boot retention defaults (bounded safely by free space)
 MAX_SESSIONS=6
-MAX_TOTAL_KB=524288          # 512 MiB cap across retained boot sessions
+MAX_TOTAL_KB=524288          # 512 MiB cap across retained boot sessions on /data
+CACHE_MIRROR_MAX_KB=98304    # 96 MiB cap for /cache auto-mirror (survives DSU->Stock/TWRP reboot)
 FULL_SEG_KB=16384            # 16 MiB per raw logcat segment
 FULL_SEG_CNT=12              # up to 12 rotated + 1 active = 208 MiB raw logcat/boot
 PAIR_SEG_KB=8192             # 8 MiB per pairing-chain filtered segment
@@ -381,6 +384,106 @@ start_logcat_streams() {
     return 0
 }
 
+# Zero-touch OOBE auto-mirror to /cache (shared across DSU, Stock One UI Watch & TWRP)
+# Uses atomic temp+mv + sync so even a forced reboot from OOBE leaves intact logs + archive.
+sync_oobe_cache_mirror() {
+    sdir="$1"
+    [ -d "$sdir" ] || return 0
+    [ -d /cache ] && [ -w /cache ] || return 0
+
+    cdir="/cache/gw_pair_logs"
+    # If /cache IS already the primary base dir, just pack atomically without self-copying
+    case "$sdir" in
+        /cache/gw_pair_logs/*)
+            tmp_tgz="/cache/.gw_pair_logs_latest.tar.gz.tmp"
+            if tar -czf "$tmp_tgz" -C /cache gw_pair_logs 2>/dev/null; then
+                mv -f "$tmp_tgz" /cache/gw_pair_logs_latest.tar.gz 2>/dev/null || true
+                chmod 0644 /cache/gw_pair_logs_latest.tar.gz 2>/dev/null || true
+                sync 2>/dev/null || true
+            else
+                rm -f "$tmp_tgz" 2>/dev/null || true
+            fi
+            return 0
+            ;;
+    esac
+
+    # Compute safe /cache budget: <= 50% of (free + our existing mirror), capped at CACHE_MIRROR_MAX_KB
+    cf_pair="$(get_free_kb /cache)"
+    cf_known="$(echo "$cf_pair" | awk '{print $1}')"
+    cf_kb="$(echo "$cf_pair" | awk '{print $2}')"
+    cur_c_kb="$(du -sk "$cdir" /cache/gw_pair_logs_latest.tar.gz 2>/dev/null | awk '{s+=$1} END {print s+0}' || echo 0)"
+    case "${cur_c_kb:-}" in ''|*[!0-9]*) cur_c_kb=0 ;; esac
+    if [ "$cf_known" = "1" ]; then
+        eff_kb=$((cf_kb + cur_c_kb))
+        budget_kb=$((eff_kb / 2))
+        [ "$budget_kb" -le "$CACHE_MIRROR_MAX_KB" ] || budget_kb="$CACHE_MIRROR_MAX_KB"
+    else
+        budget_kb=32768
+    fi
+    # Reserve half of budget for the raw files and half for the compressed tar.gz
+    files_budget_kb=$((budget_kb / 2))
+    [ "$files_budget_kb" -ge 2048 ] || return 0
+
+    mkdir -p "$cdir" "${cdir}/tombstones" 2>/dev/null || return 0
+    chmod 0755 "$cdir" "${cdir}/tombstones" 2>/dev/null || true
+    # Clean stale mirror segments before refreshing so old huge segments never block fresh ones
+    rm -f "${cdir}"/full_logcat.log* "${cdir}"/pair_chain.log* "${cdir}"/btsnoop_hci.log* 2>/dev/null || true
+
+    # Copy high-priority artifacts first (metadata, snapshots, config, DB, kernel, tombstones)
+    used_kb=0
+    copy_if_fits() {
+        src="$1"
+        dst="$2"
+        [ -r "$src" ] || return 0
+        f_kb="$(du -sk "$src" 2>/dev/null | awk '{print $1}' || echo 0)"
+        case "${f_kb:-}" in ''|*[!0-9]*) f_kb=0 ;; esac
+        if [ $((used_kb + f_kb)) -le "$files_budget_kb" ]; then
+            cp -f "$src" "$dst" 2>/dev/null && used_kb=$((used_kb + f_kb)) || true
+        fi
+    }
+
+    copy_if_fits "${sdir}/00_session_meta.txt" "${cdir}/00_session_meta.txt"
+    copy_if_fits "${sdir}/state_snapshots.log" "${cdir}/state_snapshots.log"
+    copy_if_fits "${sdir}/kernel_bt.log" "${cdir}/kernel_bt.log"
+    copy_if_fits /data/misc/bluedroid/bt_config.conf "${cdir}/bt_config.conf"
+    copy_if_fits /data/user_de/0/com.heytap.accessory/databases/accessory.db "${cdir}/accessory.db"
+    for tb in $(ls -1t /data/tombstones/tombstone_* 2>/dev/null | head -n 3); do
+        copy_if_fits "$tb" "${cdir}/tombstones/$(basename "$tb")"
+    done
+
+    # Priority 2: Dedicated pairing-chain log stream (active + newest rotated segments)
+    copy_if_fits "${sdir}/pair_chain.log" "${cdir}/pair_chain.log"
+    for seg in "${sdir}"/pair_chain.log.1 "${sdir}"/pair_chain.log.2 "${sdir}"/pair_chain.log.3 "${sdir}"/pair_chain.log.4; do
+        copy_if_fits "$seg" "${cdir}/$(basename "$seg")"
+    done
+
+    # Priority 3: HCI BTSnoop packet capture
+    copy_if_fits /data/misc/bluetooth/logs/btsnoop_hci.log "${cdir}/btsnoop_hci.log"
+    copy_if_fits /data/misc/bluetooth/logs/btsnoop_hci.log.last "${cdir}/btsnoop_hci.log.last"
+
+    # Priority 4: Full unfiltered raw logcat (active + newest rotated segments that fit)
+    copy_if_fits "${sdir}/full_logcat.log" "${cdir}/full_logcat.log"
+    for seg in "${sdir}"/full_logcat.log.1 "${sdir}"/full_logcat.log.2 "${sdir}"/full_logcat.log.3; do
+        copy_if_fits "$seg" "${cdir}/$(basename "$seg")"
+    done
+
+    # Atomically pack /cache/gw_pair_logs_latest.tar.gz so it survives hard reboot from OOBE
+    tmp_tgz="/cache/.gw_pair_logs_latest.tar.gz.tmp"
+    if tar -czf "$tmp_tgz" -C /cache gw_pair_logs 2>/dev/null; then
+        mv -f "$tmp_tgz" /cache/gw_pair_logs_latest.tar.gz 2>/dev/null || true
+        chmod 0644 /cache/gw_pair_logs_latest.tar.gz 2>/dev/null || true
+        # Also mirror compressed archive to /sdcard/Download when storage is mounted
+        if [ -d /sdcard/Download ] && [ -w /sdcard/Download ]; then
+            cp -f /cache/gw_pair_logs_latest.tar.gz /sdcard/Download/.gw_pair_logs_latest.tar.gz.tmp 2>/dev/null && \
+                mv -f /sdcard/Download/.gw_pair_logs_latest.tar.gz.tmp /sdcard/Download/gw_pair_logs_latest.tar.gz 2>/dev/null || true
+            chmod 0644 /sdcard/Download/gw_pair_logs_latest.tar.gz 2>/dev/null || true
+        fi
+        sync 2>/dev/null || true
+    else
+        rm -f "$tmp_tgz" 2>/dev/null || true
+    fi
+}
+
 pack_logs() {
     base="$(choose_base_dir)"
     cur_sdir="$(cat "$SESSION_PTR_FILE" 2>/dev/null || true)"
@@ -504,20 +607,25 @@ run_daemon() {
     fi
 
     capture_state_snapshot "$sdir" "T+0s_boot_start"
+    sync_oobe_cache_mirror "$sdir"
     last_fp="$(compute_pair_fingerprint)"
 
-    # Early-boot pairing milestones
-    for delay in 15 30 45; do
+    # Early-boot pairing milestones (re-assert pairing debug props against late on-boot triggers)
+    for delay in 5 10 15 30; do
         sleep "$delay"
         is_disabled && break
+        enable_pairing_debug_props
         capture_state_snapshot "$sdir" "T+${delay}s_boot_step"
+        sync_oobe_cache_mirror "$sdir"
         last_fp="$(compute_pair_fingerprint)"
     done
 
-    # Watchdog loop: respawn logcat streams if logd restarts, snapshot immediately on
-    # BT/OOBE/crash changes, and back off cleanly to 60s when screen is OFF and paired.
+    # Watchdog loop: respawn logcat streams if logd restarts, snapshot & auto-sync /cache
+    # immediately on BT/OOBE/crash changes (and every 45s during OOBE with zero manual taps!),
+    # and back off cleanly to 60s when screen is OFF and OOBE is completed.
     exported_boot_bundle=0
     post_boot_props_done=0
+    ticks_since_cache_sync=0
     while ! is_disabled; do
         if [ "$post_boot_props_done" = "0" ] && [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ]; then
             enable_pairing_debug_props
@@ -536,25 +644,40 @@ run_daemon() {
             fi
         fi
 
+        oobe_done="$(/system/bin/cmd settings get secure user_setup_complete 2>/dev/null | tr -d '\r\n' || echo 0)"
         cur_fp="$(compute_pair_fingerprint)"
         if [ "$cur_fp" != "$last_fp" ]; then
             capture_state_snapshot "$sdir" "state_change"
+            sync_oobe_cache_mirror "$sdir"
             last_fp="$cur_fp"
+            ticks_since_cache_sync=0
+        else
+            ticks_since_cache_sync=$((ticks_since_cache_sync + 1))
+            # During OOBE (user cannot tap anything), auto-refresh /cache archive every ~40s;
+            # after OOBE, refresh every ~5 min while screen is ON.
+            if [ "$oobe_done" != "1" ] && [ "$ticks_since_cache_sync" -ge 4 ]; then
+                capture_state_snapshot "$sdir" "oobe_periodic"
+                sync_oobe_cache_mirror "$sdir"
+                ticks_since_cache_sync=0
+            elif [ "$oobe_done" = "1" ] && [ "$ticks_since_cache_sync" -ge 30 ]; then
+                sync_oobe_cache_mirror "$sdir"
+                ticks_since_cache_sync=0
+            fi
         fi
 
-        # Mirror script + one automatic latest archive to /sdcard once storage is mounted
+        # Mirror script to /sdcard once storage is mounted
         if [ "$exported_boot_bundle" = "0" ] && [ -d /sdcard/Download ] && [ -w /sdcard/Download ]; then
             if [ -f /system/bin/gw_pair_log_recorder.sh ]; then
                 cp -f /system/bin/gw_pair_log_recorder.sh /sdcard/gw_pair_log_recorder.sh 2>/dev/null || true
                 chmod 0644 /sdcard/gw_pair_log_recorder.sh 2>/dev/null || true
             fi
+            sync_oobe_cache_mirror "$sdir"
             exported_boot_bundle=1
         fi
 
         # Adaptive sleep: fast 10s cadence while screen is ON or device is still in OOBE;
         # gentle 60s cadence during screen-off after OOBE to respect standby power.
         disp_off="$(cat /dev/.oww251_display_off 2>/dev/null | tr -d '\r\n' || echo 0)"
-        oobe_done="$(/system/bin/cmd settings get secure user_setup_complete 2>/dev/null | tr -d '\r\n' || echo 0)"
         if [ "$disp_off" = "1" ] && [ "$oobe_done" = "1" ]; then
             sleep 60
         else
@@ -568,7 +691,12 @@ run_daemon() {
 cmd="${1:-}"
 case "$cmd" in
     --auto)
-        run_daemon >/dev/null 2>&1 &
+        if ! is_disabled; then
+            # Set OAF & BTSnoop debug props synchronously before backgrounding so early
+            # Bluetooth/HeyAccessory startup in class main sees them immediately.
+            enable_pairing_debug_props
+            run_daemon >/dev/null 2>&1 &
+        fi
         exit 0
         ;;
     --daemon)

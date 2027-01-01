@@ -9124,6 +9124,9 @@ def test_v053_builtin_pairing_full_chain_log_recorder(tmp_path):
         "dumpsys bluetooth_manager",
         "choose_pair_log_budget",
         "prune_old_sessions",
+        "sync_oobe_cache_mirror",
+        "/cache/gw_pair_logs_latest.tar.gz",
+        "oobe_periodic",
         "pack_logs",
     ):
         assert required in pair_src, f"Missing {required!r} in gw_pair_log_recorder.sh"
