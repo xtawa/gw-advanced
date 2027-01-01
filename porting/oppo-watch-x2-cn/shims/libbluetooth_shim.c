@@ -4023,49 +4023,6 @@ static void snoop_aa15_oaf_locked(int conn_id, const gw_byte_vec_t* vec, const c
     const uint8_t* prof = body + 7u;
     size_t plen = semi - 7u;
 
-    /* Track ALL open OAF sessions on this RFCOMM proxy (for clean ST REQ teardown on handoff). */
-    if (plen > 0u && plen < sizeof(p->open_sessions[0].profile)) {
-        if (msg_type == 0x03u || msg_type == 0x04u) {
-            for (unsigned i = 0; i < GW_MAX_RFCOMM_OPEN_SESSIONS; ++i) {
-                if (p->open_sessions[i].in_use &&
-                    strlen(p->open_sessions[i].profile) == plen &&
-                    memcmp(p->open_sessions[i].profile, prof, plen) == 0) {
-                    memset(&p->open_sessions[i], 0, sizeof(p->open_sessions[i]));
-                }
-            }
-        } else if (is_live_sc_rsp) {
-            uint16_t n_sess = read_be16(body + semi + 2u);
-            uint16_t s_id = (n_sess >= 1u && (size_t)frame_len >= semi + 4u + 2u * (size_t)n_sess)
-                                ? read_be16(body + semi + 4u)
-                                : 0u;
-            uint16_t id1 = read_be16(body + 3u);
-            uint16_t id2 = read_be16(body + 5u);
-            uint16_t phone_id = 0u, watch_id = 0u;
-            int is_tx = (dir != NULL && strcmp(dir, "tx") == 0);
-            gw_rfcomm_sc_rsp_agent_ids(is_tx, id1, id2, &phone_id, &watch_id);
-            int slot = -1;
-            for (unsigned i = 0; i < GW_MAX_RFCOMM_OPEN_SESSIONS; ++i) {
-                if (p->open_sessions[i].in_use &&
-                    strlen(p->open_sessions[i].profile) == plen &&
-                    memcmp(p->open_sessions[i].profile, prof, plen) == 0) {
-                    slot = (int)i;
-                    break;
-                }
-                if (!p->open_sessions[i].in_use && slot < 0) {
-                    slot = (int)i;
-                }
-            }
-            if (slot >= 0) {
-                p->open_sessions[slot].in_use = 1;
-                p->open_sessions[slot].phone_id = phone_id;
-                p->open_sessions[slot].watch_id = watch_id;
-                p->open_sessions[slot].session_id = s_id;
-                memcpy(p->open_sessions[slot].profile, prof, plen);
-                p->open_sessions[slot].profile[plen] = '\0';
-            }
-        }
-    }
-
     uint16_t* slot_sess = NULL;
     int* slot_conn = NULL;
     const char* chan_name = NULL;
