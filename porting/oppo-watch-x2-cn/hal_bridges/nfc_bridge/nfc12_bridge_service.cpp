@@ -403,8 +403,13 @@ private:
     }
 
     NfcStatus closeCommon(int32_t close_type) {
-        AIBinder* binder = getAidlNfc();
-        if (!binder) return NfcStatus::FAILED;
+        AIBinder* binder = getExistingAidlNfc();
+        if (!binder) {
+            std::lock_guard<std::mutex> g(mCbCtx->lock);
+            mCbCtx->cb10 = nullptr;
+            mCbCtx->cb11 = nullptr;
+            return NfcStatus::OK;
+        }
         AParcel* in = nullptr;
         AParcel* out = nullptr;
         NfcStatus res = NfcStatus::FAILED;
@@ -496,6 +501,36 @@ private:
             (void)std::fputs("3", fp);
             std::fclose(fp);
         }
+    }
+
+    AIBinder* getExistingAidlNfc() {
+        std::lock_guard<std::mutex> lock(mLock);
+        if (mAidlBinder && AIBinder_isAlive(mAidlBinder)) {
+            AIBinder_incStrong(mAidlBinder);
+            return mAidlBinder;
+        }
+        if (mAidlBinder) {
+            AIBinder_decStrong(mAidlBinder);
+            mAidlBinder = nullptr;
+        }
+        // Non-starting check: attaches if vendor.nfc_hal_service is already alive
+        // (e.g. across an oww_nfc_bridge restart), without setting pvdd or ctl.start.
+        AIBinder* b = AServiceManager_checkService(kAidlNfcInstance);
+        if (b && AIBinder_isAlive(b)) {
+            static AIBinder_Class* cls = AIBinder_Class_define(
+                kAidlNfcDesc,
+                [](void* a) -> void* { return a; },
+                [](void*) {},
+                [](AIBinder*, transaction_code_t, const AParcel*, AParcel*) -> binder_status_t {
+                    return STATUS_UNKNOWN_TRANSACTION;
+                });
+            if (cls) AIBinder_associateClass(b, cls);
+            mAidlBinder = b;
+            AIBinder_incStrong(mAidlBinder);
+            return mAidlBinder;
+        }
+        if (b) AIBinder_decStrong(b);
+        return nullptr;
     }
 
     AIBinder* getAidlNfc() {

@@ -708,12 +708,14 @@ public:
         _hidl_cb(simpleInt32Tx(STA_TX_STOP_BGSCAN, static_cast<int32_t>(cmdId)));
         return Void();
     }
-    Return<void> enableLinkLayerStatsCollection(bool debug, enableLinkLayerStatsCollection_cb _hidl_cb) override {
-        _hidl_cb(simpleBoolTx(STA_TX_ENABLE_LL_STATS, debug));
+    Return<void> enableLinkLayerStatsCollection(bool /*debug*/, enableLinkLayerStatsCollection_cb _hidl_cb) override {
+        /* getLinkLayerStats/_1_3 return ERROR_NOT_SUPPORTED; avoid enabling unused
+         * scsc_wlan firmware stats polling that wastes Wi-Fi power when connected. */
+        _hidl_cb(okStatus());
         return Void();
     }
     Return<void> disableLinkLayerStatsCollection(disableLinkLayerStatsCollection_cb _hidl_cb) override {
-        _hidl_cb(simpleVoidTx(STA_TX_DISABLE_LL_STATS));
+        _hidl_cb(okStatus());
         return Void();
     }
     Return<void> getLinkLayerStats(getLinkLayerStats_cb _hidl_cb) override {

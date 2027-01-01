@@ -218,6 +218,9 @@ snapshot() {
 }
 
 OOBE_LOCK_DIR="/dev/.oww251_oobe_lock"
+OOBE_DONE_FLAG="/dev/.oww251_oobe_done"
+VIB_DONE_FLAG="/dev/.oww251_vib_synced"
+LAST_VIB_LEVEL=""
 NFC_DONE_FLAG="/dev/.oww251_nfc_disabled"
 WIFI_MODS_FLAG="/dev/.oww251_wifi_mods_checked"
 BAKASU_DONE_FLAG="/dev/.oww251_bakasu_checked"
@@ -500,6 +503,14 @@ ensure_bt_doze_keepalive() {
     # Disable BES2700 nighttime DeepinSleepManager (23:00-05:30 default) which acquires
     # *DeepinSleepManager* wakelock and attempts nonexistent /proc/switch/lcd MCU handoff.
     /system/bin/cmd settings put system device_deep_sleep 0 >/dev/null 2>&1 || true
+    # Disable X3 WatchTempController (reads nonexistent sdm-skin-therm-usr -> falls back to
+    # wrong/denied thermal_zone10 -> triggers false 41-47 C brightness clamp, turnOffModem(),
+    # 3s shutdown, and 60s SkinLowTempStrategy exact-idle wake alarms) and BES2700 McuRecoveryMonitor
+    # (acquires 20-min wakelock + 5s setExact alarms probing missing oplus,sensor-hub/reset).
+    # Real hardware protection remains in kernel sec-battery/sb-temp/cps4019 + thermal@2.0 + BatteryService.
+    thermal_ok=1
+    /system/bin/cmd settings put system enable_temp 0 >/dev/null 2>&1 || thermal_ok=0
+    /system/bin/cmd settings put system mcu_monitor_enable 0 >/dev/null 2>&1 || thermal_ok=0
     # Disable dock Dream/screensaver & charger stay-on so screen always sleeps cleanly day & night.
     /system/bin/cmd settings put secure screensaver_enabled 0 >/dev/null 2>&1 || true
     /system/bin/cmd settings put secure screensaver_activate_on_dock 0 >/dev/null 2>&1 || true
@@ -540,6 +551,7 @@ ensure_bt_doze_keepalive() {
     if [ -d /sys/class/net/wlan0 ] && command -v iw >/dev/null 2>&1; then
         iw dev wlan0 set power_save on >/dev/null 2>&1 || true
     fi
+    [ "$thermal_ok" = "1" ] || return 1
     echo "--- [BT/Power/WiFi] Trimmed Doze whitelist (OAF/BT only), motion-immune Wear Doze + scan-off, smart_mode=0, deep_sleep=0, AOD-guard, hidden_api=1, CN captive_portal=0, camera_ability=1, 60s-checkup/health/safety grants ---" >> "$LOG"
     touch "$BT_KEEPALIVE_DONE_FLAG" 2>/dev/null || true
     return 0
@@ -549,7 +561,9 @@ sync_vibrator_intensity() {
     # Map ColorOS Settings.System.vibrator_level (0=weak, 1=medium, 2=strong) onto Android
     # VibratorService intensity tiers (1=LOW, 2=MEDIUM, 3=HIGH) and ensure haptic feedback
     # is enabled so SM-L705F CS40L26 vibrations feel crisp across UI, notifications & calls.
-    lvl="$(/system/bin/cmd settings get system vibrator_level 2>/dev/null | tr -d '\r\n' || true)"
+    [ "$(getprop sys.boot_completed 2>/dev/null | tr -d '\r\n')" = "1" ] || return 1
+    lvl="$(/system/bin/cmd settings get system vibrator_level 2>/dev/null | tr -d '\r\n')" || return 1
+    [ -n "$LAST_VIB_LEVEL" ] && [ "${lvl:-_unset}" = "$LAST_VIB_LEVEL" ] && return 0
     case "$lvl" in
         0) hi=1; ni=2; ri=2 ;;
         1) hi=2; ni=2; ri=3 ;;
@@ -561,11 +575,16 @@ sync_vibrator_intensity() {
     cur_ri="$(/system/bin/cmd settings get system ring_vibration_intensity 2>/dev/null | tr -d '\r\n' || true)"
     cur_he="$(/system/bin/cmd settings get system haptic_feedback_enabled 2>/dev/null | tr -d '\r\n' || true)"
     cur_vr="$(/system/bin/cmd settings get system vibrate_when_ringing 2>/dev/null | tr -d '\r\n' || true)"
-    [ "$cur_hi" = "$hi" ] || /system/bin/cmd settings put system haptic_feedback_intensity "$hi" >/dev/null 2>&1 || true
-    [ "$cur_ni" = "$ni" ] || /system/bin/cmd settings put system notification_vibration_intensity "$ni" >/dev/null 2>&1 || true
-    [ "$cur_ri" = "$ri" ] || /system/bin/cmd settings put system ring_vibration_intensity "$ri" >/dev/null 2>&1 || true
-    [ "$cur_he" = "1" ] || /system/bin/cmd settings put system haptic_feedback_enabled 1 >/dev/null 2>&1 || true
-    [ "$cur_vr" = "1" ] || /system/bin/cmd settings put system vibrate_when_ringing 1 >/dev/null 2>&1 || true
+    vib_ok=1
+    [ "$cur_hi" = "$hi" ] || /system/bin/cmd settings put system haptic_feedback_intensity "$hi" >/dev/null 2>&1 || vib_ok=0
+    [ "$cur_ni" = "$ni" ] || /system/bin/cmd settings put system notification_vibration_intensity "$ni" >/dev/null 2>&1 || vib_ok=0
+    [ "$cur_ri" = "$ri" ] || /system/bin/cmd settings put system ring_vibration_intensity "$ri" >/dev/null 2>&1 || vib_ok=0
+    [ "$cur_he" = "1" ] || /system/bin/cmd settings put system haptic_feedback_enabled 1 >/dev/null 2>&1 || vib_ok=0
+    [ "$cur_vr" = "1" ] || /system/bin/cmd settings put system vibrate_when_ringing 1 >/dev/null 2>&1 || vib_ok=0
+    [ "$vib_ok" = "1" ] || return 1
+    LAST_VIB_LEVEL="${lvl:-_unset}"
+    touch "$VIB_DONE_FLAG" 2>/dev/null || true
+    return 0
 }
 
 mirror_crashes_to_cache() {
@@ -739,12 +758,27 @@ ensure_watch_photo_picker_app() {
 
 # X3 only. Run once after PackageManager is ready, outside the retry loops.
 # Respect an existing user install and later uninstalls. No root or runtime grants.
+migrate_x3_density() {
+    [ "$(/system/bin/cmd settings get global gw_x3_density_v1)" != 1 ] || return 0
+    report="$(/system/bin/cmd window density 2>/dev/null)" || return 1
+    physical="$(printf '%s\n' "$report" | sed -n 's/^Physical density: //p')"
+    override="$(printf '%s\n' "$report" | sed -n 's/^Override density: //p')"
+    [ -n "$physical" ] || return 1
+    # Preserve custom scales. Only migrate the donor's 340 dpi on X3.
+    if [ "${override:-$physical}" = 340 ]; then
+        /system/bin/cmd window density 320 || return 1
+        /system/bin/cmd window density | grep -q '^Override density: 320$' || return 1
+    fi
+    /system/bin/cmd settings put global gw_x3_density_v1 1
+}
+
 configure_x3_tools() {
     case "$(/system/bin/getprop ro.gw_port.donor)" in
         oppo-watch-x3-cn-oww261-*) ;;
         *) return 0 ;;
     esac
     [ "$(/system/bin/getprop sys.boot_completed)" = 1 ] || return 0
+    migrate_x3_density || true
     if [ "$(/system/bin/cmd settings get global gw_x3_font_v1)" != 1 ]; then
         scale="$(/system/bin/cmd settings get system font_scale)" || return 1
         case "$scale" in
@@ -866,6 +900,7 @@ start_auto_hw_touch_collector() {
 }
 
 enable_oobe_skip_mcu() {
+    [ -f "$OOBE_DONE_FLAG" ] && return 0
     mkdir "$OOBE_LOCK_DIR" 2>/dev/null || return 0
     rc=1
     silence_nfc_erpc_crash || true
@@ -889,6 +924,7 @@ enable_oobe_skip_mcu() {
     fi
     cur="$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || true)"
     if [ "$cur" = "1" ]; then
+        [ -f "$NFC_DONE_FLAG" ] && [ "$setup_done" = "1" ] && touch "$OOBE_DONE_FLAG" 2>/dev/null || true
         rmdir "$OOBE_LOCK_DIR" 2>/dev/null || true
         return 0
     fi
@@ -908,6 +944,7 @@ enable_oobe_skip_mcu() {
                 echo "--- [OOBE MCU Skip] Done (oobe_skip_update_mcu=$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || echo ?)) ---"
             } >> "$LOG"
             sync 2>/dev/null || true
+            [ -f "$NFC_DONE_FLAG" ] && [ "$setup_done" = "1" ] && touch "$OOBE_DONE_FLAG" 2>/dev/null || true
             rc=0
         fi
     fi
@@ -918,7 +955,11 @@ enable_oobe_skip_mcu() {
 ensure_adb_5555
 ensure_wifi_modules
 ensure_virtual_bezel || true
-snapshot "T+0s (early core)"
+if [ -f /cache/.gw_want_boot_logcat ]; then
+    snapshot "T+0s (early core)"
+else
+    log_hdr "Boot started (lightweight daily mode; touch /cache/.gw_want_boot_logcat for full snapshots)"
+fi
 
 # Fast watcher: set oobe_skip_update_mcu=1, enable virtual bezel (bezel_enable,1),
 # whitelist HeyTap BT/OAF packages from Doze, unlock upper-key Home, enable clean NFC,
@@ -928,8 +969,8 @@ snapshot "T+0s (early core)"
 # and mirror grab_hw_touch_logs.sh on boot_completed.
 (
     i=0
-    while [ "$i" -lt 120 ]; do
-        enable_oobe_skip_mcu || true
+    while [ "$i" -lt 45 ]; do
+        [ -f "$OOBE_DONE_FLAG" ] || enable_oobe_skip_mcu || true
         disable_rtos_powersaver || true
         ensure_bt_doze_keepalive || true
         ensure_virtual_bezel || true
@@ -942,16 +983,20 @@ snapshot "T+0s (early core)"
         ensure_watch_photo_picker_app || true
         ensure_watch_key_remap_app || true
         ensure_watch_minimal_mode_app || true
-        sync_vibrator_intensity || true
+        [ -f "$VIB_DONE_FLAG" ] || sync_vibrator_intensity || true
         if [ -f "$NFC_DONE_FLAG" ] && [ -f "$RTOS_PS_DONE_FLAG" ] && [ -f "$BT_KEEPALIVE_DONE_FLAG" ] && \
            [ -f "$BEZEL_DONE_FLAG" ] && [ -f "$BAKASU_DONE_FLAG" ] && [ -f "$MT_DONE_FLAG" ] && \
            [ -f "$BACK_DONE_FLAG" ] && [ -f "$BEZEL_APP_DONE_FLAG" ] && [ -f "$LOGREC_APP_DONE_FLAG" ] && \
            [ -f "$ENGMENU_APP_DONE_FLAG" ] && [ -f "$PHOTOPICKER_APP_DONE_FLAG" ] && \
            [ -f "$KEYREMAP_APP_DONE_FLAG" ] && [ -f "$MINIMALMODE_APP_DONE_FLAG" ] && \
-           [ "$(/system/bin/cmd settings get global oobe_skip_update_mcu 2>/dev/null | tr -d '\r\n' || true)" = "1" ]; then
+           [ -f "$VIB_DONE_FLAG" ] && [ -f "$OOBE_DONE_FLAG" ]; then
             break
         fi
-        sleep 1
+        if [ "$i" -lt 10 ]; then
+            sleep 1
+        else
+            sleep 3
+        fi
         i=$((i + 1))
     done
 ) >/dev/null 2>&1 &
@@ -977,7 +1022,9 @@ for delay in 5 10 15 30 60; do
     configure_x3_tools || true
     start_auto_hw_touch_collector || true
     mirror_crashes_to_cache || true
-    snapshot "T+${delay}s step"
+    if [ -f /cache/.gw_want_boot_logcat ]; then
+        snapshot "T+${delay}s step"
+    fi
 done
 
 # Ensure optional automatic hardware/touch log bundle finishes cleanly
@@ -994,6 +1041,9 @@ while true; do
     fi
     sleep 600
     [ "$(cat /dev/.oww251_display_off 2>/dev/null | tr -d '\r\n' || echo 0)" = "1" ] && continue
+    if [ -d /sys/class/net/wlan0 ] && command -v iw >/dev/null 2>&1; then
+        iw dev wlan0 set power_save on >/dev/null 2>&1 || true
+    fi
     sync_vibrator_intensity || true
     mirror_crashes_to_cache || true
 done

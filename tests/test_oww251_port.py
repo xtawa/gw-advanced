@@ -3109,13 +3109,13 @@ def test_x3_oww261_a318_port_invariants_and_host_bt_units(tmp_path: Path) -> Non
         assert sk["ro.oppo.salemode.state"] == "3"
         assert sk["ro.adb.secure"] == "0"
         assert sk["ro.gw_port.donor"] == "oppo-watch-x3-cn-oww261-11-a.318"
-        assert sk["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.8"
-        assert sk["ro.gw_port.patch"] == "v0.4.8"
+        assert sk["ro.gw_port.version"] == "oww261-a318-stage2-v0.5.0"
+        assert sk["ro.gw_port.patch"] == "v0.5.0"
 
     assert sys_part["prop_patches"]["system/etc/prop.default"]["set_keys"]["ro.debuggable"] == "0"
     assert sys_part["prop_patches"]["system/build.prop"]["set_keys"]["ro.sf.lcd_density"] == "320"
-    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.8"
-    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.4.8"
+    assert sext_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.5.0"
+    assert prod_part["prop_patches"]["build.prop"]["set_keys"]["ro.gw_port.version"] == "oww261-a318-stage2-v0.5.0"
 
     # No leaked X2 identity strings in donor metadata or prop_patches
     for part in cfg["partitions"].values():
@@ -3180,13 +3180,13 @@ def test_x3_oww261_a318_port_invariants_and_host_bt_units(tmp_path: Path) -> Non
     assert "preadapt_config_a318.json" in build_sh
     assert "gw_oww261_port_a318.rc" in build_sh
     assert "DONOR=oppo-watch-x3-cn-oww261-11-a.318" in build_sh
-    assert "VERSION=oww261-a318-stage2-v0.4.8" in build_sh
+    assert "VERSION=oww261-a318-stage2-v0.5.0" in build_sh
     assert "WatchPhotoPicker.apk" in build_sh
     assert "WatchKeyRemap.apk" in build_sh
     assert "WatchMinimalMode.apk" in build_sh
     assert "reserve_libs" in build_sh
     install_sh = install_sh_path.read_text(encoding="utf-8")
-    assert "/sdcard/oww261_a318_stage2_v0.4.8" in install_sh
+    assert "/sdcard/oww261_a318_stage2_v0.5.0" in install_sh
     assert "/sdcard/oww261_a318_stage2_v0.4.6" in install_sh
     assert "/sdcard/oww261_a318_stage2_v0.4.5" in install_sh
     assert "/sdcard/oww261_a318_stage2_v0.4.4" in install_sh
@@ -3917,8 +3917,9 @@ def test_x3_oww261_a318_v044_overnight_power_and_sensor_gating(tmp_path: Path) -
         "        std::memset(pkt, 0, sizeof(pkt));\n"
         "        pkt[58] = 0; pkt[61] = 1; writeLe32(pkt + 116, 1000);\n"
         "        for (int i = 0; i < 10; ++i) writeLe32(pkt + 16 + i * 4, 1000 + (i + 1) * 40);\n"
-        "        writeLe32(pkt + 64, g0); writeLe32(pkt + 68, ir0);\n"
-        "        writeLe32(pkt + 76, g1); writeLe32(pkt + 80, ir1);\n"
+        "        // Exact Samsung ECGHandler v1 offsets: pkt[64]=IR0, pkt[72]=G0, pkt[76]=IR1, pkt[84]=G1\n"
+        "        writeLe32(pkt + 64, ir0); writeLe32(pkt + 72, g0);\n"
+        "        writeLe32(pkt + 76, ir1); writeLe32(pkt + 84, g1);\n"
         "        evs.clear();\n"
         "        translateSamsungEcgPacketToOppo(pkt, tsNs, &st, &evs);\n"
         "        extractEmbeddedPpgFromSamsungEcgPacket(pkt, tsNs, true, true, false, &st, &evs);\n"
@@ -4145,7 +4146,12 @@ def test_x3_oww261_a318_v044_overnight_power_and_sensor_gating(tmp_path: Path) -
         c_end = dcc_src.index("return true;", c_idx)
         c_blk = dcc_src[c_idx:c_end]
         assert "mHrOneShotPending = true" not in c_blk
-        assert "mTempOneShotPending = true" not in c_blk
+        if readonly_case == "case kMcuMsgCombinedStatsReq:":
+            # X3 HeyTemperature relies on 7943 (temperature_=1) for stats; passive I2C MLX90632 probe
+            # must stay strictly gated by reqTemp, screen-ON, sustained on-wrist wear, and 30m success cooldown.
+            assert "reqTemp != 0u" in c_blk and "!displayOff" in c_blk and "sustainedWrist" in c_blk and "successCooldownOk" in c_blk
+        else:
+            assert "mTempOneShotPending = true" not in c_blk
 
     assert "readCurrentProfileUncached" in health_src
     assert "isInternalSamsungBioRawSensor" in sens_src
@@ -5952,3 +5958,1307 @@ int main() {
     assert ".FlashlightActivity" in manifest and 'versionCode="2"' in manifest
     assert '"SIREN"' not in (key / "src/com/gwadvanced/keyremap/DaemonClient.java").read_text()
     assert "quick_center_show" in (PORT_DIR / "apps/watch_back_key/src/com/gwadvanced/watchback/BackAccessibilityService.java").read_text()
+
+
+def test_x3_v049_pwv_embedded_ppg_samsung_v1_layout(tmp_path: Path) -> None:
+    """TDD Phase 1: Samsung ECGHandler v1 layout (pkt[64]=IR0, pkt[72]=G0, pkt[76]=IR1, pkt[84]=G1),
+    countFlag=0 (1 PPG/20ms) & countFlag=1 (2 PPG/20ms) uniform 250Hz linear interpolation,
+    zero cross-channel contamination, bounded stale hold (<=3 pkts), and 250Hz minDelay."""
+    import shutil
+    import subprocess
+
+    gxx = shutil.which("g++")
+    assert gxx is not None, "g++ is required for host unit tests"
+
+    sens_src = (BRIDGES_DIR / "sensors_bridge" / "sensors21_bridge_service.cpp").read_text(encoding="utf-8")
+    # Advertised virtual PPG minDelay must allow 250 Hz (4000 us), not throttle at 100 Hz (10000 us)
+    ppg_info_start = sens_src.index("static V2_1::SensorInfo makeVirtualOppoPpgSensorInfo(")
+    ppg_info_end = sens_src.index("\n}\n", ppg_info_start) + 3
+    assert "info.minDelay = 4000;" in sens_src[ppg_info_start:ppg_info_end], (
+        "makeVirtualOppoPpgSensorInfo must advertise 4000 us (250 Hz) minDelay"
+    )
+
+    pwv_start = sens_src.index("struct SamsungEcgStreamState {")
+    pwv_end = sens_src.index("static void convertHidlEventToAidl(", pwv_start)
+    pwv_src = sens_src[pwv_start:pwv_end]
+
+    harness = tmp_path / "test_v049_pwv_ppg.cpp"
+    harness.write_text(
+        "#include <cassert>\n"
+        "#include <cmath>\n"
+        "#include <cstdint>\n"
+        "#include <cstdio>\n"
+        "#include <cstring>\n"
+        "#include <vector>\n\n"
+        "namespace V2_1 {\n"
+        "enum class SensorType : int32_t { META_DATA = 0 };\n"
+        "struct Event { int64_t timestamp; int32_t sensorHandle; SensorType sensorType; struct { float data[16]; } u; };\n"
+        "}\n"
+        "static constexpr int32_t kVirtualOppoEcgHandle = 0x4f570001;\n"
+        "static constexpr int32_t kVirtualOppoPpgG0Handle = 0x4f570002;\n"
+        "static constexpr int32_t kVirtualOppoPpgIr0Handle = 0x4f570003;\n"
+        "static constexpr int32_t kVirtualOppoPpgR0Handle = 0x4f570004;\n"
+        "static constexpr int32_t kOppoEcgSensorType = 69812;\n"
+        "static constexpr int32_t kOppoPpgRawG0SensorType = 69801;\n"
+        "static constexpr int32_t kOppoPpgRawIr0SensorType = 69803;\n"
+        "static constexpr int32_t kOppoPpgRawR0SensorType = 69806;\n"
+        "static constexpr double kSamsungEcgMvPerLsb = 0.0002661416696947674;\n"
+        "static constexpr double kOppoEcgCountsPerMv = 1000.0 / (0.21457672119 * 1.05);\n"
+        "static constexpr int64_t kEcgStartupRailRawThreshold = 950000LL;\n"
+        "static constexpr uint32_t kEcgMaxStartupGuardPackets = 25u;\n"
+        "static inline int32_t readLeInt32(const uint8_t* p) {\n"
+        "    uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);\n"
+        "    return static_cast<int32_t>(v);\n"
+        "}\n"
+        "static inline void writeRawU32AsFloat(float* dst, uint32_t v) { std::memcpy(dst, &v, sizeof(v)); }\n"
+        "static inline uint32_t readRawU32FromFloat(float f) { uint32_t v = 0; std::memcpy(&v, &f, sizeof(v)); return v; }\n"
+        "static void writeLe32(uint8_t* p, int32_t v) {\n"
+        "    uint32_t u = static_cast<uint32_t>(v);\n"
+        "    p[0] = (uint8_t)(u & 0xFFu); p[1] = (uint8_t)((u >> 8) & 0xFFu);\n"
+        "    p[2] = (uint8_t)((u >> 16) & 0xFFu); p[3] = (uint8_t)((u >> 24) & 0xFFu);\n"
+        "}\n\n"
+        + pwv_src + "\n\n"
+        "static void makeEcgPkt(uint8_t pkt[128], uint8_t countFlag,\n"
+        "                       int32_t ir0, int32_t w1, int32_t g0,\n"
+        "                       int32_t ir1, int32_t w4, int32_t g1) {\n"
+        "    std::memset(pkt, 0, 128);\n"
+        "    pkt[58] = 0; pkt[61] = countFlag;\n"
+        "    writeLe32(pkt + 116, 1000);\n"
+        "    for (int i = 0; i < 10; ++i) writeLe32(pkt + 16 + i * 4, 1000 + (i + 1) * 40);\n"
+        "    // Exact Samsung ECGHandler.parseECGEventVersion1 offsets (minus 2B header):\n"
+        "    // pkt[64]=IR0, pkt[68]=word1, pkt[72]=G0, pkt[76]=IR1, pkt[80]=word4, pkt[84]=G1\n"
+        "    writeLe32(pkt + 64, ir0); writeLe32(pkt + 68, w1); writeLe32(pkt + 72, g0);\n"
+        "    writeLe32(pkt + 76, ir1); writeLe32(pkt + 80, w4); writeLe32(pkt + 84, g1);\n"
+        "}\n\n"
+        "int main() {\n"
+        "    // 1. Verify exact G0 vs IR0 separation and uniform linear ramp for countFlag=1 (2 PPG/20ms)\n"
+        "    // Linear ramp on G0: 100000 -> 101000 (+10ms) -> 102000 (+20ms) -> 103000 (+30ms) -> 104000 (+40ms)\n"
+        "    // IR0 at completely distinct scale: 500000..504000\n"
+        "    SamsungEcgStreamState st;\n"
+        "    std::vector<V2_1::Event> evs;\n"
+        "    uint8_t pkt[128];\n"
+        "    makeEcgPkt(pkt, 1, 500000, 0, 100000, 501000, 0, 101000);\n"
+        "    translateSamsungEcgPacketToOppo(pkt, 1000000000LL, &st, &evs, nullptr, true);\n"
+        "    extractEmbeddedPpgFromSamsungEcgPacket(pkt, 1000000000LL, true, true, false, &st, &evs);\n"
+        "    makeEcgPkt(pkt, 1, 502000, 0, 102000, 503000, 0, 103000);\n"
+        "    translateSamsungEcgPacketToOppo(pkt, 1020000000LL, &st, &evs, nullptr, true);\n"
+        "    extractEmbeddedPpgFromSamsungEcgPacket(pkt, 1020000000LL, true, true, false, &st, &evs);\n"
+        "    std::vector<float> gVals, irVals;\n"
+        "    std::vector<uint32_t> ecgFr, gFr, irFr;\n"
+        "    bool lead = false;\n"
+        "    for (const auto& e : evs) {\n"
+        "        if (e.sensorHandle == kVirtualOppoEcgHandle) {\n"
+        "            if (!lead && e.u.data[1] == 1.0f) { lead = true; continue; }\n"
+        "            uint32_t fr = readRawU32FromFloat(e.u.data[7]);\n"
+        "            for (int k = 0; k < (int)e.u.data[2]; ++k) ecgFr.push_back(fr + (uint32_t)k);\n"
+        "        } else if (e.sensorHandle == kVirtualOppoPpgG0Handle) {\n"
+        "            gVals.push_back(e.u.data[1]);\n"
+        "            gFr.push_back(readRawU32FromFloat(e.u.data[11]));\n"
+        "        } else if (e.sensorHandle == kVirtualOppoPpgIr0Handle) {\n"
+        "            irVals.push_back(e.u.data[1]);\n"
+        "            irFr.push_back(readRawU32FromFloat(e.u.data[11]));\n"
+        "        }\n"
+        "    }\n"
+        "    assert(ecgFr.size() == 10u && gFr.size() == 10u && irFr.size() == 10u);\n"
+        "    for (size_t i = 0; i < 10u; ++i) assert(ecgFr[i] == i && gFr[i] == i && irFr[i] == i);\n"
+        "    // G0 must come from pkt[72]/pkt[84] (~100k..103k), NOT IR0 (~500k)!\n"
+        "    assert(gVals[4] == 101000.0f);\n"
+        "    assert(irVals[4] == 501000.0f);\n"
+        "    // Packet 2 samples (indices 5..9) must be exact uniform +400/step linear ramp from 101000 -> 103000:\n"
+        "    // 101400, 101800, 102200, 102600, 103000 (ZERO second-derivative glitch!)\n"
+        "    assert(gVals[5] == 101400.0f && gVals[6] == 101800.0f && gVals[7] == 102200.0f &&\n"
+        "           gVals[8] == 102600.0f && gVals[9] == 103000.0f);\n"
+        "    assert(irVals[5] == 501400.0f && irVals[9] == 503000.0f);\n\n"
+        "    // 2. Verify countFlag=0 (1 PPG sample per 20ms packet) ignores w[3..5] and interpolates uniformly\n"
+        "    st.reset(); st.frameSeq = 0u; evs.clear();\n"
+        "    // Put garbage 999999 in w[3..5] — must be ignored when countFlag=0!\n"
+        "    makeEcgPkt(pkt, 0, 500000, 0, 200000, 999999, 999999, 999999);\n"
+        "    translateSamsungEcgPacketToOppo(pkt, 2000000000LL, &st, &evs, nullptr, true);\n"
+        "    extractEmbeddedPpgFromSamsungEcgPacket(pkt, 2000000000LL, true, true, false, &st, &evs);\n"
+        "    makeEcgPkt(pkt, 0, 501000, 0, 201000, 888888, 888888, 888888);\n"
+        "    translateSamsungEcgPacketToOppo(pkt, 2020000000LL, &st, &evs, nullptr, true);\n"
+        "    extractEmbeddedPpgFromSamsungEcgPacket(pkt, 2020000000LL, true, true, false, &st, &evs);\n"
+        "    gVals.clear();\n"
+        "    for (const auto& e : evs) if (e.sensorHandle == kVirtualOppoPpgG0Handle) gVals.push_back(e.u.data[1]);\n"
+        "    assert(gVals.size() == 10u);\n"
+        "    // Packet 2 interpolates 200000 -> 201000 in 5 uniform steps (+200/step): 200200, 200400, 200600, 200800, 201000\n"
+        "    assert(gVals[4] == 200000.0f && gVals[5] == 200200.0f && gVals[6] == 200400.0f &&\n"
+        "           gVals[7] == 200600.0f && gVals[8] == 200800.0f && gVals[9] == 201000.0f);\n\n"
+        "    // 3. Zero cross-channel bleed & zero 0.0f DC-collapse injection: IR0 present (500000) but G0==0\n"
+        "    //    must suppress G0 events completely while emitting IR0 cleanly!\n"
+        "    st.reset(); st.frameSeq = 0u; evs.clear();\n"
+        "    makeEcgPkt(pkt, 1, 500000, 0, 0, 501000, 0, 0);\n"
+        "    translateSamsungEcgPacketToOppo(pkt, 3000000000LL, &st, &evs, nullptr, false);\n"
+        "    extractEmbeddedPpgFromSamsungEcgPacket(pkt, 3000000000LL, true, true, false, &st, &evs);\n"
+        "    size_t g0DeadCnt = 0u, ir0LiveCnt = 0u;\n"
+        "    for (const auto& e : evs) {\n"
+        "        if (e.sensorHandle == kVirtualOppoPpgG0Handle) ++g0DeadCnt;\n"
+        "        if (e.sensorHandle == kVirtualOppoPpgIr0Handle) { ++ir0LiveCnt; assert(e.u.data[1] >= 500000.0f); }\n"
+        "    }\n"
+        "    assert(g0DeadCnt == 0u && ir0LiveCnt > 0u);\n\n"
+        "    // 4. Bounded stale hold + full-dropout carry reset: after >3 zero packets, stop holding AND clear carry!\n"
+        "    st.reset(); st.frameSeq = 0u;\n"
+        "    makeEcgPkt(pkt, 1, 500000, 0, 300000, 501000, 0, 301000);\n"
+        "    evs.clear();\n"
+        "    translateSamsungEcgPacketToOppo(pkt, 4000000000LL, &st, &evs, nullptr, true);\n"
+        "    extractEmbeddedPpgFromSamsungEcgPacket(pkt, 4000000000LL, true, true, false, &st, &evs);\n"
+        "    assert(st.ppgCarryValid);  // 5 samples produced, 4 emitted -> 1 carry sample saved\n"
+        "    int staleZeroPkts = 0;\n"
+        "    size_t gEventsOnPkt5 = 0;\n"
+        "    for (int k = 1; k <= 5; ++k) {\n"
+        "        makeEcgPkt(pkt, 1, 0, 0, 0, 0, 0, 0);\n"
+        "        evs.clear();\n"
+        "        translateSamsungEcgPacketToOppo(pkt, 4000000000LL + k * 20000000LL, &st, &evs, nullptr, true);\n"
+        "        extractEmbeddedPpgFromSamsungEcgPacket(pkt, 4000000000LL + k * 20000000LL, true, true, false, &st, &evs);\n"
+        "        size_t gCnt = 0;\n"
+        "        for (const auto& e : evs) if (e.sensorHandle == kVirtualOppoPpgG0Handle) ++gCnt;\n"
+        "        if (k <= 3) assert(gCnt > 0u);  // brief 1..3 pkt glitch held for lockstep\n"
+        "        if (k == 5) gEventsOnPkt5 = gCnt;\n"
+        "        ++staleZeroPkts;\n"
+        "    }\n"
+        "    assert(staleZeroPkts == 5 && gEventsOnPkt5 == 0u && !st.ppgCarryValid);\n\n"
+        "    // 5. Partial-channel dropout (G0 dead >3 pkts while IR0 stays alive): ZERO G0 events emitted (never 0.0f)!\n"
+        "    st.reset(); st.frameSeq = 0u;\n"
+        "    makeEcgPkt(pkt, 1, 500000, 0, 300000, 501000, 0, 301000);\n"
+        "    evs.clear();\n"
+        "    translateSamsungEcgPacketToOppo(pkt, 5000000000LL, &st, &evs, nullptr, true);\n"
+        "    extractEmbeddedPpgFromSamsungEcgPacket(pkt, 5000000000LL, true, true, false, &st, &evs);\n"
+        "    for (int k = 1; k <= 5; ++k) {\n"
+        "        makeEcgPkt(pkt, 1, 500000 + k * 100, 0, 0, 500050 + k * 100, 0, 0);\n"
+        "        evs.clear();\n"
+        "        translateSamsungEcgPacketToOppo(pkt, 5000000000LL + k * 20000000LL, &st, &evs, nullptr, true);\n"
+        "        extractEmbeddedPpgFromSamsungEcgPacket(pkt, 5000000000LL + k * 20000000LL, true, true, false, &st, &evs);\n"
+        "        size_t gCnt = 0u, irCnt = 0u;\n"
+        "        for (const auto& e : evs) {\n"
+        "            if (e.sensorHandle == kVirtualOppoPpgG0Handle) { ++gCnt; assert(e.u.data[1] > 0.0f); }\n"
+        "            if (e.sensorHandle == kVirtualOppoPpgIr0Handle) ++irCnt;\n"
+        "        }\n"
+        "        assert(irCnt > 0u);\n"
+        "        if (k >= 4) assert(gCnt == 0u);\n"
+        "    }\n"
+        "    std::printf(\"[PASS] v0.4.9 PWV Samsung v1 G0/IR0 layout + uniform 250Hz interp + bounded stale OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "test_v049_pwv_ppg"
+    r = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror",
+                        str(harness), "-o", str(exe)], capture_output=True, text=True)
+    assert r.returncode == 0, f"compile failed:\n{r.stderr}"
+    run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.9 PWV Samsung v1 G0/IR0 layout + uniform 250Hz interp + bounded stale OK" in run.stdout
+
+
+def test_x3_v049_wrist_temp_samsung_packed_and_x3_state(tmp_path: Path) -> None:
+    """TDD Phase 2: Verify Samsung SkinTempSensor packed HIDL event parsing (data[0]==1.0f ->
+    obj_temp at data[3]/data[7]/data[11], data[0]==2.0f -> data[2], header/trailer 0/3/4 ignored),
+    dynamic fallback sensor type handling, X3 TemperatureContentView.b state semantics (1=No data,
+    0=normal data with most-recent-first temps), 7944 always populating field 6, >=75s capture window
+    (matching Samsung SkinTempHandler FREQUENCY=60s), and 30-min lockout only on success."""
+    import shutil
+    import subprocess
+
+    gxx = shutil.which("g++")
+    assert gxx is not None, "g++ is required for host unit tests"
+
+    dcc_src = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    # 1. Pure Samsung SkinTempSensor parser must exist and handle data[0]==1.0f/2.0f/0/3/4 + scalar fallback
+    assert "extractSamsungSkinTempSamples(" in dcc_src, (
+        "dccservice_stub.cpp must implement extractSamsungSkinTempSamples() for Samsung SkinTempSensor"
+    )
+    # 2. Acquisition window must cover Samsung SkinTempHandler FREQUENCY=60s (>= 75000 ms)
+    m_dur = re.search(r"kTempSampleDurationMs\s*=\s*(\d+)", dcc_src)
+    assert m_dur and int(m_dur.group(1)) >= 75000, (
+        f"kTempSampleDurationMs must be >= 75000 ms to cover Samsung 60s cadence (got {m_dur and m_dur.group(1)})"
+    )
+    m_bg = re.search(r"kBgTempProbeMaxMs\s*=\s*(\d+)", dcc_src)
+    assert m_bg and int(m_bg.group(1)) >= 75000, (
+        f"kBgTempProbeMaxMs must be >= 75000 ms to cover Samsung 60s cadence (got {m_bg and m_bg.group(1)})"
+    )
+    # 3. Dynamic sensor type must be used instead of hardcoding 69686 when name-fallback matches
+    assert "mSkinTempSensorType" in dcc_src, (
+        "dccservice_stub.cpp must track discovered mSkinTempSensorType for fallback sensor matching"
+    )
+    # 4. Success-only 30-min rate limit (failure uses short retry cooldown, not 30-min lockout)
+    assert "mLastTempProbeSuccessMs" in dcc_src and "mLastTempProbeFailMs" in dcc_src, (
+        "dccservice_stub.cpp must separate mLastTempProbeSuccessMs (30m) from mLastTempProbeFailMs (short retry)"
+    )
+
+    # 5. Live host C++17 test of extractSamsungSkinTempSamples + encodeTemperatureStatsProto
+    parser_start = dcc_src.index("// BEGIN GW_V049_HOST_TESTABLE_SKINTEMP")
+    parser_end = dcc_src.index("// END GW_V049_HOST_TESTABLE_SKINTEMP", parser_start) + len("// END GW_V049_HOST_TESTABLE_SKINTEMP")
+    pb_start = dcc_src.index("void pbAppendVarint(")
+    pb_end = dcc_src.index("bool pbFindVarintField(", pb_start)
+    # Include pbFindVarintField + pbFindBytesField for verification
+    pb_find_end = dcc_src.index("// ============================================================================", pb_end)
+    enc_start = dcc_src.index("std::vector<uint8_t> encodeTemperatureStatsProto(")
+    enc_end = dcc_src.index("\n}\n", enc_start) + 3
+
+    harness = tmp_path / "test_v049_skintemp.cpp"
+    harness.write_text(
+        "#include <cassert>\n"
+        "#include <cmath>\n"
+        "#include <cstdint>\n"
+        "#include <cstdio>\n"
+        "#include <cstring>\n"
+        "#include <vector>\n\n"
+        + dcc_src[pb_start:pb_find_end] + "\n\n"
+        + dcc_src[parser_start:parser_end] + "\n\n"
+        + dcc_src[enc_start:enc_end] + "\n\n"
+        "int main() {\n"
+        "    // A. Samsung SkinTempSensor header(0.0f) and trailer(4.0f) -> 0 samples\n"
+        "    float hdr[16] = {0.0f, 1.0f, 0.0f, 0.0f, 2.0f};\n"
+        "    SkinTempParsedBatch b = extractSamsungSkinTempSamples(hdr);\n"
+        "    assert(b.count == 0);\n"
+        "    float trl[16] = {4.0f};\n"
+        "    assert(extractSamsungSkinTempSamples(trl).count == 0);\n\n"
+        "    // B. Samsung SkinTempSensor normal batch(1.0f): up to 3 records at k=1,5,9 (idx, amb, obj, acc)\n"
+        "    float norm[16] = {};\n"
+        "    norm[0] = 1.0f;\n"
+        "    norm[1] = 0.0f; norm[2] = 26.50f; norm[3] = 34.15f; norm[4] = 0.0f;\n"
+        "    norm[5] = 1.0f; norm[6] = 26.40f; norm[7] = 34.65f; norm[8] = 1.0f;\n"
+        "    norm[9] = 2.0f; norm[10] = 0.0f;  norm[11] = 0.0f;  norm[12] = 0.0f;  // empty 3rd slot\n"
+        "    b = extractSamsungSkinTempSamples(norm);\n"
+        "    assert(b.count == 2);\n"
+        "    assert(std::fabs(b.objTempC[0] - 34.15f) < 0.01f);\n"
+        "    assert(std::fabs(b.objTempC[1] - 34.65f) < 0.01f);\n\n"
+        "    // C. Samsung SkinTempSensor debug event(2.0f): data[1]=amb, data[2]=obj, data[3]=acc\n"
+        "    float dbg[16] = {};\n"
+        "    dbg[0] = 2.0f; dbg[1] = 25.0f; dbg[2] = 35.10f; dbg[3] = 0.0f;\n"
+        "    b = extractSamsungSkinTempSamples(dbg);\n"
+        "    assert(b.count == 1 && std::fabs(b.objTempC[0] - 35.10f) < 0.01f);\n\n"
+        "    // D. Direct scalar Celsius fallback (data[0] in [20, 45])\n"
+        "    float sc[16] = {33.80f};\n"
+        "    b = extractSamsungSkinTempSamples(sc);\n"
+        "    assert(b.count == 1 && std::fabs(b.objTempC[0] - 33.80f) < 0.01f);\n\n"
+        "    // E. X3 McuTemperatureStatsRecord state semantics:\n"
+        "    //    Empty history -> remainingDays=0, state=1 ('No data', NEVER state=0 crash or blank!)\n"
+        "    auto emptyP = encodeTemperatureStatsProto(1700000000u, {});\n"
+        "    uint64_t f1 = 99, f2 = 99, f3 = 99;\n"
+        "    assert(pbFindVarintField(emptyP.data(), emptyP.size(), 1u, &f1) && f1 == 0u);\n"
+        "    assert(pbFindVarintField(emptyP.data(), emptyP.size(), 2u, &f2) && f2 == 1u);\n"
+        "    assert(pbFindVarintField(emptyP.data(), emptyP.size(), 3u, &f3) && f3 >= 100u);\n\n"
+        "    //    Populated history -> remainingDays=0, state=0 (normal data!), temps ordered most-recent-first\n"
+        "    auto dataP = encodeTemperatureStatsProto(1700000000u, {10, -25, 45});\n"
+        "    f2 = 99;\n"
+        "    assert(pbFindVarintField(dataP.data(), dataP.size(), 2u, &f2) && f2 == 0u);\n"
+        "    std::vector<uint8_t> packed;\n"
+        "    assert(pbFindBytesField(dataP.data(), dataP.size(), 5u, &packed) && !packed.empty());\n"
+        "    // First varint in packed field 5 must be 45 (most recent), NOT 10 (oldest)!\n"
+        "    assert(packed[0] == 45u);\n"
+        "    std::printf(\"[PASS] v0.4.9 WristTemp Samsung parser + X3 state=0/1 & recent-first OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "test_v049_skintemp"
+    r = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror",
+                        str(harness), "-o", str(exe)], capture_output=True, text=True)
+    assert r.returncode == 0, f"compile failed:\n{r.stderr}"
+    run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.9 WristTemp Samsung parser + X3 state=0/1 & recent-first OK" in run.stdout
+
+
+def test_x3_v049_checkup_spo2_afe_scheduling() -> None:
+    """TDD Phase 3: Verify 60s checkup SpO2 & AFE4510S scheduler fixes in dccservice_stub.cpp:
+    1. mAssessmentLeadWatchActive is decoupled from afeBusy / deferred SpO2 release / fgBusy
+       (only real hardware mBridgeAfeEcgActive gates AFE4510S exclusion).
+    2. Mid-flight ECG preemption extends mSpo2MeasureDeadlineMs so deferred SpO2 does not expire
+       before ECG completes, and deferred release runs before timeout check + refreshes 407=1.
+    3. Cold-start onAfeEcgActiveEvent(true) with loopRunning && !mOpticalHwActualOn &&
+       !mOpticalTransitionInFlight grants immediate GWAK OK without 500ms BUSY backoff.
+    4. Real SpO2 cache supports persisted wall-clock timestamp up to 45 min (2700s), and cancelling
+       a deferred checkup SpO2 arms a single screen-on/on-wrist post-ECG real SPO2ManualSensor refresh."""
+    dcc_src = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+
+    # 1. afeBusy must NOT include mAssessmentLeadWatchActive
+    assert "const bool afeBusy = mBridgeAfeEcgActive || mAssessmentLeadWatchActive;" not in dcc_src, (
+        "afeBusy must only depend on real hardware mBridgeAfeEcgActive, not mAssessmentLeadWatchActive"
+    )
+    assert "if (afeFree && !mAssessmentLeadWatchActive)" not in dcc_src, (
+        "Deferred SpO2 release must depend on afeFree (hardware ECG off + cooldown), not !mAssessmentLeadWatchActive"
+    )
+    # 2. Mid-flight preemption extends deadline + deferred release precedes timeout + considers deferred deadline
+    assert "kSpo2CheckupCacheFreshMs = 900000" in dcc_src, (
+        "dccservice_stub.cpp must define kSpo2CheckupCacheFreshMs = 900000 (15-min real SpO2 cache window)"
+    )
+    assert "isRecentRealSpo2AvailableLocked(" in dcc_src, (
+        "dccservice_stub.cpp must check both monotonic and persisted wall-clock real SpO2 freshness"
+    )
+    # 3. Cold-start GWAK OK guard using mOpticalTransitionInFlight
+    assert "mOpticalTransitionInFlight" in dcc_src, (
+        "dccservice_stub.cpp must track mOpticalTransitionInFlight for race-free cold-start GWAK OK"
+    )
+    # 4. Post-ECG one-shot real SpO2 refresh uses dedicated state independent of bgAllowed
+    assert "mSpo2PostEcgRefreshPending" in dcc_src, (
+        "dccservice_stub.cpp must arm one-shot post-ECG real SpO2 refresh after deferred checkup cancellation"
+    )
+    assert "mSpo2PostEcgRefreshActive" in dcc_src, (
+        "dccservice_stub.cpp must run post-ECG SpO2 refresh via dedicated mSpo2PostEcgRefreshActive independent of bgAllowed"
+    )
+    # 5. considerDeadline must cover deferred SpO2 as well
+    assert "considerDeadline(mSpo2MeasureActive && !mSpo2DeferredForAfe," not in dcc_src, (
+        "considerDeadline must include deferred SpO2 deadline"
+    )
+
+
+def test_x3_v049_health_protocols_and_four_rings(tmp_path: Path) -> None:
+    """TDD Phase 4: Verify X3 A.318 watch-side health protocol fixes & Four Rings tracking:
+    1. 16129 Settings$HostSet fields (f18=HR, f6=OSA, f8=REM, f22=ALLSPO, f1..f4 goals) — NOT f5/f7/f26.
+    2. 16133->16134 (Settings$McuAllSw), 16137->16138, 1543->1544, 1835->1836, 2329->2330 handlers.
+    3. 1537->1538 SpO2$SpO2Item f2/f3 bit-packed ByteString (wire type 2, M1/a.java:638-650 exact decode).
+    4. 2305->2306 HeartRate$HeartRateItem f1 offset in SECONDS (not minutes).
+    5. Four Rings real activeHours bitmask, workout minutes/calories, user goals, kMaxStepHistory >= 512."""
+    import shutil
+    import subprocess
+
+    gxx = shutil.which("g++")
+    assert gxx is not None, "g++ is required for host unit tests"
+
+    dcc_src = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "// BEGIN GW_V049_HOST_TESTABLE_HEALTH_PROTOS",
+        "encodeSpo2DetailPacketProto(",
+        "encodeHrDetailPacketProto(",
+        "encodeActivityStatsPacketProto(",
+        "encodeHrStatDetailProto(",
+        "kMcuMsgHealthAllSwReq",
+        "kMcuMsgDailyOxygenStatsReq",
+        "mActiveHoursMask",
+        "mDailyWorkoutSec",
+        "mDailySportCalories",
+        "mStepGoal",
+    ):
+        assert sym in dcc_src, f"dccservice_stub.cpp missing Phase 4 symbol: {sym}"
+
+    m_cap = re.search(r"kMaxStepHistory\s*=\s*(\d+)", dcc_src)
+    assert m_cap and int(m_cap.group(1)) >= 512, (
+        f"kMaxStepHistory must be >= 512 (got {m_cap and m_cap.group(1)})"
+    )
+
+    pb_start = dcc_src.index("void pbAppendVarint(")
+    pb_end = dcc_src.index("// ============================================================================",
+                           dcc_src.index("bool pbFindVarintField(", pb_start))
+    hp_start = dcc_src.index("// BEGIN GW_V049_HOST_TESTABLE_HEALTH_PROTOS")
+    hp_end = dcc_src.index("// END GW_V049_HOST_TESTABLE_HEALTH_PROTOS", hp_start) + len("// END GW_V049_HOST_TESTABLE_HEALTH_PROTOS")
+
+    harness = tmp_path / "test_v049_health_protos.cpp"
+    harness.write_text(
+        "#include <algorithm>\n"
+        "#include <cassert>\n"
+        "#include <cmath>\n"
+        "#include <cstdint>\n"
+        "#include <cstdio>\n"
+        "#include <cstring>\n"
+        "#include <vector>\n\n"
+        + dcc_src[pb_start:pb_end] + "\n\n"
+        + dcc_src[hp_start:hp_end] + "\n\n"
+        "int main() {\n"
+        "    // 1. Settings$HostSet (16129): f18=HR, f6=OSA, f8=REM, f22=ALLSPO, f1..f4 goals.\n"
+        "    //    Old wrong McuSet fields (f5=FC, f7=BREATHE, f26=VOICEPACK) must NOT toggle HR/Stress/AllSpO2!\n"
+        "    std::vector<uint8_t> oldWrong, subOn;\n"
+        "    pbAppendUInt32(&subOn, 1u, 1u, true);\n"
+        "    pbAppendBytes(&oldWrong, 5u, subOn);\n"
+        "    pbAppendBytes(&oldWrong, 7u, subOn);\n"
+        "    pbAppendBytes(&oldWrong, 26u, subOn);\n"
+        "    auto pWrong = parseHealthSwitchMcuSet(oldWrong.data(), oldWrong.size());\n"
+        "    assert(!pWrong.hasHr && !pWrong.hasStress && !pWrong.hasAllSpo2 && !pWrong.hasOsa);\n\n"
+        "    std::vector<uint8_t> hostSet, gStep, gCal, gEx, gAct;\n"
+        "    pbAppendUInt32(&gStep, 1u, 10000u, true);\n"
+        "    pbAppendUInt32(&gCal, 1u, 450u, true);\n"
+        "    pbAppendUInt32(&gEx, 1u, 45u, true);\n"
+        "    pbAppendUInt32(&gAct, 1u, 10u, true);\n"
+        "    pbAppendBytes(&hostSet, 1u, gStep);\n"
+        "    pbAppendBytes(&hostSet, 2u, gCal);\n"
+        "    pbAppendBytes(&hostSet, 3u, gEx);\n"
+        "    pbAppendBytes(&hostSet, 4u, gAct);\n"
+        "    pbAppendBytes(&hostSet, 6u, subOn);   // OSA\n"
+        "    pbAppendBytes(&hostSet, 8u, subOn);   // REM\n"
+        "    pbAppendBytes(&hostSet, 18u, subOn);  // HR\n"
+        "    pbAppendBytes(&hostSet, 22u, subOn);  // ALLSPO\n"
+        "    auto pOk = parseHealthSwitchMcuSet(hostSet.data(), hostSet.size());\n"
+        "    assert(pOk.hasHr && pOk.hrEnable);\n"
+        "    assert(pOk.hasOsa && pOk.osaEnable);\n"
+        "    assert(pOk.hasRem && pOk.remEnable);\n"
+        "    assert(pOk.hasAllSpo2 && pOk.allSpo2Enable);\n"
+        "    assert(pOk.hasStepGoal && pOk.stepGoal == 10000u);\n"
+        "    assert(pOk.hasCalorieGoal && pOk.calorieGoal == 450u);\n"
+        "    assert(pOk.hasExerciseGoal && pOk.exerciseGoal == 45u);\n"
+        "    assert(pOk.hasActiveGoal && pOk.activeGoal == 10u);\n\n"
+        "    // 2. SpO2$SpO2Item (1537->1538): f2=type_offset ByteString, f3=spo2 ByteString (M1/a.java:638-650)\n"
+        "    std::vector<Spo2HistoryItem> spo2s = {{1700000025u, 97u}, {1700000145u, 95u}};\n"
+        "    auto spPkt = encodeSpo2DetailPacketProto(spo2s, 0u);\n"
+        "    uint64_t spStart = 0;\n"
+        "    assert(pbFindVarintField(spPkt.data(), spPkt.size(), 2u, &spStart));\n"
+        "    std::vector<uint8_t> spItem, f2Bytes, f3Bytes;\n"
+        "    assert(pbFindBytesField(spPkt.data(), spPkt.size(), 4u, &spItem));\n"
+        "    uint64_t minOff = 999;\n"
+        "    assert(pbFindVarintField(spItem.data(), spItem.size(), 1u, &minOff) && minOff == 0u);\n"
+        "    assert(pbFindBytesField(spItem.data(), spItem.size(), 2u, &f2Bytes) && f2Bytes.size() == 1u);\n"
+        "    assert(pbFindBytesField(spItem.data(), spItem.size(), 3u, &f3Bytes) && f3Bytes.size() == 1u);\n"
+        "    // Exact X3 M1/a.java:641-649 decode check:\n"
+        "    const uint32_t decSec = (f2Bytes[0] >> 2) & 0x3fu;\n"
+        "    const uint32_t decPct = ((f3Bytes[0] >> 3) & 0x1fu) + 69u;\n"
+        "    const uint32_t decRel = f3Bytes[0] & 0x3u;\n"
+        "    assert(spStart + minOff * 60u + decSec == 1700000025u);\n"
+        "    assert(decPct == 97u && decRel >= 2u);\n"
+        "    // P2-17: all-invalid SpO2 samples must omit f2(startTime)/f3(endTime)\n"
+        "    std::vector<Spo2HistoryItem> badSpo2 = {{1700000025u, 50u}, {1700000145u, 120u}};\n"
+        "    auto badPkt = encodeSpo2DetailPacketProto(badSpo2, 0u);\n"
+        "    uint64_t badStart = 0;\n"
+        "    assert(!pbFindVarintField(badPkt.data(), badPkt.size(), 2u, &badStart));\n\n"
+        "    // 3. HeartRate$HeartRateItem (2305->2306): offset in SECONDS (M1/a.java:484)\n"
+        "    std::vector<HrHistoryItem> hrs = {{1700000000u, 68u, 3u}, {1700000125u, 74u, 3u}};\n"
+        "    auto hrPkt = encodeHrDetailPacketProto(hrs);\n"
+        "    uint64_t hrStart = 0;\n"
+        "    assert(pbFindVarintField(hrPkt.data(), hrPkt.size(), 2u, &hrStart));\n"
+        "    // Walk all field-4 submessages; second item must reconstruct 1700000125u (offset==145s, NOT 2m!)\n"
+        "    size_t pos = 0; int hrCount = 0; uint64_t secondOff = 0;\n"
+        "    while (pos < hrPkt.size()) {\n"
+        "        uint64_t tag = 0; assert(pbReadVarint(hrPkt.data(), hrPkt.size(), &pos, &tag));\n"
+        "        uint32_t fn = static_cast<uint32_t>(tag >> 3), wt = static_cast<uint32_t>(tag & 7u);\n"
+        "        if (wt == 0u) { uint64_t v = 0; assert(pbReadVarint(hrPkt.data(), hrPkt.size(), &pos, &v)); }\n"
+        "        else if (wt == 2u) {\n"
+        "            uint64_t sl = 0; assert(pbReadVarint(hrPkt.data(), hrPkt.size(), &pos, &sl));\n"
+        "            if (fn == 4u) {\n"
+        "                ++hrCount;\n"
+        "                if (hrCount == 2) assert(pbFindVarintField(hrPkt.data() + pos, sl, 1u, &secondOff));\n"
+        "            }\n"
+        "            pos += static_cast<size_t>(sl);\n"
+        "        }\n"
+        "    }\n"
+        "    assert(hrCount == 2 && hrStart + secondOff == 1700000125u && secondOff == 145u);\n\n"
+        "    // 4. Four Rings (Daily$DailyUiStats + Daily$ActivityStatsPacket 1835->1836) + HrStatDetail (2329->2330)\n"
+        "    FourRingsSummary fr{};\n"
+        "    fr.steps = 2500u; fr.activeCalories = 280u; fr.distanceM = 1800u;\n"
+        "    fr.exerciseMin = 35u; fr.activeHours = 7u;\n"
+        "    fr.stepGoal = 10000u; fr.calorieGoal = 450u; fr.exerciseGoal = 45u; fr.activeHourGoal = 10u;\n"
+        "    auto uiPkt = encodeDailyUiStatsProto(fr, 120u);\n"
+        "    std::vector<uint8_t> dSub, gSub;\n"
+        "    assert(pbFindBytesField(uiPkt.data(), uiPkt.size(), 1u, &dSub));\n"
+        "    assert(pbFindBytesField(uiPkt.data(), uiPkt.size(), 2u, &gSub));\n"
+        "    uint64_t cal = 0, exm = 0, actH = 0, gSteps = 0;\n"
+        "    assert(pbFindVarintField(dSub.data(), dSub.size(), 2u, &cal) && cal == 280u);\n"
+        "    assert(pbFindVarintField(dSub.data(), dSub.size(), 3u, &exm) && exm == 35u);\n"
+        "    assert(pbFindVarintField(dSub.data(), dSub.size(), 4u, &actH) && actH == 7u);\n"
+        "    assert(pbFindVarintField(gSub.data(), gSub.size(), 1u, &gSteps) && gSteps == 10000u);\n\n"
+        "    auto actStats = encodeActivityStatsPacketProto(1700000000u, fr);\n"
+        "    std::vector<uint8_t> actRec;\n"
+        "    assert(pbFindBytesField(actStats.data(), actStats.size(), 4u, &actRec));\n"
+        "    uint64_t recSteps = 0, recAct = 0;\n"
+        "    assert(pbFindVarintField(actRec.data(), actRec.size(), 3u, &recSteps) && recSteps == 2500u);\n"
+        "    assert(pbFindVarintField(actRec.data(), actRec.size(), 7u, &recAct) && recAct == 7u);\n\n"
+        "    auto hrStats = encodeHrStatDetailProto(1700000000u, 62u, 88u, 55u);\n"
+        "    std::vector<uint8_t> hrRec;\n"
+        "    uint64_t restHr = 0;\n"
+        "    assert(pbFindBytesField(hrStats.data(), hrStats.size(), 4u, &hrRec));\n"
+        "    assert(pbFindVarintField(hrRec.data(), hrRec.size(), 3u, &restHr) && restHr == 62u);\n"
+        "    std::printf(\"[PASS] v0.4.9 HealthProtos 16129+SpO2ByteString+HrSec+1835/2329+FourRings OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "test_v049_health_protos"
+    r = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror",
+                        str(harness), "-o", str(exe)], capture_output=True, text=True)
+    assert r.returncode == 0, f"compile failed:\n{r.stderr}"
+    run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.9 HealthProtos 16129+SpO2ByteString+HrSec+1835/2329+FourRings OK" in run.stdout
+
+
+def test_x3_v049_bt_ancs_dm_work_mode_and_oaf_shim(tmp_path: Path) -> None:
+    """Phase 5+6 TDD: X3 6-field DM_WORK_MODE(35), OAF_LINK vs ANCS separation, SC REQ vs SC RSP, wear:health2, perm 106->100, MCU health CIDs, pending TX queue, adv suppression, shadow a49ebb15 retry."""
+    import shutil
+    import subprocess
+
+    gcc = shutil.which("gcc")
+    assert gcc is not None, "gcc is required for libbluetooth_shim host test"
+
+    shim_path = (PORT_DIR / "shims" / "libbluetooth_shim.c").resolve()
+    bt_src = shim_path.read_text(encoding="utf-8")
+
+    # Static invariants for Phase 5 & Phase 6
+    for sym in (
+        "GW_DCC_EVENT_TYPE_OAF_LINK",
+        "notify_dcc_oaf_link_state",
+        "parse_dm_work_mode_req",
+        "build_dm_work_mode_reply_v2",
+        "is_mcu_health_sync_cid",
+        "maybe_rewrite_dm_perm_106_to_100",
+        "send_oaf_inbound_to_dcc",
+        "gw_oaf_pending_queue_t",
+        "gw_oaf_pending_q_push",
+        "gw_oaf_pending_q_pop_channel",
+        "shadow_retry_count",
+    ):
+        assert sym in bt_src, f"libbluetooth_shim.c missing Phase 5/6 symbol: {sym}"
+
+    # BLE disconnect must suppress bb15 connectable adv when RFCOMM OAF is live
+    conn_cb_idx = bt_src.index("static void shim_gatts_connection_cb(")
+    conn_cb_end = bt_src.index("static void shim_gatts_service_added_cb(", conn_cb_idx)
+    conn_cb_body = bt_src[conn_cb_idx:conn_cb_end]
+    assert "!g_rfcomm_ancs_active" in conn_cb_body, "shim_gatts_connection_cb must suppress bb15 adv while RFCOMM is active"
+    assert "g_aa15_ancs_has_ble = 0" in conn_cb_body, "shim_gatts_connection_cb must clear g_aa15_ancs_has_ble on disconnect"
+
+    # RFCOMM disconnect must clear g_rfcomm_has_bt and emit OAF_LINK (never fake ANCS)
+    rf_idx = bt_src.index("static void* oaf_rfcomm_stream_proxy_thread(")
+    rf_end = bt_src.index("static int spawn_oaf_rfcomm_stream_proxy(", rf_idx)
+    rf_body = bt_src[rf_idx:rf_end]
+    assert "g_rfcomm_has_bt = 0" in rf_body, "RFCOMM teardown must clear g_rfcomm_has_bt"
+    assert "notify_dcc_oaf_link_state(" in rf_body, "RFCOMM proxy must notify OAF_LINK state"
+    assert "notify_dcc_ancs_state(" not in rf_body, "RFCOMM proxy must NEVER emit fake iOS ANCS state on Android"
+
+    # shim_gatts_delete_service must also clear g_aa15_oobe_session_id and g_oaf_pending_q
+    del_idx = bt_src.index("static int shim_gatts_delete_service(")
+    del_end = bt_src.index("static int shim_gatts_send_indication(", del_idx)
+    del_body = bt_src[del_idx:del_end]
+    assert "g_aa15_oobe_session_id = 0" in del_body, "shim_gatts_delete_service must clear g_aa15_oobe_session_id"
+    assert "gw_oaf_pending_q_clear(&g_oaf_pending_q)" in del_body, "shim_gatts_delete_service must clear g_oaf_pending_q"
+
+    # P0-1: dispatch_gatts_req_write must NEVER call send_ble_oaf_single_frame synchronously on Fluoride thread
+    wr_idx = bt_src.index("static void dispatch_gatts_req_write(")
+    wr_end = bt_src.index("static void shim_gatts_req_write_char_cb(", wr_idx)
+    wr_body = bt_src[wr_idx:wr_end]
+    assert "send_ble_oaf_single_frame(" not in wr_body, (
+        "dispatch_gatts_req_write must offload AA15 DM_WORK_MODE(35) to dm_work_mode_reply_thread"
+    )
+    assert "aa_task->is_aa15 = 1;" in wr_body, "AA15 DM_WORK_MODE(35) must dispatch via dm_task worker"
+    # P0-2: disconnect/teardown paths must clear g_oaf_pending_q
+    assert "gw_oaf_pending_q_clear(&g_oaf_pending_q)" in conn_cb_body
+    assert "gw_oaf_pending_q_clear(&g_oaf_pending_q)" in rf_body
+    # P1-6: RFCOMM bridge TX must verify tx_alive && tx_gen == rf_gen under tx_lock
+    assert "rf_proxy->tx_alive && rf_proxy->tx_gen == rf_gen" in bt_src
+    # P1-12: shadow RFCOMM retry counter resets upon recovery
+    assert "mux->shadow_retry_count = 0u;" in bt_src
+    # P2-14: channel-open worker coalesces opened_mask into g_oaf_pending_open_mask
+    assert "g_oaf_pending_open_mask |= opened_mask;" in bt_src
+
+    (tmp_path / "android").mkdir()
+    (tmp_path / "sys").mkdir()
+    (tmp_path / "android" / "log.h").write_text(
+        "#define ANDROID_LOG_INFO 4\n#define ANDROID_LOG_WARN 5\n#define ANDROID_LOG_ERROR 6\n"
+        "static inline int __android_log_print(int p, const char* t, const char* f, ...) { (void)p;(void)t;(void)f; return 0; }\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "sys" / "system_properties.h").write_text(
+        "#define PROP_VALUE_MAX 92\n"
+        "static inline int __system_property_get(const char* k, char* v) { (void)k; v[0]=0; return 0; }\n",
+        encoding="utf-8",
+    )
+
+    driver = tmp_path / "bt_v049_test.c"
+    driver.write_text(
+        f"""
+#define _GNU_SOURCE
+#define _Static_assert(a, b)
+#include "{shim_path}"
+#include <assert.h>
+
+static size_t make_sc_frame(uint8_t out[128], uint8_t msg_type, const char* prof,
+                            uint8_t status, uint16_t sess_id) {{
+    uint8_t body[96];
+    size_t pos = 0u;
+    body[pos++] = 0x00u;
+    body[pos++] = 0x04u;
+    body[pos++] = msg_type;
+    write_be16(body + pos, 100u); pos += 2u;
+    write_be16(body + pos, 200u); pos += 2u;
+    size_t plen = strlen(prof);
+    memcpy(body + pos, prof, plen); pos += plen;
+    body[pos++] = ';';
+    if (msg_type == 0x02u) {{
+        body[pos++] = status;
+        if (status == 0x00u) {{
+            write_be16(body + pos, 1u); pos += 2u;
+            write_be16(body + pos, sess_id); pos += 2u;
+        }} else {{
+            write_be16(body + pos, 0u); pos += 2u;
+        }}
+    }}
+    return oaf_wrap_frame(out, body, pos);
+}}
+
+int main(void) {{
+    // 1. X3 A.318 6-field DM_WORK_MODE(35) parse & reply_v2 (m55c0.bin 0x1071cf84)
+    const uint8_t x3_wm_req[] = {{
+        0x08u, 0x00u,                         // f1 work_mode = 0
+        0x10u, 0x07u,                         // f2 req_seq = 7
+        0x18u, 0x01u,                         // f3 = 1
+        0x20u, 0x01u,                         // f4 phone_type = 1 (Android)
+        0x28u, 0x01u,                         // f5 pairing_seq = 1 (primary)
+        0x32u, 0x06u, 0xAAu, 0xBBu, 0xCCu, 0xDDu, 0xEEu, 0xFFu // f6 6-byte MAC
+    }};
+    gw_dm_work_mode_req_t parsed;
+    memset(&parsed, 0, sizeof(parsed));
+    assert(parse_dm_work_mode_req(x3_wm_req, sizeof(x3_wm_req), &parsed) == 1);
+    assert(parsed.req_f2 == 7u);
+    assert(parsed.has_f4 && parsed.phone_type == 1u);
+    assert(parsed.has_f5 && parsed.pairing_seq == 1u);
+    assert(parsed.has_f6 && parsed.f6_len == 6u && parsed.f6[0] == 0xAAu && parsed.f6[5] == 0xFFu);
+
+    uint32_t compat_f2 = 0u;
+    assert(is_pure_varint_dm_work_mode_req(x3_wm_req, sizeof(x3_wm_req), &compat_f2) == 1);
+    assert(compat_f2 == 7u);
+
+    // PeerDeviceInfo(35) has string in f1 (wire type 2) -> MUST be rejected!
+    const uint8_t peer_info[] = {{0x0Au, 0x04u, 'O', 'P', 'P', 'O'}};
+    assert(parse_dm_work_mode_req(peer_info, sizeof(peer_info), &parsed) == 0);
+    assert(is_pure_varint_dm_work_mode_req(peer_info, sizeof(peer_info), &compat_f2) == 0);
+
+    // Reply must echo f2=7, constant f3=1, f4=1, f5=1, f6=MAC, work_mode f1=1
+    uint8_t wm_rsp[64];
+    size_t wm_rlen = build_dm_work_mode_reply_v2(wm_rsp, 5u, &parsed);
+    assert(wm_rlen >= 24u);
+    uint16_t wm_blen = read_be16(wm_rsp);
+    assert(wm_rlen == (size_t)wm_blen + 6u);
+    assert(oaf_crc16_arc(wm_rsp, 2u) == read_be16(wm_rsp + 2u));
+    assert(oaf_crc16_arc(wm_rsp + 4u, wm_blen) == read_be16(wm_rsp + 4u + wm_blen));
+    assert(wm_rsp[6] == 0x00u && wm_rsp[7] == (uint8_t)GW_OAF_DM_CMD_WORK_MODE);
+    gw_dm_work_mode_req_t dec_rsp;
+    memset(&dec_rsp, 0, sizeof(dec_rsp));
+    assert(parse_dm_work_mode_req(wm_rsp + 8u, (size_t)wm_blen - 4u, &dec_rsp) == 1);
+    assert(dec_rsp.work_mode == 1u && dec_rsp.req_f2 == 7u && dec_rsp.f3 == 1u);
+    assert(dec_rsp.has_f4 && dec_rsp.phone_type == 1u);
+    assert(dec_rsp.has_f5 && dec_rsp.pairing_seq == 1u);
+    assert(dec_rsp.has_f6 && dec_rsp.f6_len == 6u && dec_rsp.f6[0] == 0xAAu && dec_rsp.f6[5] == 0xFFu);
+
+    uint8_t routed[64];
+    assert(build_watch_dm_reply(routed, 5u, &parsed, 99u) == wm_rlen);
+    assert(memcmp(routed, wm_rsp, wm_rlen) == 0);
+
+    // 2. oaf_profile_matches accepts v2 aliases ("wear:health2", "wear:devicemanager2") & rejects ".game"
+    assert(oaf_profile_matches((const uint8_t*)"wear:health", 11u, "wear:health") == 1);
+    assert(oaf_profile_matches((const uint8_t*)"wear:health:1.0", 15u, "wear:health") == 1);
+    assert(oaf_profile_matches((const uint8_t*)"wear:health2", 12u, "wear:health") == 1);
+    assert(oaf_profile_matches((const uint8_t*)"wear:health2:1.0", 16u, "wear:health") == 1);
+    assert(oaf_profile_matches((const uint8_t*)"wear:devicemanager2", 19u, "wear:devicemanager") == 1);
+    assert(oaf_profile_matches((const uint8_t*)"wear:health.game", 16u, "wear:health") == 0);
+    assert(oaf_profile_matches((const uint8_t*)"wear:health.ftsport_record2", 27u, "wear:health") == 0);
+    assert(oaf_profile_matches((const uint8_t*)"wear:health20", 13u, "wear:health") == 0);
+
+    // 3. SC REQ (0x01) and rejected SC RSP (status!=0) must NOT fire OAF_LINK; accepted SC RSP (status==0) MUST!
+    uint8_t sc_req[128], sc_rej[128], sc_ok[128];
+    size_t l_req = make_sc_frame(sc_req, 0x01u, "wear:health2", 0x00u, 0u);
+    size_t l_rej = make_sc_frame(sc_rej, 0x02u, "wear:health2", 0x04u, 0u);
+    size_t l_ok  = make_sc_frame(sc_ok,  0x02u, "wear:health2", 0x00u, 9u);
+
+    g_aa15_ancs_conn_id = -1;
+    g_aa15_health_session_id = 0u;
+    g_aa15_health_conn_id = -1;
+    gw_byte_vec_t v_req = {{sc_req, sc_req + l_req, sc_req + l_req}};
+    gw_byte_vec_t v_rej = {{sc_rej, sc_rej + l_rej, sc_rej + l_rej}};
+    gw_byte_vec_t v_ok  = {{sc_ok,  sc_ok  + l_ok,  sc_ok  + l_ok}};
+    int link_notify = -1;
+    uint8_t opened_mask = 0u;
+    snoop_aa15_oaf_locked(42, &v_req, "rx", &link_notify, &opened_mask);
+    assert(link_notify == -1 && g_aa15_ancs_conn_id == -1 && opened_mask == 0u);
+    snoop_aa15_oaf_locked(42, &v_rej, "tx", &link_notify, &opened_mask);
+    assert(link_notify == -1 && g_aa15_ancs_conn_id == -1 && opened_mask == 0u);
+    snoop_aa15_oaf_locked(42, &v_ok, "tx", &link_notify, &opened_mask);
+    assert(link_notify == 1 && g_aa15_ancs_conn_id == 42);
+    assert(g_aa15_health_session_id == 9u && g_aa15_health_conn_id == 42);
+    assert((opened_mask & (1u << GW_OAF_BRIDGE_CHAN_HEALTH)) != 0u);
+
+    // Same for RFCOMM snooping
+    gw_rfcomm_oaf_proxy_t rf;
+    memset(&rf, 0, sizeof(rf));
+    g_rfcomm_ancs_active = 0;
+    link_notify = -1; opened_mask = 0u;
+    snoop_rfcomm_oaf_frame_locked(&rf, sc_req, l_req, "rx", &link_notify, &opened_mask);
+    assert(link_notify == -1 && g_rfcomm_ancs_active == 0 && opened_mask == 0u);
+    snoop_rfcomm_oaf_frame_locked(&rf, sc_rej, l_rej, "tx", &link_notify, &opened_mask);
+    assert(link_notify == -1 && g_rfcomm_ancs_active == 0 && opened_mask == 0u);
+    snoop_rfcomm_oaf_frame_locked(&rf, sc_ok, l_ok, "tx", &link_notify, &opened_mask);
+    assert(link_notify == 1 && g_rfcomm_ancs_active == 1 && rf.health_session_id == 9u);
+    assert((opened_mask & (1u << GW_OAF_BRIDGE_CHAN_HEALTH)) != 0u);
+
+    // 4. Screenshot permission cmd 106 -> 100 rewrite with valid OAF CRC16
+    const uint8_t perm_pb[] = {{0x08u, 0x01u, 0x10u, 0x01u}};
+    uint8_t dm106[64], dm100[64];
+    size_t l106 = build_oaf_dm_data_frame(dm106, sizeof(dm106), 5u, 106u, perm_pb, sizeof(perm_pb));
+    size_t l100 = 0u, plen100 = 0u;
+    const uint8_t* pptr100 = NULL;
+    assert(maybe_rewrite_dm_perm_106_to_100(dm106, l106, 5u, dm100, sizeof(dm100), &l100, &pptr100, &plen100) == 1);
+    assert(l100 == l106 && dm100[7] == 100u && plen100 == sizeof(perm_pb));
+    assert(memcmp(pptr100, perm_pb, sizeof(perm_pb)) == 0);
+    uint16_t b100 = read_be16(dm100);
+    assert(oaf_crc16_arc(dm100 + 4u, b100) == read_be16(dm100 + 4u + b100));
+    // Non-106 cmd untouched
+    uint8_t dm7[64];
+    size_t l7 = build_oaf_dm_data_frame(dm7, sizeof(dm7), 5u, 7u, perm_pb, sizeof(perm_pb));
+    assert(maybe_rewrite_dm_perm_106_to_100(dm7, l7, 5u, dm100, sizeof(dm100), &l100, &pptr100, &plen100) == 0);
+
+    // 5. MCU-owned health sync CIDs (disjoint from AP HeyHealthService P2/c.java)
+    const uint8_t mcu_cids[] = {{10, 12, 47, 53, 61, 83, 85, 87, 121, 123, 198, 199, 218, 219, 229}};
+    for (size_t i = 0; i < sizeof(mcu_cids); ++i) {{
+        assert(is_mcu_health_sync_cid(mcu_cids[i]) == 1);
+    }}
+    const uint8_t ap_cids[] = {{3, 26, 39, 68, 106, 135, 161, 166, 225, 234}};
+    for (size_t i = 0; i < sizeof(ap_cids); ++i) {{
+        assert(is_mcu_health_sync_cid(ap_cids[i]) == 0);
+    }}
+
+    // 6. Bounded pending OAF TX queue (cap=16, FIFO per channel, TTL=300s)
+    gw_oaf_pending_queue_t q;
+    gw_oaf_pending_q_init(&q);
+    for (uint8_t i = 0; i < 18u; ++i) {{
+        uint8_t b = i;
+        uint8_t ch = (i % 2u == 0u) ? GW_OAF_BRIDGE_CHAN_HEALTH : GW_OAF_BRIDGE_CHAN_DM;
+        gw_oaf_pending_q_push(&q, ch, (uint8_t)(100u + i), &b, 1u, 1000LL + (int64_t)i);
+    }}
+    assert(q.count == GW_OAF_PENDING_Q_CAP);
+    // Oldest 2 (i=0,1) were evicted, so earliest HEALTH is i=2 (cmd=102)
+    uint8_t pop_cmd = 0u;
+    uint8_t* pop_buf = NULL;
+    size_t pop_len = 0u;
+    assert(gw_oaf_pending_q_pop_channel(&q, GW_OAF_BRIDGE_CHAN_HEALTH, 2000LL, &pop_cmd, &pop_buf, &pop_len) == 1);
+    assert(pop_cmd == 102u && pop_len == 1u && pop_buf != NULL && pop_buf[0] == 2u);
+    free(pop_buf);
+    // TTL expiry prunes items older than 300s
+    assert(gw_oaf_pending_q_pop_channel(&q, GW_OAF_BRIDGE_CHAN_DM, 1000LL + GW_OAF_PENDING_Q_TTL_MS + 100LL,
+                                        &pop_cmd, &pop_buf, &pop_len) == 0);
+    assert(q.count == 0u);
+
+    // P1-13: Most-populated-channel eviction preserves DM control frames under a heavy HEALTH burst
+    //        AND when pushing a 4th DM frame into a queue holding 3 DM + 13 HEALTH!
+    uint8_t dm_byte = 0x5Au;
+    assert(gw_oaf_pending_q_push(&q, GW_OAF_BRIDGE_CHAN_DM, 142u, &dm_byte, 1u, 5000LL) == 1);
+    for (uint8_t i = 0; i < 24u; ++i) {{
+        assert(gw_oaf_pending_q_push(&q, GW_OAF_BRIDGE_CHAN_HEALTH, (uint8_t)(10u + i), &i, 1u, 5001LL + i) == 1);
+    }}
+    assert(q.count == GW_OAF_PENDING_Q_CAP);
+    assert(gw_oaf_pending_q_pop_channel(&q, GW_OAF_BRIDGE_CHAN_DM, 6000LL, &pop_cmd, &pop_buf, &pop_len) == 1);
+    assert(pop_cmd == 142u && pop_len == 1u && pop_buf != NULL && pop_buf[0] == 0x5Au);
+    free(pop_buf);
+    gw_oaf_pending_q_clear(&q);
+
+    for (uint8_t d = 0; d < 3u; ++d) {{
+        assert(gw_oaf_pending_q_push(&q, GW_OAF_BRIDGE_CHAN_DM, (uint8_t)(200u + d), &d, 1u, 6100LL + d) == 1);
+    }}
+    for (uint8_t h = 0; h < (uint8_t)(GW_OAF_PENDING_Q_CAP - 3u); ++h) {{
+        assert(gw_oaf_pending_q_push(&q, GW_OAF_BRIDGE_CHAN_HEALTH, (uint8_t)(30u + h), &h, 1u, 6200LL + h) == 1);
+    }}
+    uint8_t dm4 = 3u;
+    assert(gw_oaf_pending_q_push(&q, GW_OAF_BRIDGE_CHAN_DM, 203u, &dm4, 1u, 6300LL) == 1);
+    // All 4 DM items (200, 201, 202, 203) must survive; oldest HEALTH was evicted instead!
+    for (uint8_t d = 0; d < 4u; ++d) {{
+        assert(gw_oaf_pending_q_pop_channel(&q, GW_OAF_BRIDGE_CHAN_DM, 6400LL, &pop_cmd, &pop_buf, &pop_len) == 1);
+        assert(pop_cmd == (uint8_t)(200u + d) && pop_len == 1u && pop_buf != NULL && pop_buf[0] == d);
+        free(pop_buf);
+    }}
+    gw_oaf_pending_q_clear(&q);
+
+    // P0-2: reset_bb15_shadow_locked clears g_oaf_pending_q + g_oaf_pending_open_mask when !g_rfcomm_ancs_active
+    g_rfcomm_ancs_active = 0;
+    assert(gw_oaf_pending_q_push(&g_oaf_pending_q, GW_OAF_BRIDGE_CHAN_HEALTH, 218u, &dm_byte, 1u, 7000LL) == 1);
+    g_oaf_pending_open_mask = 0x03u;
+    assert(g_oaf_pending_q.count == 1u);
+    reset_bb15_shadow_locked();
+    assert(g_oaf_pending_q.count == 0u && g_oaf_pending_open_mask == 0u);
+
+    printf("[PASS] v0.4.9 BT_OAF_SHIM_PHASE5_6 OK\\n");
+    return 0;
+}}
+""",
+        encoding="utf-8",
+    )
+
+    exe = tmp_path / "bt_v049_test"
+    r_cc = subprocess.run(
+        [
+            gcc,
+            "-std=gnu11",
+            "-Wall",
+            "-Wextra",
+            "-Wno-pointer-to-int-cast",
+            "-Wno-int-to-pointer-cast",
+            "-Wno-format-truncation",
+            f"-I{tmp_path}",
+            str(driver),
+            "-lpthread",
+            "-ldl",
+            "-o",
+            str(exe),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert r_cc.returncode == 0, f"BT v0.4.9 host test compile failed:\n{r_cc.stderr}"
+    r_run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.9 BT_OAF_SHIM_PHASE5_6 OK" in r_run.stdout
+
+
+def test_x3_v049_dcc_gwor_health_sync_perm_and_oaf_link(tmp_path: Path) -> None:
+    """Phase 5+6 TDD: DCC GWOR health sync responder, 1114/1115/1113 <-> cmd 142/106, OAF_LINK vs ANCS separation, and OAF TX retry queue."""
+    import shutil
+    import subprocess
+
+    gxx = shutil.which("g++")
+    assert gxx is not None, "g++ is required for DCC v0.4.9 host tests"
+
+    dcc_path = PORT_DIR / "hal_bridges" / "dcc_stub" / "dccservice_stub.cpp"
+    dcc_src = dcc_path.read_text(encoding="utf-8")
+
+    for sym in (
+        "kDccEventTypeOafLink",
+        "kOafInboundReqMagic",
+        "kMcuMsgSysPermissionNotify",
+        "kMcuMsgSysPermissionQuery",
+        "kMcuMsgSysPermissionRefresh",
+        "onOafLinkStateEvent",
+        "handleInboundOafRequest",
+        "parseOafInboundRequestPacket",
+        "mOafTxRetryQueue",
+        "GW_V049_HOST_TESTABLE_OAF_SYNC",
+    ):
+        assert sym in dcc_src, f"dccservice_stub.cpp missing Phase 5/6 symbol: {sym}"
+
+    # Verify onOafLinkStateEvent guards iOS BLE RPA via Settings.Secure phone_linkage_capacity
+    oaf_ev_idx = dcc_src.index("void onOafLinkStateEvent(")
+    oaf_ev_end = dcc_src.index("void onAncsStateEvent(", oaf_ev_idx)
+    assert 'readAndroidSetting("secure", "phone_linkage_capacity")' in dcc_src[oaf_ev_idx:oaf_ev_end]
+
+    # Verify syncLiveOafState no longer fabricates ancs_connect=1 or 7216 when !hasSeenAncsEvent
+    sync_idx = dcc_src.index("auto syncLiveOafState =")
+    sync_end = dcc_src.index("auto runContinuousPostOobeLoop =", sync_idx)
+    sync_body = dcc_src[sync_idx:sync_end]
+    assert "isOafLinkConnected()" in sync_body, "syncLiveOafState must track isOafLinkConnected() separately from ANCS"
+
+    # Compile and execute GW_V049_HOST_TESTABLE_OAF_SYNC unit test
+    oaf_start = dcc_src.index("// BEGIN GW_V049_HOST_TESTABLE_OAF_SYNC")
+    oaf_end = dcc_src.index("// END GW_V049_HOST_TESTABLE_OAF_SYNC", oaf_start) + len("// END GW_V049_HOST_TESTABLE_OAF_SYNC")
+    harness = tmp_path / "test_v049_oaf_sync.cpp"
+    harness.write_text(
+        "#include <cassert>\n"
+        "#include <cstdint>\n"
+        "#include <cstdio>\n"
+        "#include <cstring>\n"
+        "#include <vector>\n\n"
+        "static constexpr uint8_t kOafInboundReqMagic[4] = {'G', 'W', 'O', 'R'};\n"
+        "static constexpr uint8_t kOafBridgeChanDm = 0u;\n"
+        "static constexpr uint8_t kOafBridgeChanHealth = 1u;\n"
+        "static constexpr uint8_t kOafBridgeChanSports = 2u;\n"
+        "static constexpr uint8_t kOafBridgeChanOobe = 3u;\n"
+        "static constexpr size_t kOafInboundMaxPayload = 2040u;\n\n"
+        + dcc_src[oaf_start:oaf_end] + "\n\n"
+        "int main() {\n"
+        "    const uint8_t body[] = {0x08u, 0x90u, 0x01u};\n"
+        "    auto pkt = buildOafInboundRequestPacket(218u, kOafBridgeChanHealth, body, sizeof(body));\n"
+        "    assert(pkt.size() == 8u + sizeof(body));\n"
+        "    uint8_t cmd = 0u, chan = 0u;\n"
+        "    const uint8_t* ptr = nullptr;\n"
+        "    size_t plen = 0u;\n"
+        "    assert(parseOafInboundRequestPacket(pkt.data(), pkt.size(), &cmd, &chan, &ptr, &plen));\n"
+        "    assert(cmd == 218u && chan == kOafBridgeChanHealth && plen == sizeof(body));\n"
+        "    assert(std::memcmp(ptr, body, sizeof(body)) == 0);\n"
+        "    // Reject truncated or bad magic\n"
+        "    assert(!parseOafInboundRequestPacket(pkt.data(), pkt.size() - 1u, &cmd, &chan, &ptr, &plen));\n"
+        "    pkt[0] = 'X';\n"
+        "    assert(!parseOafInboundRequestPacket(pkt.data(), pkt.size(), &cmd, &chan, &ptr, &plen));\n"
+        "    std::printf(\"[PASS] v0.4.9 GWOR_PARSE OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "test_v049_oaf_sync"
+    r = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(harness), "-o", str(exe)],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, f"GWOR unit test compile failed:\n{r.stderr}"
+    run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+    assert "[PASS] v0.4.9 GWOR_PARSE OK" in run.stdout
+
+    # Also verify full dccservice_stub.cpp --self-test includes Phase 5+6 self-test coverage
+    assert "v049OafSyncPermAndLink" in dcc_src, "dccservice_stub.cpp --self-test must exercise Phase 5+6"
+
+
+def test_x3_oww261_a318_v050_power_charging_thermal_optimization(tmp_path: Path) -> None:
+    """Verify v0.5.0 power consumption, charging speed, and wide fail-safe charging thermal relaxation."""
+    import shutil
+    import subprocess
+    gxx = shutil.which("g++")
+    gcc = shutil.which("gcc")
+    assert gxx is not None and gcc is not None
+
+    # 1. Host C++17 unit test: thermal20_bridge_service unit normalization, zone classification,
+    #    broadly relaxed charging thresholds, and preserved hard shutdown safety ceilings.
+    therm_src = (BRIDGES_DIR / "thermal_bridge" / "thermal20_bridge_service.cpp").read_text(encoding="utf-8")
+    t_start = therm_src.index("// BEGIN GW_V050_HOST_TESTABLE_THERMAL")
+    t_end = therm_src.index("// END GW_V050_HOST_TESTABLE_THERMAL") + len("// END GW_V050_HOST_TESTABLE_THERMAL")
+    t_harness = tmp_path / "test_v050_thermal.cpp"
+    t_harness.write_text(
+        "#include <cassert>\n#include <climits>\n#include <cmath>\n#include <cstdint>\n#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#include <string>\n\n"
+        "enum class TemperatureType : int32_t { UNKNOWN = -1, CPU = 0, GPU = 1, BATTERY = 2, SKIN = 3, USB_PORT = 4, POWER_AMPLIFIER = 5 };\n"
+        "enum class ThrottlingSeverity : int32_t { NONE = 0, LIGHT = 1, MODERATE = 2, SEVERE = 3, CRITICAL = 4, EMERGENCY = 5, SHUTDOWN = 6 };\n\n"
+        + therm_src[t_start:t_end]
+        + "\n\nint main() {\n"
+        "    // Unit normalization: non-battery thermal_zone ABI is always millideg-C (freezing 120 mC -> 0.12 C, never SHUTDOWN)\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::CPU, 42500) - 42.5f) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::CPU, -5000) - (-5.0f)) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::CPU, 120) - 0.12f) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::SKIN, 120) - 0.12f) < 0.01f);\n"
+        "    assert(computeSeverity(TemperatureType::SKIN, normalizeThermalZoneTempC(TemperatureType::SKIN, 120)) == ThrottlingSeverity::NONE);\n"
+        "    // BATTERY zone: millideg-C (>=1500) and deci-deg-C (<1500), including cold 6.6-12.0 C and hot 100.0 C\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 42500) - 42.5f) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 8000) - 8.0f) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, -5000) - (-5.0f)) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 380) - 38.0f) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 455) - 45.5f) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 120) - 12.0f) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 80) - 8.0f) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 66) - 6.6f) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, -50) - (-5.0f)) < 0.01f);\n"
+        "    assert(std::fabs(normalizeThermalZoneTempC(TemperatureType::BATTERY, 1000) - 100.0f) < 0.01f);\n"
+        "    assert(computeSeverity(TemperatureType::BATTERY, normalizeThermalZoneTempC(TemperatureType::BATTERY, 80)) == ThrottlingSeverity::NONE);\n"
+        "    assert(computeSeverity(TemperatureType::BATTERY, normalizeThermalZoneTempC(TemperatureType::BATTERY, 120)) == ThrottlingSeverity::NONE);\n"
+        "    assert(computeSeverity(TemperatureType::BATTERY, normalizeThermalZoneTempC(TemperatureType::BATTERY, 1000)) == ThrottlingSeverity::SHUTDOWN);\n"
+        "    // UB safety on LONG_MIN\n"
+        "    assert(normalizeThermalZoneTempC(TemperatureType::BATTERY, LONG_MIN) < 0.0f);\n"
+        "    // Classification including Exynos W1000 zones + token boundary safety\n"
+        "    assert(classifyThermalZone(\"BIG\") == TemperatureType::CPU);\n"
+        "    assert(classifyThermalZone(\"LITTLE\") == TemperatureType::CPU);\n"
+        "    assert(classifyThermalZone(\"G3D\") == TemperatureType::GPU);\n"
+        "    assert(classifyThermalZone(\"battery\") == TemperatureType::BATTERY);\n"
+        "    assert(classifyThermalZone(\"blk_temp\") == TemperatureType::USB_PORT);\n"
+        "    assert(classifyThermalZone(\"wpc_coil\") == TemperatureType::USB_PORT);\n"
+        "    assert(classifyThermalZone(\"TZ_CP\") == TemperatureType::POWER_AMPLIFIER);\n"
+        "    assert(classifyThermalZone(\"PA_THERM\") == TemperatureType::POWER_AMPLIFIER);\n"
+        "    assert(classifyThermalZone(\"CAPACITOR\") == TemperatureType::SKIN);\n"
+        "    // Wide charging thermal relaxation with preserved hard safety shutdown ceilings\n"
+        "    assert(computeSeverity(TemperatureType::BATTERY, 45.9f) == ThrottlingSeverity::NONE);\n"
+        "    assert(computeSeverity(TemperatureType::BATTERY, 46.0f) == ThrottlingSeverity::LIGHT);\n"
+        "    assert(computeSeverity(TemperatureType::BATTERY, 50.0f) == ThrottlingSeverity::MODERATE);\n"
+        "    assert(computeSeverity(TemperatureType::BATTERY, 54.0f) == ThrottlingSeverity::SEVERE);\n"
+        "    assert(computeSeverity(TemperatureType::BATTERY, 62.0f) == ThrottlingSeverity::EMERGENCY);\n"
+        "    assert(computeSeverity(TemperatureType::BATTERY, 66.0f) == ThrottlingSeverity::SHUTDOWN);\n"
+        "    assert(computeSeverity(TemperatureType::USB_PORT, 47.5f) == ThrottlingSeverity::NONE);\n"
+        "    assert(computeSeverity(TemperatureType::USB_PORT, 68.0f) == ThrottlingSeverity::SHUTDOWN);\n"
+        "    assert(computeSeverity(TemperatureType::SKIN, 46.5f) == ThrottlingSeverity::NONE);\n"
+        "    assert(computeSeverity(TemperatureType::SKIN, 67.0f) == ThrottlingSeverity::SHUTDOWN);\n"
+        "    assert(computeSeverity(TemperatureType::CPU, 45.0f) == ThrottlingSeverity::NONE);\n"
+        "    assert(computeSeverity(TemperatureType::CPU, 86.0f) == ThrottlingSeverity::SEVERE);\n"
+        "    assert(computeSeverity(TemperatureType::CPU, 100.0f) == ThrottlingSeverity::SHUTDOWN);\n"
+        "    std::printf(\"[PASS] v0.5.0 thermal unit/classification/thresholds OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    t_exe = tmp_path / "test_v050_thermal"
+    rt = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(t_harness), "-o", str(t_exe)],
+                        capture_output=True, text=True)
+    assert rt.returncode == 0, f"v0.5.0 thermal test compile failed:\n{rt.stderr}"
+    assert "[PASS] v0.5.0 thermal unit/classification/thresholds OK" in subprocess.run([str(t_exe)], capture_output=True, text=True, check=True).stdout
+
+    # 2. Host C++17 unit test: health21_bridge_service ChargingThermalGovernor safety invariants,
+    #    hysteresis, coil-trip persistence across sensor loss, voltage floor, UeventPlugTracker dedup.
+    health_src = (BRIDGES_DIR / "health_bridge" / "health21_bridge_service.cpp").read_text(encoding="utf-8")
+    h_start = health_src.index("// BEGIN GW_A319_HOST_TESTABLE_TELEMETRY")
+    h_end = health_src.index("// END GW_A319_HOST_TESTABLE_TELEMETRY") + len("// END GW_A319_HOST_TESTABLE_TELEMETRY")
+    h_harness = tmp_path / "test_v050_health_gov.cpp"
+    h_harness.write_text(
+        "#include <algorithm>\n#include <cassert>\n#include <cerrno>\n#include <climits>\n"
+        "#include <cstdint>\n#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#include <string>\n\n"
+        + health_src[h_start:h_end]
+        + "\n\nint main() {\n"
+        "    // Charging limits normalization\n"
+        "    assert(normalizeChargingCurrentLimitUa(680, true) == 680000);\n"
+        "    assert(normalizeChargingCurrentLimitUa(0, true) == 680000);\n"
+        "    assert(normalizeChargingCurrentLimitUa(0, false) == 500000);\n"
+        "    assert(normalizeChargingCurrentLimitUa(520000, true) == 520000);\n"
+        "    assert(normalizeChargingVoltageLimitUv(4750) == 4750000);\n"
+        "    assert(normalizeChargingVoltageLimitUv(0) == 5000000);\n"
+        "    assert(normalizeChargingVoltageLimitUv(5000000) == 5000000);\n\n"
+        "    // UeventPlugTracker: routine steady-state wpc ONLINE=1 ticks must NOT trigger plugChange!\n"
+        "    UeventPlugTracker pt;\n"
+        "    const char wpcOn[] = \"ACTION=change\\0SUBSYSTEM=power_supply\\0POWER_SUPPLY_NAME=wpc\\0POWER_SUPPLY_ONLINE=1\\0\";\n"
+        "    const char wpcOff[] = \"ACTION=change\\0SUBSYSTEM=power_supply\\0POWER_SUPPLY_NAME=wpc\\0POWER_SUPPLY_ONLINE=0\\0\";\n"
+        "    const char battTick[] = \"ACTION=change\\0SUBSYSTEM=power_supply\\0POWER_SUPPLY_NAME=battery\\0POWER_SUPPLY_CAPACITY=80\\0\";\n"
+        "    assert(pt.observeUevent(wpcOn, sizeof(wpcOn) - 1u));    // first plug-in -> immediate\n"
+        "    assert(!pt.observeUevent(wpcOn, sizeof(wpcOn) - 1u));   // repeated wpc tick -> coalesce/dedup!\n"
+        "    assert(!pt.observeUevent(wpcOn, sizeof(wpcOn) - 1u));\n"
+        "    assert(!pt.observeUevent(battTick, sizeof(battTick) - 1u));\n"
+        "    assert(pt.observeUevent(wpcOff, sizeof(wpcOff) - 1u));  // unplug -> immediate\n"
+        "    assert(!pt.observeUevent(wpcOff, sizeof(wpcOff) - 1u)); // repeated off -> dedup\n\n"
+        "    // ChargingThermalGovernor: closed-loop [40.5 C, 47.0 C) relaxation + hard safety floors\n"
+        "    ChargingThermalGovernor gov;\n"
+        "    // Normal & cold charging: never engage, zero extra watchdog wakeups\n"
+        "    assert(!gov.evaluate({true, true, 380, true, 390, 4200}));\n"
+        "    assert(gov.effectivePollTimeoutMs(60000) == 60000);\n"
+        "    assert(!gov.evaluate({true, true, 100, true, 120, 4100})); // cold JEITA untouched\n"
+        "    assert(!gov.evaluate({true, true, -50, true, -20, 4100})); // sub-zero JEITA untouched\n"
+        "    // Enter relaxed Warm band [40.5 C, 47.0 C)\n"
+        "    assert(gov.evaluate({true, true, 405, true, 430, 4300}));\n"
+        "    assert(gov.effectivePollTimeoutMs(60000) == 10000); // 10s safety watchdog active\n"
+        "    assert(gov.evaluate({true, true, 469, true, 479, 4430}));\n"
+        "    // Lower hysteresis: stays active at 40.0 C, disengages below 39.5 C\n"
+        "    assert(gov.evaluate({true, true, 400, true, 410, 4300}));\n"
+        "    assert(!gov.evaluate({true, true, 394, true, 400, 4300}));\n"
+        "    assert(gov.effectivePollTimeoutMs(60000) == 60000);\n"
+        "    // Re-engage, then hit hard batt ceiling 47.0 C -> immediate disengage + cooldown hysteresis 45.0 C\n"
+        "    assert(gov.evaluate({true, true, 430, true, 440, 4350}));\n"
+        "    assert(!gov.evaluate({true, true, 470, true, 460, 4350}));\n"
+        "    assert(gov.thermalTripped && gov.battTripped && !gov.blkTripped);\n"
+        "    assert(!gov.evaluate({true, true, 460, true, 450, 4350})); // still cooling\n"
+        "    assert(!gov.evaluate({true, true, 451, true, 450, 4350})); // still cooling\n"
+        "    assert(gov.evaluate({true, true, 450, true, 450, 4350}));  // cooled <= 45.0 C -> re-engage\n"
+        "    // Hard coil/blk_temp ceiling 48.0 C -> losing blk_temp MUST NOT clear blkTripped latch!\n"
+        "    assert(!gov.evaluate({true, true, 430, true, 480, 4350}));\n"
+        "    assert(gov.blkTripped && gov.thermalTripped);\n"
+        "    assert(!gov.evaluate({true, true, 430, false, 0, 4350}));  // missing blk_temp keeps coil latch!\n"
+        "    assert(gov.blkTripped && gov.thermalTripped);\n"
+        "    assert(!gov.evaluate({true, true, 430, true, 465, 4350})); // still cooling > 46.0 C\n"
+        "    assert(gov.evaluate({true, true, 430, true, 460, 4350}));  // valid blk_temp <= 46.0 C clears latch\n"
+        "    assert(!gov.blkTripped && !gov.thermalTripped);\n"
+        "    // Missing blk_temp (when not coil-tripped) tightens battery cap to 46.0 C\n"
+        "    assert(gov.evaluate({true, true, 459, false, 0, 4350}));\n"
+        "    assert(!gov.evaluate({true, true, 460, false, 0, 4350}));\n"
+        "    // Unplug resets all trips cleanly\n"
+        "    assert(!gov.evaluate({false, true, 460, true, 470, 4350}));\n"
+        "    assert(!gov.thermalTripped && !gov.battTripped && !gov.blkTripped && !gov.relaxActive);\n"
+        "    // Fail-closed on OVP voltage >= 4480 mV, corrupt low voltage < 2500 mV, missing/corrupt temp\n"
+        "    assert(!gov.evaluate({true, true, 430, true, 430, 4480}));\n"
+        "    assert(!gov.evaluate({true, true, 430, true, 430, 0}));\n"
+        "    assert(!gov.evaluate({true, true, 430, true, 430, 1}));\n"
+        "    assert(!gov.evaluate({true, true, 430, true, 430, 2499}));\n"
+        "    assert(gov.evaluate({true, true, 430, true, 430, 2500}));\n"
+        "    assert(!gov.evaluate({true, false, 430, true, 430, 4200}));\n"
+        "    assert(!gov.evaluate({true, true, 950, true, 430, 4200}));\n"
+        "    assert(!gov.evaluate({true, true, 430, true, -300, 4200}));\n"
+        "    std::printf(\"[PASS] v0.5.0 ChargingThermalGovernor + UeventPlugTracker OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    h_exe = tmp_path / "test_v050_health_gov"
+    rh = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(h_harness), "-o", str(h_exe)],
+                        capture_output=True, text=True)
+    assert rh.returncode == 0, f"v0.5.0 health gov compile failed:\n{rh.stderr}"
+    assert "[PASS] v0.5.0 ChargingThermalGovernor + UeventPlugTracker OK" in subprocess.run([str(h_exe)], capture_output=True, text=True, check=True).stdout
+
+    # 3. Host C11 unit test: libbluetooth_shim.c display-off BLE adv downshift gating
+    bt_src = (PORT_DIR / "shims" / "libbluetooth_shim.c").read_text(encoding="utf-8")
+    b_start = bt_src.index("/* BEGIN GW_A319_HOST_TESTABLE_BLE_ADV_PROFILE */")
+    b_end = bt_src.index("/* END GW_A319_HOST_TESTABLE_BLE_ADV_PROFILE */") + len("/* END GW_A319_HOST_TESTABLE_BLE_ADV_PROFILE */")
+    b_harness = tmp_path / "test_v050_ble_downshift.c"
+    b_harness.write_text(
+        "#include <assert.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n\n"
+        + bt_src[b_start:b_end]
+        + "\n\nint main(void) {\n"
+        "    assert(gw_should_downshift_ble_adv_on_display_off(1, 3, 0, 1, 1, 0u) == 1);\n"
+        "    assert(gw_should_downshift_ble_adv_on_display_off(0, 3, 0, 1, 1, 0u) == 0); // display ON\n"
+        "    assert(gw_should_downshift_ble_adv_on_display_off(1, 3, 1, 1, 1, 0u) == 0); // already low-power\n"
+        "    assert(gw_should_downshift_ble_adv_on_display_off(1, -1, 0, 1, 1, 0u) == 0); // no active adv\n"
+        "    assert(gw_should_downshift_ble_adv_on_display_off(1, 3, 0, 1, 1, 1u) == 0); // peer connected\n"
+        "    printf(\"[PASS] v0.5.0 BLE display-off adv downshift OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    b_exe = tmp_path / "test_v050_ble_downshift"
+    rb = subprocess.run([gcc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(b_harness), "-o", str(b_exe)],
+                        capture_output=True, text=True)
+    assert rb.returncode == 0, f"v0.5.0 BLE downshift compile failed:\n{rb.stderr}"
+    assert "[PASS] v0.5.0 BLE display-off adv downshift OK" in subprocess.run([str(b_exe)], capture_output=True, text=True, check=True).stdout
+
+    # 4. Host C++17 unit test: sensors21_bridge_service mAfeReleasePending isolates to 60s after 6 failures
+    sens_src = (BRIDGES_DIR / "sensors_bridge" / "sensors21_bridge_service.cpp").read_text(encoding="utf-8")
+    s_start = sens_src.index("// BEGIN GW_V046_HOST_TESTABLE_HW_RECONCILER")
+    s_end = sens_src.index("// END GW_V046_HOST_TESTABLE_HW_RECONCILER") + len("// END GW_V046_HOST_TESTABLE_HW_RECONCILER")
+    s_harness = tmp_path / "test_v050_afe_iso.cpp"
+    s_harness.write_text(
+        "#include <algorithm>\n#include <cassert>\n#include <cstdint>\n#include <cstdio>\n#include <functional>\n#include <mutex>\n\n"
+        + sens_src[s_start:s_end]
+        + "\n\nint main() {\n"
+        "    constexpr int64_t kMs = 1000000LL;\n"
+        "    HardwareStateReconciler rec;\n"
+        "    rec.resetAllForReinit(); // sets mAfeReleasePending=true\n"
+        "    int64_t t = 1000 * kMs;\n"
+        "    const int64_t expected[] = {500 * kMs, 1000 * kMs, 2000 * kMs, 4000 * kMs, 8000 * kMs, 60000 * kMs, 60000 * kMs};\n"
+        "    for (int i = 0; i < 7; ++i) {\n"
+        "        assert(rec.reconcile(t, [] { return true; }, [](int32_t, bool) { return 0; },\n"
+        "                             [](bool) { return false; }, nullptr, nullptr) == HardwareStateReconciler::kErrAfeComm);\n"
+        "        int64_t w = rec.nextRetryWaitNs(t);\n"
+        "        assert(w == expected[i]);\n"
+        "        t += w;\n"
+        "    }\n"
+        "    // Recovery still clears mAfeReleasePending cleanly once DCC returns\n"
+        "    assert(rec.reconcile(t, [] { return true; }, [](int32_t, bool) { return 0; },\n"
+        "                         [](bool) { return true; }, nullptr, nullptr) == 0);\n"
+        "    assert(!rec.hasPending());\n"
+        "    std::printf(\"[PASS] v0.5.0 sensors AFE release 60s isolation OK\\n\");\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    s_exe = tmp_path / "test_v050_afe_iso"
+    rs = subprocess.run([gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(s_harness), "-o", str(s_exe)],
+                        capture_output=True, text=True)
+    assert rs.returncode == 0, f"v0.5.0 sensors AFE iso compile failed:\n{rs.stderr}"
+    assert "[PASS] v0.5.0 sensors AFE release 60s isolation OK" in subprocess.run([str(s_exe)], capture_output=True, text=True, check=True).stdout
+
+    # 5. Behavioral shell test: sync_vibrator_intensity boot_completed & write-failure gating
+    diag_path = OVERLAY_DIR / "gw_oww251_diag.sh"
+    assert subprocess.run(["sh", "-n", str(diag_path)], capture_output=True, text=True).returncode == 0
+    diag_txt = diag_path.read_text(encoding="utf-8")
+    vib_start = diag_txt.index("sync_vibrator_intensity() {")
+    vib_end = diag_txt.index("\nmirror_crashes_to_cache()", vib_start)
+    vib_fn = diag_txt[vib_start:vib_end].replace("/system/bin/cmd", "mock_cmd")
+    vib_test_sh = tmp_path / "test_vib.sh"
+    vib_flag = tmp_path / "vib_done"
+    vib_log = tmp_path / "cmd_calls.log"
+    vib_test_sh.write_text(
+        f"#!/bin/sh\n"
+        f"VIB_DONE_FLAG='{vib_flag}'\n"
+        f"LAST_VIB_LEVEL=''\n"
+        f"getprop() {{ echo \"${{MOCK_BOOT:-0}}\"; }}\n"
+        f"mock_cmd() {{\n"
+        f"  echo \"$*\" >> '{vib_log}'\n"
+        f"  if [ \"$2\" = \"get\" ]; then\n"
+        f"    [ \"${{MOCK_GET_FAIL:-0}}\" = \"1\" ] && return 1\n"
+        f"    echo \"${{MOCK_VAL:-}}\"; return 0\n"
+        f"  fi\n"
+        f"  [ \"${{MOCK_PUT_FAIL:-0}}\" = \"1\" ] && return 1\n"
+        f"  return 0\n"
+        f"}}\n"
+        f"{vib_fn}\n"
+        f"# Case A: before boot_completed=1 -> must fail and NOT touch VIB_DONE_FLAG or set LAST_VIB_LEVEL\n"
+        f"MOCK_BOOT=0; sync_vibrator_intensity && exit 10\n"
+        f"[ ! -f \"$VIB_DONE_FLAG\" ] || exit 11\n"
+        f"[ -z \"$LAST_VIB_LEVEL\" ] || exit 12\n"
+        f"# Case B: boot_completed=1 but settings put fails -> must fail and NOT touch VIB_DONE_FLAG\n"
+        f"MOCK_BOOT=1; MOCK_PUT_FAIL=1; sync_vibrator_intensity && exit 13\n"
+        f"[ ! -f \"$VIB_DONE_FLAG\" ] || exit 14\n"
+        f"[ -z \"$LAST_VIB_LEVEL\" ] || exit 15\n"
+        f"# Case C: boot_completed=1 and settings put succeeds -> writes settings & sets flag/cache\n"
+        f"MOCK_PUT_FAIL=0; MOCK_VAL=''; sync_vibrator_intensity || exit 16\n"
+        f"[ -f \"$VIB_DONE_FLAG\" ] || exit 17\n"
+        f"[ \"$LAST_VIB_LEVEL\" = \"_unset\" ] || exit 18\n"
+        f"echo '[PASS] v0.5.0 sync_vibrator_intensity gating OK'\n",
+        encoding="utf-8",
+    )
+    rvib = subprocess.run(["sh", str(vib_test_sh)], capture_output=True, text=True)
+    assert rvib.returncode == 0, f"sync_vibrator_intensity behavioral test failed (rc={rvib.returncode}): {rvib.stderr}"
+    assert "[PASS] v0.5.0 sync_vibrator_intensity gating OK" in rvib.stdout
+    assert "put system haptic_feedback_enabled 1" in vib_log.read_text(encoding="utf-8")
+
+    # 6. Static & safety invariants across RC, preadapt config, diag script, SELinux, and HAL bridges
+    x3_dir = REPO_ROOT / "porting" / "oppo-watch-x3-cn"
+    rc_x3 = (x3_dir / "overlay_files" / "gw_oww261_port_a318.rc").read_text(encoding="utf-8")
+    for req in (
+        "service common_dcs /system/bin/true",
+        "service bsp_kevent /system/bin/true",
+        "service iorapd /system/bin/true",
+        "chown system system /sys/class/power_supply/battery/batt_swelling_control",
+        "write /sys/class/power_supply/battery/batt_swelling_control 0",
+    ):
+        assert req in rc_x3, f"Missing {req} in gw_oww261_port_a318.rc"
+    assert "write /sys/class/power_supply/battery/batt_swelling_control 1" not in rc_x3, (
+        "RC must NEVER statically write batt_swelling_control 1; only closed-loop governor may toggle it"
+    )
+    assert not any(line.startswith("usb.config") for line in rc_x3.splitlines()), (
+        "Corrupted tail line in gw_oww261_port_a318.rc"
+    )
+
+    cfg_x3 = json.loads((x3_dir / "preadapt_config_a318.json").read_text(encoding="utf-8"))
+    for pfile in ("system/etc/prop.default", "system/build.prop"):
+        assert cfg_x3["partitions"]["system"]["prop_patches"][pfile]["set_keys"]["ro.iorapd.enable"] == "false"
+    sext_del = cfg_x3["partitions"]["system_ext"]["delete_paths"]
+    assert "etc/init/common_dcs.rc" in sext_del and "etc/init/self_init_bsp_kevent.rc" in sext_del
+
+    for marker in (
+        "cmd settings put system enable_temp 0",
+        "cmd settings put system mcu_monitor_enable 0",
+        'thermal_ok=1',
+        "OOBE_DONE_FLAG=",
+        "VIB_DONE_FLAG=",
+        "LAST_VIB_LEVEL=",
+        "iw dev wlan0 set power_save on",
+    ):
+        assert marker in diag_txt, f"Missing {marker} in gw_oww251_diag.sh"
+
+    nfc_src = (BRIDGES_DIR / "nfc_bridge" / "nfc12_bridge_service.cpp").read_text(encoding="utf-8")
+    close_blk = nfc_src[nfc_src.index("NfcStatus closeCommon("):nfc_src.index("NfcStatus simpleVoidCall(")]
+    assert "getExistingAidlNfc()" in close_blk and "getAidlNfc()" not in close_blk
+    ex_blk = nfc_src[nfc_src.index("AIBinder* getExistingAidlNfc()"):nfc_src.index("AIBinder* getAidlNfc()")]
+    assert "AServiceManager_checkService(kAidlNfcInstance)" in ex_blk
+    assert "property_set(" not in ex_blk and "ensureNfcPvddReady(" not in ex_blk
+
+    wifi_src = (BRIDGES_DIR / "wifi_bridge" / "wifi14_bridge_service.cpp").read_text(encoding="utf-8")
+    ll_blk = wifi_src[
+        wifi_src.index("Return<void> enableLinkLayerStatsCollection("):wifi_src.index("Return<void> getLinkLayerStats(")
+    ]
+    assert "STA_TX_ENABLE_LL_STATS" not in ll_blk and "okStatus()" in ll_blk
+
+    comp_src = (BRIDGES_DIR / "composer_drm_bridge" / "composer_drm_bridge.cpp").read_text(encoding="utf-8")
+    assert "mCachedMaxBacklight" in comp_src and "mLastWrittenDisplayState" in comp_src and "mFallbackLock" in comp_src
+    assert "kDmaBufFailThreshold" in comp_src and "kCpuFallbackRetryFrames" in comp_src
+    poff_blk = comp_src[comp_src.index("bool setPowerOff()"):comp_src.index("bool setPowerOn(")]
+    assert poff_blk.index("if (alreadyRequested && mPowerOffConfirmed) return true;") < poff_blk.rindex("writeDisplayStateSideEffects(false);")
+
+    dcc_src = (BRIDGES_DIR / "dcc_stub" / "dccservice_stub.cpp").read_text(encoding="utf-8")
+    assert "notifyBtShimDisplayState(true);" in dcc_src
+    pre_oobe_blk = dcc_src[dcc_src.index("DisplayOffWatcher preOobeDispWatch;"):dcc_src.index("OOBE watchdog: user_setup_complete=1")]
+    assert pre_oobe_blk.index("preOobeDispWatch.ensureWatch();") < pre_oobe_blk.index("if (!isDisplayOffGuardActive()) continue;")
+    assert "lastMonitorMs" in dcc_src
+    assert "stStep.requested = wantStepCounter;" in dcc_src
+    assert "'G', 'W', 'D', 'P'" in dcc_src and "(uint8_t)'G'" in bt_src and "(uint8_t)'P'" in bt_src
+    assert "resetSwellingControlAsyncSafe();" in health_src
+    assert "pipe2(gShutdownPipeFd" in health_src and "gShutdownSignal" in health_src
+    assert "std::signal(SIGTERM, onTerminationSignal);" in health_src
+    assert "watcher.hasWatch()" in sens_src and "pollTimeoutMs = watchLive ? -1 : 5000" in sens_src
+    assert "mDisplayOffCached" in sens_src and "mDisplayStateDirty" in sens_src
+    bezel_src = (BRIDGES_DIR / "bezel_daemon" / "gw_bezel_daemon.cpp").read_text(encoding="utf-8")
+    assert "IN_Q_OVERFLOW" in bezel_src
+    se_src = SELINUX_SCRIPT.read_text(encoding="utf-8")
+    assert "(allow gw_oww251_bridge sysfs_thermal (file (read open getattr)))" in se_src
+    assert "(allow gw_oww251_bridge sysfs_thermal (file (read write" not in se_src
+
+
+
+
+
+def test_x3_v050_density_and_provider(tmp_path: Path) -> None:
+    import subprocess
+
+    x3 = PORT_DIR.parent / "oppo-watch-x3-cn"
+    product = json.loads((x3 / "preadapt_config_a318.json").read_text())["partitions"]["product"]
+    assert any(f["path"] == "app/webview/webview.apk" for f in product["add_files"])
+    assert {"app/webview/oat", "app/webview/lib"} <= set(product["delete_paths"])
+    diag = (PORT_DIR / "overlay_files/gw_oww251_diag.sh").read_text()
+    fn = diag[diag.index("migrate_x3_density() {"):diag.index("configure_x3_tools() {")]
+    script = fn.replace("/system/bin/cmd", "mock_cmd") + """
+mock_cmd() {
+    case "$1 $2" in
+        "settings get") cat done 2>/dev/null || echo null ;;
+        "settings put") echo "$5" > done ;;
+        "window density")
+            if [ -n "$3" ]; then
+                [ "$fail" != 1 ] || return 1
+                override="$3"
+            else
+                echo "Physical density: $physical"
+                if [ -n "$override" ]; then echo "Override density: $override"; fi
+            fi ;;
+    esac
+}
+set -e
+physical=340
+fail=1
+if migrate_x3_density; then exit 1; fi
+test ! -e done
+fail=0
+migrate_x3_density
+test "$override" = 320
+override=340
+migrate_x3_density
+test "$override" = 340
+rm done
+override=300
+migrate_x3_density
+test "$override" = 300
+rm done
+physical=320
+override=340
+migrate_x3_density
+test "$override" = 320
+"""
+    subprocess.run(["sh", "-c", script], cwd=tmp_path, check=True)

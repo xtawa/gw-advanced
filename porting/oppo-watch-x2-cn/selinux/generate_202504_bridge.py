@@ -428,6 +428,12 @@ def generate_bridge(
             lines.append(f"(allow gw_oww251_bridge {sysfs_t} (dir (search read open getattr)))")
             lines.append(f"(allow gw_oww251_bridge {sysfs_t} (file (read write open getattr)))")
             lines.append(f"(allow gw_oww251_bridge {sysfs_t} (lnk_file (read getattr)))")
+    # Read-only access to /sys/class/thermal/thermal_zone* (sysfs_thermal) for oww_thermal_bridge
+    # (never grant write so kernel thermal trips cannot be modified by userspace bridges).
+    if "sysfs_thermal" in all_known_types:
+        lines.append("(allow gw_oww251_bridge sysfs_thermal (dir (search read open getattr)))")
+        lines.append("(allow gw_oww251_bridge sysfs_thermal (file (read open getattr)))")
+        lines.append("(allow gw_oww251_bridge sysfs_thermal (lnk_file (read getattr)))")
     # Minimal Enforcing cpuset access for composer_drm_bridge screen-off LITTLE core capping & restore.
     for cg_t in ("cgroup", "cgroup_v2"):
         if cg_t in all_known_types:

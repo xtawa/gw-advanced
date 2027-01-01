@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reproducible China OPPO Watch X3 (OWW261_11_A.318, project 25901, ColorOS 17.0.0 Watch 8.0)
-# -> SM-L705F Stage-2 EROFS DSU Bundle Builder (v0.4.8)
+# -> SM-L705F Stage-2 EROFS DSU Bundle Builder (v0.5.0)
 #
 # Reuses all shared Android 11 ARM32 HAL bridges, shims, SELinux bridge generator, and
 # companion Watch* apps from ../oppo-watch-x2-cn/ while applying X3-specific identity props
@@ -13,10 +13,10 @@
 #     (--oww-parts /path/to/oww261_a318/parts | --oww-zip /path/to/OWW261_11_OTA_3180_all_*.zip) \
 #     --vendor-selinux  /path/to/l705f/vendor/etc/selinux \
 #     --odm-selinux     /path/to/l705f/odm/etc/selinux \
-#     --out-dir         /path/to/dsu_out_oww261_a318_v0.4.8 \
+#     --out-dir         /path/to/dsu_out_oww261_a318_v0.5.0 \
 #     [--vendor-root    /path/to/l705f/vendor/root] \
 #     [--aosp-src       /home/antigravity/twrp_build/src] \
-#     [--work-dir       /path/to/build_oww261_v0.4.8] \
+#     [--work-dir       /path/to/build_oww261_v0.5.0] \
 #     [--erofs-bin-dir  /path/to/erofs-utils-1.8.9/bin] \
 #     [--aosp-bt-lib    /path/to/libbluetooth_aosp11.so] \
 #     [--bakasu-apk     /path/to/BakaSU-Wear.apk] \
@@ -108,7 +108,7 @@ if echo "${MKFS_VER:-}" | grep -qE '^1\.[0-7](\.|$)'; then
     exit 1
 fi
 
-[ -n "$WORK_DIR" ] || WORK_DIR="${OUT_DIR}/../build_oww261_v0.4.8"
+[ -n "$WORK_DIR" ] || WORK_DIR="${OUT_DIR}/../build_oww261_v0.5.0"
 BRIDGES_DIR="${WORK_DIR}/bridges"
 SELINUX_SRC="${WORK_DIR}/selinux_src"
 SELINUX_OUT="${WORK_DIR}/selinux"
@@ -290,6 +290,9 @@ echo "[PASS] Staged MTManager.apk (sha256=${GOT_MT_SHA:0:16}...)"
 # PackageManager from replacing the old tool APKs with data intact.
 if [ -z "${WATCH_TOOLS_KEYSTORE:-}" ]; then
     WATCH_TOOLS_KEYSTORE="${WORK_DIR}/watchback.jks"
+    if [ ! -f "$WATCH_TOOLS_KEYSTORE" ] && [ -f "${WORK_DIR}/../build_oww261_v0.4.8/watchback.jks" ]; then
+        WATCH_TOOLS_KEYSTORE="${WORK_DIR}/../build_oww261_v0.4.8/watchback.jks"
+    fi
     if [ ! -f "$WATCH_TOOLS_KEYSTORE" ] && [ -f "${WORK_DIR}/../build_oww261_v0.4.7/watchback.jks" ]; then
         WATCH_TOOLS_KEYSTORE="${WORK_DIR}/../build_oww261_v0.4.7/watchback.jks"
     fi
@@ -340,6 +343,9 @@ stage_source_apk "$WATCH_MINIMAL_APK"     "WatchMinimalMode.apk" "watch_minimal_
 
 python3 "$SCRIPT_DIR/stage_nfc_card.py" "${TOOLS_STAGE_DIR}/NfcCardEmulator.apk" \
     --source "$NFC_CARD_APK"
+if [ "${X3_KEEP_STOCK_WEBVIEW:-0}" != 1 ]; then
+    python3 "$SCRIPT_DIR/stage_webview.py" "${TOOLS_STAGE_DIR}/webview.apk"
+fi
 
 # Auto-discover optional clean AOSP 11 ARM32 libnfc_nci_jni.so override
 if [ -z "$AOSP_NFC_JNI" ] && [ -n "$AOSP_BT_LIB" ]; then
@@ -629,6 +635,10 @@ python3 - "$SCRIPT_DIR/preadapt_config_a318.json" "$RESOLVED_CFG" "$SCRIPT_DIR" 
 import json, os, sys
 src_cfg, dst_cfg, script_dir, x2_dir, bridges_dir, selinux_dir, aosp_nfc_jni, aosp_nfc_apk = sys.argv[1:9]
 cfg = json.load(open(src_cfg, "r", encoding="utf-8"))
+if os.environ.get("X3_KEEP_STOCK_WEBVIEW") == "1":
+    product = cfg["partitions"]["product"]
+    product["add_files"] = [f for f in product["add_files"] if f["path"] != "app/webview/webview.apk"]
+    product["delete_paths"] = [p for p in product["delete_paths"] if not p.startswith("app/webview/")]
 for part in cfg["partitions"].values():
     for f in part.get("add_files", []):
         s = f["source"]
@@ -807,7 +817,7 @@ fi
     cat > MANIFEST.env <<EOF
 DONOR=oppo-watch-x3-cn-oww261-11-a.318
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=oww261-a318-stage2-v0.4.8
+VERSION=oww261-a318-stage2-v0.5.0
 MILESTONE=STAGE2_COLOROS17_OWW261_A318_V048_AFE_RESYNC_BACKEND_RETRY
 STATUS=STAGE2_OWW261_A318_V048_BUILT
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-fec2-rsa4096

@@ -41,7 +41,7 @@ def tool(name):
 def check_badging(info):
     if not re.search(r"^package: name='" + re.escape(PACKAGE) + "'", info, re.M):
         raise ValueError("Wrong NFC app package")
-    sdk = re.search(r"^sdkVersion:'([^']+)'", info, re.M)
+    sdk = re.search(r"^(?:sdkVersion|minSdkVersion):'([^']+)'", info, re.M)
     if not sdk or int(sdk[1]) > 30:
         raise ValueError("APK needs a different Android version")
     abi = re.search(r"^native-code:(.*)$", info, re.M)

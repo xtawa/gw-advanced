@@ -932,8 +932,8 @@
             "ro.config.media_vol_default": "11",
             "ro.gw_port.donor": "oppo-watch-x3-cn-oww261-11-a.318",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
-            "ro.gw_port.version": "oww261-a318-stage2-v0.4.8",
-            "ro.gw_port.patch": "v0.4.8",
+            "ro.gw_port.version": "oww261-a318-stage2-v0.5.0",
+            "ro.gw_port.patch": "v0.5.0",
             "sys.build.display.full_id": "OWW261_11_A.318_261019",
             "ro.build.fingerprint": "OPPO/OWW261/OWW261:11/RKQ1.220916.001.11_A.318.261019124757/01:user/release-keys",
             "ro.bootimage.build.fingerprint": "OPPO/OWW261/OWW261:11/RKQ1.220916.001.11_A.318.261019124757/01:user/release-keys",
@@ -954,7 +954,8 @@
             "wifi.supplicant_scan_interval": "180",
             "vendor.perf.iop_v3.enable": "false",
             "ro.vendor.qti.sys.fw.use_trim_settings": "false",
-            "persist.sys.oplus.StatsUpload": "false"
+            "persist.sys.oplus.StatsUpload": "false",
+            "ro.iorapd.enable": "false"
           }
         },
         "system/build.prop": {
@@ -1053,8 +1054,8 @@
             "persist.sys.usb.config": "adb",
             "ro.gw_port.donor": "oppo-watch-x3-cn-oww261-11-a.318",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
-            "ro.gw_port.version": "oww261-a318-stage2-v0.4.8",
-            "ro.gw_port.patch": "v0.4.8",
+            "ro.gw_port.version": "oww261-a318-stage2-v0.5.0",
+            "ro.gw_port.patch": "v0.5.0",
             "sys.build.display.full_id": "OWW261_11_A.318_261019",
             "ro.build.fingerprint": "OPPO/OWW261/OWW261:11/RKQ1.220916.001.11_A.318.261019124757/01:user/release-keys",
             "ro.bootimage.build.fingerprint": "OPPO/OWW261/OWW261:11/RKQ1.220916.001.11_A.318.261019124757/01:user/release-keys",
@@ -1075,7 +1076,8 @@
             "wifi.supplicant_scan_interval": "180",
             "vendor.perf.iop_v3.enable": "false",
             "ro.vendor.qti.sys.fw.use_trim_settings": "false",
-            "persist.sys.oplus.StatsUpload": "false"
+            "persist.sys.oplus.StatsUpload": "false",
+            "ro.iorapd.enable": "false"
           }
         }
       }
@@ -1085,6 +1087,8 @@
       "delete_paths": [
         "etc/init/init.qti.bt.logger.rc",
         "etc/init/perfservice.rc",
+        "etc/init/common_dcs.rc",
+        "etc/init/self_init_bsp_kevent.rc",
         "priv-app/qcrilmsgtunnel",
         "app/QtiTelephonyService"
       ],
@@ -1116,7 +1120,7 @@
           "set_keys": {
             "ro.product.system_ext.device": "projectx2ul",
             "ro.adb.secure": "0",
-            "ro.gw_port.version": "oww261-a318-stage2-v0.4.8"
+            "ro.gw_port.version": "oww261-a318-stage2-v0.5.0"
           }
         }
       }
@@ -1125,10 +1129,21 @@
       "label": "product",
       "delete_paths": [
         "etc/init/init.qti.display.rc",
-        "bin/init.qti.display.sh"
+        "bin/init.qti.display.sh",
+        "app/webview/oat",
+        "app/webview/lib"
       ],
       "add_dirs": [],
-      "add_files": [],
+      "add_files": [
+        {
+          "path": "app/webview/webview.apk",
+          "source": "@BUILD_BRIDGES_DIR@/tools/webview.apk",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        }
+      ],
       "prop_patches": {
         "build.prop": {
           "remove_keys": [],
@@ -1141,7 +1156,7 @@
             "persist.bluetooth.a2dp_offload.disabled": "true",
             "persist.bluetooth.bluetooth_audio_hal.disabled": "true",
             "sys.use_memfd": "true",
-            "ro.gw_port.version": "oww261-a318-stage2-v0.4.8"
+            "ro.gw_port.version": "oww261-a318-stage2-v0.5.0"
           }
         }
       }

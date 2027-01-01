@@ -1006,6 +1006,7 @@ public:
 
     int readMaxBacklight() const {
         if (mSelfTestMock) return 599;
+        if (mCachedMaxBacklight > 0) return mCachedMaxBacklight;
         static const char* kMaxPaths[] = {
             "/sys/class/backlight/panel/max_brightness",
             "/sys/class/backlight/panel0-backlight/max_brightness",
@@ -1014,7 +1015,10 @@ public:
             std::ifstream ifs(p);
             if (ifs) {
                 int val = 0;
-                if (ifs >> val && val > 0) return val;
+                if (ifs >> val && val > 0) {
+                    mCachedMaxBacklight = val;
+                    return val;
+                }
             }
         }
         return 599; /* SM-L705F SDC_408034 default max_brightness */
@@ -1140,15 +1144,25 @@ public:
 
     void writeDisplayStateSideEffects(bool displayOn) {
         if (mSelfTestMock) return;
-        {
-            std::ofstream guard("/dev/.oww251_display_off", std::ios::trunc);
-            if (guard) guard << (displayOn ? "0\n" : "1\n");
-        }
-        {
-            /* Inform Samsung sec-battery driver of real LCD state so screen-on
-             * wireless charging current throttle lifts immediately on screen off. */
-            std::ofstream lcd("/sys/class/power_supply/battery/lcd");
-            if (lcd) lcd << (displayOn ? "1" : "0");
+        const int want = displayOn ? 1 : 0;
+        if (mLastWrittenDisplayState != want) {
+            bool guardOk = false;
+            {
+                std::ofstream guard("/dev/.oww251_display_off", std::ios::trunc);
+                if (guard) {
+                    guard << (displayOn ? "0\n" : "1\n");
+                    guard.flush();
+                    guardOk = guard.good();
+                }
+            }
+            {
+                /* Inform Samsung sec-battery driver of real LCD state (harmless on BZF4). */
+                std::ofstream lcd("/sys/class/power_supply/battery/lcd");
+                if (lcd) lcd << (displayOn ? "1" : "0");
+            }
+            if (guardOk) {
+                mLastWrittenDisplayState = want;
+            }
         }
         /* Do NOT write /sys/class/sec/tsp/input/enabled here: Samsung exynos-drm's
          * kernel panel notifier already suspends/resumes ZTM730 on CRTC blank/unblank,
@@ -1169,13 +1183,14 @@ public:
     bool setPowerOff() {
         std::lock_guard<std::mutex> lock(mLock);
         const bool alreadyRequested = mDisplayOff.exchange(true, std::memory_order_acq_rel);
-        writeDisplayStateSideEffects(false);
         if (!mSelfTestMock && mFd < 0) {
+            writeDisplayStateSideEffects(false);
             mPowerOffConfirmed = false;
             ALOGW("Display OFF unavailable: no DRM fd");
             return false;
         }
         if (alreadyRequested && mPowerOffConfirmed) return true;
+        writeDisplayStateSideEffects(false);
         if (!alreadyRequested && !mBacklightTargets.dozing) {
             const int curBl = readBacklight();
             if (curBl > 0 && mBacklightTargets.active > 0) mBacklightTargets.normal = curBl;
@@ -1688,6 +1703,8 @@ private:
     PrimeFbCache mPrevPrime;
     AIBinder* mPowerHalBinder = nullptr;
     int mPowerHalLastInteractive = -1;
+    int mLastWrittenDisplayState = -1;
+    mutable int mCachedMaxBacklight = 0;
     CpuPowerProfileController mCpuProfile;
 };
 
@@ -2289,7 +2306,10 @@ public:
     uint64_t presentedFrames() const { return mPresentedFrames.load(); }
     uint64_t failedFrames() const { return mFailedFrames.load(); }
     uint32_t lastStrideBytes() const { return mLastStrideBytes.load(); }
-    bool usingCpuFallback() const { return mForceCpuFallback; }
+    bool usingCpuFallback() const {
+        std::lock_guard<std::mutex> lk(mFallbackLock);
+        return mForceCpuFallback;
+    }
 
 private:
     using CommandQueue = MessageQueue<uint32_t, kSynchronizedReadWrite>;
@@ -2454,15 +2474,46 @@ private:
         }
         mLastStrideBytes.store(stride_bytes);
 
-        /* 1. Try direct zero-copy Exynos DRM PRIME scanout with exact aligned pitch */
-        if (!mForceCpuFallback && mDrm->presentDmaBuf(h->data[0], w, ht, stride_bytes)) {
-            releaseImported();
-            uint64_t n = mPresentedFrames.fetch_add(1) + 1;
-            if (n <= 3 || (n % 300) == 0) {
-                ALOGI("Presented frame #%llu via PRIME zero-copy (slot=%d stride=%u)",
-                      static_cast<unsigned long long>(n), slot_idx, stride_bytes);
+        /* 1. Try direct zero-copy Exynos DRM PRIME scanout with exact aligned pitch.
+         * Never latch CPU fallback permanently on a single transient modeset-race error:
+         * require 3 consecutive PRIME failures to engage CPU fallback, and re-probe PRIME
+         * periodically (every 180 frames) and on every display wake. */
+        bool tryPrime = false;
+        {
+            std::lock_guard<std::mutex> flk(mFallbackLock);
+            tryPrime = !mForceCpuFallback || (mCpuFallbackFrames >= kCpuFallbackRetryFrames);
+        }
+        if (tryPrime) {
+            if (mDrm->presentDmaBuf(h->data[0], w, ht, stride_bytes)) {
+                bool wasFallback = false;
+                uint32_t prevFallbackFrames = 0u;
+                {
+                    std::lock_guard<std::mutex> flk(mFallbackLock);
+                    wasFallback = mForceCpuFallback;
+                    prevFallbackFrames = mCpuFallbackFrames;
+                    mForceCpuFallback = false;
+                    mConsecDmaBufFails = 0u;
+                    mCpuFallbackFrames = 0u;
+                }
+                if (wasFallback) {
+                    ALOGI("Recovered PRIME zero-copy scanout after %u CPU fallback frames", prevFallbackFrames);
+                }
+                releaseImported();
+                uint64_t n = mPresentedFrames.fetch_add(1) + 1;
+                if (n <= 3 || (n % 300) == 0) {
+                    ALOGI("Presented frame #%llu via PRIME zero-copy (slot=%d stride=%u)",
+                          static_cast<unsigned long long>(n), slot_idx, stride_bytes);
+                }
+                return true;
             }
-            return true;
+            {
+                std::lock_guard<std::mutex> flk(mFallbackLock);
+                if (mForceCpuFallback) {
+                    mCpuFallbackFrames = 0u;
+                } else {
+                    ++mConsecDmaBufFails;
+                }
+            }
         }
 
         /* 2. Automatic fallback: lock via SM-L705F passthrough IMapper@4.0 -> copy to dumb FB */
@@ -2496,11 +2547,21 @@ private:
             }
             releaseImported();
             if (presented) {
-                mForceCpuFallback = true;
+                uint32_t consecFails = 0u;
+                {
+                    std::lock_guard<std::mutex> flk(mFallbackLock);
+                    if (mConsecDmaBufFails >= kDmaBufFailThreshold) {
+                        mForceCpuFallback = true;
+                    }
+                    if (mForceCpuFallback) {
+                        ++mCpuFallbackFrames;
+                    }
+                    consecFails = mConsecDmaBufFails;
+                }
                 uint64_t n = mPresentedFrames.fetch_add(1) + 1;
                 if (n <= 3 || (n % 300) == 0) {
-                    ALOGI("Presented frame #%llu via CPU dumb-FB fallback (slot=%d stride=%u)",
-                          static_cast<unsigned long long>(n), slot_idx, stride_bytes);
+                    ALOGI("Presented frame #%llu via CPU dumb-FB fallback (slot=%d stride=%u consecFails=%u)",
+                          static_cast<unsigned long long>(n), slot_idx, stride_bytes, consecFails);
                 }
                 return true;
             }
@@ -2655,6 +2716,12 @@ private:
             return mDrm->setPowerOff() ? Error::NONE : Error::NO_RESOURCES;
         }
         const bool ok = mDrm->setPowerOn(false);
+        if (ok) {
+            std::lock_guard<std::mutex> flk(mFallbackLock);
+            mForceCpuFallback = false;
+            mConsecDmaBufFails = 0u;
+            mCpuFallbackFrames = 0u;
+        }
         mVsyncPump.setDisplayActive(ok && !mDrm->isDisplayOff());
         return ok ? Error::NONE : Error::NO_RESOURCES;
     }
@@ -2693,7 +2760,12 @@ private:
     int mCurrentAcquireFence = -1;
     Display mSelectedDisplay = kPrimaryDisplay;
     Layer mSelectedLayer = 0;
+    static constexpr uint32_t kDmaBufFailThreshold = 3u;
+    static constexpr uint32_t kCpuFallbackRetryFrames = 180u;
+    mutable std::mutex mFallbackLock;
     bool mForceCpuFallback = false;
+    uint32_t mConsecDmaBufFails = 0u;
+    uint32_t mCpuFallbackFrames = 0u;
     std::atomic<uint64_t> mPresentedFrames{0};
     std::atomic<uint64_t> mFailedFrames{0};
     std::atomic<uint32_t> mLastStrideBytes{0};
