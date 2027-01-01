@@ -9083,3 +9083,90 @@ int main(void) {
             capture_output=True, text=True,
         )
         assert res.returncode == 0, f"secilc failed:\n{res.stderr}\n{res.stdout}"
+
+
+def test_v053_builtin_pairing_full_chain_log_recorder(tmp_path):
+    """Verify built-in automatic full-chain pairing log recorder script, high-retention
+    budget math, ROM/diag/bundle wiring, pure LF line endings, and sh syntax (when available)."""
+    import json, shutil, subprocess
+
+    pair_sh_path = PORT_DIR / "scripts" / "gw_pair_log_recorder.sh"
+    assert pair_sh_path.is_file(), "Missing gw_pair_log_recorder.sh"
+    raw_bytes = pair_sh_path.read_bytes()
+    assert b"\r" not in raw_bytes, "gw_pair_log_recorder.sh must use LF-only line endings for Android mksh"
+    pair_src = raw_bytes.decode("utf-8")
+    assert pair_src.startswith("#!/system/bin/sh\n")
+
+    # 1. Full pairing pipeline coverage + generous retention defaults + safe controls
+    for required in (
+        "MAX_SESSIONS=6",
+        "MAX_TOTAL_KB=524288",
+        "FULL_SEG_KB=16384",
+        "FULL_SEG_CNT=12",
+        "PAIR_SEG_KB=8192",
+        "PAIR_SEG_CNT=8",
+        "gw_bt_shim",
+        "dccservice_stub",
+        "HeyAccessory",
+        "HeyOobe",
+        "HeyDeviceCompanion",
+        "0000bb15",
+        "0000aa15",
+        "a49ebb15",
+        "a49eaa15",
+        "DM_WORK_MODE",
+        "BondStateMachine",
+        "persist.sys.oaflog.enable true",
+        "persist.bluetooth.btsnooplogmode",
+        "btsnoop_hci.log",
+        "bt_config.conf",
+        "accessory.db",
+        "dumpsys bluetooth_manager",
+        "choose_pair_log_budget",
+        "prune_old_sessions",
+        "pack_logs",
+    ):
+        assert required in pair_src, f"Missing {required!r} in gw_pair_log_recorder.sh"
+
+    # 2. X3 preadapt_config_a318.json, gw_oww251_diag.sh, and build_dsu_bundle_a318.sh wiring
+    x3_cfg = json.loads((PORT_DIR.parent / "oppo-watch-x3-cn" / "preadapt_config_a318.json").read_text(encoding="utf-8"))
+    sys_files = {f["path"]: f for f in x3_cfg["partitions"]["system"]["add_files"]}
+    assert "system/bin/gw_pair_log_recorder.sh" in sys_files
+    entry = sys_files["system/bin/gw_pair_log_recorder.sh"]
+    assert entry["source"] == "@X2_SHARED_DIR@/scripts/gw_pair_log_recorder.sh"
+    assert entry["mode"] == "0755" and entry["uid"] == 0 and entry["gid"] == 2000
+    assert entry["selinux"] == "u:object_r:gw_oww251_bridge_exec:s0"
+
+    diag_src = (OVERLAY_DIR / "gw_oww251_diag.sh").read_text(encoding="utf-8")
+    assert "/system/bin/gw_pair_log_recorder.sh --auto" in diag_src
+    assert "/sdcard/gw_pair_log_recorder.sh" in diag_src
+
+    build_a318 = (PORT_DIR.parent / "oppo-watch-x3-cn" / "build_dsu_bundle_a318.sh").read_text(encoding="utf-8")
+    assert "scripts/gw_pair_log_recorder.sh" in build_a318
+    assert '"${OUT_DIR}/gw_pair_log_recorder.sh"' in build_a318
+
+    # 3. Shell syntax & budget math execution when POSIX sh is available
+    sh_bin = shutil.which("sh")
+    if sh_bin:
+        assert subprocess.run([sh_bin, "-n", str(pair_sh_path)], capture_output=True, text=True).returncode == 0
+        b_start = pair_src.index("# BEGIN GW_PAIR_LOG_TESTABLE_BUDGET")
+        b_end = pair_src.index("# END GW_PAIR_LOG_TESTABLE_BUDGET") + len("# END GW_PAIR_LOG_TESTABLE_BUDGET")
+        test_sh = tmp_path / "test_pair_budget.sh"
+        test_sh.write_text(
+            "#!/bin/sh\nset -eu\n"
+            "MAX_TOTAL_KB=524288\nFULL_SEG_KB=16384\nFULL_SEG_CNT=12\nPAIR_SEG_KB=8192\nPAIR_SEG_CNT=8\n"
+            + pair_src[b_start:b_end]
+            + "\n"
+            "choose_pair_log_budget 1 2000000\n"
+            "[ \"$BUDGET_OK\" = 1 ] && [ \"$FULL_R_KB\" = 16384 ] && [ \"$FULL_N\" = 12 ] && [ \"$PAIR_R_KB\" = 8192 ] && [ \"$PAIR_N\" = 8 ] && [ \"$TOTAL_CAP_KB\" = 524288 ]\n"
+            "choose_pair_log_budget 1 400000\n"
+            "[ \"$BUDGET_OK\" = 1 ] && [ \"$FULL_R_KB\" = 8192 ] && [ \"$FULL_N\" = 9 ] && [ \"$PAIR_R_KB\" = 4096 ] && [ \"$PAIR_N\" = 9 ]\n"
+            "choose_pair_log_budget 1 5000\n"
+            "[ \"$BUDGET_OK\" = 0 ]\n"
+            "choose_pair_log_budget 0 0\n"
+            "[ \"$BUDGET_OK\" = 1 ] && [ \"$FULL_R_KB\" = 8192 ] && [ \"$FULL_N\" = 5 ]\n"
+            "echo PASS_PAIR_BUDGET\n",
+            encoding="utf-8",
+        )
+        out = subprocess.run([sh_bin, str(test_sh)], capture_output=True, text=True, check=True).stdout
+        assert "PASS_PAIR_BUDGET" in out

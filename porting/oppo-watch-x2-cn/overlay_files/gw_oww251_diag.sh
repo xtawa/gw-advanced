@@ -127,6 +127,12 @@ if [ -x /system/bin/logcat ]; then
     fi
 fi
 
+# Auto-start built-in pairing full-chain log recorder (high-retention multi-boot rotating
+# /data/local/tmp/gw_pair_logs; opt out anytime via `gw_pair_log_recorder.sh disable`).
+if [ -x /system/bin/gw_pair_log_recorder.sh ]; then
+    /system/bin/sh /system/bin/gw_pair_log_recorder.sh --auto >/dev/null 2>&1 || true
+fi
+
 ensure_adb_5555() {
     setprop persist.adb.tcp.port 5555 2>/dev/null || true
     setprop service.adb.tcp.port 5555 2>/dev/null || true
@@ -399,10 +405,14 @@ ensure_bakasu_manager() {
 ensure_mt_manager_and_script() {
     [ -f "$MT_DONE_FLAG" ] && return 0
     [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || return 1
-    # Always mirror diagnostic log script to /sdcard for 1-tap execution in MT Manager
+    # Always mirror diagnostic & pairing log scripts to /sdcard for 1-tap execution in MT Manager
     if [ -f /system/bin/grab_hw_touch_logs.sh ] && [ -d /sdcard ]; then
         cp -f /system/bin/grab_hw_touch_logs.sh /sdcard/grab_hw_touch_logs.sh 2>/dev/null || true
         chmod 0644 /sdcard/grab_hw_touch_logs.sh 2>/dev/null || true
+    fi
+    if [ -f /system/bin/gw_pair_log_recorder.sh ] && [ -d /sdcard ]; then
+        cp -f /system/bin/gw_pair_log_recorder.sh /sdcard/gw_pair_log_recorder.sh 2>/dev/null || true
+        chmod 0644 /sdcard/gw_pair_log_recorder.sh 2>/dev/null || true
     fi
     MT_APK="/system/etc/tools/MTManager.apk"
     [ -f "$MT_APK" ] || { touch "$MT_DONE_FLAG" 2>/dev/null || true; return 0; }

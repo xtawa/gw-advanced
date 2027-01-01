@@ -803,6 +803,7 @@ cp -f \
     "${X2_SHARED_DIR}/reboot_to_dsu.sh" \
     "${X2_SHARED_DIR}/skip_oobe.sh" \
     "${X2_SHARED_DIR}/scripts/grab_hw_touch_logs.sh" \
+    "${X2_SHARED_DIR}/scripts/gw_pair_log_recorder.sh" \
     "${OUT_DIR}/"
 chmod +x \
     "${OUT_DIR}/dsu_install_on_watch.sh" \
@@ -810,7 +811,8 @@ chmod +x \
     "${OUT_DIR}/wipe_dsu.sh" \
     "${OUT_DIR}/reboot_to_dsu.sh" \
     "${OUT_DIR}/skip_oobe.sh" \
-    "${OUT_DIR}/grab_hw_touch_logs.sh"
+    "${OUT_DIR}/grab_hw_touch_logs.sh" \
+    "${OUT_DIR}/gw_pair_log_recorder.sh"
 if [ -f "${COMMON_DIR}/dsu_stage2_loopback.sh" ]; then
     cp -f "${COMMON_DIR}/dsu_stage2_loopback.sh" "${OUT_DIR}/"
     chmod +x "${OUT_DIR}/dsu_stage2_loopback.sh"

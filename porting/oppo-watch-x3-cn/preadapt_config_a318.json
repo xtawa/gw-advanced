@@ -791,6 +791,14 @@
           "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
         },
         {
+          "path": "system/bin/gw_pair_log_recorder.sh",
+          "source": "@X2_SHARED_DIR@/scripts/gw_pair_log_recorder.sh",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
+        },
+        {
           "path": "system/reserve/HeyEcg/lib/arm/libecglib.so",
           "source": "@BUILD_BRIDGES_DIR@/reserve_libs/HeyEcg/lib/arm/libecglib.so",
           "mode": "0755",
