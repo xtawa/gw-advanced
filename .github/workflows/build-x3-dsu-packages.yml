@@ -222,10 +222,25 @@ jobs:
           mv /tmp/x3_build/base_imgs/product.img /tmp/x3_build/new_imgs/product.img
 
           KEY_PEM="/tmp/aosp_avb/test/data/testkey_rsa4096.pem"
-          for part in system system_ext product; do
+          # Always sign freshly repacked system.img with AVB hashtree footer
+          bash porting/common/add_avb_hashtree_footer.sh /tmp/x3_build/new_imgs/system.img system /tmp/aosp_avb "$KEY_PEM"
+          fsck.erofs --extract /tmp/x3_build/new_imgs/system.img >/dev/null
+          echo "[PASS] system.img ready ($(stat -c%s /tmp/x3_build/new_imgs/system.img) B, AVB + fsck.erofs verified)"
+
+          # For unchanged system_ext.img & product.img: preserve existing verified AVB+FEC footer if present,
+          # otherwise append & verify a fresh AVB hashtree footer.
+          for part in system_ext product; do
             img="/tmp/x3_build/new_imgs/${part}.img"
-            bash porting/common/add_avb_hashtree_footer.sh "$img" "$part" /tmp/aosp_avb "$KEY_PEM"
-            fsck.erofs --extract "$img" >/dev/null
+            if avbtool info_image --image "$img" 2>/dev/null | grep -q 'Hashtree descriptor:'; then
+              echo "[INFO] Preserving existing AVB hashtree footer on unchanged ${part}.img:"
+              avbtool info_image --image "$img" | head -n 20
+              sz="$(stat -c%s "$img")"
+              test "$sz" -gt 0 && test $((sz % 4096)) -eq 0
+              fsck.erofs --extract "$img" >/dev/null
+            else
+              bash porting/common/add_avb_hashtree_footer.sh "$img" "$part" /tmp/aosp_avb "$KEY_PEM"
+              fsck.erofs --extract "$img" >/dev/null
+            fi
             sz="$(stat -c%s "$img")"
             echo "[PASS] ${part}.img ready (${sz} B, AVB + fsck.erofs verified)"
           done

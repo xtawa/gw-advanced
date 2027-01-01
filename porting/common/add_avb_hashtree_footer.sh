@@ -83,14 +83,14 @@ if ! command -v fec >/dev/null 2>&1; then
   FEC_ARGS=(--do_not_generate_fec)
 fi
 
+# Strip any stale footer if re-running idempotently, then measure raw image size
+$AVBTOOL erase_footer --image "$IMG" 2>/dev/null || true
+
 RAW_SZ="$(stat -c%s "$IMG")"
 if [ "$RAW_SZ" -le 0 ] || [ $((RAW_SZ % 4096)) -ne 0 ]; then
   echo "[ERROR] ${IMG} raw size (${RAW_SZ}) is not a positive multiple of 4096 bytes!" >&2
   exit 1
 fi
-
-# Strip any stale footer if re-running idempotently
-$AVBTOOL erase_footer --image "$IMG" 2>/dev/null || true
 
 $AVBTOOL add_hashtree_footer \
   --image "$IMG" \
