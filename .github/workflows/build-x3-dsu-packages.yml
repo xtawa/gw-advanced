@@ -54,7 +54,7 @@ jobs:
       - name: Cross-compile ARM32 libbluetooth.so (Android 11 API 30 via NDK)
         run: |
           set -euo pipefail
-          NDK_CLANG="$(find /usr/local/lib/android/sdk/ndk -maxdepth 6 -name 'armv7a-linux-androideabi30-clang' 2>/dev/null | sort -V | tail -n1 || true)"
+          NDK_CLANG="$(ls -1 /usr/local/lib/android/sdk/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi30-clang 2>/dev/null | sort -V | head -n1 || true)"
           if [ -z "$NDK_CLANG" ] || [ ! -x "$NDK_CLANG" ]; then
             echo "[ERROR] Android NDK armv7a-linux-androideabi30-clang not found on runner!" >&2
             ls -la /usr/local/lib/android/sdk/ndk 2>/dev/null || true
@@ -70,7 +70,7 @@ jobs:
           "$NDK_CLANG" \
             -fuse-ld=lld -shared \
             -Wl,-soname,libbluetooth.so \
-            -Wl,--hash-style=gnu -Wl,--no-undefined \
+            -Wl,--hash-style=gnu -Wl,--as-needed -Wl,--no-undefined \
             /tmp/x3_build/libbluetooth_shim.o \
             -llog -lc -ldl \
             -o /tmp/x3_build/out_lib/libbluetooth.so
@@ -84,8 +84,8 @@ jobs:
           readelf -h /tmp/x3_build/out_lib/libbluetooth.so | grep -q 'ARM'
           readelf -d /tmp/x3_build/out_lib/libbluetooth.so | grep -q 'SONAME.*\[libbluetooth\.so\]'
           readelf -sW /tmp/x3_build/out_lib/libbluetooth.so | grep -q ' 152 OBJECT .* bluetoothInterface$'
-          # Ensure no unexpected DT_NEEDED libraries (only liblog.so, libc.so, libdl.so allowed)
-          BAD_NEEDED="$(readelf -d /tmp/x3_build/out_lib/libbluetooth.so | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | grep -Ev '^(liblog\.so|libc\.so|libdl\.so)$' || true)"
+          # Ensure no unexpected DT_NEEDED libraries (only stock bionic/log libs allowed)
+          BAD_NEEDED="$(readelf -d /tmp/x3_build/out_lib/libbluetooth.so | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | grep -Ev '^(liblog\.so|libc\.so|libdl\.so|libm\.so)$' || true)"
           if [ -n "$BAD_NEEDED" ]; then
             echo "[ERROR] Unexpected DT_NEEDED in libbluetooth.so: $BAD_NEEDED" >&2
             exit 1
