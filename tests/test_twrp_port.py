@@ -3,7 +3,7 @@
 Automated verification suite for the SM-L705F (Galaxy Watch Ultra) TWRP port.
 
 Covers:
-  1. Zero-fuzz `git apply --check` & `git apply` of all 5 patches against upstream
+  1. Zero-fuzz `git apply --check` & `git apply` of all 7 patches against upstream
      TeamWin/android_bootable_recovery (android-12.1) when available.
   2. Real g++ C++17 unit tests exercising our patched Type-B MT/BTN_TOUCH filter,
      KEY_APPSELECT mapping, TW_ROUND_SCREEN centering math, circular GUISlider
@@ -44,7 +44,7 @@ BAKASU_IMG = STOCK_REC.parent / "bakasu_Image"
 class TestTwrpPort(unittest.TestCase):
     def test_01_patches_exist_and_apply_zero_fuzz(self):
         patches = sorted(PATCH_DIR.glob("000*.patch"))
-        self.assertEqual(len(patches), 5, f"Expected 5 patches, got {patches}")
+        self.assertEqual(len(patches), 7, f"Expected 7 patches, got {patches}")
         for p in patches:
             txt = p.read_text(encoding="utf-8")
             self.assertIn("diff --git ", txt, f"{p.name} missing git diff header")
@@ -83,6 +83,73 @@ class TestTwrpPort(unittest.TestCase):
             self.assertIn("wpc/online", twrp_cpp)
             self.assertIn("tw_battery_detail", twrp_cpp)
             self.assertIn("tw_gw_wifi_summary", twrp_cpp)
+            monitor = twrp_cpp.split("auto monitorBatteryInBackground", 1)[1].split("static std::thread battery_monitor", 1)[0]
+            self.assertNotIn("DataManager::SetValue", monitor)
+            self.assertIn("gwQueueValue", monitor)
+            self.assertIn("ADB_LISTEN", monitor)
+            watch = (clone / "gui/theme/common/watch.xml").read_text()
+            self.assertIn('<action function="gwctl">arm_web</action>', watch)
+            self.assertIn('function="cmd">/system/bin/gw_twrp_ctl.sh approve_flash', watch)
+            # Compile the actual patched timer, substituting only platform I/O.
+            timer = (clone / "gui/blanktimer.cpp").read_text()
+            body = timer[timer.index("blanktimer::blanktimer(void)"):]
+            self.assertNotIn("gr_fb_blank(", body)
+            self.assertNotIn('Set_Brightness("0")', body)
+            harness = clone / "gw_timer_test.cpp"
+            harness.write_text(r"""
+#include <cassert>
+#include <string>
+#include <pthread.h>
+#include <time.h>
+#include "gui/blanktimer.hpp"
+static long elapsed;
+static int locks, renders, writes;
+static string current = "93", saved = "93";
+struct DataManager {
+    static void GetValue(const char*, string& value) { value = saved; }
+};
+struct TWFunc {
+    static timespec timespec_diff(timespec, timespec) { return {elapsed, 0}; }
+    static void Set_Brightness(string v) {
+        assert(stoi(v) > 0); ++writes; current = v;
+    }
+};
+struct PageManager {
+    static void ChangeOverlay(string name) { assert(name == "lock"); ++locks; }
+};
+void gui_forceRender() { ++renders; }
+""" + body + r"""
+int main() {
+    blanktimer timer;
+    elapsed = 3600;
+    timer.checkForTimeout();
+    assert(!writes && !locks);
+    timer.setTime(60);
+    elapsed = 59;
+    timer.checkForTimeout();
+    assert(!writes);
+    elapsed = 60;
+    timer.checkForTimeout();
+    timer.checkForTimeout();
+    assert(!timer.isScreenOff() && writes == 1 && locks == 1 && current == "12");
+    timer.toggleBlank();
+    assert(current == "93" && renders == 1);
+    timer.toggleBlank();
+    assert(current == "12" && locks == 2);
+    timer.resetTimerAndUnblank();
+    assert(current == "93" && renders == 2);
+    saved = "0";
+    timer.blank();
+    timer.resetTimerAndUnblank();
+    assert(current == "140");
+}
+""")
+            exe = clone / "gw_timer_test"
+            for options in ([], ["-DTW_NO_SCREEN_BLANK"]):
+                subprocess.run(["g++", "-std=c++17", "-Wall", "-Werror", "-pthread",
+                                *options, str(harness), "-o", str(exe)], check=True)
+                subprocess.run([str(exe)], check=True, timeout=5)
+
 
     def test_02_cpp_unit_tests_touch_roundscreen_slider_wpc(self):
         cpp_src = r'''
