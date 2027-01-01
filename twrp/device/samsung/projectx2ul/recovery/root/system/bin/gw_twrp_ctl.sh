@@ -78,6 +78,18 @@ write_web_state() {
     mv "$tmp" "$GW_WEB_STATE"
 }
 
+wake_wifi() {
+    # init ignores start on an already running service. A crashed oneshot
+    # needs an explicit start before it can consume the button flag.
+    case "$(getprop ro.boot.wirelessd 2>/dev/null)" in
+        ""|0) ;;
+        *) return 0 ;;
+    esac
+    if [ "$(getprop init.svc.gw_wifiadb 2>/dev/null)" = stopped ]; then
+        setprop ctl.start gw_wifiadb
+    fi
+}
+
 cmd="${1:-init_web}"
 
 case "$cmd" in
@@ -104,11 +116,13 @@ case "$cmd" in
     reconnect_wifi)
         rm -f "$GW_TMP/force_ap.flag"
         : > "$GW_TMP/wifi_reload.flag"
+        wake_wifi
         ;;
     toggle_ap)
         # Trigger immediate switch to WPA2-PSK AP fallback while keeping saved wpa.conf
         rm -f "$GW_TMP/wifi_reload.flag"
         : > "$GW_TMP/force_ap.flag"
+        wake_wifi
         ;;
     approve_flash|deny_flash)
         req_id="$(read_kv "$GW_FLASH_REQ" ID "")"

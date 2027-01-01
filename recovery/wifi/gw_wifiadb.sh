@@ -25,6 +25,7 @@ GW_ONCE="${GW_ONCE:-0}"
 
 export TMPDIR="${TMPDIR:-/tmp}"
 mkdir -p "$GW_TMP" /tmp/wpa /tmp/hostapd /tmp/gw-cache 2>/dev/null
+umask 077
 exec >>"$GW_LOG" 2>&1
 echo "gw_wifiadb: start $(date 2>/dev/null || echo boot)"
 
@@ -35,6 +36,19 @@ write_net_state() {
         "$NET_AP_PASS" "$ADB_STATE" "$GW_ADB_PORT" "$ADB_AUTH" "$ADB_CLIENTS" "$NET_NOTE" \
         > "${GW_NET_STATE}.new"
     mv "${GW_NET_STATE}.new" "$GW_NET_STATE"
+    # Persist only bounded, non-secret state changes on an already mounted cache.
+    # Do not mount or touch storage in NetOdin mode.
+    stamp="$NET_STATE $NET_MODE $NET_NOTE"
+    if [ "$NET_STATE" != WIRELESS_DOWNLOAD ] && [ "$stamp" != "$previous_stamp" ]; then
+        previous_stamp="$stamp"
+        if grep -q '[[:space:]]/cache[[:space:]]' /proc/mounts && [ ! -L /cache/gw-recovery ]; then
+            (
+                mkdir -p /cache/gw-recovery && cd /cache/gw-recovery || exit 1
+                [ ! -L wifi.status ] && [ ! -L wifi.new ] || exit 1
+                { tail -n 15 wifi.status 2>/dev/null; echo "$stamp"; } > wifi.new && mv wifi.new wifi.status
+            )
+        fi
+    fi
     echo "gw_wifiadb: state=$NET_STATE mode=$NET_MODE iface=$NET_IFACE ip=$NET_IP adb=$ADB_STATE($ADB_AUTH) clients=$ADB_CLIENTS note=$NET_NOTE"
 }
 
@@ -122,7 +136,7 @@ HAS_ADB_KEYS=0
 
 (
     exec 9>"$GW_CACHE_LOCK"
-    flock -x 9 2>/dev/null || true
+    if command -v flock >/dev/null 2>&1; then flock -xn 9 || exit 1; fi
     CACHE_SRC=""
     DID_MOUNT=0
     if grep -q '[[:space:]]/cache[[:space:]]' /proc/mounts 2>/dev/null && [ -d /cache ]; then
@@ -175,42 +189,99 @@ fi
 [ -f "$GW_TMP/wpa.conf" ] && HAS_WPA_CONF=1
 [ -f "$GW_TMP/hostapd.conf" ] && HAS_HOSTAPD_OVERRIDE=1
 
-# ---------- Ensure SCSC Wi-Fi Modules Loaded (rfkill -> cfg80211 -> scsc_wlan) ----------
-ensure_wifi_modules() {
-    if [ ! -d "$GW_SYS_NET/wlan0" ]; then
-        if ! lsmod 2>/dev/null | grep -q '^scsc_wlan'; then
-            echo "gw_wifiadb: scsc_wlan not present in lsmod; loading stock modules"
-            [ -f /system/lib/modules/rfkill.ko ] && insmod /system/lib/modules/rfkill.ko 2>&1
-            [ -f /lib/modules/cfg80211.ko ] && insmod /lib/modules/cfg80211.ko 2>&1
-            [ -f /lib/modules/scsc_wlan.ko ] && insmod /lib/modules/scsc_wlan.ko 2>&1
+# Stock init normally loads WLBT. Retry only missing dependencies after a race.
+load_wifi_module() {
+    [ -d "/sys/module/$1" ] && return 0
+    for dir in /system/lib/modules /lib/modules; do
+        if [ -f "$dir/$1.ko" ]; then
+            insmod "$dir/$1.ko" 2>&1 || echo "gw_wifiadb: module failed: $1"
+            return
         fi
-    fi
+    done
 }
 
-ensure_wifi_modules
+wait_for_wifi() {
+    attempt=0
+    while [ ! -d "$GW_SYS_NET/wlan0" ]; do
+        if check_wireless_download; then
+            NET_STATE=WIRELESS_DOWNLOAD
+            NET_NOTE="NetOdin active"
+            write_net_state
+            exit 0
+        fi
+        NET_MODE=NONE
+        NET_IP=""
+        NET_STATE=DRIVER
+        NET_NOTE="Loading WLAN"
+        write_net_state
+        load_wifi_module rfkill
+        # Use the kernel's dependency graph when available. Some ramdisks
+        # provide only insmod, so also honor their stock module load order.
+        if [ -f /lib/modules/modules.dep ] && command -v modprobe >/dev/null 2>&1; then
+            modprobe -d /lib/modules scsc_wlan 2>&1 || true
+        fi
+        for order in /lib/modules/modules.load.recovery /lib/modules/modules.load; do
+            [ -r "$order" ] || continue
+            while read -r entry rest; do
+                name="${entry##*/}"
+                case "$name" in
+                    cfg80211|cfg80211.ko|scsc_*) load_wifi_module "${name%.ko}" ;;
+                esac
+            done < "$order"
+            break
+        done
+        for name in cfg80211 scsc_platform_mif scsc_logring scsc_log_collection scsc_mx scsc_mmap scsc_wlan; do
+            load_wifi_module "$name"
+        done
+        i=0
+        while [ ! -d "$GW_SYS_NET/wlan0" ] && [ "$i" -lt 10 ]; do
+            sleep 1
+            i=$((i + 1))
+        done
+        [ -d "$GW_SYS_NET/wlan0" ] && break
+        NET_STATE=ERROR
+        NET_NOTE="No wlan0"
+        write_net_state
+        [ "$GW_ONCE" = 1 ] && return 1
+        attempt=$((attempt + 1))
+        delay=5
+        [ "$attempt" -lt 3 ] || delay=60
+        while [ "$delay" -gt 0 ] && [ ! -d "$GW_SYS_NET/wlan0" ]; do
+            [ ! -f "$GW_TMP/wifi_reload.flag" ] && [ ! -f "$GW_TMP/force_ap.flag" ] || break
+            sleep 1
+            delay=$((delay - 1))
+        done
+        # Consume manual requests once, including while hardware is absent.
+        if [ -f "$GW_TMP/force_ap.flag" ]; then
+            HAS_WPA_CONF=0
+            rm -f "$GW_TMP/force_ap.flag"
+        elif [ -f "$GW_TMP/wifi_reload.flag" ]; then
+            [ ! -f "$GW_TMP/wpa.conf" ] || HAS_WPA_CONF=1
+            rm -f "$GW_TMP/wifi_reload.flag"
+        fi
+    done
+    return 0
+}
 
-i=0
-while [ ! -d "$GW_SYS_NET/wlan0" ] && [ $i -lt 30 ]; do
-    sleep 1
-    i=$((i + 1))
-done
-
-if [ ! -d "$GW_SYS_NET/wlan0" ]; then
-    NET_STATE="ERROR"
-    NET_NOTE="No wlan0 (scsc_wlan failed)"
+net_error() {
+    NET_IP=""
+    NET_STATE=ERROR
+    NET_NOTE="$1"
     write_net_state
-    [ "$GW_ONCE" = "1" ] && exit 1
-    while :; do sleep 10; done
-fi
+    return 1
+}
 
-ip link set wlan0 up 2>&1
+pid_alive() {
+    check_pid="$(cat "$1" 2>/dev/null)"
+    case "$check_pid" in ''|0*|1|*[!0-9]*) return 1 ;; esac
+    kill -0 "$check_pid" 2>/dev/null
+}
 
-# ---------- Process Cleanup Helpers ----------
 kill_pidfile() {
     pf="$1"
     if [ -f "$pf" ]; then
         pid="$(cat "$pf" 2>/dev/null)"
-        if [ -n "$pid" ]; then
+        if pid_alive "$pf"; then
             kill "$pid" 2>/dev/null
             t=0
             while kill -0 "$pid" 2>/dev/null && [ $t -lt 4 ]; do
@@ -248,7 +319,7 @@ ap_identity() {
     AP_PASS=""
     (
         exec 9>"$GW_CACHE_LOCK"
-        flock -x 9 2>/dev/null || true
+        if command -v flock >/dev/null 2>&1; then flock -xn 9 || exit 1; fi
         CACHE_DST=""
         DID_MOUNT=0
         if grep -E '[[:space:]]/cache[[:space:]].*([[:space:]]|,)rw(,|[[:space:]])' /proc/mounts >/dev/null 2>&1 && [ -d /cache ]; then
@@ -275,10 +346,15 @@ ap_identity() {
     )
     AP_ID="$(cat "$GW_TMP/ap-id" 2>/dev/null)"
     AP_PASS="$(cat "$GW_TMP/ap-pass" 2>/dev/null)"
-    if [ -z "$AP_ID" ] || [ -z "$AP_PASS" ]; then
+    if [ -z "$AP_ID" ] || [ "${#AP_PASS}" -lt 8 ]; then
         AP_ID="$(od -An -tx1 -N2 /dev/urandom | tr -d ' \n' | tr a-f A-F)"
         AP_PASS="$(rand_chars 5)-$(rand_chars 5)"
-        echo "gw_wifiadb: ephemeral AP identity (cache unavailable)"
+        # Some recovery toolboxes lack od. Never pass a short PSK to hostapd.
+        if [ "${#AP_PASS}" -lt 8 ] || [ -z "$AP_ID" ]; then
+            AP_ID="$(cut -c1-4 /proc/sys/kernel/random/uuid)"
+            AP_PASS="$(cut -c1-18 /proc/sys/kernel/random/uuid)"
+        fi
+        echo "gw_wifiadb: ephemeral AP identity"
     fi
 }
 
@@ -331,6 +407,7 @@ count_adb_clients() {
 start_sta() {
     stop_ap
     stop_sta
+    NET_IP=""
     NET_MODE="STA"
     NET_IFACE="wlan0"
     NET_SSID="$(sed -n 's/^[[:space:]]*ssid="\(.*\)"/\1/p' "$GW_TMP/wpa.conf" | head -n 1)"
@@ -339,16 +416,17 @@ start_sta() {
     NET_NOTE="Joining Wi-Fi..."
     write_net_state
 
+    ip link set wlan0 up || { net_error "STA link failed"; return 1; }
     # Ensure ctrl_interface=/tmp/wpa and ap_scan=1 exist in runtime copy
     {
-        grep -q '^ctrl_interface=' "$GW_TMP/wpa.conf" 2>/dev/null || echo "ctrl_interface=/tmp/wpa"
+        echo "ctrl_interface=/tmp/wpa"
         grep -q '^ap_scan=' "$GW_TMP/wpa.conf" 2>/dev/null || echo "ap_scan=1"
         grep -q '^eapol_version=' "$GW_TMP/wpa.conf" 2>/dev/null || echo "eapol_version=1"
-        cat "$GW_TMP/wpa.conf"
+        sed '/^[[:space:]]*ctrl_interface=/d' "$GW_TMP/wpa.conf"
     } > "$GW_TMP/wpa.run.conf"
     chmod 600 "$GW_TMP/wpa.run.conf"
 
-    mf_supplicant -B -i wlan0 -D nl80211 -c "$GW_TMP/wpa.run.conf" -P /tmp/wpa/pid -f /tmp/wpa/mf_supplicant.log 2>&1
+    mf_supplicant -B -i wlan0 -D nl80211 -c "$GW_TMP/wpa.run.conf" -P /tmp/wpa/pid -f /tmp/wpa/mf_supplicant.log 2>&1 || { net_error "STA launch failed"; return 1; }
     NET_NOTE="Waiting Wi-Fi auth..."
     write_net_state
 
@@ -359,11 +437,9 @@ start_sta() {
             if mf_cli -p /tmp/wpa -i wlan0 status 2>/dev/null | grep -q '^wpa_state=COMPLETED'; then
                 break
             fi
-            sleep 1
-            w=$((w + 1))
-        else
-            break
         fi
+        sleep 1
+        w=$((w + 1))
     done
 
     NET_NOTE="Waiting DHCP..."
@@ -387,12 +463,29 @@ start_sta() {
     return 1
 }
 
+try_ap_interface() {
+    for link in up down; do
+        ip link set "$NET_IFACE" "$link" 2>&1
+        rm -f /tmp/hostapd/pid "/tmp/hostapd/$NET_IFACE"
+        if hostapd -B -P /tmp/hostapd/pid "$AP_RUN" >/tmp/gw_hostapd.log 2>&1; then
+            sleep 2
+            if pid_alive /tmp/hostapd/pid && ip link set "$NET_IFACE" up; then
+                return 0
+            fi
+        fi
+        echo "gw_wifiadb: hostapd failed on $NET_IFACE ($link)"
+        kill_pidfile /tmp/hostapd/pid
+    done
+    return 1
+}
+
 start_ap() {
     stop_sta
     stop_ap
+    NET_IP=""
     NET_MODE="AP"
     NET_STATE="STARTING_AP"
-    NET_NOTE="Starting WPA2 AP..."
+    NET_NOTE="Starting AP"
     write_net_state
 
     AP_RUN="$GW_TMP/ap.run.conf"
@@ -402,7 +495,13 @@ start_ap() {
         NET_IFACE="$(sed -n 's/^interface=//p' "$AP_RUN" | head -n 1)"
         [ -z "$NET_IFACE" ] && NET_IFACE="wlan0"
     else
-        ap_identity
+        if [ -z "$AP_ID" ] || [ "${#AP_PASS}" -lt 8 ]; then
+            ap_identity
+        fi
+        if [ -z "$AP_ID" ] || [ "${#AP_PASS}" -lt 8 ]; then
+            net_error "AP identity failed"
+            return 1
+        fi
         NET_IFACE="wlan0"
         (
             umask 077
@@ -415,42 +514,23 @@ start_ap() {
     NET_SSID="$(sed -n 's/^ssid=//p' "$AP_RUN" | head -n 1)"
     NET_AP_PASS="$(sed -n 's/^wpa_passphrase=//p' "$AP_RUN" | head -n 1)"
 
-    hostapd -B -P /tmp/hostapd/pid "$AP_RUN" >/tmp/gw_hostapd.log 2>&1
-    rc=$?
-    # SCSC wlan0 may refuse AP mode switch while already UP in STA mode; retry after down
-    if [ $rc -ne 0 ] && [ "$NET_IFACE" = "wlan0" ]; then
-        echo "gw_wifiadb: hostapd on up wlan0 failed (rc=$rc); retrying after ip link down"
-        cat /tmp/gw_hostapd.log 2>/dev/null
-        ip link set wlan0 down 2>/dev/null
-        sleep 1
-        hostapd -B -P /tmp/hostapd/pid "$AP_RUN" >/tmp/gw_hostapd.log 2>&1
-        rc=$?
+    if ! try_ap_interface; then
+        if [ "$NET_IFACE" = wlan0 ] && [ -d "$GW_SYS_NET/wlan1" ]; then
+            NET_IFACE=wlan1
+            sed 's/^interface=wlan0/interface=wlan1/' "$AP_RUN" > "${AP_RUN}.tmp" && mv "${AP_RUN}.tmp" "$AP_RUN"
+            try_ap_interface || { net_error "AP start failed"; return 1; }
+        else
+            net_error "AP start failed"
+            return 1
+        fi
     fi
-    # Fallback for SCSC driver if CONFIG_SCSC_AP_INTERFACE_NAME="wlan1" is required
-    if [ $rc -ne 0 ] && [ "$NET_IFACE" = "wlan0" ] && [ -d "$GW_SYS_NET/wlan1" ]; then
-        echo "gw_wifiadb: hostapd failed on wlan0 (rc=$rc), retrying on wlan1"
-        cat /tmp/gw_hostapd.log 2>/dev/null
-        NET_IFACE="wlan1"
-        sed 's/^interface=wlan0/interface=wlan1/' "$AP_RUN" > "${AP_RUN}.tmp" && mv "${AP_RUN}.tmp" "$AP_RUN"
-        chmod 600 "$AP_RUN"
-        ip link set wlan1 up 2>&1
-        hostapd -B -P /tmp/hostapd/pid "$AP_RUN" >/tmp/gw_hostapd.log 2>&1
-        rc=$?
-    fi
-
-    if [ $rc -ne 0 ]; then
-        cat /tmp/gw_hostapd.log 2>/dev/null
-        NET_STATE="ERROR"
-        NET_NOTE="hostapd failed (rc=$rc)"
-        write_net_state
+    ip addr flush dev "$NET_IFACE" 2>/dev/null
+    if ! ip addr add 192.168.49.1/24 brd 192.168.49.255 dev "$NET_IFACE" ||
+       [ "$(get_ipv4 "$NET_IFACE")" != 192.168.49.1 ]; then
+        stop_ap
+        net_error "AP address failed"
         return 1
     fi
-
-    sleep 2
-    ip link set "$NET_IFACE" up 2>/dev/null
-    ip addr flush dev "$NET_IFACE" 2>/dev/null
-    ip addr add 192.168.49.1/24 brd 192.168.49.255 dev "$NET_IFACE"
-    NET_IP="192.168.49.1"
 
     DHCPD_RUN="$GW_TMP/dhcpd.run.conf"
     if [ -r "$GW_DHCPD_CONF_BASE" ]; then
@@ -462,6 +542,13 @@ start_ap() {
     dhcpd -f -S "$DHCPD_RUN" >/tmp/gw_dhcpd.log 2>&1 &
     echo "$!" > /tmp/gw_dhcpd.pid
 
+    sleep 1
+    if ! pid_alive /tmp/gw_dhcpd.pid || ! pid_alive /tmp/hostapd/pid; then
+        stop_ap
+        net_error "AP daemon exited"
+        return 1
+    fi
+    NET_IP="192.168.49.1"
     start_adb "AP"
     NET_STATE="AP_ACTIVE"
     NET_NOTE="WPA2 AP ready"
@@ -470,20 +557,35 @@ start_ap() {
 }
 
 # ---------- Initial Network Bring-up ----------
-if [ "$HAS_WPA_CONF" = "1" ]; then
-    if ! start_sta; then
-        start_ap
+bring_up() {
+    wait_for_wifi || return 1
+    if [ "$HAS_WPA_CONF" = 1 ] && start_sta; then
+        return 0
     fi
-else
     start_ap
-fi
+}
 
-[ "$GW_ONCE" = "1" ] && exit 0
+bring_up
+result=$?
+[ "$GW_ONCE" = "1" ] && exit "$result"
 
 # ---------- Persistent Health & Auto-Reconnect Watchdog ----------
 # Never exit: init kills the entire process group of a finished oneshot service.
 STA_FAILS=0
 while :; do
+    if check_wireless_download; then
+        NET_STATE=WIRELESS_DOWNLOAD
+        NET_IP=""
+        NET_NOTE="NetOdin active"
+        write_net_state
+        exit 0
+    fi
+    if [ ! -d "$GW_SYS_NET/wlan0" ]; then
+        stop_sta
+        stop_ap
+        bring_up
+        continue
+    fi
     # Manual switch to fallback AP mode (e.g., from TWRP Wi-Fi page)
     if [ -f "$GW_TMP/force_ap.flag" ]; then
         rm -f "$GW_TMP/force_ap.flag"
@@ -503,7 +605,16 @@ while :; do
                 start_ap
             fi
             STA_FAILS=0
+        else
+            start_ap
         fi
+    fi
+
+    if [ "$NET_STATE" = ERROR ]; then
+        sleep 5
+        [ ! -f "$GW_TMP/wifi_reload.flag" ] && [ ! -f "$GW_TMP/force_ap.flag" ] || continue
+        start_ap
+        continue
     fi
 
     if [ "$NET_MODE" = "STA" ]; then
@@ -533,13 +644,11 @@ while :; do
         fi
     elif [ "$NET_MODE" = "AP" ]; then
         # Monitor hostapd & dhcpd liveness in AP mode
-        if [ ! -f /tmp/hostapd/pid ] || ! kill -0 "$(cat /tmp/hostapd/pid 2>/dev/null)" 2>/dev/null; then
+        if ! pid_alive /tmp/hostapd/pid; then
             echo "gw_wifiadb: hostapd died, restarting AP"
             start_ap
-        elif [ ! -f /tmp/gw_dhcpd.pid ] || ! kill -0 "$(cat /tmp/gw_dhcpd.pid 2>/dev/null)" 2>/dev/null; then
-            echo "gw_wifiadb: dhcpd died, restarting dhcpd"
-            dhcpd -f -S "$GW_TMP/dhcpd.run.conf" >/tmp/gw_dhcpd.log 2>&1 &
-            echo "$!" > /tmp/gw_dhcpd.pid
+        elif ! pid_alive /tmp/gw_dhcpd.pid || [ "$(get_ipv4 "$NET_IFACE")" != 192.168.49.1 ]; then
+            net_error "AP link lost"
         fi
     fi
 
