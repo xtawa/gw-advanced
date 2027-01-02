@@ -164,7 +164,10 @@ public final class PairingBeaconHandler {
     }
     private int mSarExpectedFrames;
     private int mSarReceivedFrames;
-    private int mSppTxSeqNum = 1;
+    private int mSppTxSeqNum = 1; // Legacy framing
+    // Mi Fitness TaskQueueV2 starts DATA at zero, independent of CMD/ACK.
+    private int mVelaTxSeq;
+    private volatile int mVelaSession;
 
     private BluetoothGattServer mGattServer;
     private BluetoothGattCharacteristic mProtoTxChar;
@@ -1516,7 +1519,7 @@ public final class PairingBeaconHandler {
         ByteArrayOutputStream acct = new ByteArrayOutputStream();
         ProtoUtils.writeBytesField(acct, 12, info.toByteArray());
         sendAccountReply(device, ch, 17, acct.toByteArray());
-        Log.i(TAG, "GET_BIND_INFO replied model=" + McuSettingsStore.getMiwearModel());
+        Log.i(TAG, "GET_BIND_INFO prepared model=" + McuSettingsStore.getMiwearModel());
     }
 
     private void replyAccountError(
@@ -1761,6 +1764,8 @@ public final class PairingBeaconHandler {
                 mSppClientOut = out;
                 mSppUsesVelaV5 = false;
                 mSppTxSeqNum = 1;
+                mVelaTxSeq = 0;
+                mVelaSession++;
             }
             Log.i(TAG, "SPP client connected");
             if (!mIsBonded && !mProvisioned) {
@@ -1831,28 +1836,33 @@ public final class PairingBeaconHandler {
         return pos;
     }
 
-    private void handleIncomingL1Packet(
+    private synchronized void handleIncomingL1Packet(
             OutputStream out, BluetoothDevice dev, int flags, int seq, byte[] body)
             throws Exception {
+        if (out != mSppClientOut) return;
         int type = flags & 0x0F;
         if (type == 1) {
-            // L1 ACK
+            Log.d(TAG, "SPP L1 ACK rx seq=" + seq);
             return;
         }
         if (type == 2) {
             mSppUsesVelaV5 = true;
             Log.i(TAG, "SPP L1 SessionConfig rx seq=" + seq + " len=" + body.length);
             if (body.length > 0 && body[0] == 0x01) {
+                mVelaTxSeq = 0;
+                mVelaSession++;
                 out.write(buildL1StartRspPacket());
                 out.flush();
             }
             return;
         }
-        out.write(buildL1AckPacket(seq));
-        out.flush();
+        // Do not ACK empty control frames (e.g. a peer rejecting DATA).
         if (body.length == 0) {
+            Log.w(TAG, "SPP L1 empty rx flags=" + flags + " seq=" + seq);
             return;
         }
+        out.write(buildL1AckPacket(seq));
+        out.flush();
         boolean isVelaData = (type == 3)
                 || (mSppUsesVelaV5 && body.length >= 2)
                 || (!mSessionEncrypted && body.length >= 2
@@ -1870,7 +1880,12 @@ public final class PairingBeaconHandler {
                     + " ch=" + channel + " op=" + opcode + " len=" + payload.length);
             if (channel == 1 && payload.length > 0) {
                 boolean encrypted = (opcode == 2);
-                mHandler.post(() -> processIncomingWearPayload(null, null, payload, encrypted));
+                int session = mVelaSession;
+                mHandler.post(() -> {
+                    if (out == mSppClientOut && session == mVelaSession) {
+                        processIncomingWearPayload(null, null, payload, encrypted);
+                    }
+                });
             }
             return;
         }
@@ -1927,14 +1942,22 @@ public final class PairingBeaconHandler {
                 flags = 0x00;
             }
             int crc = MiFitnessCrypto.computeCrc16(body);
+            int seq = flags == 3 ? mVelaTxSeq : mSppTxSeqNum;
             byte[] hdr = new byte[] {
-                (byte) 0xA5, (byte) 0xA5, flags, (byte) (mSppTxSeqNum++ & 0xFF),
+                (byte) 0xA5, (byte) 0xA5, flags, (byte) seq,
                 (byte) (body.length & 0xFF), (byte) ((body.length >>> 8) & 0xFF),
                 (byte) (crc & 0xFF), (byte) ((crc >>> 8) & 0xFF)
             };
-            target.write(hdr);
-            target.write(body);
+            byte[] frame = Arrays.copyOf(hdr, hdr.length + body.length);
+            System.arraycopy(body, 0, frame, hdr.length, body.length);
+            target.write(frame);
             target.flush();
+            if (flags == 3) {
+                mVelaTxSeq = (seq + 1) & 0xFF;
+                Log.d(TAG, "SPP L1 DATA tx seq=" + seq + " len=" + body.length);
+            } else {
+                mSppTxSeqNum = (seq + 1) & 0xFF;
+            }
         } catch (Throwable t) {
             Log.w(TAG, "sendWearPacketOverSpp failed", t);
         }

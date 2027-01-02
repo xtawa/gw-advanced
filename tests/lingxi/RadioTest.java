@@ -94,10 +94,22 @@ class RadioTest {
   out.reset();
 
   // 2. GET_BIND_INFO (id=17) -> L1 ACK + vela-v5 Data [ch=1,op=1] BindInfoV2(model=miwear.watch.q61lte)
-  byte[] f17=buildVelaDataFrame(1,1,buildWearAcct(17,new byte[0]));
+  byte[] f17=buildVelaDataFrame(0,1,buildWearAcct(17,new byte[0]));
   parse.invoke(ph,out,null,f17,f17.length);
   List<byte[]> r17=splitA5Frames(out.toByteArray());
   assert r17.size()==2 && (r17.get(0)[2]&0xFF)==1 && (r17.get(1)[2]&0xFF)==3;
+  // Mi Fitness 3.62.0 rejects DATA 1 here with NAK(expected=0), then code 1005.
+  assert r17.get(0)[3]==0 && r17.get(1)[3]==0 : "first BindInfo DATA must be seq 0";
+  out.reset();
+  byte[] ack=buildSppVelaFrame(1,0,new byte[0]);
+  parse.invoke(ph,out,null,ack,ack.length);
+  assert out.size()==0;
+  // A fresh START on the same stream resets both peers' DATA sequence.
+  parse.invoke(ph,out,null,startReq,startReq.length);
+  out.reset();
+  parse.invoke(ph,out,null,f17,f17.length);
+  r17=splitA5Frames(out.toByteArray());
+  assert r17.size()==2 && r17.get(1)[3]==0 : "START must reset DATA sequence";
   byte[] body17=Arrays.copyOfRange(r17.get(1),8,r17.get(1).length);
   assert body17[0]==1 && body17[1]==1;
   byte[] wp17=Arrays.copyOfRange(body17,2,body17.length);
@@ -114,10 +126,11 @@ class RadioTest {
   ProtoUtils.writeBytesField(av,2,phonePub64);
   ByteArrayOutputStream acct18=new ByteArrayOutputStream();
   ProtoUtils.writeBytesField(acct18,17,av.toByteArray());
-  byte[] f18=buildVelaDataFrame(2,1,buildWearAcct(18,acct18.toByteArray()));
+  byte[] f18=buildVelaDataFrame(1,1,buildWearAcct(18,acct18.toByteArray()));
   parse.invoke(ph,out,null,f18,f18.length);
   List<byte[]> r18=splitA5Frames(out.toByteArray());
   assert r18.size()==2 && (r18.get(1)[2]&0xFF)==3;
+  assert r18.get(0)[3]==1 && r18.get(1)[3]==1 : "second DATA must be seq 1";
   byte[] wp18=Arrays.copyOfRange(r18.get(1),10,r18.get(1).length);
   byte[] dv18=ProtoUtils.extractLengthDelimitedField(ProtoUtils.extractLengthDelimitedField(wp18,3),18);
   byte[] watchPub64=ProtoUtils.extractLengthDelimitedField(dv18,1);
@@ -136,7 +149,7 @@ class RadioTest {
   ProtoUtils.writeBytesField(cf,2,MiFitnessCrypto.hmacSha256(shared,appRand16));
   ByteArrayOutputStream acct19=new ByteArrayOutputStream();
   ProtoUtils.writeBytesField(acct19,19,cf.toByteArray());
-  byte[] f19=buildVelaDataFrame(3,1,buildWearAcct(19,acct19.toByteArray()));
+  byte[] f19=buildVelaDataFrame(2,1,buildWearAcct(19,acct19.toByteArray()));
   parse.invoke(ph,out,null,f19,f19.length);
   List<byte[]> r19=splitA5Frames(out.toByteArray());
   assert r19.size()==2;
@@ -160,7 +173,7 @@ class RadioTest {
   ProtoUtils.writeBytesField(bWrap,1,encBlob);
   ByteArrayOutputStream acct25=new ByteArrayOutputStream();
   ProtoUtils.writeBytesField(acct25,29,bWrap.toByteArray());
-  byte[] f25=buildVelaDataFrame(4,1,buildWearAcct(25,acct25.toByteArray()));
+  byte[] f25=buildVelaDataFrame(3,1,buildWearAcct(25,acct25.toByteArray()));
   parse.invoke(ph,out,null,f25,f25.length);
   List<byte[]> r25=splitA5Frames(out.toByteArray());
   assert r25.size()==2 && ph.isBonded();
@@ -176,7 +189,7 @@ class RadioTest {
   ProtoUtils.writeBytesField(a26,1,authAppRand);
   ByteArrayOutputStream acct26=new ByteArrayOutputStream();
   ProtoUtils.writeBytesField(acct26,30,a26.toByteArray());
-  byte[] f26=buildVelaDataFrame(5,1,buildWearAcct(26,acct26.toByteArray()));
+  byte[] f26=buildVelaDataFrame(4,1,buildWearAcct(26,acct26.toByteArray()));
   parse.invoke(ph,out,null,f26,f26.length);
   List<byte[]> r26=splitA5Frames(out.toByteArray());
   assert r26.size()==2;
@@ -197,7 +210,7 @@ class RadioTest {
   ProtoUtils.writeBytesField(a27,1,MiFitnessCrypto.hmacSha256(appKey16,authAppRand,authDevRand));
   ByteArrayOutputStream acct27=new ByteArrayOutputStream();
   ProtoUtils.writeBytesField(acct27,32,a27.toByteArray());
-  byte[] f27=buildVelaDataFrame(6,1,buildWearAcct(27,acct27.toByteArray()));
+  byte[] f27=buildVelaDataFrame(5,1,buildWearAcct(27,acct27.toByteArray()));
   parse.invoke(ph,out,null,f27,f27.length);
   List<byte[]> r27=splitA5Frames(out.toByteArray());
   assert r27.size()==2;
@@ -211,12 +224,22 @@ class RadioTest {
   ProtoUtils.writeVarintField(sysReq,1,2);
   ProtoUtils.writeVarintField(sysReq,2,1);
   byte[] encSysReq=MiFitnessCrypto.aesCtrWithKeyIv(appKey16,sysReq.toByteArray());
-  byte[] fSys=buildVelaDataFrame(7,2,encSysReq);
+  byte[] fSys=buildVelaDataFrame(6,2,encSysReq);
   parse.invoke(ph,out,null,fSys,fSys.length);
   List<byte[]> rSys=splitA5Frames(out.toByteArray());
   assert rSys.size()==2 && (rSys.get(1)[8]&0xFF)==1 && (rSys.get(1)[9]&0xFF)==2;
   byte[] decSysRsp=MiFitnessCrypto.aesCtrWithKeyIv(devKey16,Arrays.copyOfRange(rSys.get(1),10,rSys.get(1).length));
   assert ProtoUtils.extractVarintField(decSysRsp,1,-1)==2 && ProtoUtils.extractVarintField(decSysRsp,2,-1)==1;
+  // Exercise the full 8-bit sequence space independently of account state.
+  Method send=ph.getClass().getDeclaredMethod("sendWearPacketOverSpp",byte[].class,boolean.class);
+  send.setAccessible(true);
+  parse.invoke(ph,out,null,startReq,startReq.length);
+  for(int i=0;i<=256;i++){
+   out.reset();
+   send.invoke(ph,new byte[]{1},false);
+   List<byte[]> frames=splitA5Frames(out.toByteArray());
+   assert frames.size()==1 && (frames.get(0)[3]&255)==(i&255);
+  }
   outField.set(ph,null);
  }
  public static void main(String[]args)throws Exception{

@@ -383,7 +383,7 @@
           ],
           "set_keys": {
             "persist.sys.qseelogd": "false",
-            "ro.gw_port.ext_version": "lingxi-hyperos4-dsu-v0.1.6"
+            "ro.gw_port.ext_version": "lingxi-hyperos4-dsu-v0.1.7"
           }
         }
       }

@@ -185,9 +185,9 @@ chmod +x "${OUT_DIR}/dsu_install_on_watch.sh" "${OUT_DIR}/dsu_stage2_loopback.sh
   cat > MANIFEST.env <<EOF
 DONOR=xiaomi-watch-6-cn-lingxi-os4.0.53.5.vqfacnxm
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=lingxi-hyperos4-dsu-v0.1.6
+VERSION=lingxi-hyperos4-dsu-v0.1.7
 MODE=PURE_3_PARTITION_EROFS_DSU_ONE_SHOT
-STATUS=LINGXI_WATCH6_ESIM_PAIRING_AND_VELA_V5_BIND_READY
+STATUS=LINGXI_WATCH6_ESIM_VELA_V5_SEQ0_CANDIDATE
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-rsa4096
 SYSTEM_BYTES=$(stat -c%s system.img)
 SYSTEM_EXT_BYTES=$(stat -c%s system_ext.img)
