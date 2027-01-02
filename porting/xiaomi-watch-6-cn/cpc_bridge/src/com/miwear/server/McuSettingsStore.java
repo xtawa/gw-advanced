@@ -151,7 +151,10 @@ public final class McuSettingsStore {
         if (bonded) return;
         String saved = getSysProp("persist.sys.miwear.bt_mac", "");
         String fallback = fallbackMac();
-        if (isValidMac(saved) && !saved.equalsIgnoreCase(fallback)) return;
+        if (isValidMac(saved) && !saved.equalsIgnoreCase(fallback)) {
+            setSysProp("mcu.ro.factory.mac_bt", saved);
+            return;
+        }
         if (isValidMac(getSysProp("ro.factory.mac_bt", ""))) return;
         BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
         if (adapter == null || !adapter.isEnabled()) return;
@@ -238,7 +241,9 @@ public final class McuSettingsStore {
         setIfEmpty("persist.device.did", did);
         setIfEmpty("persist.sys.miwear.did", did);
         setIfEmpty("persist.sys.miwear.bt_mac", mac);
-        setIfEmpty("mcu.ro.factory.mac_bt", mac);
+        if (!mac.equalsIgnoreCase(fallbackMac())) {
+            setSysProp("mcu.ro.factory.mac_bt", mac);
+        }
         Log.i(TAG, "Seeded watch identity");
     }
 

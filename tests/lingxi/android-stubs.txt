@@ -7,7 +7,13 @@ public static final int ERROR=-1,STATE_OFF=10,STATE_ON=12,STATE_TURNING_OFF=13;
 public static boolean on=true;
 public boolean isEnabled(){return on;}
 public static BluetoothAdapter getDefaultAdapter(){return new BluetoothAdapter();}
-public String getName(){return "Watch";}
+public static final int SCAN_MODE_NONE=20,SCAN_MODE_CONNECTABLE=21,SCAN_MODE_CONNECTABLE_DISCOVERABLE=23;
+public static int mode=21;
+public int getScanMode(){return mode;}
+public int setScanMode(int m){mode=m;return 0;}
+public static String name="M2609W1";
+public String getName(){return name;}
+public boolean setName(String n){name=n;return true;}
 public String getAddress(){return on?"AC:12:34:56:78:90":"02:00:00:00:00:00";}
 public BluetoothLeAdvertiser getBluetoothLeAdvertiser(){return new BluetoothLeAdvertiser();}
 public BluetoothServerSocket listenUsingRfcommWithServiceRecord(String n,UUID u){return new BluetoothServerSocket();}}

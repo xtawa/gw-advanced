@@ -143,7 +143,7 @@ CPC_REGEX="DisplayOffload|DOHalAdapter|SetupWizardActivity|WizardEnterActivity|R
 
 # Snapshot only. Never include the companion bind key or watch/account identity.
 snapshot_props() {
-    getprop 2>/dev/null | grep -ivE '^\[(persist\.sys\.miwear\.(bind_key|bt_mac|did)|persist\.miwear_companion_user_id|persist\.device\.did|mcu\.ro\.factory\.mac_bt|ro\.(boot\.)?serialno)\]'
+    getprop 2>/dev/null | grep -ivE '^\[(persist\.sys\.miwear\.(bind_key|bt_mac|did)|persist\.miwear_companion_user_id|persist\.device\.did|persist\.service\.bdroid\.bdaddr|mcu\.ro\.factory\.mac_bt|ro\.(boot\.)?serialno)\]'
 }
 
 TICK=0
@@ -224,6 +224,13 @@ while true; do
         } >> "${CUR}/oobe.txt" 2>/dev/null || true
     fi
     ANIM_EXIT="$(getprop service.bootanim.exit 2>/dev/null || true)"
+    HAL_MAC="$(getprop persist.service.bdroid.bdaddr 2>/dev/null | tr a-f A-F)"
+    MCU_MAC="$(getprop mcu.ro.factory.mac_bt 2>/dev/null | tr a-f A-F)"
+    MAC_SYNC=pending
+    if [ -n "$HAL_MAC" ] && [ -n "$MCU_MAC" ]; then
+        MAC_SYNC=different
+        [ "$HAL_MAC" = "$MCU_MAC" ] && MAC_SYNC=match
+    fi
     CPC_RDY="$(getprop persist.miwear.config.cpc_ready 2>/dev/null || true)"
     SS_PID="$(pidof system_server 2>/dev/null || true)"
     # Distinguish the compatibility property from a successful in-process delivery.
@@ -231,7 +238,7 @@ while true; do
     if [ -n "$SS_PID" ] && grep -Eq "[[:space:]]${SS_PID}[[:space:]]+[0-9]+ I MiwearCPCBridge: CPC upstream callback delivered" "${CUR}/cpc_pair_logcat.txt"; then
         CPC_SENT=observed
     fi
-    log_tl "tick=${TICK} boot=${BOOT_DONE:-0} prov=${PROV:-?} anim_exit=${ANIM_EXIT:-0} cpc_ready=${CPC_RDY:-0} ss_pid=${SS_PID:-none} cpc_delivery=${CPC_SENT}"
+    log_tl "tick=${TICK} boot=${BOOT_DONE:-0} prov=${PROV:-?} anim_exit=${ANIM_EXIT:-0} cpc_ready=${CPC_RDY:-0} ss_pid=${SS_PID:-none} cpc_delivery=${CPC_SENT} mac_sync=${MAC_SYNC}"
 
     chmod -R 0666 "${CUR}"/*.txt 2>/dev/null || true
 

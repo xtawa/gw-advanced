@@ -70,6 +70,14 @@ python3 "${SCRIPT_DIR}/framework/patch_services_jar.py" \
   --baksmali-jar "${SMALI_DIR}/baksmali.jar" \
   --smali-jar "${SMALI_DIR}/smali.jar"
 
+if [ "${LINGXI_CPC_MAC_FALLBACK:-1}" = 1 ]; then
+  python3 "${SCRIPT_DIR}/framework/patch_cpc_mac.py" \
+    "${LX_EXT}/system/system/framework/cpc-extension.jar" \
+    "${FRAMEWORK_OUT}/cpc-extension.jar" "$SMALI_DIR"
+else
+  rm -f "${FRAMEWORK_OUT}/cpc-extension.jar"
+fi
+
 echo "=== [3/7] Building open-source MiwearCPCBridge DEX & patching miwear-services.jar ==="
 bash "${SCRIPT_DIR}/cpc_bridge/build_cpc_bridge.sh" "$CPC_OUT"
 python3 "${SCRIPT_DIR}/cpc_bridge/patch_miwear_services.py" \
@@ -128,6 +136,14 @@ def resolve_path(p: str) -> str:
         raise SystemExit(f"[ERROR] Resolved path not found: {p}")
     return p
 
+if os.path.isfile(os.path.join(fw_dir, "cpc-extension.jar")):
+    system = cfg["partitions"]["system"]
+    system["add_files"].append(dict(path="system/framework/cpc-extension.jar",
+        source="@BUILD_FRAMEWORK_DIR@/cpc-extension.jar", mode="0644", uid=0, gid=0,
+        selinux="u:object_r:system_file:s0"))
+    system["delete_paths"].extend("system/framework/oat/arm/cpc-extension." + ext
+                                  for ext in ("odex", "vdex", "art"))
+
 for part in cfg["partitions"].values():
     for f in part.get("add_files", []):
         f["source"] = resolve_path(f["source"])
@@ -169,9 +185,9 @@ chmod +x "${OUT_DIR}/dsu_install_on_watch.sh" "${OUT_DIR}/dsu_stage2_loopback.sh
   cat > MANIFEST.env <<EOF
 DONOR=xiaomi-watch-6-cn-lingxi-os4.0.53.5.vqfacnxm
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=lingxi-hyperos4-dsu-v0.1.4
+VERSION=lingxi-hyperos4-dsu-v0.1.5
 MODE=PURE_3_PARTITION_EROFS_DSU_ONE_SHOT
-STATUS=LINGXI_DISPLAYOFFLOAD_FIND_FIX_OOBE_DEVICE_TEST_PENDING
+STATUS=LINGXI_PAIRING_DISCOVERY_DEVICE_TEST_PENDING
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-rsa4096
 SYSTEM_BYTES=$(stat -c%s system.img)
 SYSTEM_EXT_BYTES=$(stat -c%s system_ext.img)

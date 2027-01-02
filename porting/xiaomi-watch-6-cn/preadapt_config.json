@@ -314,7 +314,7 @@
             "debug.sf.latch_unsignaled": "1",
             "persist.adb.tcp.port": "5555",
             "service.adb.tcp.port": "5555",
-            "ro.gw_port.version": "lingxi-hyperos4-dsu-v0.1.4",
+            "ro.gw_port.version": "lingxi-hyperos4-dsu-v0.1.5",
             "ro.gw_port.target": "SM-L705F"
           }
         }

@@ -29,3 +29,9 @@ The v0.1.3 change enabled the Java service but did not reach OOBE. All 52 record
 ### Pairing lifecycle candidate
 
 The init compatibility property cpc_ready is set even before system_server exists. Use the current PID's upstream delivery log and actual wizard focus. The prior bridge submitted three GATT services without waiting and retained stale servers after adapter shutdown. The follow-up adds registration and notification sequencing and a host simulation. Real-device validation is pending for the QR fallback, profile startup and wizard completion.
+
+## v0.1.4 hardware evidence and v0.1.5 candidate
+
+The SM-L705F reached WizardEnterActivity and QrCodeFragment, with a stable system_server PID. Bluetooth reached ON, FDAB/DIS/BAS registered, and FE95 advertising succeeded. Four QR URLs matched the adapter address. No bridge client connection was observed. A separate NFC JNI enableInternal abort preceded user shutdown. SPP accept exited after shutdown began.
+
+The Xiaomi sync reader saw ro.factory.mac_bt unavailable (CpcProperties native_get -97) before the Samsung HAL published persist.service.bdroid.bdaddr. The early CPC status must be replayed when the real BDA becomes available. Registration bit 8 was previously unconditional. Treat GATT registration, air discovery, Classic inquiry and phone-side product filtering as independent checks.

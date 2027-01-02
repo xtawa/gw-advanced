@@ -114,6 +114,8 @@ public final class PairingBeaconHandler {
     private boolean mAdvertising;
     private boolean mWantAdvertising;
     private boolean mQrRequested;
+    private int mPreviousScanMode = -1;
+    private final Runnable mEndVisibility = this::endVisibility;
     // Keep the wizard responsive even with the adapter off. Republish once ready.
     private final Runnable mQrFallback = () -> {
         if (mQrRequested) {
@@ -463,6 +465,7 @@ public final class PairingBeaconHandler {
                 // Request QR code URL for Mi Fitness scanning
                 if (!mQrRequested) mHandler.postDelayed(mQrFallback, 3000L);
                 mQrRequested = true;
+                requestVisibility();
                 ensureBluetoothAdvertisingAndDiscoverable(true);
                 publishPendingQr();
             } else if (type == 1) {
@@ -484,6 +487,7 @@ public final class PairingBeaconHandler {
                 Log.i(TAG, "Wizard completion event type=" + type);
                 mHandler.removeCallbacks(mQrFallback);
                 mQrRequested = false;
+                endVisibility();
                 mBridge.markDeviceProvisioned();
             }
         } catch (Throwable t) {
@@ -776,8 +780,10 @@ public final class PairingBeaconHandler {
             int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
             if (state == BluetoothAdapter.STATE_ON) {
                 mRetries = 0;
+                if (mQrRequested) requestVisibility();
                 ensureBluetoothAdvertisingAndDiscoverable(true);
             } else if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
+                endVisibility();
                 stopSppServer();
                 closeGatt();
             }
@@ -794,6 +800,58 @@ public final class PairingBeaconHandler {
     private synchronized boolean isActivePeer(BluetoothDevice peer) {
         return peer.equals(mConnectedBleDevice)
                 || (mSppClientSocket != null && peer.equals(mSppClientSocket.getRemoteDevice()));
+    }
+
+    // Classic inquiry and LE advertising are independent. Only open a bounded
+    // inquiry window after the wizard requests its QR, never merely on boot.
+    private void requestVisibility() {
+        if (mIsBonded) return;
+        try {
+            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            if (adapter == null || !adapter.isEnabled()) return;
+            int before = adapter.getScanMode();
+            if (before == BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE) {
+                if (mPreviousScanMode < 0) return; // Another component owns this window.
+            } else {
+                if (before != BluetoothAdapter.SCAN_MODE_CONNECTABLE
+                        && before != BluetoothAdapter.SCAN_MODE_NONE) return;
+                if (!changeScanMode(adapter, BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE)) return;
+                mPreviousScanMode = before;
+            }
+            mHandler.removeCallbacks(mEndVisibility);
+            mHandler.postDelayed(mEndVisibility, 120000L);
+            Log.i(TAG, "Wizard requested bounded Classic discovery");
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Classic discovery unavailable", e);
+        }
+    }
+
+    private static boolean changeScanMode(BluetoothAdapter adapter, int mode) {
+        try {
+            // System API on the Android 15 platform, absent from the public SDK jar.
+            Object status = BluetoothAdapter.class.getMethod("setScanMode", int.class).invoke(adapter, mode);
+            if (Boolean.TRUE.equals(status) || Integer.valueOf(0).equals(status)) return true;
+            Log.w(TAG, "Classic scan mode rejected: " + status);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            Log.w(TAG, "Classic scan mode unavailable", e);
+        }
+        return false;
+    }
+
+    private void endVisibility() {
+        mHandler.removeCallbacks(mEndVisibility);
+        int previous = mPreviousScanMode;
+        mPreviousScanMode = -1;
+        if (previous < 0) return;
+        try {
+            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            if (adapter != null && adapter.isEnabled()
+                    && adapter.getScanMode() == BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE) {
+                changeScanMode(adapter, previous);
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Classic discovery cleanup failed", e);
+        }
     }
 
     private void publishPendingQr() {
@@ -854,6 +912,19 @@ public final class PairingBeaconHandler {
             }
             if (mGattServer == null) {
                 mSettings.refreshAdapterIdentity(mIsBonded);
+                // Replay after the controller address resolves. The initial CPC
+                // callback can run several seconds before Bluetooth is ON.
+                sendSystemCpcBluetoothStatus(1);
+                if (!mIsBonded && McuSettingsStore.DEFAULT_WATCH_MODEL.equals(adapter.getName())) {
+                    try {
+                        String desired = McuSettingsStore.getWatchBtName();
+                        if (desired.getBytes(StandardCharsets.UTF_8).length <= 25 && adapter.setName(desired)) {
+                            Log.i(TAG, "Requested wizard name for factory adapter");
+                        }
+                    } catch (RuntimeException e) {
+                        Log.w(TAG, "Adapter name unavailable", e);
+                    }
+                }
                 startGattServer();
                 return;
             }
@@ -868,6 +939,8 @@ public final class PairingBeaconHandler {
                     .setConnectable(true).setTimeout(0)
                     .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH).build();
             AdvertiseData data = new AdvertiseData.Builder()
+                    // 3 flags + 4 UUID list + 4 service-data header + 19 payload = 30/31.
+                    .addServiceUuid(MIBEACON_UUID)
                     .addServiceData(MIBEACON_UUID, buildMiBeaconServiceData()).build();
             String name = adapter.getName();
             // Legacy scan response: 31 bytes minus UUID16 AD (4) and name header (2).
@@ -897,13 +970,15 @@ public final class PairingBeaconHandler {
     private byte[] buildMiBeaconServiceData() {
         int pid = McuSettingsStore.getWatchPid();
         byte[] macLe = macToBytesLittleEndian(McuSettingsStore.getWatchMac());
+        Log.i(TAG, "FE95 pid=" + pid + " registered=" + mIsBonded);
         byte ctr = (byte) (mFrameCounter++ & 0xFF);
         if (ctr == 0) {
             ctr = 1;
             mFrameCounter = 2;
         }
         return new byte[] {
-            0x10, 0x59,
+            // MiBeacon registered flag is bit 8 of the little-endian control word.
+            0x10, (byte) (mIsBonded ? 0x59 : 0x58),
             (byte) (pid & 0xFF), (byte) ((pid >>> 8) & 0xFF),
             ctr,
             macLe[0], macLe[1], macLe[2], macLe[3], macLe[4], macLe[5],
@@ -1141,6 +1216,7 @@ public final class PairingBeaconHandler {
                     }
                 }
                 mIsBonded = true;
+                mHandler.post(mEndVisibility);
                 mSettings.put("miwear_conn_status", "1");
                 mSettings.put("bt_conn_status", "1");
                 savePersistedBondState();
