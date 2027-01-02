@@ -7,6 +7,35 @@ import static android.bluetooth.BluetoothManager.*;
 import java.util.*;
 import java.lang.reflect.*;
 class RadioTest {
+ static void comparison() throws Exception {
+  android.provider.Settings.values.put("provision",0);
+  Class<?> type=Class.forName("com.miwear.server.WizardPairing");
+  Constructor<?> constructor=type.getDeclaredConstructor();
+  constructor.setAccessible(true);
+  Object gate=constructor.newInstance();
+  Method open=type.getDeclaredMethod("open"), request=type.getDeclaredMethod("request",Intent.class);
+  Method bond=type.getDeclaredMethod("bond",BluetoothDevice.class,int.class,boolean.class,Runnable.class);
+  for(Method m:new Method[]{open,request,bond})m.setAccessible(true);
+  Intent i=new Intent();
+  request.invoke(gate,i); assert android.app.AlertDialog.shown==null;
+  open.invoke(gate);
+  i.variant=0;request.invoke(gate,i); assert android.app.AlertDialog.shown==null;
+  i.variant=2;request.invoke(gate,i);
+  android.app.AlertDialog dialog=android.app.AlertDialog.shown;
+  assert dialog.message.contains("000042") && i.peer.answer==0;
+  dialog.no.click(dialog,0);assert i.peer.answer==-1;
+  dialog.yes.click(dialog,0);assert i.peer.answer==-1;
+  request.invoke(gate,i);dialog=android.app.AlertDialog.shown;
+  dialog.yes.click(dialog,0);assert i.peer.answer==1;
+  int[] count={0}; Runnable success=()->count[0]++;
+  bond.invoke(gate,new BluetoothDevice(),12,false,success);assert count[0]==0;
+  bond.invoke(gate,i.peer,12,false,success);assert count[0]==1;
+  bond.invoke(gate,i.peer,12,false,success);assert count[0]==1;
+  android.provider.Settings.values.clear();
+  android.provider.Settings.strings.put("mcu.persist.system.pid","12345");
+  assert McuSettingsStore.getWatchPid()==12345;
+  android.provider.Settings.strings.clear();
+ }
  static Handler h=new Handler(null);
  static PairingBeaconHandler p=new PairingBeaconHandler(null,h);
  static Object field(String name)throws Exception{Field f=p.getClass().getDeclaredField(name);f.setAccessible(true);return f.get(p);}
@@ -28,6 +57,7 @@ class RadioTest {
  }
  static void tick(){h.waiting.remove(0).run();}
  public static void main(String[]args)throws Exception{
+  comparison();
   BluetoothAdapter.on=false;
   p.ensureInitialized();
   assert g==null;

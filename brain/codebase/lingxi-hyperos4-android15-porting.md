@@ -41,3 +41,10 @@ The Xiaomi sync reader saw ro.factory.mac_bt unavailable (CpcProperties native_g
 - **NFC AOSP takeover (`NQNfcNci` -> `NfcNciApex`)**: `lingxi`'s `system_ext/app/NQNfcNci` (Qualcomm SN100 JNI) aborted after a 90s watchdog (`tombstone_22`, `libsn100nfc_nci_jni.so`) against SM-L705F's Samsung `sn220u` AIDL NFC HAL. Deleting `system_ext/app/NQNfcNci` unmasks `lingxi`'s built-in AOSP `/apex/com.android.nfcservices/priv-app/NfcNciApex`; add `ro.csc. -> exported_system_prop` for Samsung NFC/CSC lookups.
 - **Bluetooth SELinux & OOBE bootlog fixes**: Label `vendor.bluetooth_fw_ver` (`vendor_bluetooth_prop`) in `plat_property_contexts` and relabel the 3 Qualcomm A2DP codec priority keys (`bluetooth.a2dp.source.{aptx,aptx_hd,ldac}_priority.config`) from `vendor_qcom_boot_prop` -> `bluetooth_config_prop` in `system_ext_property_contexts`. On Android 15, `dumpsys window windows` omits `mCurrentFocus=`; use `dumpsys -t 3 window displays` and latch `cpc_delivery=observed` per `SS_PID` in `/dev/.hyperos_cpc_delivered_${SS_PID}` so `logcat` tail rotation cannot reset it to `unknown`.
 
+## v0.1.5 field evidence and v0.1.6 candidate
+
+Mi Fitness initiated a Classic ACL at 14:45:05.924. WAIT_NUM_CONFIRM and BOND_BONDING followed. At 14:45:06.445 MiWear Settings explicitly ignored the external pairing request during setup. Authentication failed at 14:45:36.415. The previous bridge registered for ACTION_PAIRING_REQUEST but never processed it.
+
+WizardPairing handles only OS numeric comparison in an unprovisioned QR window. Confirm the watch shows the same six digits as the phone. Check WizardPairing logs, BOND_BONDED, then the real companion bind separately. Native SSP variant 0 is not the Java broadcast variant. Verify delivery and rendering on hardware. This does not implement other association methods or automatically finish setup.
+
+The logged PID 22326 is the Watch 5 compatibility value. The donor persist.system.pid sync returned null. Prefer an explicit verified override or a valid MCU PID and keep the QR aligned with the advertised value. No verified Watch 6 CN PID was available. Rebuild system_ext and system from the same revision.

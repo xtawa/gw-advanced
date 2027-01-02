@@ -113,7 +113,9 @@ public final class PairingBeaconHandler {
     private boolean mReceiverRegistered;
     private boolean mAdvertising;
     private boolean mWantAdvertising;
+    private int advertisedPid;
     private boolean mQrRequested;
+    private final WizardPairing pairing = new WizardPairing();
     private int mPreviousScanMode = -1;
     private final Runnable mEndVisibility = this::endVisibility;
     // Keep the wizard responsive even with the adapter off. Republish once ready.
@@ -465,6 +467,7 @@ public final class PairingBeaconHandler {
                 // Request QR code URL for Mi Fitness scanning
                 if (!mQrRequested) mHandler.postDelayed(mQrFallback, 3000L);
                 mQrRequested = true;
+                if (!mIsBonded) pairing.open();
                 requestVisibility();
                 ensureBluetoothAdvertisingAndDiscoverable(true);
                 publishPendingQr();
@@ -708,7 +711,7 @@ public final class PairingBeaconHandler {
         String macNoColon = McuSettingsStore.getWatchMac().replace(":", "");
         String nameEnc = percentEncodeVelaStyle(McuSettingsStore.getWatchBtName());
         return "https://hlth.io.mi.com/download?redir=7800&pid="
-                + McuSettingsStore.getWatchPid()
+                + (advertisedPid != 0 ? advertisedPid : McuSettingsStore.getWatchPid())
                 + "&name=" + nameEnc
                 + "&mac=" + macNoColon;
     }
@@ -759,6 +762,7 @@ public final class PairingBeaconHandler {
             filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
             filter.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
             filter.addAction(BluetoothDevice.ACTION_PAIRING_REQUEST);
+            filter.setPriority(900);
             ctx.registerReceiver(new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context context, Intent intent) {
@@ -787,13 +791,14 @@ public final class PairingBeaconHandler {
                 stopSppServer();
                 closeGatt();
             }
+        } else if (BluetoothDevice.ACTION_PAIRING_REQUEST.equals(action)) {
+            if (!mIsBonded) pairing.request(intent);
         } else if (BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(action)) {
             int bond = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE);
             BluetoothDevice peer = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
-            if (bond == BluetoothDevice.BOND_BONDED && peer != null && isActivePeer(peer)) {
-                MiwearCPCBridge.dispatchUpstream(
-                        "/miwear/setupWizard", MiwearCPCBridge.buildBtPairResultPacket(true));
-            }
+            pairing.bond(peer, bond, peer != null && isActivePeer(peer), () ->
+                    mHandler.post(() -> MiwearCPCBridge.dispatchUpstream(
+                            "/miwear/setupWizard", MiwearCPCBridge.buildBtPairResultPacket(true))));
         }
     }
 
@@ -839,6 +844,7 @@ public final class PairingBeaconHandler {
     }
 
     private void endVisibility() {
+        pairing.close();
         mHandler.removeCallbacks(mEndVisibility);
         int previous = mPreviousScanMode;
         mPreviousScanMode = -1;
@@ -969,6 +975,7 @@ public final class PairingBeaconHandler {
 
     private byte[] buildMiBeaconServiceData() {
         int pid = McuSettingsStore.getWatchPid();
+        advertisedPid = pid;
         byte[] macLe = macToBytesLittleEndian(McuSettingsStore.getWatchMac());
         Log.i(TAG, "FE95 pid=" + pid + " registered=" + mIsBonded);
         byte ctr = (byte) (mFrameCounter++ & 0xFF);

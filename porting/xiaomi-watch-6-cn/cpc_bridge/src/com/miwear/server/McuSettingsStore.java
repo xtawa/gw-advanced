@@ -112,19 +112,31 @@ public final class McuSettingsStore {
         }
     }
 
+    private static int parsePid(String raw) {
+        if (raw == null) return 0;
+        try {
+            int pid = raw.startsWith("0x") || raw.startsWith("0X")
+                    ? Integer.parseInt(raw.substring(2), 16) : Integer.parseInt(raw);
+            return pid > 0 && pid < 65535 ? pid : 0;
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
     public static int getWatchPid() {
-        String raw = getSysProp("persist.sys.miwear.pid", "");
-        if (!raw.isEmpty()) {
+        int pid = parsePid(getSysProp("persist.sys.miwear.pid", ""));
+        if (pid != 0) return pid;
+        Context ctx = MiwearCPCBridge.getSystemContext();
+        if (ctx != null) {
             try {
-                if (raw.startsWith("0x") || raw.startsWith("0X")) {
-                    return Integer.parseInt(raw.substring(2), 16);
-                }
-                return Integer.parseInt(raw);
-            } catch (NumberFormatException ignored) {
-                // Fall back to default PID.
+                pid = parsePid(Settings.Secure.getString(ctx.getContentResolver(), "mcu.persist.system.pid"));
+            } catch (RuntimeException e) {
+                Log.w(TAG, "No secure product ID");
             }
         }
-        return DEFAULT_MIWEAR_PID;
+        if (pid == 0) pid = parsePid(getSysProp("mcu.persist.system.pid", ""));
+        if (pid == 0) Log.w(TAG, "Missing Lingxi PID; Watch 5 compatibility ID in use");
+        return pid == 0 ? DEFAULT_MIWEAR_PID : pid;
     }
 
     public static String getMiwearModel() {

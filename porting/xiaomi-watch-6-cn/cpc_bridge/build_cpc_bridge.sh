@@ -39,6 +39,7 @@ javac --release 11 \
   "${SCRIPT_DIR}/src/com/miwear/server/MiFitnessCrypto.java" \
   "${SCRIPT_DIR}/src/com/miwear/server/McuSettingsStore.java" \
   "${SCRIPT_DIR}/src/com/miwear/server/WearNotificationHandler.java" \
+  "${SCRIPT_DIR}/src/com/miwear/server/WizardPairing.java" \
   "${SCRIPT_DIR}/src/com/miwear/server/PairingBeaconHandler.java" \
   "${SCRIPT_DIR}/src/com/miwear/server/MiwearCPCBridge.java"
 
