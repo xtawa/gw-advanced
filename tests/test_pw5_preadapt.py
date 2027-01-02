@@ -147,7 +147,21 @@ class TestPw5PreAdapt(unittest.TestCase):
         self.assertIn("system/etc/libnfc-nci_l705f.conf", sys_files_map)
         self.assertEqual(sys_files_map["system/etc/libnfc-nci_l705f.conf"]["selinux"], "u:object_r:system_file:s0")
 
-        # 10. v0.1.3/v0.1.4 Pairing identity, SKU & full diagnostics props
+        # 10. v0.1.3-v0.1.5 Pairing identity, SKU, khungtask fix, isolated BT MAC & S616 BT alignment
+        self.assertIn("ro.khungtask.enable", sys_bp["remove_keys"])
+        self.assertIn("ro.khungtask.timeout", sys_bp["remove_keys"])
+        self.assertEqual(sys_bp["set_keys"]["ro.khungtask.enable"], "false")
+        self.assertEqual(sys_bp["set_keys"]["ro.bt.bdaddr_path"], "/dev/null")
+        self.assertEqual(sys_bp["set_keys"]["persist.bluetooth.bqr.event_mask"], "0")
+        self.assertEqual(sys_bp["set_keys"]["persist.bluetooth.bqr.min_interval_ms"], "0")
+        self.assertEqual(sys_bp["set_keys"]["bluetooth.hfp.version.config"], "0x0107")
+        self.assertEqual(sys_bp["set_keys"]["bluetooth.headset_client.exit_sniff_while_ring"], "false")
+        self.assertEqual(sys_bp["set_keys"]["bluetooth.hfp.reject_sco_if_hfpc_connected"], "false")
+        self.assertEqual(sys_bp["set_keys"]["bluetooth.hfp.hf_services_mask.config"], "0x00000060")
+        self.assertEqual(sys_bp["set_keys"]["bluetooth.hardware.degraded_performance_mode.enabled"], "false")
+        self.assertEqual(sys_bp["set_keys"]["bluetooth.btm.sec.concurrent_peer_auth.enabled"], "true")
+        self.assertEqual(sys_bp["set_keys"]["bluetooth.profile.opp.enabled"], "false")
+        self.assertEqual(sys_bp["set_keys"]["bluetooth.profile.asha.central.enabled"], "false")
         self.assertEqual(sys_bp["set_keys"]["bluetooth.device.class_of_device"], "10,7,4")
         self.assertEqual(sys_bp["set_keys"]["bluetooth.device_id.product_id"], "0x3105")
         self.assertEqual(sys_bp["set_keys"]["ro.boot.product.hardware.sku"], "swp5100")
@@ -158,6 +172,9 @@ class TestPw5PreAdapt(unittest.TestCase):
         self.assertNotIn("pixel.pdms", sys_bp["set_keys"]["ro.oem.home_package_names"])
         self.assertEqual(sys_bp["set_keys"]["persist.bluetooth.btsnooplogmode"], "full")
         self.assertEqual(prod_bp["set_keys"]["bluetooth.device.class_of_device"], "10,7,4")
+        self.assertEqual(prod_bp["set_keys"]["persist.bluetooth.bqr.event_mask"], "0")
+        self.assertEqual(prod_bp["set_keys"]["bluetooth.hfp.version.config"], "0x0107")
+        self.assertEqual(prod_bp["set_keys"]["bluetooth.profile.opp.enabled"], "false")
         self.assertEqual(prod_bp["set_keys"]["ro.oem.fastpair_id"], "66F8A5")
         self.assertEqual(prod_bp["set_keys"]["ro.oem.companion_package"], "com.google.android.apps.wear.companion")
 
@@ -180,9 +197,16 @@ class TestPw5PreAdapt(unittest.TestCase):
             "mount none /system/etc/libnfc-nci_l705f.conf /product/etc/libnfc-nci.conf bind",
             rc_txt,
         )
+        self.assertIn("write /proc/sys/kernel/hung_task_panic 0", rc_txt)
+        self.assertIn("write /proc/sys/kernel/hung_task_timeout_secs 0", rc_txt)
+        self.assertIn("setprop khungtask.enable false", rc_txt)
         self.assertIn("setprop bluetooth.device.class_of_device 10,7,4", rc_txt)
         self.assertIn("setprop bluetooth.device_id.product_id 0x3105", rc_txt)
+        self.assertIn("setprop persist.bluetooth.bqr.event_mask 0", rc_txt)
+        self.assertIn("setprop bluetooth.hfp.version.config 0x0107", rc_txt)
+        self.assertIn("setprop bluetooth.profile.opp.enabled false", rc_txt)
         self.assertIn("setprop persist.bluetooth.btsnooplogmode full", rc_txt)
+        self.assertNotIn("setprop log.tag.WearableService VERBOSE", rc_txt)
 
         with open(os.path.join(PW5_DIR, "overlay_files", "gw_pw5_bootlog.sh"), encoding="utf-8") as fp:
             bl_txt = fp.read()
@@ -191,6 +215,13 @@ class TestPw5PreAdapt(unittest.TestCase):
         self.assertIn("pair_logcat.txt", bl_txt)
         self.assertIn("dumpsys_pairing.txt", bl_txt)
         self.assertIn("btsnoop_hci.log", bl_txt)
+        self.assertLess(bl_txt.index("btsnoop_hci.log"), bl_txt.index("pair_logcat.txt.tmp"))
+
+        with open(os.path.join(PW5_DIR, "grab_boot_logs.sh"), encoding="utf-8") as fp:
+            gb_txt = fp.read()
+        self.assertIn("/proc/reset_summary", gb_txt)
+        self.assertIn("/proc/reset_reason", gb_txt)
+        self.assertIn("/sys/fs/pstore", gb_txt)
 
     def test_pw5_scripts_syntax_and_guards(self) -> None:
         for rel in (
@@ -200,6 +231,7 @@ class TestPw5PreAdapt(unittest.TestCase):
             "apply_patch_v012.sh",
             "apply_patch_v013.sh",
             "apply_patch_v014.sh",
+            "apply_patch_v015.sh",
             "grab_boot_logs.sh",
             "wipe_dsu.sh",
             "overlay_files/gw_pw5_bootlog.sh",
@@ -222,7 +254,7 @@ class TestPw5PreAdapt(unittest.TestCase):
         self.assertIn("gsi_tool cancel", itxt)
 
         # Zero-wipe updaters must NEVER call gsi_tool wipe or overwrite userdata
-        for rel in ("upgrade_keep_data.sh", "apply_patch_v011.sh", "apply_patch_v012.sh", "apply_patch_v013.sh", "apply_patch_v014.sh"):
+        for rel in ("upgrade_keep_data.sh", "apply_patch_v011.sh", "apply_patch_v012.sh", "apply_patch_v013.sh", "apply_patch_v014.sh", "apply_patch_v015.sh"):
             with open(os.path.join(PW5_DIR, rel), encoding="utf-8") as fp:
                 utxt = fp.read()
             self.assertNotIn("gsi_tool wipe", utxt, f"{rel} must never wipe userdata")

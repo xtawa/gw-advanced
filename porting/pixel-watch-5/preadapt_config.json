@@ -183,6 +183,11 @@
             "persist.sys.force_sw_gles",
             "persist.bluetooth.vendor.btsnoop",
             "persist.bluetooth.vendor.abort_with_reason",
+            "persist.vendor.service.bdroid.fwsnoop",
+            "persist.vendor.service.bdroid.snooplog",
+            "persist.vendor.service.bdroid.ssrlvl",
+            "ro.khungtask.enable",
+            "ro.khungtask.timeout",
             "config.enable_cellmediator_cell_auto"
           ],
           "remove_prefixes": [
@@ -190,10 +195,22 @@
           ],
           "set_keys": {
             "media.settings.xml": "/vendor/etc/media_profiles_V1_0.xml",
+            "ro.khungtask.enable": "false",
             "ro.wear.comms.offload.enabled": "false",
             "config.enable_wristorientation": "0",
             "persist.vendor.touch_offload": "0",
+            "ro.bt.bdaddr_path": "/dev/null",
             "persist.bluetooth.a2dp_offload.disabled": "true",
+            "persist.bluetooth.bqr.event_mask": "0",
+            "persist.bluetooth.bqr.min_interval_ms": "0",
+            "bluetooth.hfp.version.config": "0x0107",
+            "bluetooth.headset_client.exit_sniff_while_ring": "false",
+            "bluetooth.hfp.reject_sco_if_hfpc_connected": "false",
+            "bluetooth.hfp.hf_services_mask.config": "0x00000060",
+            "bluetooth.hardware.degraded_performance_mode.enabled": "false",
+            "bluetooth.btm.sec.concurrent_peer_auth.enabled": "true",
+            "bluetooth.profile.opp.enabled": "false",
+            "bluetooth.profile.asha.central.enabled": "false",
             "bluetooth.device.class_of_device": "10,7,4",
             "bluetooth.device_id.product_id": "0x3105",
             "ro.boot.product.hardware.sku": "swp5100",
@@ -218,7 +235,7 @@
             "ro.gw_port.speaker_disabled": "1",
             "ro.gw_port.donor": "pixel-watch-5-goteria-cp4a.261205.006",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
-            "ro.gw_port.version": "pw5-dsu-v0.1.4-fullpairlog"
+            "ro.gw_port.version": "pw5-dsu-v0.1.5-khungtask-btmac"
           }
         }
       }
@@ -435,6 +452,8 @@
             "persist.bluetooth.leaudio_offload.disabled": "true",
             "persist.bluetooth.a2dp_offload.disabled": "true",
             "persist.bluetooth.sniff_offload.enabled": "false",
+            "persist.bluetooth.bqr.event_mask": "0",
+            "persist.bluetooth.bqr.min_interval_ms": "0",
             "bluetooth.profile.bap.broadcast.assist.enabled": "false",
             "bluetooth.profile.bap.broadcast.source.enabled": "false",
             "bluetooth.profile.bap.unicast.client.enabled": "false",
@@ -442,7 +461,15 @@
             "bluetooth.profile.mcp.server.enabled": "false",
             "bluetooth.profile.ccp.server.enabled": "false",
             "bluetooth.profile.vcp.controller.enabled": "false",
+            "bluetooth.profile.opp.enabled": "false",
+            "bluetooth.profile.asha.central.enabled": "false",
             "bluetooth.hfp.swb.supported": "false",
+            "bluetooth.hfp.version.config": "0x0107",
+            "bluetooth.headset_client.exit_sniff_while_ring": "false",
+            "bluetooth.hfp.reject_sco_if_hfpc_connected": "false",
+            "bluetooth.hfp.hf_services_mask.config": "0x00000060",
+            "bluetooth.hardware.degraded_performance_mode.enabled": "false",
+            "bluetooth.btm.sec.concurrent_peer_auth.enabled": "true",
             "bluetooth.profile.a2dp.source.enabled": "true",
             "bluetooth.profile.avrcp.target.enabled": "true",
             "bluetooth.profile.gatt.enabled": "true",

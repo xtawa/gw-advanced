@@ -1,16 +1,19 @@
-# SM-L705F (Galaxy Watch Ultra) DSU Bring-Up, MMAC/NFC Bind-Mounts, Pairing BT Identity & Full-Log Hook (PW5 v0.1.4)
+# SM-L705F (Galaxy Watch Ultra) DSU Bring-Up, MMAC/NFC Bind-Mounts, khungtask Fix & S616 BT Alignment (PW5 v0.1.5)
 # - Synchronously bind-mounts Android-17-safe `vendor_mac_permissions_l705f.xml` (149 valid signers,
 #   obsolete AT&T `com.att.iqi` <package>-only signer removed) over SM-L705F's read-only
 #   `/vendor/etc/selinux/vendor_mac_permissions.xml` in `on post-fs` BEFORE `zygote`/`system_server` start.
 # - Synchronously bind-mounts deduplicated `libnfc-nci_l705f.conf` (removing DEFAULT_ROUTE,
 #   DEFAULT_ISODEP_ROUTE, DEFAULT_OFFHOST_ROUTE supplied by SM-L705F AIDL INfc::getConfig()) over
 #   `/product/etc/libnfc-nci.conf` in `on post-fs`, stopping the Android 17 com.google.android.nfc crashloop.
-# - Forces Pixel Watch 5 Bluetooth Class of Device (`10,7,4` = Wearable Wristwatch, overriding SM-L705F
-#   vendor `90,2,12` Smartphone CoD) and DID Product ID (`0x3105`) before Bluetooth starts.
-# - Enables full Bluetooth HCI btsnoop capture (`persist.bluetooth.btsnooplogmode=full`), 4 MiB logd
-#   ring buffer, and VERBOSE SetupWizard/FastPair/WearBluetooth/WearableService/Checkin logging.
+# - Disables kernel hung_task panic (`hung_task_panic=0`, `hung_task_timeout_secs=0`, `khungtask.enable=false`)
+#   so SM-L705F Samsung TEEGRIS `tzdev.ko` permanent D-state kthreads (`ree_time`, `tzdev_iw_events`) never
+#   trigger a deterministic 4-minute `khungtaskd` kernel panic.
+# - Aligns S616 Bluetooth controller settings to SM-L705F stock (`bqr=0`, `hfp=0x0107`, `exit_sniff=false`,
+#   `reject_sco=false`, `opp/asha=false`, `degraded_performance_mode=false`) and keeps PW5 CoD `10,7,4` +
+#   DID `0x3105` (while `ro.bt.bdaddr_path=/dev/null` in system/build.prop isolates PW5 DSU onto its own
+#   persistent `22:XX:XX:XX:XX:XX` BT MAC without modifying `/vendor` or `/mnt/vendor/efs`).
 # - Starts isolated permissive `/cache/pw5_boot_logs/` collector (`gw_pw5_bootlog`) at `post-fs`
-#   while keeping the rest of Android 17 in SELinux Enforcing.
+#   while keeping the rest of Android 17 in SELinux Enforcing, without `WearableService=VERBOSE` log flooding.
 # - Enables default-on Wi-Fi/TCP ADB (:5555) without setting ro.debuggable=1.
 
 service gw_pw5_bootlog /system/bin/sh /system/bin/gw_pw5_bootlog.sh
@@ -21,16 +24,40 @@ service gw_pw5_bootlog /system/bin/sh /system/bin/gw_pw5_bootlog.sh
     oneshot
 
 on post-fs
+    write /proc/sys/kernel/hung_task_panic 0
+    write /proc/sys/kernel/hung_task_timeout_secs 0
+    setprop khungtask.enable false
     mount none /system/etc/selinux/vendor_mac_permissions_l705f.xml /vendor/etc/selinux/vendor_mac_permissions.xml bind
     mount none /system/etc/libnfc-nci_l705f.conf /product/etc/libnfc-nci.conf bind
     setprop bluetooth.device.class_of_device 10,7,4
     setprop bluetooth.device_id.product_id 0x3105
+    setprop bluetooth.profile.opp.enabled false
+    setprop bluetooth.profile.asha.central.enabled false
+    setprop bluetooth.hfp.version.config 0x0107
+    setprop bluetooth.headset_client.exit_sniff_while_ring false
+    setprop bluetooth.hfp.reject_sco_if_hfpc_connected false
+    setprop bluetooth.hfp.hf_services_mask.config 0x00000060
+    setprop bluetooth.hardware.degraded_performance_mode.enabled false
+    setprop bluetooth.btm.sec.concurrent_peer_auth.enabled true
     mkdir /cache/pw5_boot_logs 0777 root root
     start gw_pw5_bootlog
 
 on post-fs-data
+    write /proc/sys/kernel/hung_task_panic 0
+    write /proc/sys/kernel/hung_task_timeout_secs 0
+    setprop khungtask.enable false
     setprop bluetooth.device.class_of_device 10,7,4
     setprop bluetooth.device_id.product_id 0x3105
+    setprop bluetooth.profile.opp.enabled false
+    setprop bluetooth.profile.asha.central.enabled false
+    setprop bluetooth.hfp.version.config 0x0107
+    setprop bluetooth.headset_client.exit_sniff_while_ring false
+    setprop bluetooth.hfp.reject_sco_if_hfpc_connected false
+    setprop bluetooth.hfp.hf_services_mask.config 0x00000060
+    setprop bluetooth.hardware.degraded_performance_mode.enabled false
+    setprop bluetooth.btm.sec.concurrent_peer_auth.enabled true
+    setprop persist.bluetooth.bqr.event_mask 0
+    setprop persist.bluetooth.bqr.min_interval_ms 0
     setprop persist.bluetooth.btsnooplogmode full
     setprop persist.bluetooth.btsnoopdefaultmode full
     setprop persist.logd.size 4M
@@ -41,8 +68,21 @@ on post-fs-data
     setprop persist.sys.usb.config mtp,adb
 
 on boot
+    write /proc/sys/kernel/hung_task_panic 0
+    write /proc/sys/kernel/hung_task_timeout_secs 0
+    setprop khungtask.enable false
     setprop bluetooth.device.class_of_device 10,7,4
     setprop bluetooth.device_id.product_id 0x3105
+    setprop bluetooth.profile.opp.enabled false
+    setprop bluetooth.profile.asha.central.enabled false
+    setprop bluetooth.hfp.version.config 0x0107
+    setprop bluetooth.headset_client.exit_sniff_while_ring false
+    setprop bluetooth.hfp.reject_sco_if_hfpc_connected false
+    setprop bluetooth.hfp.hf_services_mask.config 0x00000060
+    setprop bluetooth.hardware.degraded_performance_mode.enabled false
+    setprop bluetooth.btm.sec.concurrent_peer_auth.enabled true
+    setprop persist.bluetooth.bqr.event_mask 0
+    setprop persist.bluetooth.bqr.min_interval_ms 0
     setprop persist.bluetooth.btsnooplogmode full
     setprop persist.bluetooth.btsnoopdefaultmode full
     setprop persist.logd.size 4M
@@ -52,7 +92,6 @@ on boot
     setprop log.tag.NearbyFastPair VERBOSE
     setprop log.tag.WearBluetooth VERBOSE
     setprop log.tag.BluetoothServer VERBOSE
-    setprop log.tag.WearableService VERBOSE
     setprop log.tag.Wear_ConnectionMgr VERBOSE
     setprop log.tag.CompanionProxy VERBOSE
     setprop log.tag.Checkin VERBOSE
@@ -63,6 +102,8 @@ on boot
     start adbd
 
 on property:sys.boot_completed=1
+    write /proc/sys/kernel/hung_task_panic 0
+    write /proc/sys/kernel/hung_task_timeout_secs 0
     setprop persist.adb.tcp.port 5555
     setprop service.adb.tcp.port 5555
     setprop sys.usb.config mtp,adb

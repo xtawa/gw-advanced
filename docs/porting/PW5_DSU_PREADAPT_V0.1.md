@@ -136,5 +136,26 @@
     2. Run `su -c "sh /sdcard/pw5_patch_v014/apply_patch.sh"`.
     3. If `userdata_gsi` still contains an old pairing, run `install.sh` in the updated full bundle dir to wipe `userdata_gsi` cleanly, then reboot (battery ≥ 50%) and test pairing with phone VPN enabled.
 
+---
 
+## 9. v0.1.5 Zero-Wipe MB-Level Fix (`khungtaskd` 4-Minute Panic Fix + Isolated BT MAC + S616 BT Alignment)
 
+- **Root Causes Proven from S24 Phone Diagnostics + SM-L705F `/proc/reset_summary`**:
+  1. **`WearableBt` (`5e8945b0-...`) Block Explained & Solved**: Phone-side `dumpsys WearableService` proved `com.samsung.wearable.watch7plugin` owned `ConnectionConfiguration[Name=24:24:B7:33:E5:5B]`, rejecting Pixel Watch App `putConnection()`/`setConnectionEnabled()` with `Package mismatch`. After removing `watch7plugin`, `WearableBt` connected (`1.73 MB` synced over 37s), `wlan0` associated to 5GHz (`5200MHz`), Android 17 `clsact` qdisc attached cleanly (`qdisc created (iface:wlan0 qdisc:clsact)`), and DHCP succeeded (`192.168.1.252`), advancing OOBE all the way to "Add Google Account".
+  2. **Deterministic 4-Minute `khungtaskd` Kernel Panic on `tzdev.ko`**: Stock-side `/proc/reset_summary` captured `[242.677112] Kernel panic - not syncing: hung_task: blocked tasks` triggered by `khungtaskd` (pid 47) on Samsung TEEGRIS `tzdev.ko`'s two permanently idle `TASK_UNINTERRUPTIBLE` (`D`) kthreads (`ree_time:169`, `tzdev_iw_events:171`). PW5 `system/build.prop` enabled `ro.khungtask.enable=true` + `ro.khungtask.timeout=120` (`/system/etc/init/llkd.rc` -> `hung_task_panic=1`, `hung_task_timeout_secs=120`), whereas stock SM-L705F leaves `ro.khungtask.enable` disabled.
+  3. **S24 `RE_COD: 0x7A020C` & S616 BR/EDR ACL Stability**: Watch HCI `0x0c24` correctly sent Watch CoD `0x0A0704 -> 0x3A0704`; S24 only retained a stale `0x7A020C` cache for `24:24:B7:33:E5:5B` from `v0.1.1`/`v0.1.2`. Meanwhile, PW5 `system/build.prop` and SM-L705F `/vendor/build.prop` diverged from SM-L705F stock `product/etc/build.prop` on BQR (`30`/`1000` vs `0`/`0`), HFP (`0x0108` vs `0x0107`), sniff/SCO flags, Pixel `degraded_performance_mode`, and `opp`/`asha` profiles.
+- **Fixes (`v0.1.5`)**:
+  - [`preadapt_config.json`](../../porting/pixel-watch-5/preadapt_config.json) & [`gw_l705f_port.rc`](../../porting/pixel-watch-5/overlay_files/gw_l705f_port.rc):
+    - Removed `ro.khungtask.enable`/`ro.khungtask.timeout`, set `ro.khungtask.enable=false`, and wrote `hung_task_panic=0`, `hung_task_timeout_secs=0`, `khungtask.enable=false` across `post-fs`/`post-fs-data`/`boot`/`sys.boot_completed=1`.
+    - Set `ro.bt.bdaddr_path=/dev/null` in `system/build.prop` (locks before vendor `.rc` runs; SM-L705F `BluetoothAddress::get_local_address()` cleanly falls through to auto-generate & persist an isolated `22:XX:XX:XX:XX:XX` BT MAC inside DSU's `userdata_gsi` with **zero `/vendor`, `/mnt/vendor/efs`, or SELinux changes**).
+    - Aligned S616 BT props to SM-L705F stock (`persist.bluetooth.bqr.event_mask=0`, `min_interval_ms=0`, `bluetooth.hfp.version.config=0x0107`, `exit_sniff_while_ring=false`, `reject_sco_if_hfpc_connected=false`, `hf_services_mask=0x00000060`, `degraded_performance_mode=false`, `concurrent_peer_auth=true`, `opp.enabled=false`, `asha.central.enabled=false`) in both `system/build.prop` (+ `product/etc/build.prop`) and `gw_l705f_port.rc` `setprop`.
+    - Dropped `log.tag.WearableService=VERBOSE` log flood (speaker remains muted).
+  - [`gw_pw5_bootlog.sh`](../../porting/pixel-watch-5/overlay_files/gw_pw5_bootlog.sh) & [`grab_boot_logs.sh`](../../porting/pixel-watch-5/grab_boot_logs.sh): copy `btsnoop_hci.log` before bounded 25k-line `pair_logcat.txt` extraction, log `hung_panic`/`hung_sec`/`bt_mac` on every timeline tick, and automatically collect post-reboot `/proc/reset_summary`, `/proc/reset_reason`, `/sys/fs/pstore/*`, and `/proc/last_kmsg` when exporting logs from stock One UI Watch.
+  - Updated `system.img`: `1,556,418,560 B`, SHA-256 `da058f5af6fea2df643594fd4f73f7cdab6d10fee84a797116404d9f41c22b6b` (ARM32 `secilc -c 30` = `1,857,852 B` & `-c 33` = `1,864,364 B` PASS, 0 Linux 6.1 symlink violations, AVB + dual `fsck.erofs` PASS).
+- **MB-Level Zero-Wipe Delta Patch (`v0.1.4 -> v0.1.5`, `12.46 MiB`)**:
+  - Archive: `pw5_wearos71_patch_v0.1.4_to_v0.1.5_sm-l705f.zip` (`13,066,845 B`, SHA-256 `f2dc0e3b791cb3345938ec20f4a7fad4b49ddc9c8c7f0a9481bd6ec12b10f90e`, `qemu-arm-static` bit-exact roundtrip + idempotent re-run PASS)
+  - Google Drive: https://drive.google.com/file/d/17oItoyF1rw22XqIEaoOxitDMF2RbZhKl/view?usp=drivesdk
+  - Steps:
+    1. Unzip `pw5_wearos71_patch_v0.1.4_to_v0.1.5_sm-l705f.zip` to `/sdcard/pw5_patch_v015/`.
+    2. Run `su -c "sh /sdcard/pw5_patch_v015/apply_patch.sh"`.
+    3. Because `v0.1.5` assigns a new isolated BT MAC (`22:XX:XX:XX:XX:XX`) and the prior OOBE was interrupted mid-way, run `install.sh` inside the updated full bundle dir to recreate a clean `userdata_gsi`, forget the old `Pixel Watch 5 5T7X` entry on the phone, and pair cleanly in Pixel Watch App (with phone VPN enabled and watch battery ≥ 50%).

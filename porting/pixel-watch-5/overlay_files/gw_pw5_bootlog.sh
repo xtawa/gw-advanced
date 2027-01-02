@@ -65,7 +65,8 @@ log_tl "vendor_mac_permissions pkg_tags=${_mmac_pkg} mount=${_mmac_mnt}"
 _nfc_dup="$(grep -cE '^(DEFAULT_ROUTE|DEFAULT_ISODEP_ROUTE|DEFAULT_OFFHOST_ROUTE)=' /product/etc/libnfc-nci.conf 2>/dev/null || echo '?')"
 _nfc_mnt="$(grep 'libnfc-nci.conf' /proc/mounts 2>/dev/null || echo 'not_mounted')"
 log_tl "libnfc-nci dup_keys=${_nfc_dup} mount=${_nfc_mnt}"
-log_tl "bt_cod=$(getprop bluetooth.device.class_of_device) bt_pid=$(getprop bluetooth.device_id.product_id) fastpair=$(getprop ro.oem.fastpair_id) comp_pkg=$(getprop ro.oem.companion_package) comp_dig=$(getprop ro.oem.companion_digest) btsnoop=$(getprop persist.bluetooth.btsnooplogmode)"
+log_tl "bt_cod=$(getprop bluetooth.device.class_of_device) bt_pid=$(getprop bluetooth.device_id.product_id) fastpair=$(getprop ro.oem.fastpair_id) comp_pkg=$(getprop ro.oem.companion_package) btsnoop=$(getprop persist.bluetooth.btsnooplogmode) bqr=$(getprop persist.bluetooth.bqr.event_mask) hfp=$(getprop bluetooth.hfp.version.config) opp=$(getprop bluetooth.profile.opp.enabled)"
+log_tl "khungtask_ro=$(getprop ro.khungtask.enable) khungtask=$(getprop khungtask.enable) hung_panic=$(cat /proc/sys/kernel/hung_task_panic 2>/dev/null || echo ?) hung_sec=$(cat /proc/sys/kernel/hung_task_timeout_secs 2>/dev/null || echo ?) bdaddr_path=$(getprop ro.bt.bdaddr_path) bdaddr_persist=$(getprop persist.service.bdroid.bdaddr)"
 
 # Capture any prior kernel panic/ramoops from /sys/fs/pstore
 if [ -d /sys/fs/pstore ]; then
@@ -92,7 +93,7 @@ sync
 LOGCAT_PID=$!
 log_tl "Spawned full logcat pid=${LOGCAT_PID}"
 
-PAIR_REGEX="SetupWizard|WizardManager|FastPair|Pairing|WearBluetooth|Companion|Wear_Connection|Wear_Control|Bluetooth|bt_btif|bt_bta|bt_btm|bt_sdp|bt_l2c|bt_rfcomm|bt_hci|bt_shim|bt_stack|GattServer|BtGatt|Advertise|Checkin|OemSetup|WCS|WearableService|sysproxy|KeyAttestation|KeyMint|KeyStore|libnfc_nci|NfcService|AndroidRuntime|FATAL|Exception|CDM_|GoogleAuth|Fido|GmsClient|StatusActivity|AdvertisingActivity|PostPair|WearSetup|cw_pairing|device_provisioned"
+PAIR_REGEX="SetupWizard|WizardManager|FastPair|Pairing|WearBluetooth|Companion|Wear_Connection|Wear_Control|Bluetooth|bt_btif|bt_bta|bt_btm|bt_sdp|bt_l2c|bt_rfcomm|bt_hci|bt_shim|bt_stack|GattServer|BtGatt|Advertise|Checkin|OemSetup|WCS|WearableService|sysproxy|KeyAttestation|KeyMint|KeyStore|libnfc_nci|NfcService|AndroidRuntime|FATAL|Exception|CDM_|GoogleAuth|Fido|GmsClient|StatusActivity|AdvertisingActivity|PostPair|WearSetup|cw_pairing|device_provisioned|AccountManager|wpa_supplicant|WifiClientMode"
 
 # Periodic flush loop: captures full boot & pairing progression up to reboot / rollback
 TICK=0
@@ -102,24 +103,10 @@ while true; do
 
     # 1. Full dmesg + filtered key kernel/AVC/init errors
     dmesg > "${CUR}/dmesg_latest.txt" 2>&1 || true
-    grep -E "avc:|init:|EROFS|verity|panic|watchdog|died|killed|exited|hwservice|tzdaemon|binder|fatal|Fatal|crash|segfault|Abort|untracked|reboot" \
+    grep -E "avc:|init:|EROFS|verity|panic|watchdog|hung_task|died|killed|exited|hwservice|tzdaemon|binder|fatal|Fatal|crash|segfault|Abort|untracked|reboot" \
         "${CUR}/dmesg_latest.txt" > "${CUR}/dmesg_key.txt" 2>/dev/null || true
 
-    # 2. Explicit crash + fatal logcat extract
-    /system/bin/logcat -d -b crash -v threadtime > "${CUR}/logcat_crash.txt" 2>&1 || true
-    /system/bin/logcat -d -b main,system,crash -v threadtime 2>/dev/null | \
-        grep -E "FATAL|AndroidRuntime|Watchdog|SystemServer|Zygote|ServiceManager|hwservicemanager|VINTF|vintf|SIGABRT|SIGSEGV|TOMBSTONE|PackageManager|OverlayConfig|Privapp|avc:|Failed to|Cannot |Exception" | \
-        tail -n 400 > "${CUR}/logcat_errors.txt" 2>/dev/null || true
-
-    # 3. Extract comprehensive tag+message pair_logcat.txt directly from rolling logcat_all.txt*
-    {
-        for _lf in "${CUR}/logcat_all.txt.2" "${CUR}/logcat_all.txt.1" "${CUR}/logcat_all.txt"; do
-            [ -f "$_lf" ] && grep -iE "$PAIR_REGEX" "$_lf" 2>/dev/null || true
-        done
-    } > "${CUR}/pair_logcat.txt.tmp" 2>/dev/null || true
-    mv -f "${CUR}/pair_logcat.txt.tmp" "${CUR}/pair_logcat.txt" 2>/dev/null || true
-
-    # 4. Copy Bluetooth raw HCI btsnoop logs if present (cap each file at 12 MiB to protect /cache)
+    # 2. Copy Bluetooth raw HCI btsnoop logs FIRST (fast, never starved by logcat grep; cap 12 MiB/file)
     BTSNOOP_BYTES=0
     if [ -d /data/misc/bluetooth/logs ]; then
         for _bf in /data/misc/bluetooth/logs/btsnoop_hci.log /data/misc/bluetooth/logs/btsnoop_hci.log.last; do
@@ -133,15 +120,27 @@ while true; do
         done
     fi
 
+    # 3. Explicit crash + fatal logcat extract
+    /system/bin/logcat -d -b crash -v threadtime > "${CUR}/logcat_crash.txt" 2>&1 || true
+    /system/bin/logcat -d -b main,system,crash -v threadtime 2>/dev/null | \
+        grep -E "FATAL|AndroidRuntime|Watchdog|SystemServer|Zygote|ServiceManager|hwservicemanager|VINTF|vintf|SIGABRT|SIGSEGV|TOMBSTONE|PackageManager|OverlayConfig|Privapp|avc:|Failed to|Cannot |Exception" | \
+        tail -n 400 > "${CUR}/logcat_errors.txt" 2>/dev/null || true
+
+    # 4. Bounded tag+message pair_logcat.txt extraction (tail 25k lines so each tick completes in ~1-2s)
+    {
+        [ -f "${CUR}/logcat_all.txt" ] && tail -n 25000 "${CUR}/logcat_all.txt" 2>/dev/null | grep -iE "$PAIR_REGEX" 2>/dev/null || true
+    } > "${CUR}/pair_logcat.txt.tmp" 2>/dev/null || true
+    mv -f "${CUR}/pair_logcat.txt.tmp" "${CUR}/pair_logcat.txt" 2>/dev/null || true
+
     # 5. Compact live snapshot + dedicated post-boot dumpsys_pairing.txt (piped via head/cat for SELinux pipe FD)
     BOOT_DONE="$(getprop sys.boot_completed 2>/dev/null || true)"
     SNAP="${CUR}/snapshot_latest.txt"
     {
-        echo "=== PW5 BOOT SNAPSHOT tick=${TICK} up=${UP}s enforce=$(getenforce 2>/dev/null) ==="
+        echo "=== PW5 BOOT SNAPSHOT tick=${TICK} up=${UP}s enforce=$(getenforce 2>/dev/null) hung_panic=$(cat /proc/sys/kernel/hung_task_panic 2>/dev/null || echo ?) hung_sec=$(cat /proc/sys/kernel/hung_task_timeout_secs 2>/dev/null || echo ?) ==="
         echo "--- df ---"
         df -h /cache /data 2>&1 || true
         echo "--- key props ---"
-        getprop 2>/dev/null | grep -E "^\[(init\.svc\.|sys\.boot|dev\.boot|service\.bootanim|hwservicemanager|vendor\.tzdaemon|vendor\.TEEGRIS|ro\.gw_port|ro\.boot\.|ro\.oem\.|bluetooth\.device|persist\.bluetooth\.btsnoop|persist\.logd|log\.tag\.|vold\.|sys\.usb|persist\.adb|apexd\.|ro\.crypto)" | sort || true
+        getprop 2>/dev/null | grep -E "^\[(init\.svc\.|sys\.boot|dev\.boot|service\.bootanim|hwservicemanager|vendor\.tzdaemon|vendor\.TEEGRIS|ro\.gw_port|ro\.boot\.|ro\.oem\.|ro\.bt\.|ro\.khungtask|khungtask\.|persist\.service\.bdroid|bluetooth\.|persist\.bluetooth\.|persist\.logd|log\.tag\.|vold\.|sys\.usb|persist\.adb|apexd\.|ro\.crypto)" | sort || true
         echo "--- btsnoop dir ---"
         ls -la /data/misc/bluetooth/logs 2>&1 || true
         echo "--- ps ---"
@@ -209,7 +208,10 @@ while true; do
     NFC_PID="$(pidof com.google.android.nfc 2>/dev/null || true)"
     LC_SZ="$(stat -c%s "${CUR}/logcat_all.txt" 2>/dev/null || echo 0)"
     PL_LINES="$(wc -l < "${CUR}/pair_logcat.txt" 2>/dev/null | tr -d ' ' || echo 0)"
-    log_tl "tick=${TICK} boot=${BOOT_DONE:-0} anim_exit=${ANIM_EXIT:-0} hwsvc=${HWSVC:-?} tz=${TZ:-?} sf=${SF:-?} zygote=${ZYG:-?} ss_pid=${SS_PID:-none} nfc_pid=${NFC_PID:-none} lc_b=${LC_SZ} pair_l=${PL_LINES} btsnoop_b=${BTSNOOP_BYTES}"
+    HUNG_P="$(cat /proc/sys/kernel/hung_task_panic 2>/dev/null || echo '?')"
+    HUNG_S="$(cat /proc/sys/kernel/hung_task_timeout_secs 2>/dev/null || echo '?')"
+    BD_MAC="$(getprop persist.service.bdroid.bdaddr 2>/dev/null || true)"
+    log_tl "tick=${TICK} boot=${BOOT_DONE:-0} anim_exit=${ANIM_EXIT:-0} hwsvc=${HWSVC:-?} tz=${TZ:-?} sf=${SF:-?} zygote=${ZYG:-?} ss_pid=${SS_PID:-none} nfc_pid=${NFC_PID:-none} hung=${HUNG_P}/${HUNG_S} bt_mac=${BD_MAC:-unset} lc_b=${LC_SZ} pair_l=${PL_LINES} btsnoop_b=${BTSNOOP_BYTES}"
 
     chmod -R 0666 "${CUR}"/*.txt "${CUR}"/btsnoop/* 2>/dev/null || true
     sync
