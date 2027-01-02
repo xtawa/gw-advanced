@@ -221,6 +221,13 @@ public final class MiFitnessCrypto {
         return cipher.doFinal(input);
     }
 
+    /** AES-128-CTR transform using the 16-byte session key itself as the initial IV (vela-v5). */
+    public static byte[] aesCtrWithKeyIv(byte[] key16, byte[] input) throws Exception {
+        Cipher cipher = Cipher.getInstance("AES/CTR/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key16, "AES"), new IvParameterSpec(key16));
+        return cipher.doFinal(input);
+    }
+
     private static byte[] buildCtrBlock(byte[] nonce, int q, int counter) {
         byte[] a = new byte[16];
         a[0] = (byte) ((q - 1) & 0x07);

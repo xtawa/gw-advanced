@@ -242,6 +242,28 @@ public final class MiwearCPCBridge extends IMiWearService.Stub {
         }
     }
 
+    public static byte[] buildBtPairDisplayPacket(
+            int pinCode, String name, byte[] addr, int transport) {
+        ByteArrayOutputStream disp = new ByteArrayOutputStream();
+        ProtoUtils.writeVarintField(disp, 1, Math.max(0, pinCode));
+        ProtoUtils.writeStringField(disp, 2, (name == null || name.isEmpty()) ? "Phone" : name);
+        ProtoUtils.writeBytesField(disp, 3, addr != null ? addr : new byte[6]);
+        ProtoUtils.writeVarintField(disp, 4, transport);
+
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        ProtoUtils.writeVarintField(body, 1, 1); // BTPairInfo.DISPLAY
+        ProtoUtils.writeBytesField(body, 2, disp.toByteArray());
+
+        ByteArrayOutputStream mid = new ByteArrayOutputStream();
+        ProtoUtils.writeVarintField(mid, 1, 1); // SetupWizard.BT_PAIR_INFO
+        ProtoUtils.writeBytesField(mid, 2, body.toByteArray());
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ProtoUtils.writeVarintField(out, 1, 1);
+        ProtoUtils.writeBytesField(out, 2, mid.toByteArray());
+        return out.toByteArray();
+    }
+
     public static byte[] buildBtPairResultPacket(boolean success) {
         ByteArrayOutputStream r = new ByteArrayOutputStream();
         ProtoUtils.writeVarintField(r, 1, success ? 1 : 0);
@@ -253,6 +275,20 @@ public final class MiwearCPCBridge extends IMiWearService.Stub {
         ByteArrayOutputStream mid = new ByteArrayOutputStream();
         ProtoUtils.writeVarintField(mid, 1, 1);
         ProtoUtils.writeBytesField(mid, 2, body.toByteArray());
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ProtoUtils.writeVarintField(out, 1, 1);
+        ProtoUtils.writeBytesField(out, 2, mid.toByteArray());
+        return out.toByteArray();
+    }
+
+    public static byte[] buildMiwearBindStartPacket() {
+        ByteArrayOutputStream inner = new ByteArrayOutputStream();
+        ProtoUtils.writeVarintField(inner, 1, 0); // MiwearBindInfo.START
+
+        ByteArrayOutputStream mid = new ByteArrayOutputStream();
+        ProtoUtils.writeVarintField(mid, 1, 2); // SetupWizard.MIWEAR_BIND_INFO
+        ProtoUtils.writeBytesField(mid, 3, inner.toByteArray());
 
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         ProtoUtils.writeVarintField(out, 1, 1);

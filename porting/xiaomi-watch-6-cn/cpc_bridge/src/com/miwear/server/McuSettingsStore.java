@@ -17,10 +17,11 @@ import java.util.Map;
 public final class McuSettingsStore {
     private static final String TAG = "McuSettingsStore";
 
-    // Watch 5 CN PID (0x5736 = 22326) is widely recognized by public Mi Fitness
-    // builds; override via persist.sys.miwear.pid when Watch 6 PID is desired.
-    public static final int DEFAULT_MIWEAR_PID = 0x5736;
-    public static final String DEFAULT_MIWEAR_MODEL = "miwear.watch.o61";
+    // Xiaomi Watch 6 eSIM CN (lingxi, M2609W1, miwear.watch.q61lte) PID verified
+    // from physical Watch 6 pairing QR (redir=34487 = 0x86B7). Override via
+    // persist.sys.miwear.pid (e.g. 22326 for Watch 5) / persist.sys.miwear.model.
+    public static final int DEFAULT_MIWEAR_PID = 0x86B7; // 34487
+    public static final String DEFAULT_MIWEAR_MODEL = "miwear.watch.q61lte";
     public static final String DEFAULT_WATCH_MODEL = "M2609W1";
     public static final String DEFAULT_WATCH_PRODUCT = "lingxi";
     public static final String DEFAULT_WATCH_DID = "1173098916";
@@ -79,7 +80,7 @@ public final class McuSettingsStore {
         DEFAULTS.put("miwear_conn_status", "0");
         DEFAULTS.put("bt_conn_status", "0");
         DEFAULTS.put("ro.factory.sku", "CN");
-        DEFAULTS.put("ro.factory.model_id", "mijia.watch.q61");
+        DEFAULTS.put("ro.factory.model_id", "miwear.watch.q61lte");
         DEFAULTS.put("ro.factory.psn", "55100/GWULTRA00001");
         DEFAULTS.put("ro.factory.bsn", "GWL705FLINGXI01");
     }
@@ -112,19 +113,38 @@ public final class McuSettingsStore {
         }
     }
 
+    private static int parsePid(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return 0;
+        }
+        try {
+            int pid = (raw.startsWith("0x") || raw.startsWith("0X"))
+                    ? Integer.parseInt(raw.substring(2), 16)
+                    : Integer.parseInt(raw);
+            return (pid > 0 && pid < 65535) ? pid : 0;
+        } catch (NumberFormatException ignored) {
+            return 0;
+        }
+    }
+
     public static int getWatchPid() {
-        String raw = getSysProp("persist.sys.miwear.pid", "");
-        if (!raw.isEmpty()) {
+        int pid = parsePid(getSysProp("persist.sys.miwear.pid", ""));
+        if (pid != 0) {
+            return pid;
+        }
+        Context ctx = MiwearCPCBridge.getSystemContext();
+        if (ctx != null && ctx.getContentResolver() != null) {
             try {
-                if (raw.startsWith("0x") || raw.startsWith("0X")) {
-                    return Integer.parseInt(raw.substring(2), 16);
-                }
-                return Integer.parseInt(raw);
-            } catch (NumberFormatException ignored) {
-                // Fall back to default PID.
+                pid = parsePid(Settings.Secure.getString(
+                        ctx.getContentResolver(), "mcu.persist.system.pid"));
+            } catch (RuntimeException ignored) {
+                // Fall back to system properties.
             }
         }
-        return DEFAULT_MIWEAR_PID;
+        if (pid == 0) {
+            pid = parsePid(getSysProp("mcu.persist.system.pid", ""));
+        }
+        return pid != 0 ? pid : DEFAULT_MIWEAR_PID;
     }
 
     public static String getMiwearModel() {
@@ -212,14 +232,32 @@ public final class McuSettingsStore {
                 h & 0xFF);
     }
 
+    public static String getQrMode() {
+        String mode = getSysProp("persist.miwear.qr_mode", "hlth");
+        if ("v3".equalsIgnoreCase(mode)) {
+            return "v3";
+        }
+        if ("legacy".equalsIgnoreCase(mode)) {
+            return "legacy";
+        }
+        return "hlth";
+    }
+
+    public static String legacyBtName() {
+        String mac = getWatchMac().replace(":", "");
+        String suffix = mac.length() >= 4 ? mac.substring(mac.length() - 4) : "64A3";
+        return "Xiaomi Watch 6 " + suffix;
+    }
+
     public static String getWatchBtName() {
         String custom = getSysProp("persist.sys.miwear.bt_name", "");
         if (!custom.isEmpty()) {
             return custom;
         }
-        String mac = getWatchMac().replace(":", "");
-        String suffix = mac.length() >= 4 ? mac.substring(mac.length() - 4) : "64A3";
-        return "Xiaomi Watch 6 " + suffix;
+        if ("legacy".equals(getQrMode())) {
+            return legacyBtName();
+        }
+        return "Xiaomi Watch 6 eSIM";
     }
 
     private static boolean isValidMac(String mac) {
@@ -239,7 +277,7 @@ public final class McuSettingsStore {
         mRuntimeValues.put("ro.factory.did", did);
         mRuntimeValues.put("ro.factory.psn", psn);
         mRuntimeValues.put("ro.factory.bsn", "GWL705FLINGXI01");
-        mRuntimeValues.put("ro.factory.model_id", "mijia.watch.q61");
+        mRuntimeValues.put("ro.factory.model_id", getMiwearModel());
         mRuntimeValues.put("ro.factory.sku", "CN");
 
         setIfEmpty("persist.device.did", did);

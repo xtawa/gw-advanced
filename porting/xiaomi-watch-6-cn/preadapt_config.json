@@ -382,7 +382,8 @@
             "persist.sys.qseelogd"
           ],
           "set_keys": {
-            "persist.sys.qseelogd": "false"
+            "persist.sys.qseelogd": "false",
+            "ro.gw_port.ext_version": "lingxi-hyperos4-dsu-v0.1.6"
           }
         }
       }

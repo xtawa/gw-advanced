@@ -237,3 +237,33 @@ The v0.1.4 hardware log confirms a displayed wizard and three QR requests. The a
   su -c "sh /sdcard/lingxi_patch_v015/apply_patch.sh"
   ```
 
+## v0.1.6 · Watch 6 eSIM Identity (PID `34487`), Native SetupWizard SSP Pairing & Vela-v5 Bind/Auth
+
+Live `SM-L705F` `v0.1.5` verification confirmed **0 Java crashes, 0 Native crashes** (`NfcNciApex` cleanly took over Samsung `sn220u` NFC HAL with 0 watchdog aborts; `enforce=Enforcing`, `boot=1`, `anim_exit=1`, `mac_sync=match`, `ro.boot.boardid=11`, `WizardEnterActivity` focused), and Mi Fitness on the companion phone successfully discovered the watch and initiated Classic BT SSP pairing (`ACTION_ACL_CONNECTED` -> `BTM_SP_CFM_REQ_EVT` -> `WAIT_NUM_CONFIRM`). Three root causes blocked completion and are fixed in `v0.1.6` (`system_ext.img`-only, ~735 KiB zero-wipe patch):
+
+1. **Real Xiaomi Watch 6 eSIM Identity (`McuSettingsStore` + `PairingBeaconHandler`)**:
+   - Decoded directly from a physical Xiaomi Watch 6 eSIM pairing QR (`https://hlth.io.mi.com/download?redir=34487&name=Xiaomi%20Watch%206%20eSIM&mac=<MAC>`): default PID updated from Watch 5's `22326` (`0x5736`) to Watch 6 eSIM's **`34487` (`0x86B7`)**, default model updated to **`miwear.watch.q61lte`** (verified in `lingxi`'s `MiWearFusionCenter.apk` and `MiWearHealthService.apk`), default BT adapter name updated to **`Xiaomi Watch 6 eSIM`**, and QR URL aligned to `https://hlth.io.mi.com/download?redir=<pid>&name=<pct_name>&mac=<mac>` with FE95 MiBeacon and QR PID locked together.
+   - Runtime overrides preserved: `persist.sys.miwear.pid`, `persist.sys.miwear.model`, `persist.sys.miwear.bt_name`, `mcu.persist.system.pid`, and `persist.miwear.qr_mode` (`hlth` default / `v3` / `legacy`).
+2. **Native HyperOS 4.0 SetupWizard BT SSP Pairing Bridge (`ACTION_PAIRING_REQUEST`)**:
+   - In `v0.1.5`, stock `MiWearSettings` (`BluetoothPairingRequestReceiver`) intentionally dropped `ACTION_PAIRING_REQUEST` while `setup_wizard_has_run == 0`, causing a 30s `WAIT_NUM_CONFIRM => IDLE` (`HCI_ERR_AUTH_FAILURE`) timeout.
+   - `PairingBeaconHandler` now intercepts `ACTION_PAIRING_REQUEST` (priority `900`) while unbound/unprovisioned, forwards `BTPairInfo.DISPLAY` (`pinCode`, `phoneName (XXXXXX)`, 6-byte big-endian MAC, transport) to `/miwear/setupWizard` so `lingxi`'s native HyperOS `PairRequestFragment` pops up with ✓/✗, handles `BTPairInfo.CONFIRM` via `BluetoothDevice.setPairingConfirmation(true/false)` (+ reflective `cancelBondProcess()` on reject), dispatches `BTPairInfo.RESULT` on `ACTION_BOND_STATE_CHANGED`, and sends `MiwearBindInfo.START` on SPP/BLE connect & `GET_BIND_INFO` to prevent `PairConfirmPhoneFragment`'s 4-second timeout.
+3. **Vela-v5 SPP `A5 A5` Framing + Full Mi Fitness Local Bind & Encrypted Auth**:
+   - Fixes SPP L1/L2 Data framing (`flags=0x03`, 2-byte `[channel=1][opcode=1|2]` header inside CRC-16).
+   - Aligns Local Bind (`id=17, 18, 19, 25`) Account protobuf tags (`17/18/19/20/29`), raw 64-byte ECDH public key, HKDF `miwear-bind` slices (`bindKey=okm[16:32]`, `appToken=okm[40:56]`), and Mi-CCM nonce (`0x10..0x1b`), plus Re-Auth (`id=26, 27`, `authIkm=appToken`, `DeviceConfirm=0x227`) and `AES-128-CTR (IV = key16)` session crypto (`MiFitnessCrypto.aesCtrWithKeyIv`). Also accepts BLE GATT CCCD indication writes (`{2, 0}`).
+   - Verified end-to-end cryptographically in `tests/lingxi/RadioTest.java` (`10/10` unit tests PASS).
+
+| Artifact | Size | SHA-256 |
+|---|---:|---|
+| `v0.1.5 system.img` (unchanged) | `1,029,402,624 B` (981.7 MiB) | `2f4af32a9b867af3336b2a9b97eb2fc59d597747334e9e9cfbeaaec43274543b` |
+| `v0.1.6 system_ext.img` (target) | `63,082,496 B` (60.2 MiB) | `c2fdf3cdc9c40ea6fab56a193dffeeee45d609994d062c7006b22b361833ff77` |
+| `system_ext_v015_to_v016.bdp` | `913,813 B` (0.87 MiB) | `fa608eb2a80223dec49e2d72fbd221eebe83639c945d2d41805001400462ea79` (bit-exact verified under ARM32 `qemu-arm-static`) |
+| **`lingxi_hyperos4_patch_v0.1.5_to_v0.1.6_sm-l705f.zip`** | **735 KiB** (`752,397 B`) | `12610b82058137da98c894f8abbea4f0765cd50a5191ec94b110518dbd261631` |
+
+- **Google Drive**: https://drive.google.com/file/d/1mK9hEciy7Ga29qjCmnwQbItfG1nbNeAr/view (`gw-advanced/artifacts/flashable/lingxi_hyperos4_patch_v0.1.5_to_v0.1.6_sm-l705f.zip`)
+- **Upgrade on watch** (from stock One UI Watch after `v0.1.5`, zero-wipe — preserves `system_gsi`, `product_gsi`, & `userdata_gsi`):
+  ```sh
+  # Extract to /sdcard/lingxi_patch_v016/, then run:
+  su -c "sh /sdcard/lingxi_patch_v016/apply_patch.sh"
+  ```
+
+

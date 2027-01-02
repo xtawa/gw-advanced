@@ -103,6 +103,10 @@ public final class PairingBeaconHandler {
         0x00, 0x04, 0x02, 0x00, (byte) 0x88, 0x13
     };
 
+    private static final byte[] BIND_DATA_NONCE_12 = new byte[] {
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B
+    };
+
     private final MiwearCPCBridge mBridge;
     private final Handler mHandler;
     private final McuSettingsStore mSettings = new McuSettingsStore();
@@ -113,6 +117,7 @@ public final class PairingBeaconHandler {
     private boolean mReceiverRegistered;
     private boolean mAdvertising;
     private boolean mWantAdvertising;
+    private int mAdvertisedPid;
     private boolean mQrRequested;
     private int mPreviousScanMode = -1;
     private final Runnable mEndVisibility = this::endVisibility;
@@ -134,6 +139,7 @@ public final class PairingBeaconHandler {
     private final Runnable mRetry = () -> ensureBluetoothAdvertisingAndDiscoverable(false);
     private final Runnable mTimeout = () -> radioFailure("registration timeout");
     private volatile boolean mIsBonded;
+    private volatile boolean mProvisioned;
     private boolean mSessionEncrypted;
 
     private int mFrameCounter = 1;
@@ -158,14 +164,18 @@ public final class PairingBeaconHandler {
     }
     private int mSarExpectedFrames;
     private int mSarReceivedFrames;
-    private int mSppTxSeqNum;
+    private int mSppTxSeqNum = 1;
 
     private BluetoothGattServer mGattServer;
     private BluetoothGattCharacteristic mProtoTxChar;
     private BluetoothGattCharacteristic mProtoRxChar;
     private BluetoothDevice mConnectedBleDevice;
+    private BluetoothDevice mPendingPairingDevice;
+    private int mPendingPairingVariant = -1;
+    private BluetoothDevice mBondedPeerDevice;
 
     private volatile boolean mSppServerRunning;
+    private volatile boolean mSppUsesVelaV5;
     private BluetoothServerSocket mSppServerSocket;
     private BluetoothSocket mSppClientSocket;
     private volatile OutputStream mSppClientOut;
@@ -245,6 +255,10 @@ public final class PairingBeaconHandler {
                     resetBleClient();
                     mConnectedBleDevice = device;
                     Log.i(TAG, "BLE client connected");
+                    if (!mIsBonded && !mProvisioned) {
+                        MiwearCPCBridge.dispatchUpstream(
+                                "/miwear/setupWizard", MiwearCPCBridge.buildMiwearBindStartPacket());
+                    }
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED && device.equals(mConnectedBleDevice)) {
                     resetBleClient();
                     Log.i(TAG, "BLE client disconnected");
@@ -255,7 +269,10 @@ public final class PairingBeaconHandler {
         @Override
         public void onMtuChanged(BluetoothDevice device, int mtu) {
             postCurrent(() -> {
-                if (device.equals(mConnectedBleDevice)) mNegotiatedMtu = Math.max(23, mtu);
+                if (device.equals(mConnectedBleDevice)) {
+                    mNegotiatedMtu = Math.max(23, mtu);
+                    Log.i(TAG, "BLE MTU changed mtu=" + mNegotiatedMtu);
+                }
             });
         }
 
@@ -309,13 +326,16 @@ public final class PairingBeaconHandler {
             postCurrent(() -> {
                 int status = writeStatus(device, prepared, offset);
                 if (status == BluetoothGatt.GATT_SUCCESS) {
-                    if (Arrays.equals(copy, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                            || Arrays.equals(copy, BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE)) {
-                        if (Arrays.equals(copy, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)) {
+                    boolean enable = Arrays.equals(copy, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                            || Arrays.equals(copy, BluetoothGattDescriptor.ENABLE_INDICATION_VALUE);
+                    boolean disable = Arrays.equals(copy, BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE);
+                    if (enable || disable) {
+                        if (enable) {
                             mSubscriptions.add(descriptor.getCharacteristic());
                         } else {
                             mSubscriptions.remove(descriptor.getCharacteristic());
                         }
+                        Log.i(TAG, "BLE CCCD updated subscribed=" + enable);
                     } else {
                         status = BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED;
                     }
@@ -364,6 +384,7 @@ public final class PairingBeaconHandler {
             return;
         }
         loadPersistedBondState();
+        mProvisioned = "1".equals(McuSettingsStore.getSysProp("mcu.persist.setup_wizard", "0"));
         mSettings.seedIdentityAndProperties();
         registerBluetoothReceiver();
         mInitialized = true;
@@ -382,12 +403,18 @@ public final class PairingBeaconHandler {
     private void loadPersistedBondState() {
         String userId = McuSettingsStore.getSysProp("persist.miwear_companion_user_id", "");
         String bindHex = McuSettingsStore.getSysProp("persist.sys.miwear.bind_key", "");
+        String tokenHex = McuSettingsStore.getSysProp("persist.sys.miwear.app_token", "");
         if (bindHex.matches("[0-9A-Fa-f]{32}")) {
             mBindKey16 = hexToBytes(bindHex);
-            if (!userId.isEmpty()) {
-                mBoundUserId = userId;
-                mIsBonded = true;
-            }
+        }
+        if (tokenHex.matches("[0-9A-Fa-f]{32}")) {
+            mAppToken16 = hexToBytes(tokenHex);
+        } else if (mBindKey16 != null) {
+            mAppToken16 = mBindKey16;
+        }
+        if ((mAppToken16 != null || mBindKey16 != null) && !userId.isEmpty()) {
+            mBoundUserId = userId;
+            mIsBonded = true;
         }
     }
 
@@ -397,6 +424,9 @@ public final class PairingBeaconHandler {
         }
         if (mBindKey16 != null && mBindKey16.length == 16) {
             McuSettingsStore.setSysProp("persist.sys.miwear.bind_key", bytesToHexNoSpace(mBindKey16));
+        }
+        if (mAppToken16 != null && mAppToken16.length == 16) {
+            McuSettingsStore.setSysProp("persist.sys.miwear.app_token", bytesToHexNoSpace(mAppToken16));
         }
     }
 
@@ -463,13 +493,48 @@ public final class PairingBeaconHandler {
             Log.i(TAG, "handleSetupWizard: type=" + type + " len=" + payload.length);
             if (type == 3) {
                 // Request QR code URL for Mi Fitness scanning
+                mProvisioned = false;
                 if (!mQrRequested) mHandler.postDelayed(mQrFallback, 3000L);
                 mQrRequested = true;
                 requestVisibility();
                 ensureBluetoothAdvertisingAndDiscoverable(true);
                 publishPendingQr();
             } else if (type == 1) {
-                // Bluetooth pairing confirm / status query
+                // Bluetooth pairing confirm (BTPairInfo.CONFIRM) or status query
+                byte[] pairInfo = ProtoUtils.extractLengthDelimitedField(inner, 2);
+                int pairType = pairInfo != null
+                        ? ProtoUtils.extractVarintField(pairInfo, 1, -1) : -1;
+                if (pairType == 2) {
+                    byte[] confirmMsg = ProtoUtils.extractLengthDelimitedField(pairInfo, 3);
+                    boolean confirmed = confirmMsg != null
+                            && ProtoUtils.extractVarintField(confirmMsg, 1, 0) != 0;
+                    BluetoothDevice pending = mPendingPairingDevice;
+                    Log.i(TAG, "SetupWizard BTPairInfo CONFIRM confirmed=" + confirmed
+                            + " hasPending=" + (pending != null));
+                    if (pending != null) {
+                        try {
+                            if (confirmed) {
+                                boolean ok = pending.setPairingConfirmation(true);
+                                Log.i(TAG, "BT pairing confirmation submitted ok=" + ok);
+                            } else {
+                                pending.setPairingConfirmation(false);
+                                cancelBondReflectively(pending);
+                                mPendingPairingDevice = null;
+                                mPendingPairingVariant = -1;
+                                MiwearCPCBridge.dispatchUpstream(
+                                        "/miwear/setupWizard",
+                                        MiwearCPCBridge.buildBtPairResultPacket(false));
+                            }
+                        } catch (Throwable t) {
+                            Log.w(TAG, "BT pairing confirmation failed", t);
+                        }
+                    } else if (!confirmed) {
+                        MiwearCPCBridge.dispatchUpstream(
+                                "/miwear/setupWizard",
+                                MiwearCPCBridge.buildBtPairResultPacket(false));
+                    }
+                    return;
+                }
                 ensureBluetoothAdvertisingAndDiscoverable(true);
                 if (mIsBonded) {
                     MiwearCPCBridge.dispatchUpstream(
@@ -485,6 +550,9 @@ public final class PairingBeaconHandler {
             } else if (type == 4 || type == 5) {
                 // Setup wizard finished / skip
                 Log.i(TAG, "Wizard completion event type=" + type);
+                mProvisioned = true;
+                mPendingPairingDevice = null;
+                mPendingPairingVariant = -1;
                 mHandler.removeCallbacks(mQrFallback);
                 mQrRequested = false;
                 endVisibility();
@@ -707,8 +775,21 @@ public final class PairingBeaconHandler {
     public String buildQrCodeUrl() {
         String macNoColon = McuSettingsStore.getWatchMac().replace(":", "");
         String nameEnc = percentEncodeVelaStyle(McuSettingsStore.getWatchBtName());
-        return "https://hlth.io.mi.com/download?redir=7800&pid="
-                + McuSettingsStore.getWatchPid()
+        int pid = mAdvertisedPid != 0 ? mAdvertisedPid : McuSettingsStore.getWatchPid();
+        String mode = McuSettingsStore.getQrMode();
+        if ("v3".equals(mode)) {
+            return "https://watch.iot.mi.com/download-apps-v3.html?mac=" + macNoColon
+                    + "&name=" + nameEnc.replace("%20", "+")
+                    + "&redir=" + pid + "&region=cn";
+        }
+        if ("legacy".equals(mode)) {
+            return "https://hlth.io.mi.com/download?redir=7800&pid=" + pid
+                    + "&name=" + nameEnc
+                    + "&mac=" + macNoColon;
+        }
+        // Matches physical Xiaomi Watch 6 eSIM pairing QR:
+        // https://hlth.io.mi.com/download?redir=34487&name=Xiaomi%20Watch%206%20eSIM&mac=<MAC>
+        return "https://hlth.io.mi.com/download?redir=" + pid
                 + "&name=" + nameEnc
                 + "&mac=" + macNoColon;
     }
@@ -759,6 +840,7 @@ public final class PairingBeaconHandler {
             filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
             filter.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
             filter.addAction(BluetoothDevice.ACTION_PAIRING_REQUEST);
+            filter.setPriority(900);
             ctx.registerReceiver(new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context context, Intent intent) {
@@ -783,16 +865,64 @@ public final class PairingBeaconHandler {
                 if (mQrRequested) requestVisibility();
                 ensureBluetoothAdvertisingAndDiscoverable(true);
             } else if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
+                mPendingPairingDevice = null;
+                mPendingPairingVariant = -1;
                 endVisibility();
                 stopSppServer();
                 closeGatt();
             }
+        } else if (BluetoothDevice.ACTION_PAIRING_REQUEST.equals(action)) {
+            BluetoothDevice device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+            if (device == null || mIsBonded || mProvisioned) {
+                return;
+            }
+            int variant = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_VARIANT, -1);
+            int passkey = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_KEY, 0);
+            mPendingPairingDevice = device;
+            mPendingPairingVariant = variant;
+            String baseName = safeDeviceName(device);
+            String displayName = baseName.isEmpty() ? "Phone" : baseName;
+            if (variant == BluetoothDevice.PAIRING_VARIANT_PASSKEY_CONFIRMATION
+                    && passkey >= 0 && passkey <= 999999) {
+                displayName = displayName + " (" + String.format(Locale.US, "%06d", passkey) + ")";
+            }
+            int transport = device.getType() == BluetoothDevice.DEVICE_TYPE_LE ? 2 : 1;
+            Log.i(TAG, "BT pairing request variant=" + variant
+                    + " transport=" + transport + " hasName=" + !baseName.isEmpty());
+            MiwearCPCBridge.dispatchUpstream(
+                    "/miwear/setupWizard",
+                    MiwearCPCBridge.buildBtPairDisplayPacket(
+                            passkey,
+                            displayName,
+                            macToBytesBigEndian(device.getAddress()),
+                            transport));
         } else if (BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(action)) {
             int bond = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE);
+            int prevBond = intent.getIntExtra(
+                    BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.BOND_NONE);
             BluetoothDevice peer = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
-            if (bond == BluetoothDevice.BOND_BONDED && peer != null && isActivePeer(peer)) {
-                MiwearCPCBridge.dispatchUpstream(
-                        "/miwear/setupWizard", MiwearCPCBridge.buildBtPairResultPacket(true));
+            if (peer != null && bond == BluetoothDevice.BOND_BONDING
+                    && !mIsBonded && !mProvisioned && mPendingPairingDevice == null) {
+                mPendingPairingDevice = peer;
+            }
+            boolean relevant = peer != null && (peer.equals(mPendingPairingDevice)
+                    || peer.equals(mBondedPeerDevice) || isActivePeer(peer));
+            if (relevant) {
+                Log.i(TAG, "BT bond state changed prev=" + prevBond + " next=" + bond);
+                if (bond == BluetoothDevice.BOND_BONDED) {
+                    mBondedPeerDevice = peer;
+                    mPendingPairingDevice = null;
+                    mPendingPairingVariant = -1;
+                    MiwearCPCBridge.dispatchUpstream(
+                            "/miwear/setupWizard", MiwearCPCBridge.buildBtPairResultPacket(true));
+                    sendSystemCpcBluetoothStatus(2);
+                } else if (bond == BluetoothDevice.BOND_NONE
+                        && prevBond == BluetoothDevice.BOND_BONDING) {
+                    mPendingPairingDevice = null;
+                    mPendingPairingVariant = -1;
+                    MiwearCPCBridge.dispatchUpstream(
+                            "/miwear/setupWizard", MiwearCPCBridge.buildBtPairResultPacket(false));
+                }
             }
         }
     }
@@ -867,6 +997,7 @@ public final class PairingBeaconHandler {
         mHandler.removeCallbacks(mTimeout);
         mGattCallback = null;
         mGattReady = mAdvertising = false;
+        mAdvertisedPid = 0;
         mPendingServices.clear();
         resetBleClient();
         mProtoTxChar = mProtoRxChar = null;
@@ -915,10 +1046,15 @@ public final class PairingBeaconHandler {
                 // Replay after the controller address resolves. The initial CPC
                 // callback can run several seconds before Bluetooth is ON.
                 sendSystemCpcBluetoothStatus(1);
-                if (!mIsBonded && McuSettingsStore.DEFAULT_WATCH_MODEL.equals(adapter.getName())) {
+                String currentName = adapter.getName();
+                if (!mIsBonded && (McuSettingsStore.DEFAULT_WATCH_MODEL.equals(currentName)
+                        || McuSettingsStore.legacyBtName().equals(currentName)
+                        || "Xiaomi Watch 6 eSIM".equals(currentName))) {
                     try {
                         String desired = McuSettingsStore.getWatchBtName();
-                        if (desired.getBytes(StandardCharsets.UTF_8).length <= 25 && adapter.setName(desired)) {
+                        if (!desired.equals(currentName)
+                                && desired.getBytes(StandardCharsets.UTF_8).length <= 25
+                                && adapter.setName(desired)) {
                             Log.i(TAG, "Requested wizard name for factory adapter");
                         }
                     } catch (RuntimeException e) {
@@ -969,6 +1105,7 @@ public final class PairingBeaconHandler {
 
     private byte[] buildMiBeaconServiceData() {
         int pid = McuSettingsStore.getWatchPid();
+        mAdvertisedPid = pid;
         byte[] macLe = macToBytesLittleEndian(McuSettingsStore.getWatchMac());
         Log.i(TAG, "FE95 pid=" + pid + " registered=" + mIsBonded);
         byte ctr = (byte) (mFrameCounter++ & 0xFF);
@@ -1130,11 +1267,16 @@ public final class PairingBeaconHandler {
 
     private void processReassembledBlePacket(
             BluetoothDevice device, BluetoothGattCharacteristic ch, byte[] packet) {
+        processIncomingWearPayload(device, ch, packet, mSessionEncrypted);
+    }
+
+    private void processIncomingWearPayload(
+            BluetoothDevice device, BluetoothGattCharacteristic ch, byte[] packet, boolean encrypted) {
         if (packet == null || packet.length == 0) {
             return;
         }
         byte[] plain = packet;
-        if (mSessionEncrypted && mAppKey16 != null && mAppIv4 != null) {
+        if (encrypted && mAppKey16 != null) {
             byte[] dec = tryDecryptPacket(packet);
             if (dec != null) {
                 plain = dec;
@@ -1142,11 +1284,20 @@ public final class PairingBeaconHandler {
         }
         int type = ProtoUtils.extractVarintField(plain, 1, -1);
         int id = ProtoUtils.extractVarintField(plain, 2, -1);
+        String transport = device != null ? "BLE" : "SPP";
+        if (type > 0) {
+            Log.i(TAG, "WearPacket rx " + transport + " enc=" + encrypted
+                    + " type=" + type + " id=" + id + " len=" + plain.length);
+        } else {
+            Log.w(TAG, "WearPacket rx " + transport + " unparsed enc=" + encrypted
+                    + " len=" + plain.length
+                    + (encrypted ? "" : " head=" + bytesToHexPrefix(plain, 8)));
+        }
         if (type == 1) {
             handleAccountPacket(device, ch, plain, id);
         } else if (type == 2) {
             handleSystemPacket(device, ch, plain, id);
-        } else if (type > 0) {
+        } else if (type > 0 && mBridge != null) {
             mBridge.onIncomingWearPacket(type, id, plain);
         }
     }
@@ -1156,64 +1307,107 @@ public final class PairingBeaconHandler {
         try {
             byte[] acct = ProtoUtils.extractLengthDelimitedField(packet, 3);
             if (id == 17) {
-                // GET_BIND_INFO -> reply BindInfoV2 (verifyMode=2 LOCAL, oobMode=0)
+                // GET_BIND_INFO -> notify SetupWizard bind started & reply BindInfoV2 (LOCAL)
+                if (!mIsBonded && !mProvisioned) {
+                    MiwearCPCBridge.dispatchUpstream(
+                            "/miwear/setupWizard", MiwearCPCBridge.buildMiwearBindStartPacket());
+                }
                 replyBindInfo(device, ch);
             } else if (id == 18 && acct != null) {
-                // APP_VERIFY (local bind)
-                byte[] appVerify = ProtoUtils.extractLengthDelimitedField(acct, 13);
+                // APP_VERIFY (local bind): Account field 17 -> AppVerify(field 1=appDeviceId, field 2=phonePub64)
+                byte[] appVerify = ProtoUtils.extractLengthDelimitedField(acct, 17);
                 byte[] phonePub = appVerify != null
-                        ? ProtoUtils.extractLengthDelimitedField(appVerify, 1)
+                        ? ProtoUtils.extractLengthDelimitedField(appVerify, 2)
                         : null;
                 if (phonePub == null) {
-                    phonePub = find65BytePublicKey(acct);
+                    byte[] legacyVerify = ProtoUtils.extractLengthDelimitedField(acct, 13);
+                    phonePub = legacyVerify != null
+                            ? ProtoUtils.extractLengthDelimitedField(legacyVerify, 1)
+                            : find65BytePublicKey(acct);
+                }
+                if (phonePub == null || (phonePub.length != 64 && phonePub.length != 65)) {
+                    Log.w(TAG, "APP_VERIFY missing/invalid phone public key");
+                    replyAccountError(device, ch, 18, 7);
+                    return;
                 }
                 mPhonePublicKey65 = MiFitnessCrypto.prepend04(phonePub);
                 mWatchKeyPair = MiFitnessCrypto.generateEcdhP256KeyPair();
-                mWatchPublicKey65 = MiFitnessCrypto.prepend04(
-                        MiFitnessCrypto.ecdhPubRaw64(mWatchKeyPair));
+                byte[] watchPub64 = MiFitnessCrypto.ecdhPubRaw64(mWatchKeyPair);
+                mWatchPublicKey65 = MiFitnessCrypto.prepend04(watchPub64);
+                mSharedSecret = MiFitnessCrypto.ecdhSharedSecret(mWatchKeyPair, phonePub);
                 mWatchNonce16 = new byte[16];
                 mRandom.nextBytes(mWatchNonce16);
-                if (mPhonePublicKey65 != null) {
-                    deriveSessionKeysFromEcdh(mPhonePublicKey65);
-                }
-                byte[] sig = computeWatchSignature();
+                byte[] sig = MiFitnessCrypto.hmacSha256(mSharedSecret, mWatchNonce16);
                 ByteArrayOutputStream devVerify = new ByteArrayOutputStream();
-                ProtoUtils.writeBytesField(devVerify, 1, mWatchPublicKey65);
+                ProtoUtils.writeBytesField(devVerify, 1, watchPub64);
                 ProtoUtils.writeBytesField(devVerify, 2, mWatchNonce16);
                 ProtoUtils.writeBytesField(devVerify, 3, sig);
                 ByteArrayOutputStream acctOut = new ByteArrayOutputStream();
-                ProtoUtils.writeBytesField(acctOut, 14, devVerify.toByteArray());
+                ProtoUtils.writeBytesField(acctOut, 18, devVerify.toByteArray());
                 sendAccountReply(device, ch, 18, acctOut.toByteArray());
+                Log.i(TAG, "APP_VERIFY(bind) replied DeviceVerify");
             } else if (id == 19 && acct != null) {
-                // CONFIRM (local bind)
-                byte[] confirm = ProtoUtils.extractLengthDelimitedField(acct, 15);
-                mAppRandom16 = confirm != null
-                        ? ProtoUtils.extractLengthDelimitedField(confirm, 1)
-                        : new byte[16];
-                if (mSharedSecret != null) {
-                    byte[] salt = concat(mAppRandom16, mWatchNonce16);
-                    byte[] okm = MiFitnessCrypto.hkdfSha256(
-                            mSharedSecret, salt,
-                            "miwear-bind".getBytes(StandardCharsets.UTF_8), 32);
-                    mBindKey16 = Arrays.copyOfRange(okm, 0, 16);
-                    mAppToken16 = Arrays.copyOfRange(okm, 16, 32);
+                // CONFIRM (local bind): Account field 19 -> AppConfirm(field 1=appRandom16, field 2=appSign)
+                byte[] confirm = ProtoUtils.extractLengthDelimitedField(acct, 19);
+                if (confirm == null) {
+                    confirm = ProtoUtils.extractLengthDelimitedField(acct, 15);
                 }
-                ByteArrayOutputStream ok = new ByteArrayOutputStream();
-                ProtoUtils.writeVarintField(ok, 1, 0);
-                sendAccountReply(device, ch, 19, ok.toByteArray());
-            } else if (id == 20 && acct != null) {
-                // BIND_RESULT
-                byte[] blob = ProtoUtils.extractLengthDelimitedField(acct, 16);
-                if (blob != null && mBindKey16 != null) {
-                    byte[] nonce = new byte[12];
-                    byte[] dec = MiFitnessCrypto.miCcmDecrypt(
-                            mBindKey16, nonce, "bind-data".getBytes(StandardCharsets.UTF_8), blob);
-                    if (dec != null) {
-                        String uid = ProtoUtils.extractStringField(dec, 1);
-                        if (!uid.isEmpty()) {
-                            mBoundUserId = uid;
-                        }
+                byte[] appRand = confirm != null
+                        ? ProtoUtils.extractLengthDelimitedField(confirm, 1)
+                        : null;
+                byte[] appSign = confirm != null
+                        ? ProtoUtils.extractLengthDelimitedField(confirm, 2)
+                        : null;
+                if (appRand == null || mSharedSecret == null || mWatchNonce16 == null) {
+                    Log.w(TAG, "CONFIRM(bind) missing key material");
+                    replyAccountError(device, ch, 19, 7);
+                    return;
+                }
+                if (appSign != null) {
+                    byte[] expected = MiFitnessCrypto.hmacSha256(mSharedSecret, appRand);
+                    if (!MessageDigest.isEqual(appSign, expected)) {
+                        Log.w(TAG, "CONFIRM(bind) appSign verification failed");
+                        replyAccountError(device, ch, 19, 7);
+                        return;
                     }
+                }
+                mAppRandom16 = appRand;
+                byte[] salt = concat(mAppRandom16, mWatchNonce16);
+                byte[] okm = MiFitnessCrypto.hkdfSha256(
+                        mSharedSecret, salt,
+                        "miwear-bind".getBytes(StandardCharsets.UTF_8), 64);
+                mBindKey16 = Arrays.copyOfRange(okm, 16, 32);
+                mAppToken16 = Arrays.copyOfRange(okm, 40, 56);
+                ByteArrayOutputStream confirmRsp = new ByteArrayOutputStream();
+                ProtoUtils.writeVarintField(confirmRsp, 1, 1);
+                ByteArrayOutputStream acctOut = new ByteArrayOutputStream();
+                ProtoUtils.writeBytesField(acctOut, 20, confirmRsp.toByteArray());
+                sendAccountReply(device, ch, 19, acctOut.toByteArray());
+                Log.i(TAG, "CONFIRM(bind) OK; bind key & app token derived");
+            } else if ((id == 25 || id == 20) && acct != null) {
+                // BIND_RESULT (id=25 in vela-v5, Account field 29 -> inner field 1 = CCM blob)
+                byte[] bindWrap = ProtoUtils.extractLengthDelimitedField(acct, 29);
+                byte[] blob = bindWrap != null
+                        ? ProtoUtils.extractLengthDelimitedField(bindWrap, 1)
+                        : ProtoUtils.extractLengthDelimitedField(acct, 16);
+                if (blob == null || mBindKey16 == null) {
+                    Log.w(TAG, "BIND_RESULT missing encrypted payload or bind key");
+                    replyAccountError(device, ch, id, 7);
+                    return;
+                }
+                byte[] aad = "bind-data".getBytes(StandardCharsets.UTF_8);
+                byte[] dec = MiFitnessCrypto.miCcmDecrypt(mBindKey16, BIND_DATA_NONCE_12, aad, blob);
+                if (dec == null && id == 20) {
+                    dec = MiFitnessCrypto.miCcmDecrypt(mBindKey16, new byte[12], aad, blob);
+                }
+                if (dec == null) {
+                    Log.w(TAG, "BIND_RESULT CCM decrypt failed");
+                    replyAccountError(device, ch, id, 7);
+                    return;
+                }
+                String uid = ProtoUtils.extractStringField(dec, 1);
+                if (!uid.isEmpty()) {
+                    mBoundUserId = uid;
                 }
                 mIsBonded = true;
                 mHandler.post(mEndVisibility);
@@ -1221,48 +1415,86 @@ public final class PairingBeaconHandler {
                 mSettings.put("bt_conn_status", "1");
                 savePersistedBondState();
                 ByteArrayOutputStream ok = new ByteArrayOutputStream();
-                ProtoUtils.writeVarintField(ok, 1, 0);
-                sendAccountReply(device, ch, 20, ok.toByteArray());
-                mBridge.onDeviceBonded(mBoundUserId);
+                ProtoUtils.writeVarintField(ok, 3, 0);
+                sendAccountReply(device, ch, id, ok.toByteArray());
+                Log.i(TAG, "BIND_RESULT OK; local bind completed hasUserId=" + !mBoundUserId.isEmpty());
+                if (mBridge != null) {
+                    mBridge.onDeviceBonded(mBoundUserId);
+                }
             } else if (id == 26 && acct != null) {
-                // APP_VERIFY (re-auth)
-                if (!mIsBonded || mBindKey16 == null) {
+                // APP_VERIFY (re-auth): Account field 30 -> AppVerify(field 1=appRandom16)
+                byte[] authIkm = mAppToken16 != null ? mAppToken16 : mBindKey16;
+                if (!mIsBonded || authIkm == null) {
+                    Log.i(TAG, "APP_VERIFY(auth) rejected: not bonded");
                     replyAccountError(device, ch, 26, 4);
                     return;
                 }
                 byte[] verify = ProtoUtils.extractLengthDelimitedField(acct, 30);
                 byte[] appRand = verify != null
                         ? ProtoUtils.extractLengthDelimitedField(verify, 1)
-                        : new byte[16];
+                        : null;
+                if (appRand == null || appRand.length != 16) {
+                    replyAccountError(device, ch, 26, 4);
+                    return;
+                }
+                mAppRandom16 = appRand;
                 mWatchNonce16 = new byte[16];
                 mRandom.nextBytes(mWatchNonce16);
                 byte[] okm = MiFitnessCrypto.hkdfSha256(
-                        mBindKey16, concat(appRand, mWatchNonce16),
+                        authIkm, concat(mAppRandom16, mWatchNonce16),
                         "miwear-auth".getBytes(StandardCharsets.UTF_8), 48);
-                mAppKey16 = Arrays.copyOfRange(okm, 0, 16);
-                mDeviceKey16 = Arrays.copyOfRange(okm, 16, 32);
-                mAppIv4 = Arrays.copyOfRange(okm, 32, 36);
-                mDeviceIv4 = Arrays.copyOfRange(okm, 36, 40);
-                byte[] sig = MiFitnessCrypto.hmacSha256(mDeviceKey16, appRand, mWatchNonce16);
+                mDeviceKey16 = Arrays.copyOfRange(okm, 0, 16);
+                mAppKey16 = Arrays.copyOfRange(okm, 16, 32);
+                mDeviceIv4 = Arrays.copyOfRange(okm, 32, 36);
+                mAppIv4 = Arrays.copyOfRange(okm, 36, 40);
+                byte[] sig = MiFitnessCrypto.hmacSha256(mDeviceKey16, mWatchNonce16, mAppRandom16);
                 ByteArrayOutputStream dv = new ByteArrayOutputStream();
                 ProtoUtils.writeBytesField(dv, 1, mWatchNonce16);
                 ProtoUtils.writeBytesField(dv, 2, sig);
                 ByteArrayOutputStream acctOut = new ByteArrayOutputStream();
                 ProtoUtils.writeBytesField(acctOut, 31, dv.toByteArray());
                 sendAccountReply(device, ch, 26, acctOut.toByteArray());
+                Log.i(TAG, "APP_VERIFY(auth) replied DeviceVerify");
             } else if (id == 27) {
-                // APP_CONFIRM -> encrypted session active
+                // APP_CONFIRM (re-auth): Account field 32 -> AppConfirm(field 1=appSign, field 2=companionInfo)
+                byte[] confirm = acct != null ? ProtoUtils.extractLengthDelimitedField(acct, 32) : null;
+                byte[] appSign = confirm != null
+                        ? ProtoUtils.extractLengthDelimitedField(confirm, 1)
+                        : null;
+                if (mAppKey16 == null || mAppRandom16 == null || mWatchNonce16 == null) {
+                    replyAccountError(device, ch, 27, 4);
+                    return;
+                }
+                if (appSign != null) {
+                    byte[] expected = MiFitnessCrypto.hmacSha256(
+                            mAppKey16, mAppRandom16, mWatchNonce16);
+                    if (!MessageDigest.isEqual(appSign, expected)) {
+                        Log.w(TAG, "APP_CONFIRM(auth) appSign verification failed");
+                        replyAccountError(device, ch, 27, 7);
+                        return;
+                    }
+                }
                 mSessionEncrypted = true;
-                ByteArrayOutputStream ok = new ByteArrayOutputStream();
-                ProtoUtils.writeVarintField(ok, 1, 0);
-                sendAccountReply(device, ch, 27, ok.toByteArray());
-                mBridge.onDeviceBonded(mBoundUserId);
-            } else {
-                // COMPANION_CAPABILITY or other account ACK
+                ByteArrayOutputStream devConfirm = new ByteArrayOutputStream();
+                ProtoUtils.writeVarintField(devConfirm, 1, 1);
+                ProtoUtils.writeVarintField(devConfirm, 2, 0x227);
+                ProtoUtils.writeVarintField(devConfirm, 3, 0);
+                ByteArrayOutputStream acctOut = new ByteArrayOutputStream();
+                ProtoUtils.writeBytesField(acctOut, 33, devConfirm.toByteArray());
+                sendAccountReply(device, ch, 27, acctOut.toByteArray());
+                Log.i(TAG, "APP_CONFIRM(auth) OK; encrypted session active");
+                if (mBridge != null) {
+                    mBridge.onDeviceBonded(mBoundUserId);
+                }
+            } else if (id == 31) {
+                // COMPANION_CAPABILITY
                 MiwearCPCBridge.dispatchUpstream("/mihealth/account", packet);
                 ByteArrayOutputStream ok = new ByteArrayOutputStream();
-                ProtoUtils.writeVarintField(ok, 1, 0);
-                sendAccountReply(device, ch, id, ok.toByteArray());
+                ProtoUtils.writeVarintField(ok, 3, 0);
+                sendAccountReply(device, ch, 31, ok.toByteArray());
+            } else {
+                // Forward other account messages to AP
+                MiwearCPCBridge.dispatchUpstream("/mihealth/account", packet);
             }
         } catch (Throwable t) {
             Log.w(TAG, "handleAccountPacket error", t);
@@ -1284,12 +1516,13 @@ public final class PairingBeaconHandler {
         ByteArrayOutputStream acct = new ByteArrayOutputStream();
         ProtoUtils.writeBytesField(acct, 12, info.toByteArray());
         sendAccountReply(device, ch, 17, acct.toByteArray());
+        Log.i(TAG, "GET_BIND_INFO replied model=" + McuSettingsStore.getMiwearModel());
     }
 
     private void replyAccountError(
             BluetoothDevice device, BluetoothGattCharacteristic ch, int id, int err) {
         ByteArrayOutputStream acct = new ByteArrayOutputStream();
-        ProtoUtils.writeVarintField(acct, 1, err);
+        ProtoUtils.writeVarintField(acct, 3, err);
         sendAccountReply(device, ch, id, acct.toByteArray());
     }
 
@@ -1346,43 +1579,33 @@ public final class PairingBeaconHandler {
         }
     }
 
-    private void deriveSessionKeysFromEcdh(byte[] phonePub65) throws Exception {
-        mSharedSecret = MiFitnessCrypto.ecdhSharedSecret(mWatchKeyPair, phonePub65);
-        byte[] okm = MiFitnessCrypto.hkdfSha256(
-                mSharedSecret, new byte[32],
-                "miwear-auth".getBytes(StandardCharsets.UTF_8), 64);
-        mAppKey16 = Arrays.copyOfRange(okm, 0, 16);
-        mDeviceKey16 = Arrays.copyOfRange(okm, 16, 32);
-        mAppIv4 = Arrays.copyOfRange(okm, 32, 36);
-        mDeviceIv4 = Arrays.copyOfRange(okm, 36, 40);
-    }
-
-    private byte[] computeWatchSignature() {
-        try {
-            byte[] key = mDeviceKey16 != null ? mDeviceKey16 : new byte[16];
-            return MiFitnessCrypto.hmacSha256(key, mWatchPublicKey65, mPhonePublicKey65, mWatchNonce16);
-        } catch (Throwable t) {
-            return new byte[32];
-        }
-    }
-
     private byte[] tryEncryptPacket(byte[] plain) {
-        if (mDeviceKey16 == null || mDeviceIv4 == null) {
+        if (mDeviceKey16 == null) {
             return plain;
         }
         try {
-            return MiFitnessCrypto.aesCtrTransform(mDeviceKey16, mDeviceIv4, plain);
+            return MiFitnessCrypto.aesCtrWithKeyIv(mDeviceKey16, plain);
         } catch (Throwable t) {
             return plain;
         }
     }
 
     private byte[] tryDecryptPacket(byte[] cipher) {
-        if (mAppKey16 == null || mAppIv4 == null) {
+        if (mAppKey16 == null) {
             return null;
         }
         try {
-            return MiFitnessCrypto.aesCtrTransform(mAppKey16, mAppIv4, cipher);
+            byte[] dec = MiFitnessCrypto.aesCtrWithKeyIv(mAppKey16, cipher);
+            if (ProtoUtils.extractVarintField(dec, 1, -1) > 0) {
+                return dec;
+            }
+            if (mAppIv4 != null) {
+                byte[] legacy = MiFitnessCrypto.aesCtrTransform(mAppKey16, mAppIv4, cipher);
+                if (ProtoUtils.extractVarintField(legacy, 1, -1) > 0) {
+                    return legacy;
+                }
+            }
+            return dec;
         } catch (Throwable t) {
             return null;
         }
@@ -1390,12 +1613,13 @@ public final class PairingBeaconHandler {
 
     private void sendWearPacketReply(
             BluetoothDevice device, BluetoothGattCharacteristic ch, byte[] wp, boolean encrypt) {
-        byte[] out = (encrypt && mSessionEncrypted) ? tryEncryptPacket(wp) : wp;
+        boolean useEnc = encrypt && mSessionEncrypted;
         if (device != null) {
+            byte[] out = useEnc ? tryEncryptPacket(wp) : wp;
             BluetoothGattCharacteristic target = mProtoTxChar != null ? mProtoTxChar : ch;
             sendBleNotification(device, target, out);
         } else if (mSppClientOut != null) {
-            sendWearPacketOverSpp(out, false);
+            sendWearPacketOverSpp(wp, useEnc);
         }
     }
 
@@ -1486,6 +1710,10 @@ public final class PairingBeaconHandler {
         }
         mSppClientSocket = null;
         mSppClientOut = null;
+        mSppUsesVelaV5 = false;
+        if (mConnectedBleDevice == null) {
+            mSessionEncrypted = false;
+        }
     }
 
     private void runSppServerLoop(int epoch) {
@@ -1531,6 +1759,13 @@ public final class PairingBeaconHandler {
             synchronized (this) {
                 if (mSppClientSocket != socket) return;
                 mSppClientOut = out;
+                mSppUsesVelaV5 = false;
+                mSppTxSeqNum = 1;
+            }
+            Log.i(TAG, "SPP client connected");
+            if (!mIsBonded && !mProvisioned) {
+                mHandler.post(() -> MiwearCPCBridge.dispatchUpstream(
+                        "/miwear/setupWizard", MiwearCPCBridge.buildMiwearBindStartPacket()));
             }
             byte[] buf = new byte[4096];
             int filled = 0;
@@ -1551,7 +1786,7 @@ public final class PairingBeaconHandler {
                 }
             }
         } catch (Throwable t) {
-            Log.d(TAG, "SPP client stream closed: " + t.getMessage());
+            Log.i(TAG, "SPP client stream closed: " + t.getMessage());
         } finally {
             synchronized (this) {
                 if (mSppClientSocket == socket) closeCurrentSppClient();
@@ -1562,6 +1797,7 @@ public final class PairingBeaconHandler {
     private int parseSppFrames(OutputStream out, BluetoothDevice dev, byte[] buf, int len)
             throws Exception {
         int pos = 0;
+        boolean loggedSkip = false;
         while (pos + 8 <= len) {
             int b0 = buf[pos] & 0xFF;
             int b1 = buf[pos + 1] & 0xFF;
@@ -1575,12 +1811,20 @@ public final class PairingBeaconHandler {
                 byte[] body = Arrays.copyOfRange(buf, pos + 8, pos + 8 + plen);
                 handleIncomingL1Packet(out, dev, flags, seq, body);
                 pos += 8 + plen;
+                loggedSkip = false;
             } else if (b0 == 0xBA && b1 == 0xDC && pos + 9 <= len) {
                 byte sn = buf[pos + 8];
                 out.write(buildSppVersionResponse(sn));
                 out.flush();
                 pos += Math.min(len - pos, 14);
+                loggedSkip = false;
             } else {
+                if (!loggedSkip) {
+                    Log.w(TAG, "SPP unknown frame prefix len=" + (len - pos)
+                            + " head=" + bytesToHexPrefix(
+                                    Arrays.copyOfRange(buf, pos, Math.min(len, pos + 8)), 8));
+                    loggedSkip = true;
+                }
                 pos++;
             }
         }
@@ -1595,16 +1839,44 @@ public final class PairingBeaconHandler {
             // L1 ACK
             return;
         }
-        if (type == 2 && body.length > 0 && body[0] == 0x01) {
-            out.write(buildL1StartRspPacket());
-            out.flush();
+        if (type == 2) {
+            mSppUsesVelaV5 = true;
+            Log.i(TAG, "SPP L1 SessionConfig rx seq=" + seq + " len=" + body.length);
+            if (body.length > 0 && body[0] == 0x01) {
+                out.write(buildL1StartRspPacket());
+                out.flush();
+            }
             return;
         }
         out.write(buildL1AckPacket(seq));
         out.flush();
-        if (body.length > 0) {
-            processReassembledBlePacket(null, null, body);
+        if (body.length == 0) {
+            return;
         }
+        boolean isVelaData = (type == 3)
+                || (mSppUsesVelaV5 && body.length >= 2)
+                || (!mSessionEncrypted && body.length >= 2
+                        && (body[0] == 1 || body[0] == 2 || body[0] == 7)
+                        && (body[1] == 1 || body[1] == 2));
+        if (isVelaData) {
+            mSppUsesVelaV5 = true;
+            if (body.length < 2) {
+                return;
+            }
+            int channel = body[0] & 0xFF;
+            int opcode = body[1] & 0xFF;
+            byte[] payload = Arrays.copyOfRange(body, 2, body.length);
+            Log.i(TAG, "SPP vela-v5 rx type=" + type + " seq=" + seq
+                    + " ch=" + channel + " op=" + opcode + " len=" + payload.length);
+            if (channel == 1 && payload.length > 0) {
+                boolean encrypted = (opcode == 2);
+                mHandler.post(() -> processIncomingWearPayload(null, null, payload, encrypted));
+            }
+            return;
+        }
+        Log.i(TAG, "SPP legacy rx flags=" + flags + " seq=" + seq + " len=" + body.length);
+        byte[] copy = body.clone();
+        mHandler.post(() -> processIncomingWearPayload(null, null, copy, mSessionEncrypted));
     }
 
     private static byte[] buildL1StartRspPacket() {
@@ -1640,18 +1912,54 @@ public final class PairingBeaconHandler {
             return;
         }
         try {
-            byte[] data = (encrypt && mSessionEncrypted) ? tryEncryptPacket(payload) : payload;
-            int crc = MiFitnessCrypto.computeCrc16(data);
+            boolean useEnc = encrypt && mSessionEncrypted && mDeviceKey16 != null;
+            byte[] data = useEnc ? tryEncryptPacket(payload) : payload;
+            byte[] body;
+            byte flags;
+            if (mSppUsesVelaV5) {
+                body = new byte[2 + data.length];
+                body[0] = 0x01; // Pb channel
+                body[1] = (byte) (useEnc ? 0x02 : 0x01); // 0x01=Plain, 0x02=Encrypted
+                System.arraycopy(data, 0, body, 2, data.length);
+                flags = 0x03; // Data frame
+            } else {
+                body = data;
+                flags = 0x00;
+            }
+            int crc = MiFitnessCrypto.computeCrc16(body);
             byte[] hdr = new byte[] {
-                (byte) 0xA5, (byte) 0xA5, 0x00, (byte) (mSppTxSeqNum++ & 0xFF),
-                (byte) (data.length & 0xFF), (byte) ((data.length >>> 8) & 0xFF),
+                (byte) 0xA5, (byte) 0xA5, flags, (byte) (mSppTxSeqNum++ & 0xFF),
+                (byte) (body.length & 0xFF), (byte) ((body.length >>> 8) & 0xFF),
                 (byte) (crc & 0xFF), (byte) ((crc >>> 8) & 0xFF)
             };
             target.write(hdr);
-            target.write(data);
+            target.write(body);
             target.flush();
         } catch (Throwable t) {
             Log.w(TAG, "sendWearPacketOverSpp failed", t);
+        }
+    }
+
+    private static String safeDeviceName(BluetoothDevice device) {
+        if (device == null) {
+            return "";
+        }
+        try {
+            String name = device.getName();
+            return name != null ? name.trim() : "";
+        } catch (RuntimeException e) {
+            return "";
+        }
+    }
+
+    private static void cancelBondReflectively(BluetoothDevice device) {
+        if (device == null) {
+            return;
+        }
+        try {
+            BluetoothDevice.class.getMethod("cancelBondProcess").invoke(device);
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            // Hidden platform API; best-effort cleanup on explicit user rejection.
         }
     }
 
@@ -1673,6 +1981,24 @@ public final class PairingBeaconHandler {
         byte[] out = new byte[al + bl];
         if (al > 0) System.arraycopy(a, 0, out, 0, al);
         if (bl > 0) System.arraycopy(b, 0, out, al, bl);
+        return out;
+    }
+
+    private static byte[] macToBytesBigEndian(String mac) {
+        byte[] out = new byte[6];
+        if (mac == null) {
+            return out;
+        }
+        String[] parts = mac.split(":");
+        if (parts.length == 6) {
+            try {
+                for (int i = 0; i < 6; i++) {
+                    out[i] = (byte) Integer.parseInt(parts[i], 16);
+                }
+            } catch (NumberFormatException ignored) {
+                return new byte[6];
+            }
+        }
         return out;
     }
 
@@ -1700,6 +2026,18 @@ public final class PairingBeaconHandler {
         StringBuilder sb = new StringBuilder(data.length * 2);
         for (byte b : data) {
             sb.append(String.format(Locale.US, "%02x", b & 0xFF));
+        }
+        return sb.toString();
+    }
+
+    private static String bytesToHexPrefix(byte[] data, int maxLen) {
+        if (data == null || data.length == 0) {
+            return "";
+        }
+        int n = Math.min(data.length, maxLen);
+        StringBuilder sb = new StringBuilder(n * 2);
+        for (int i = 0; i < n; i++) {
+            sb.append(String.format(Locale.US, "%02x", data[i] & 0xFF));
         }
         return sb.toString();
     }
