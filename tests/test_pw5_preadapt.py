@@ -141,7 +141,14 @@ class TestPw5PreAdapt(unittest.TestCase):
         self.assertEqual(sys_files_map["system/bin/gw_pw5_bootlog.sh"]["mode"], "0755")
 
     def test_pw5_scripts_syntax_and_guards(self) -> None:
-        for rel in ("install.sh", "upgrade_keep_data.sh", "grab_boot_logs.sh", "wipe_dsu.sh", "overlay_files/gw_pw5_bootlog.sh"):
+        for rel in (
+            "install.sh",
+            "upgrade_keep_data.sh",
+            "apply_patch_v011.sh",
+            "grab_boot_logs.sh",
+            "wipe_dsu.sh",
+            "overlay_files/gw_pw5_bootlog.sh",
+        ):
             subprocess.run(["sh", "-n", os.path.join(PW5_DIR, rel)], check=True)
         subprocess.run(["bash", "-n", os.path.join(PW5_DIR, "build_dsu_bundle.sh")], check=True)
 
@@ -159,12 +166,13 @@ class TestPw5PreAdapt(unittest.TestCase):
         self.assertIn("trap restore_selinux EXIT INT TERM", itxt)
         self.assertIn("gsi_tool cancel", itxt)
 
-        # Zero-wipe updater must NEVER call gsi_tool wipe or allocate/overwrite userdata
-        with open(os.path.join(PW5_DIR, "upgrade_keep_data.sh"), encoding="utf-8") as fp:
-            utxt = fp.read()
-        self.assertNotIn("gsi_tool wipe", utxt)
-        self.assertIn("--partition-name system", utxt)
-        self.assertIn("--single-boot", utxt)
+        # Zero-wipe updaters must NEVER call gsi_tool wipe or overwrite userdata
+        for rel in ("upgrade_keep_data.sh", "apply_patch_v011.sh"):
+            with open(os.path.join(PW5_DIR, rel), encoding="utf-8") as fp:
+                utxt = fp.read()
+            self.assertNotIn("gsi_tool wipe", utxt, f"{rel} must never wipe userdata")
+            self.assertIn("--partition-name system", utxt)
+            self.assertIn("--single-boot", utxt)
 
     def test_pw5_selinux_patcher_logic(self) -> None:
         sys.path.insert(0, PW5_SELINUX_DIR)

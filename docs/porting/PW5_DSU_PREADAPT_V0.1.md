@@ -68,8 +68,9 @@
   - Added `/system/bin/gw_pw5_bootlog.sh` launched at `on post-fs` (immediately after `/cache` mounts) in isolated permissive SELinux domain `u:r:gw_pw5_bootlog:s0` (keeping the rest of Android 17 SELinux Enforcing; ARM32 `secilc -c 30` & `-c 33` verified).
   - Continuously flushes `logcat -b all`, `logcat -b crash`, `dmesg`, `timeline.txt`, `snapshot_latest.txt` (`ps`, `getprop`, `service list`, `lshal`), `/data/tombstones`, and `/sys/fs/pstore` to `/cache/pw5_boot_logs/latest/` with `sync`.
   - Updated `system.img`: `1,556,242,432 B`, SHA-256 `e44c3714af0dfdef8cb8b7eba3c45eec455a4dda40a877b0936da8746fe279f8`.
-- **Zero-Wipe Install & Log Export (from stock One UI Watch)**:
-  1. Unzip `pw5_wearos71_zerowipe_v0.1.1_sm-l705f.7z` on watch `/sdcard/pw5_zerowipe_v0.1.1/`.
-  2. Run `su -c "sh /sdcard/pw5_zerowipe_v0.1.1/upgrade_keep_data.sh"` and reboot (battery ≥ 50%).
-  3. After rebooting back to stock, run `su -c "sh /sdcard/grab_pw5_boot_logs.sh"` to export `/sdcard/Download/pw5_boot_logs.tar.gz`.
+- **MB-Level Zero-Wipe Delta Patch (`BDP1` `blkdelta`, ~13.98 MiB patch instead of 1.1 GiB!)**:
+  1. Unzip `pw5_wearos71_patch_v0.1_to_v0.1.1_sm-l705f.zip` on watch `/sdcard/pw5_patch_v011/`.
+  2. Run `su -c "sh /sdcard/pw5_patch_v011/apply_patch.sh"` (auto-discovers `/sdcard/pw5_dsu_v0.1/system.img` OR installed `/data/gsi/dsu/system_gsi.0000`, patches bit-exact to v0.1.1, updates `system_gsi` only with `--single-boot`, preserves `userdata_gsi` / `system_ext_gsi` / `product_gsi`).
+  3. Reboot (battery ≥ 50%); after rebooting back to stock, run `su -c "sh /sdcard/grab_pw5_boot_logs.sh"` to export `/sdcard/Download/pw5_boot_logs.tar.gz`.
+
 
