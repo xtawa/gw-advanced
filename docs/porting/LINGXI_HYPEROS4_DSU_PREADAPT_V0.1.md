@@ -127,3 +127,27 @@ Real `SM-L705F` hardware testing of `v0.1` reached `up=305.94s` with **0 kernel 
   su -c "sh /sdcard/lingxi_patch_v011/apply_patch.sh"
   ```
 
+---
+
+## 7. Live SM-L705F `v0.1.1` Verification & `v0.1.2` Zero-Wipe Delta Patch
+
+Real `SM-L705F` boot logs for `v0.1.1` confirmed **0 native crashes** (all 4 tombstones were stale `v0.1` files), **16/16 hardware HALs live** (incl. `ISensors/default` with 30 sensors & 11 Samsung algorithm plugins, `IHealthServices/default`, `IDisplayOffload/default`, `IThermal/default`), `DisplayDeviceRepository` loaded `"SM-L705F Built-in AMOLED" 480×480@340dpi FLAG_ROUND`, `SELinuxMMAC` loaded all 5 XMLs cleanly, all 12 `v0.1` target AVCs vanished, and `zygote` launched `system_server`.
+
+The sole remaining P0 blocker (36/36 `system_server` crashes) was `InstallPackageHelper.scanApexPackages` rejecting SM-L705F's two native-only Android 16 (`minSdkVersion=36`) HAL APEXes (`/vendor/apex/com.android.hardware.cas.lazy.apex` and `/vendor/apex/com.android.hardware.thermal.exynos.v1.apex`, already mounted/running by native `apexd`). **`v0.1.2`** surgically patches `system/framework/services.jar` (`classes2.dex`) via [`patch_services_jar.py`](../../porting/xiaomi-watch-6-cn/framework/patch_services_jar.py) to warn-and-skip SDK-36 `/vendor/apex/` & `/odm/apex/` modules and deletes stale `system/framework/oat/arm/services.{art,odex,vdex}` (`system.img`-only).
+
+### `v0.1.1 -> v0.1.2` Zero-Wipe MB-Level Patch (`system.img` only)
+
+| Artifact | Size | SHA-256 |
+|---|---:|---|
+| `v0.1.2 system.img` (target) | `1,026,220,032 B` (978.7 MiB) | `f4b4143efb4affba3dbf41eae8eb93aacd48d70398c39b20db4c2a6a509590dc` |
+| `system_v011_to_v012.bdp` | `17,395,159 B` (16.59 MiB) | bit-exact verified under ARM32 `qemu-arm-static` |
+| **`lingxi_hyperos4_patch_v0.1.1_to_v0.1.2_sm-l705f.zip`** | **14 MiB** | `a2b7e604f40df12b7da1fc7c4312fb6a4f09d06bf65f5a10064d3846ecd89609` |
+
+- **Google Drive**: https://drive.google.com/file/d/1mEBFHpkL0VqeTXrXepo56y1RMQUOJmR6/view (`gw-advanced/artifacts/flashable/lingxi_hyperos4_patch_v0.1.1_to_v0.1.2_sm-l705f.zip`)
+- **Upgrade on watch** (from stock One UI Watch after `v0.1.1`, zero-wipe):
+  ```sh
+  # Extract to /sdcard/lingxi_patch_v012/, then run:
+  su -c "sh /sdcard/lingxi_patch_v012/apply_patch.sh"
+  ```
+
+

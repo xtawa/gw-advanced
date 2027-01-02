@@ -10,7 +10,10 @@
         "system/etc/init/init.hyperos.ext.rc",
         "system/etc/init/miwearotad.rc",
         "system/etc/init/milogcatd.rc",
-        "system/etc/init/displaylightcalibration.rc"
+        "system/etc/init/displaylightcalibration.rc",
+        "system/framework/oat/arm/services.art",
+        "system/framework/oat/arm/services.odex",
+        "system/framework/oat/arm/services.vdex"
       ],
       "merge_ext4": [
         {
@@ -90,6 +93,14 @@
         {
           "path": "mi_ext/etc/build.prop",
           "source": "@MI_EXT_BUILD_PROP@",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/framework/services.jar",
+          "source": "@BUILD_FRAMEWORK_DIR@/services.jar",
           "mode": "0644",
           "uid": 0,
           "gid": 0,
@@ -281,7 +292,7 @@
             "debug.sf.latch_unsignaled": "1",
             "persist.adb.tcp.port": "5555",
             "service.adb.tcp.port": "5555",
-            "ro.gw_port.version": "lingxi-hyperos4-dsu-v0.1.1",
+            "ro.gw_port.version": "lingxi-hyperos4-dsu-v0.1.2",
             "ro.gw_port.target": "SM-L705F"
           }
         }

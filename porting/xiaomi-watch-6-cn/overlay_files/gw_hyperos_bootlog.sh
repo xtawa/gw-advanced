@@ -158,7 +158,7 @@ while true; do
 
     dmesg > "${CUR}/dmesg_latest.txt" 2>&1 || true
     if [ "$TICK" -eq 2 ]; then
-        dmesg 2>&1 | grep -v "ACSD service is not available yet" > "${CUR}/dmesg_init.txt" 2>/dev/null || true
+        dmesg 2>&1 | grep -v "ACSD service is not available yet" > "${CUR}/dmesg_tick2.txt" 2>/dev/null || true
     fi
     grep -E "avc:|init:|EROFS|verity|panic|watchdog|hung_task|died|killed|exited|hwservice|tzdaemon|binder|fatal|Fatal|crash|segfault|Abort|bezel" \
         "${CUR}/dmesg_latest.txt" > "${CUR}/dmesg_key.txt" 2>/dev/null || true

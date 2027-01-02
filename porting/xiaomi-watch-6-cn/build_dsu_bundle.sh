@@ -50,14 +50,22 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 
 SHIMS_OUT="${WORK_DIR}/shims"
 CPC_OUT="${WORK_DIR}/cpc"
+FRAMEWORK_OUT="${WORK_DIR}/framework"
 UPDATER_OUT="${WORK_DIR}/updater"
 SELINUX_OUT="${WORK_DIR}/selinux"
-mkdir -p "$SHIMS_OUT" "$CPC_OUT" "$UPDATER_OUT" "$SELINUX_OUT"
+mkdir -p "$SHIMS_OUT" "$CPC_OUT" "$FRAMEWORK_OUT" "$UPDATER_OUT" "$SELINUX_OUT"
 
-echo "=== [1/6] Building ARM32 LLNDK (LIBBINDER_NDK36) & VINTF (libvintfxml.so) shims ==="
+echo "=== [1/7] Building ARM32 LLNDK (LIBBINDER_NDK36 + sched_setattr) & VINTF (libvintfxml.so) shims ==="
 bash "${SCRIPT_DIR}/shims/build_shims.sh" "${LX_EXT}/system/system/lib" "$SHIMS_OUT"
 
-echo "=== [2/6] Building open-source MiwearCPCBridge DEX & patching miwear-services.jar ==="
+echo "=== [2/7] Patching system/framework/services.jar (skip SDK-36 vendor/odm APEXes in scanApexPackages) ==="
+python3 "${SCRIPT_DIR}/framework/patch_services_jar.py" \
+  --in-jar "${LX_EXT}/system/system/framework/services.jar" \
+  --out-jar "${FRAMEWORK_OUT}/services.jar" \
+  --baksmali-jar "${SMALI_DIR}/baksmali.jar" \
+  --smali-jar "${SMALI_DIR}/smali.jar"
+
+echo "=== [3/7] Building open-source MiwearCPCBridge DEX & patching miwear-services.jar ==="
 bash "${SCRIPT_DIR}/cpc_bridge/build_cpc_bridge.sh" "$CPC_OUT"
 python3 "${SCRIPT_DIR}/cpc_bridge/patch_miwear_services.py" \
   --in-jar "${LX_EXT}/system_ext/framework/miwear-services.jar" \
@@ -66,12 +74,12 @@ python3 "${SCRIPT_DIR}/cpc_bridge/patch_miwear_services.py" \
   --baksmali-jar "${SMALI_DIR}/baksmali.jar" \
   --smali-jar "${SMALI_DIR}/smali.jar"
 
-echo "=== [3/6] Building safe read-only MiWearUpdater.apk stub ==="
+echo "=== [4/7] Building safe read-only MiWearUpdater.apk stub ==="
 bash "${SCRIPT_DIR}/updater_stub/build_updater_stub.sh" \
   "${UPDATER_OUT}/MiWearUpdater.apk" \
   "${UPDATER_OUT}/work"
 
-echo "=== [4/6] Synthesizing & live-verifying SELinux 202404 -> 202504 bridge ==="
+echo "=== [5/7] Synthesizing & live-verifying SELinux 202404 -> 202504 bridge ==="
 SELINUX_ARGS=(
   --lingxi-root "$LX_EXT"
   --l705f-root "$L7_EXT"
@@ -85,17 +93,18 @@ python3 "${SCRIPT_DIR}/selinux/patch_lingxi_selinux.py" "${SELINUX_ARGS[@]}"
 MIEXT_PROP="${LX_EXT}/mi_ext/etc/build.prop"
 RESOLVED_CFG="${WORK_DIR}/preadapt_config.resolved.json"
 python3 - "${SCRIPT_DIR}/preadapt_config.json" "$RESOLVED_CFG" "$SCRIPT_DIR" \
-  "$SHIMS_OUT" "$CPC_OUT" "$UPDATER_OUT" "$SELINUX_OUT" "$MIEXT_SRC" "$PROD_SRC" "$MIEXT_PROP" <<'PY'
+  "$SHIMS_OUT" "$CPC_OUT" "$FRAMEWORK_OUT" "$UPDATER_OUT" "$SELINUX_OUT" "$MIEXT_SRC" "$PROD_SRC" "$MIEXT_PROP" <<'PY'
 import json, os, sys
 (
     src_cfg, dst_cfg, script_dir,
-    shims_dir, cpc_dir, upd_dir, sel_dir,
+    shims_dir, cpc_dir, fw_dir, upd_dir, sel_dir,
     miext_img, prod_img, miext_prop,
-) = sys.argv[1:11]
+) = sys.argv[1:12]
 cfg = json.load(open(src_cfg, "r", encoding="utf-8"))
 repls = {
     "@BUILD_SHIMS_DIR@": os.path.abspath(shims_dir),
     "@BUILD_CPC_DIR@": os.path.abspath(cpc_dir),
+    "@BUILD_FRAMEWORK_DIR@": os.path.abspath(fw_dir),
     "@BUILD_UPDATER_DIR@": os.path.abspath(upd_dir),
     "@BUILD_SELINUX_DIR@": os.path.abspath(sel_dir),
     "@MI_EXT_IMG@": os.path.abspath(miext_img),
@@ -122,12 +131,12 @@ with open(dst_cfg, "w", encoding="utf-8") as fp:
     json.dump(cfg, fp, indent=2)
 PY
 
-echo "=== [5/6] Building 3 EROFS (lz4hc,9) partitions (flattening mi_ext & pangu losslessly) ==="
+echo "=== [6/7] Building 3 EROFS (lz4hc,9) partitions (flattening mi_ext & pangu losslessly) ==="
 python3 "${COMMON_DIR}/ext4_to_erofs_preadapt.py" --config "$RESOLVED_CFG" --partition system     --src "$SYS_SRC"  --out "${OUT_DIR}/system.img"
 python3 "${COMMON_DIR}/ext4_to_erofs_preadapt.py" --config "$RESOLVED_CFG" --partition system_ext --src "$SEXT_SRC" --out "${OUT_DIR}/system_ext.img"
 python3 "${COMMON_DIR}/ext4_to_erofs_preadapt.py" --config "$RESOLVED_CFG" --partition product    --src "$PROD_SRC" --out "${OUT_DIR}/product.img"
 
-echo "=== [6/6] Appending & verifying AVB SHA-256 + RSA-4096 footers + dual fsck.erofs ==="
+echo "=== [7/7] Appending & verifying AVB SHA-256 + RSA-4096 footers + dual fsck.erofs ==="
 for part in system system_ext product; do
   if [ -n "$AVB_KEY" ]; then
     bash "${COMMON_DIR}/add_avb_hashtree_footer.sh" "${OUT_DIR}/${part}.img" "${part}" "$AOSP_AVB" "$AVB_KEY"
@@ -153,9 +162,9 @@ chmod +x "${OUT_DIR}/dsu_install_on_watch.sh" "${OUT_DIR}/dsu_stage2_loopback.sh
   cat > MANIFEST.env <<EOF
 DONOR=xiaomi-watch-6-cn-lingxi-os4.0.53.5.vqfacnxm
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=lingxi-hyperos4-dsu-v0.1.1
+VERSION=lingxi-hyperos4-dsu-v0.1.2
 MODE=PURE_3_PARTITION_EROFS_DSU_ONE_SHOT
-STATUS=QEMU_SPHAL_61SO_SENSORS_SCHED_SETATTR_MEDIAPROFILES_VINTF_GOOD_SECILC_HOST_AND_ARM32_CPC_BRIDGE_MIEXT_FLATTENED_DUAL_FSCK_AVB_RSA4096_VERIFIED
+STATUS=QEMU_SPHAL_61SO_SENSORS_SCHED_SETATTR_MEDIAPROFILES_SERVICES_APEX_SDK36_VINTF_GOOD_SECILC_HOST_AND_ARM32_CPC_BRIDGE_MIEXT_FLATTENED_DUAL_FSCK_AVB_RSA4096_VERIFIED
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-rsa4096
 SYSTEM_BYTES=$(stat -c%s system.img)
 SYSTEM_EXT_BYTES=$(stat -c%s system_ext.img)

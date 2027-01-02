@@ -83,6 +83,7 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
         # 4. LLNDK & VINTF shims + SELinux 202504 + SM-L705F overlays installed
         sys_files = {f["path"]: f for f in sys_cfg["add_files"]}
         for req in (
+            "system/framework/services.jar",
             "system/lib/libbinder_ndk.so",
             "system/lib/libbinder_nd0.so",
             "system/lib/libvintfxml.so",
@@ -135,6 +136,9 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
             "system/etc/init/miwearotad.rc",
             "system/etc/init/milogcatd.rc",
             "system/etc/init/displaylightcalibration.rc",
+            "system/framework/oat/arm/services.art",
+            "system/framework/oat/arm/services.odex",
+            "system/framework/oat/arm/services.vdex",
         ):
             self.assertIn(dead, sys_cfg["delete_paths"])
         for dead in (
@@ -196,6 +200,7 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
         self.assertIn("ntp.aliyun.com", bl_txt)
         self.assertIn("lshal_latest.txt", bl_txt)
         self.assertIn("dmesg_init.txt", bl_txt)
+        self.assertIn("dmesg_tick2.txt", bl_txt)
 
         # libbinder_ndk shim generator includes ARM32 EABI sched_setattr / sched_getattr
         gen_txt = (LX_DIR / "shims" / "gen_libbinder_ndk_shim.py").read_text(encoding="utf-8")
@@ -214,6 +219,7 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
             ov / "gw_hyperos_bootlog.sh",
             LX_DIR / "install.sh",
             LX_DIR / "apply_patch_v011.sh",
+            LX_DIR / "apply_patch_v012.sh",
             LX_DIR / "grab_boot_logs.sh",
             LX_DIR / "skip_setup_wizard.sh",
             LX_DIR / "wipe_dsu.sh",
@@ -334,6 +340,22 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
         )
         patched_m = mod.patch_mount_error_alert(sample_mount)
         self.assertNotIn("invoke-direct", patched_m)
+
+    def test_patch_services_jar_scan_apex_transform(self) -> None:
+        mod = _load_module("patch_services_jar", LX_DIR / "framework" / "patch_services_jar.py")
+        sample = (
+            ".method public scanApexPackages([Landroid/apex/ApexInfo;IILcom/android/internal/pm/parsing/PackageParser2;Ljava/util/concurrent/ExecutorService;)Ljava/util/List;\n"
+            "    :goto_5a\n"
+            + mod.OLD_THROW_SNIPPET
+            + "\n    throw v0\n.end method\n"
+        )
+        patched = mod.patch_install_package_helper(sample)
+        self.assertIn('const-string v3, "/vendor/apex/"', patched)
+        self.assertIn('const-string v4, "Requires newer sdk version"', patched)
+        self.assertIn("goto :goto_5a", patched)
+        self.assertNotIn("instance-of v0, v1, Lcom/android/server/pm/PackageManagerException;", patched)
+        # Idempotent on second call
+        self.assertEqual(mod.patch_install_package_helper(patched), patched)
 
 
 if __name__ == "__main__":
