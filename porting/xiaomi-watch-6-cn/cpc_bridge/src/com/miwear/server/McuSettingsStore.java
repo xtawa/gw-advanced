@@ -96,12 +96,18 @@ public final class McuSettingsStore {
     }
 
     public static void setSysProp(String key, String value) {
+        String normalized = value == null ? "" : value;
+        if (normalized.equals(getSysProp(key, null))) {
+            return;
+        }
         try {
             Class<?> sp = Class.forName("android.os.SystemProperties");
             Method set = sp.getMethod("set", String.class, String.class);
-            set.invoke(null, key, value == null ? "" : value);
+            set.invoke(null, key, normalized);
         } catch (Throwable t) {
-            Log.w(TAG, "setSysProp(" + key + ") failed: " + t.getMessage());
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            Log.w(TAG, "setSysProp(" + key + ") failed: "
+                    + cause.getClass().getSimpleName() + ": " + cause.getMessage());
         }
     }
 

@@ -24,6 +24,7 @@ AOSP_AVB="$5"
 SMALI_DIR="$6"
 AVB_KEY="${7:-${AVB_KEY:-}}"
 QEMU_ROOT="${8:-}"
+AOSP_BTSERVICES_APEX="${9:-${AOSP_BTSERVICES_APEX:-}}"
 
 mkdir -p "$OUT_DIR"
 
@@ -44,6 +45,10 @@ for f in "$SYS_SRC" "$SEXT_SRC" "$PROD_SRC" "$MIEXT_SRC"; do
     exit 1
   fi
 done
+if [ -z "$AOSP_BTSERVICES_APEX" ] || [ ! -f "$AOSP_BTSERVICES_APEX" ]; then
+  echo "[ERROR] Pure AOSP Fluoride ARM32 com.android.btservices.apex required (pass as arg 9 or AOSP_BTSERVICES_APEX env)." >&2
+  exit 1
+fi
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lingxi_dsu_work.XXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -93,13 +98,14 @@ python3 "${SCRIPT_DIR}/selinux/patch_lingxi_selinux.py" "${SELINUX_ARGS[@]}"
 MIEXT_PROP="${LX_EXT}/mi_ext/etc/build.prop"
 RESOLVED_CFG="${WORK_DIR}/preadapt_config.resolved.json"
 python3 - "${SCRIPT_DIR}/preadapt_config.json" "$RESOLVED_CFG" "$SCRIPT_DIR" \
-  "$SHIMS_OUT" "$CPC_OUT" "$FRAMEWORK_OUT" "$UPDATER_OUT" "$SELINUX_OUT" "$MIEXT_SRC" "$PROD_SRC" "$MIEXT_PROP" <<'PY'
+  "$SHIMS_OUT" "$CPC_OUT" "$FRAMEWORK_OUT" "$UPDATER_OUT" "$SELINUX_OUT" \
+  "$MIEXT_SRC" "$PROD_SRC" "$MIEXT_PROP" "$AOSP_BTSERVICES_APEX" <<'PY'
 import json, os, sys
 (
     src_cfg, dst_cfg, script_dir,
     shims_dir, cpc_dir, fw_dir, upd_dir, sel_dir,
-    miext_img, prod_img, miext_prop,
-) = sys.argv[1:12]
+    miext_img, prod_img, miext_prop, aosp_bt_apex,
+) = sys.argv[1:13]
 cfg = json.load(open(src_cfg, "r", encoding="utf-8"))
 repls = {
     "@BUILD_SHIMS_DIR@": os.path.abspath(shims_dir),
@@ -110,6 +116,7 @@ repls = {
     "@MI_EXT_IMG@": os.path.abspath(miext_img),
     "@PRODUCT_IMG@": os.path.abspath(prod_img),
     "@MI_EXT_BUILD_PROP@": os.path.abspath(miext_prop),
+    "@AOSP_BTSERVICES_APEX@": os.path.abspath(aosp_bt_apex),
 }
 
 def resolve_path(p: str) -> str:
@@ -162,9 +169,9 @@ chmod +x "${OUT_DIR}/dsu_install_on_watch.sh" "${OUT_DIR}/dsu_stage2_loopback.sh
   cat > MANIFEST.env <<EOF
 DONOR=xiaomi-watch-6-cn-lingxi-os4.0.53.5.vqfacnxm
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=lingxi-hyperos4-dsu-v0.1.2
+VERSION=lingxi-hyperos4-dsu-v0.1.3
 MODE=PURE_3_PARTITION_EROFS_DSU_ONE_SHOT
-STATUS=QEMU_SPHAL_61SO_SENSORS_SCHED_SETATTR_MEDIAPROFILES_SERVICES_APEX_SDK36_VINTF_GOOD_SECILC_HOST_AND_ARM32_CPC_BRIDGE_MIEXT_FLATTENED_DUAL_FSCK_AVB_RSA4096_VERIFIED
+STATUS=FULL_BOOT_DISPLAYOFFLOAD_NO_PSMSERVICE_AOSP_FLUORIDE_BT_CPC_ABI_V4_SECILC_HOST_AND_ARM32_DUAL_FSCK_AVB_RSA4096_VERIFIED
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-rsa4096
 SYSTEM_BYTES=$(stat -c%s system.img)
 SYSTEM_EXT_BYTES=$(stat -c%s system_ext.img)

@@ -96,7 +96,7 @@ public final class MiwearCPCBridge extends IMiWearService.Stub {
             return;
         }
         try {
-            cb.onMessage(channel, data);
+            cb.onMessageReceived(channel, data);
         } catch (Throwable t) {
             Log.w(TAG, "dispatchUpstream(" + channel + ") failed: " + t.getMessage());
         }

@@ -72,19 +72,25 @@ def patch_miwear_manager_service(smali: str) -> str:
 """
     smali = replace_method(smali, "isCpcReadyInternal()Z", is_ready_body, "MiWearManagerService")
 
-    # 2. bindCpcService()V -> inject in-process MiwearCPCBridge fast path right after
-    #    confirming mMiWearService == null (preserving original mLock synchronization)
-    marker = '    const-string v0, "MiwearCPCServer"'
+    # 2. bindCpcService()V -> inject in-process MiwearCPCBridge fast path right BEFORE
+    #    stock `:try_start_2c` (outside stock `.catch Exception` so ART lock verification
+    #    sees clean nested try/catchall matching d8 bytecode, and attachCallback BEFORE
+    #    notifyCpcReady so upstream listeners immediately receive messages).
+    marker = "    :try_start_2c\n"
     idx = smali.find(marker)
     if idx < 0:
-        raise RuntimeError("[MiWearManagerService] Could not locate MiwearCPCServer lookup")
+        raise RuntimeError("[MiWearManagerService] Could not locate :try_start_2c in bindCpcService")
     bridge_hook = """\
+    :try_start_bridge_outer
     invoke-static {}, Lcom/miwear/server/MiwearCPCBridge;->isEnabled()Z
     move-result v0
     if-eqz v0, :cond_real_cpc
 
     iget-object v1, p0, Lcom/miwear/server/MiWearManagerService;->mLock:Ljava/lang/Object;
     monitor-enter v1
+    :try_end_bridge_outer
+    .catch Ljava/lang/Exception; {:try_start_bridge_outer .. :try_end_bridge_outer} :catch_88
+
     :try_start_bridge
     const/4 v2, 0x0
     iput-boolean v2, p0, Lcom/miwear/server/MiWearManagerService;->mGetCpcServiceStart:Z
@@ -94,28 +100,75 @@ def patch_miwear_manager_service(smali: str) -> str:
     invoke-static {}, Lcom/miwear/server/MiwearCPCBridge;->getService()Lcom/xiaomi/miwear/service/IMiWearService;
     move-result-object v0
     iput-object v0, p0, Lcom/miwear/server/MiWearManagerService;->mMiWearService:Lcom/xiaomi/miwear/service/IMiWearService;
-    invoke-direct {p0}, Lcom/miwear/server/MiWearManagerService;->notifyCpcReady()V
-    iget-object v0, p0, Lcom/miwear/server/MiWearManagerService;->mMiWearService:Lcom/xiaomi/miwear/service/IMiWearService;
     new-instance v3, Lcom/miwear/server/MiWearManagerService$4;
     invoke-direct {v3, p0}, Lcom/miwear/server/MiWearManagerService$4;-><init>(Lcom/miwear/server/MiWearManagerService;)V
     invoke-interface {v0, v3}, Lcom/xiaomi/miwear/service/IMiWearService;->attachCallback(Lcom/xiaomi/miwear/service/IMiWearServiceCallback;)V
+    invoke-direct {p0}, Lcom/miwear/server/MiWearManagerService;->notifyCpcReady()V
     const-string v3, "MiWearManagerService"
     const-string v4, "Bound in-process MiwearCPCBridge successfully"
     invoke-static {v3, v4}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
     monitor-exit v1
     return-void
-    :try_end_bridge
-    .catchall {:try_start_bridge .. :try_end_bridge} :catchall_bridge
 
     :catchall_bridge
     move-exception v0
     monitor-exit v1
+    :try_end_bridge
+    .catchall {:try_start_bridge .. :try_end_bridge} :catchall_bridge
+
+    :try_start_bridge_rethrow
     throw v0
+    :try_end_bridge_rethrow
+    .catch Ljava/lang/Exception; {:try_start_bridge_rethrow .. :try_end_bridge_rethrow} :catch_88
 
     :cond_real_cpc
 """
     smali = smali[:idx] + bridge_hook + smali[idx:]
+
+    # 3. addCpcRemoteCallback()V -> skip CpcRemote.addRemoteCallback when bridge is enabled
+    #    (avoids cpcmanager SELinux AVC & RpcSession errors when no physical MCU exists)
+    add_cb_body = """\
+    .registers 2
+
+    invoke-static {}, Lcom/miwear/server/MiwearCPCBridge;->isEnabled()Z
+    move-result v0
+    if-eqz v0, :cond_stock_cb
+    return-void
+
+    :cond_stock_cb
+    new-instance v0, Lcom/miwear/server/MiWearManagerService$6;
+    invoke-direct {v0, p0}, Lcom/miwear/server/MiWearManagerService$6;-><init>(Lcom/miwear/server/MiWearManagerService;)V
+    invoke-static {v0}, Landroid/os/CpcRemote;->addRemoteCallback(Ljava/lang/Runnable;)V
+    return-void
+"""
+    smali = replace_method(smali, "addCpcRemoteCallback()V", add_cb_body, "MiWearManagerService")
     return smali
+
+
+def patch_miwear_manager_service_runnable5(smali: str) -> str:
+    """Short-circuit MiWearManagerService$5.run() 5s CpcRemote.checkRemote polling loop."""
+    if "Lcom/miwear/server/MiwearCPCBridge;->isEnabled()Z" in smali:
+        return smali
+    pattern = re.compile(
+        r'(    const-string v0, "ap"\s+'
+        r'invoke-static \{v0\}, Landroid/os/CpcRemote;->checkRemote\(Ljava/lang/String;\)Z\s+'
+        r'move-result v0\s+'
+        r'if-eqz v0, :cond_20\n)'
+    )
+    matches = list(pattern.finditer(smali))
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"[MiWearManagerService$5] Expected 1 CpcRemote.checkRemote block, found {len(matches)}"
+        )
+    m = matches[0]
+    replacement = (
+        "    invoke-static {}, Lcom/miwear/server/MiwearCPCBridge;->isEnabled()Z\n\n"
+        "    move-result v0\n\n"
+        "    if-nez v0, :cond_bridge_ready\n\n"
+        + m.group(1)
+        + "\n    :cond_bridge_ready\n"
+    )
+    return smali[: m.start()] + replacement + smali[m.end() :]
 
 
 def patch_update_engine_client(smali: str) -> str:
@@ -159,6 +212,7 @@ def patch_mount_error_alert(smali: str) -> str:
 
 TARGETS = {
     "com/miwear/server/MiWearManagerService.smali": patch_miwear_manager_service,
+    "com/miwear/server/MiWearManagerService$5.smali": patch_miwear_manager_service_runnable5,
     "com/miwear/server/ota/UpdateEngineClient.smali": patch_update_engine_client,
     "com/android/server/power/ThermalManagerServiceImpl.smali": patch_thermal_manager,
     "com/miwear/server/mount/MountErrorAlertService.smali": patch_mount_error_alert,

@@ -104,7 +104,9 @@ L705F_EXTRA_SERVICE_CONTEXTS: List[Tuple[str, str]] = [
 ]
 
 # SM-L705F Samsung vendor properties that lived in Samsung plat_property_contexts
-# (missing in lingxi -> default_prop neverallow denials on emservice/hal_hyper/rild/macloader).
+# (missing in lingxi -> default_prop neverallow denials on emservice/hal_hyper/rild/macloader),
+# plus MiWear virtual-CPC properties (exported_system_prop: writable by system_server/init,
+# readable by all domains including priv_app/system_app/bluetooth without neverallow conflicts).
 L705F_EXTRA_PROPERTY_CONTEXTS: List[Tuple[str, str]] = [
     ("ro.em.version", "u:object_r:em_version_prop:s0 exact string"),
     ("ro.product_ship", "u:object_r:product_ship_prop:s0 exact bool"),
@@ -112,7 +114,52 @@ L705F_EXTRA_PROPERTY_CONTEXTS: List[Tuple[str, str]] = [
     ("ro.multisim.simslotcount", "u:object_r:multisim_prop:s0 exact string"),
     ("persist.ril.", "u:object_r:exported_radio_prop:s0"),
     ("vendor.wifi.dualconcurrent.", "u:object_r:vendor_wifi_prop:s0"),
+    ("persist.miwear.", "u:object_r:exported_system_prop:s0"),
+    ("persist.miwear_", "u:object_r:exported_system_prop:s0"),
+    ("mcu.", "u:object_r:exported_system_prop:s0"),
 ]
+
+# Xiaomi KeyCenter DER X.509 certificate signing Bluetooth.apk inside the pure AOSP
+# Fluoride ARM32 com.android.btservices.apex (versionCode 350090000, replaces lingxi's
+# Vela-bound com.android.btservices.apex). Added to plat_mac_permissions.xml so
+# SELinuxMMAC assigns seinfo=bluetooth -> u:r:bluetooth:s0.
+AOSP_FLUORIDE_BT_SIGNER_HEX = (
+    "3082036f30820257a003020102020408124c33300d06092a864886f70d01010b05003068310b3009"
+    "06035504061302434e3110300e060355040813074265696a696e673110300e060355040713074265"
+    "696a696e67310f300d060355040a13065869616f6d693110300e060355040b13074d69436c6f7564"
+    "31123010060355040313094b657943656e746572301e170d3139303731373033353933315a170d31"
+    "39313031353033353933315a3068310b300906035504061302434e3110300e060355040813074265"
+    "696a696e673110300e060355040713074265696a696e67310f300d060355040a13065869616f6d69"
+    "3110300e060355040b13074d69436c6f756431123010060355040313094b657943656e7465723082"
+    "0122300d06092a864886f70d01010105000382010f003082010a0282010100e3560e29bfe2dceebf"
+    "81a4c1ec38db215abb0b1918f83313999927221492a6b2da5a5fbe83ab7f157023353338f3dc18bb"
+    "f0b96beba92ccaa673574337b90065d5d329ecc8ea6f009f0828bf9c6ed5f421b6225bfbd3238af4"
+    "ef8d606c1ff6a44214fd6951e2b751fa8820ec86a398fa17295e93d4f9723d10d1f85eb808026d82"
+    "97bdfd6ba6e10cd2b38f4754750e554d11d3946d5e4cdef5de148a6d5abe2fed13906426f8ac370c"
+    "2409833594c06b34d52097daa42d28056805f5a84fcdf9b663ac40ce5111e3ad24c03ae5d91c77a1"
+    "a38261c2d940ef872613fef589cc72ac64344102d2d6e91b63359d13d96b38428898903d956195f6"
+    "46b31cc320aafb0203010001a321301f301d0603551d0e04160414aeb2210a3f9c191527002cbff9"
+    "bdd58a7c882d05300d06092a864886f70d01010b0500038201010008040ffed4eb37c99b61170e20"
+    "be0e4d55248e18a5f75980ff3c88d20a3977f535b0924a727639109cf105357aa265f9712efcc257"
+    "aecd925c620cc617560faf6592ddddb2f622ebdb871c54d94ac2b4f54e4701ef68bd55dc31ac33d6"
+    "f8e11dbee217d8d9eb6420acb3c1a08853b8454f46f5867f8bef4f9e78d16143dec372fa53a32b21"
+    "ea4ecdefe2cdf0fcbebfa8e897f5de7859450cbbefe0492dd3e6785764f64b1d6c7e6e4f0eca68c4"
+    "06fd33c420f511cdec749692ad537e8c9e879bc291d376dff28dc580e2a20745cb851d3d0d534d5d"
+    "6ea791a9aeac923816c169980030ceac8ba2dcaee1e5a7c0d0ce265e7dc09319713fbca8a76090721"
+    "52d3c"
+)
+
+
+def patch_plat_mac_permissions(xml_txt: str, bt_sig_hex: str = AOSP_FLUORIDE_BT_SIGNER_HEX) -> Tuple[str, bool]:
+    """Append AOSP Fluoride Bluetooth.apk signer with seinfo=bluetooth if absent."""
+    root = ET.fromstring(xml_txt)
+    for signer in root.findall("signer"):
+        if signer.attrib.get("signature", "").lower() == bt_sig_hex.lower():
+            return '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n", False
+    new_signer = ET.SubElement(root, "signer", {"signature": bt_sig_hex})
+    ET.SubElement(new_signer, "seinfo", {"value": "bluetooth"})
+    patched = '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
+    return patched, True
 
 
 def sanitize_vendor_mac_permissions(xml_txt: str) -> Tuple[str, List[str]]:
@@ -448,6 +495,12 @@ def main() -> None:
     (out / "plat_service_contexts").write_text(plat_sc_txt, encoding="utf-8")
     (out / "plat_property_contexts").write_text(plat_pc_txt, encoding="utf-8")
 
+    # Patch plat_mac_permissions.xml (+ AOSP Fluoride Bluetooth.apk signer -> seinfo=bluetooth)
+    plat_mmac_patched, bt_signer_added = patch_plat_mac_permissions(
+        (sys_sel / "plat_mac_permissions.xml").read_text(encoding="utf-8")
+    )
+    (out / "plat_mac_permissions.xml").write_text(plat_mmac_patched, encoding="utf-8")
+
     # Sanitize SM-L705F vendor_mac_permissions.xml
     v_mmac_cleaned, removed_pkgs = sanitize_vendor_mac_permissions(
         (vend_sel / "vendor_mac_permissions.xml").read_text(encoding="utf-8")
@@ -466,7 +519,10 @@ def main() -> None:
         f"[patch_lingxi_selinux] Patched plat_service_contexts (+{len(added_svcs)} {added_svcs}) "
         f"& plat_property_contexts (+{len(added_props)} {added_props})"
     )
-    print(f"[patch_lingxi_selinux] Sanitized vendor_mac_permissions.xml: removed packages={removed_pkgs}")
+    print(
+        f"[patch_lingxi_selinux] Patched plat_mac_permissions.xml (aosp_bt_signer_added={bt_signer_added}) "
+        f"& sanitized vendor_mac_permissions.xml (removed packages={removed_pkgs})"
+    )
 
     # Validate 5-partition contexts against compiled CIL types
     cil_inputs = [plat_cil, plat_map_out, sext_cil, sext_map_out, prod_cil, prod_map_out, v_pub, v_cil, o_cil]

@@ -71,7 +71,10 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
         self.assertEqual(sk["ro.adb.secure"], "0")
         self.assertEqual(sk["ro.logd.kernel"], "false")
         self.assertEqual(sk["ro.product.property_source_order"], "product,system_ext,system,odm,vendor")
-        self.assertEqual(sk["config.enable_display_offload"], "0")
+        self.assertEqual(sk["config.enable_display_offload"], "1")
+        self.assertEqual(sk["persist.miwear.config.enable_displayoffload"], "0")
+        self.assertEqual(sk["persist.miwear.config.enable_watchface_offload"], "0")
+        self.assertEqual(sk["ro.miwear.config.dis_watchoffload_list"], "lingxi;lingxilte;miproduct")
         self.assertEqual(sk["persist.miwear.debug.skip_home_offload"], "1")
         self.assertEqual(sk["persist.miwear.config.cpc_ready"], "1")
         self.assertEqual(sk["persist.bluetooth.a2dp_offload.disabled"], "true")
@@ -80,9 +83,10 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
         self.assertEqual(sk["service.adb.tcp.port"], "5555")
         self.assertEqual(sk["ro.mi.os.version.name"], "OS4.0")
 
-        # 4. LLNDK & VINTF shims + SELinux 202504 + SM-L705F overlays installed
+        # 4. LLNDK & VINTF shims + SELinux 202504 + AOSP Fluoride BT APEX + SM-L705F overlays
         sys_files = {f["path"]: f for f in sys_cfg["add_files"]}
         for req in (
+            "system/apex/com.android.btservices.apex",
             "system/framework/services.jar",
             "system/lib/libbinder_ndk.so",
             "system/lib/libbinder_nd0.so",
@@ -102,6 +106,7 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
             "system/etc/selinux/plat_file_contexts",
             "system/etc/selinux/plat_service_contexts",
             "system/etc/selinux/plat_property_contexts",
+            "system/etc/selinux/plat_mac_permissions.xml",
             "system/etc/selinux/vendor_mac_permissions_l705f.xml",
             "mi_ext/etc/build.prop",
         ):
@@ -118,6 +123,10 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
             sys_files["system/etc/selinux/plat_property_contexts"]["selinux"],
             "u:object_r:property_contexts_file:s0",
         )
+        self.assertEqual(
+            sys_files["system/etc/selinux/plat_mac_permissions.xml"]["selinux"],
+            "u:object_r:mac_perms_file:s0",
+        )
 
         # 5. Pure-DSU mi_ext flattening: symlinks + merge_ext4
         sys_links = {s["path"]: s["target"] for s in sys_cfg["add_symlinks"]}
@@ -128,7 +137,7 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
         self.assertEqual(prod_cfg["merge_ext4"][0]["src_prefix"], "product")
         self.assertEqual(prod_cfg["merge_ext4"][0]["dst_prefix"], "")
 
-        # 6. Qualcomm/MCU RCs & bloat deleted; stale oat deleted alongside patched jars/apks
+        # 6. Qualcomm/MCU RCs & bloat deleted; stale oat deleted alongside patched jars/apks/apex
         for dead in (
             "system/etc/init/init.qcom.monaco.cpu.rc",
             "system/etc/init/init.cpc.rc",
@@ -136,9 +145,12 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
             "system/etc/init/miwearotad.rc",
             "system/etc/init/milogcatd.rc",
             "system/etc/init/displaylightcalibration.rc",
+            "system/priv-app/PSMService",
             "system/framework/oat/arm/services.art",
             "system/framework/oat/arm/services.odex",
             "system/framework/oat/arm/services.vdex",
+            "system/framework/oat/arm/apex@com.android.btservices@javalib@service-bluetooth.jar@classes.odex",
+            "system/framework/oat/arm/apex@com.android.btservices@javalib@service-bluetooth.jar@classes.vdex",
         ):
             self.assertIn(dead, sys_cfg["delete_paths"])
         for dead in (
@@ -202,6 +214,12 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
         self.assertIn("dmesg_init.txt", bl_txt)
         self.assertIn("dmesg_tick2.txt", bl_txt)
 
+        # MiwearCPCBridge uses HyperOS 4.0 IMiWearServiceCallback.onMessageReceived ABI
+        cb_stub = (LX_DIR / "cpc_bridge" / "stubs" / "com" / "xiaomi" / "miwear" / "service" / "IMiWearServiceCallback.java").read_text(encoding="utf-8")
+        bridge_java = (LX_DIR / "cpc_bridge" / "src" / "com" / "miwear" / "server" / "MiwearCPCBridge.java").read_text(encoding="utf-8")
+        self.assertIn("void onMessageReceived(String channel, byte[] data)", cb_stub)
+        self.assertIn("cb.onMessageReceived(channel, data);", bridge_java)
+
         # libbinder_ndk shim generator includes ARM32 EABI sched_setattr / sched_getattr
         gen_txt = (LX_DIR / "shims" / "gen_libbinder_ndk_shim.py").read_text(encoding="utf-8")
         self.assertIn("sched_setattr", gen_txt)
@@ -220,6 +238,7 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
             LX_DIR / "install.sh",
             LX_DIR / "apply_patch_v011.sh",
             LX_DIR / "apply_patch_v012.sh",
+            LX_DIR / "apply_patch_v013.sh",
             LX_DIR / "grab_boot_logs.sh",
             LX_DIR / "skip_setup_wizard.sh",
             LX_DIR / "wipe_dsu.sh",
@@ -273,12 +292,20 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
             sc_out.rindex("\n*"),
         )
 
-        # Property contexts add SM-L705F Samsung props idempotently
+        # Property contexts add SM-L705F Samsung + MiWear CPC props idempotently
         pc_out, pc_added = mod.patch_plat_property_contexts("debug. u:object_r:debug_prop:s0\n")
-        self.assertIn("ro.em.version", pc_added)
-        self.assertIn("ro.product_ship", pc_added)
+        for req_prop in ("ro.em.version", "ro.product_ship", "persist.miwear.", "persist.miwear_", "mcu."):
+            self.assertIn(req_prop, pc_added)
         _, pc_added_2 = mod.patch_plat_property_contexts(pc_out)
         self.assertEqual(pc_added_2, [])
+
+        # plat_mac_permissions appends AOSP Fluoride BT signer idempotently
+        pm_in = '<?xml version="1.0" encoding="utf-8"?><policy><signer signature="AAAA"><seinfo value="bluetooth"/></signer></policy>'
+        pm_out, pm_added = mod.patch_plat_mac_permissions(pm_in)
+        self.assertTrue(pm_added)
+        self.assertIn(mod.AOSP_FLUORIDE_BT_SIGNER_HEX, pm_out)
+        _, pm_added_2 = mod.patch_plat_mac_permissions(pm_out)
+        self.assertFalse(pm_added_2)
 
         # File contexts dedup removes /data/nfc(/.*)?
         cleaned_fc, removed = mod.deduplicate_file_contexts(
@@ -340,6 +367,17 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
         )
         patched_m = mod.patch_mount_error_alert(sample_mount)
         self.assertNotIn("invoke-direct", patched_m)
+
+        sample_r5 = (
+            "    const-string v0, \"ap\"\n\n"
+            "    invoke-static {v0}, Landroid/os/CpcRemote;->checkRemote(Ljava/lang/String;)Z\n\n"
+            "    move-result v0\n\n"
+            "    if-eqz v0, :cond_20\n"
+        )
+        patched_r5 = mod.patch_miwear_manager_service_runnable5(sample_r5)
+        self.assertIn("MiwearCPCBridge;->isEnabled()Z", patched_r5)
+        self.assertIn(":cond_bridge_ready", patched_r5)
+        self.assertEqual(mod.patch_miwear_manager_service_runnable5(patched_r5), patched_r5)
 
     def test_patch_services_jar_scan_apex_transform(self) -> None:
         mod = _load_module("patch_services_jar", LX_DIR / "framework" / "patch_services_jar.py")

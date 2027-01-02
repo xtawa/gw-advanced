@@ -11,9 +11,12 @@
         "system/etc/init/miwearotad.rc",
         "system/etc/init/milogcatd.rc",
         "system/etc/init/displaylightcalibration.rc",
+        "system/priv-app/PSMService",
         "system/framework/oat/arm/services.art",
         "system/framework/oat/arm/services.odex",
-        "system/framework/oat/arm/services.vdex"
+        "system/framework/oat/arm/services.vdex",
+        "system/framework/oat/arm/apex@com.android.btservices@javalib@service-bluetooth.jar@classes.odex",
+        "system/framework/oat/arm/apex@com.android.btservices@javalib@service-bluetooth.jar@classes.vdex"
       ],
       "merge_ext4": [
         {
@@ -93,6 +96,14 @@
         {
           "path": "mi_ext/etc/build.prop",
           "source": "@MI_EXT_BUILD_PROP@",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/apex/com.android.btservices.apex",
+          "source": "@AOSP_BTSERVICES_APEX@",
           "mode": "0644",
           "uid": 0,
           "gid": 0,
@@ -251,6 +262,14 @@
           "selinux": "u:object_r:property_contexts_file:s0"
         },
         {
+          "path": "system/etc/selinux/plat_mac_permissions.xml",
+          "source": "@BUILD_SELINUX_DIR@/plat_mac_permissions.xml",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:mac_perms_file:s0"
+        },
+        {
           "path": "system/etc/selinux/vendor_mac_permissions_l705f.xml",
           "source": "@BUILD_SELINUX_DIR@/vendor_mac_permissions_l705f.xml",
           "mode": "0644",
@@ -281,7 +300,10 @@
             "ro.mi.os.version.code": "4",
             "ro.mi.os.version.incremental": "OS4.0.53.5.VQFACNXM",
             "ro.product.mod_device": "lingxi",
-            "config.enable_display_offload": "0",
+            "config.enable_display_offload": "1",
+            "persist.miwear.config.enable_displayoffload": "0",
+            "persist.miwear.config.enable_watchface_offload": "0",
+            "ro.miwear.config.dis_watchoffload_list": "lingxi;lingxilte;miproduct",
             "persist.miwear.debug.skip_home_offload": "1",
             "persist.miwear.config.cpc_ready": "1",
             "persist.bluetooth.a2dp_offload.disabled": "true",
@@ -292,7 +314,7 @@
             "debug.sf.latch_unsignaled": "1",
             "persist.adb.tcp.port": "5555",
             "service.adb.tcp.port": "5555",
-            "ro.gw_port.version": "lingxi-hyperos4-dsu-v0.1.2",
+            "ro.gw_port.version": "lingxi-hyperos4-dsu-v0.1.3",
             "ro.gw_port.target": "SM-L705F"
           }
         }

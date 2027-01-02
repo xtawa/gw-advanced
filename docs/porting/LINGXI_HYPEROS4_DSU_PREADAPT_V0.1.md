@@ -150,4 +150,32 @@ The sole remaining P0 blocker (36/36 `system_server` crashes) was `InstallPackag
   su -c "sh /sdcard/lingxi_patch_v012/apply_patch.sh"
   ```
 
+## 8. `v0.1.2` Physical Full-Boot Verification & `v0.1.3` Zero-Wipe Dual-Partition Patch (38 MiB)
+
+Live physical `SM-L705F` `v0.1.2` boot logs (`1uUDOBthNbgsiKFpVcgrDCvKIlzBGwjJx`) confirmed **TRUE FULL BOOT**:
+- Single stable `system_server`, `SurfaceFlinger: Boot is finished (53974 ms)`, `sf_stop_bootanim`, `OnBootPhase_1000`, `Finished processing BOOT_COMPLETED for u0`.
+- **0 native crashes**, **0 kernel panics**, **0 EROFS/AVB/dm-verity errors**, **0 `privapp-permissions` violations**, **16/16 hardware HALs + 30 sensors live**, `MiWearSystemUI` & `MiWearSettings` running crash-free, and `AudioService` cleared all early `APM_AudioPolicyManager` curve warnings.
+
+Four parallel forensic audits pinpointed all remaining full-boot issues, fixed in `v0.1.3` via a **zero-wipe dual-partition `BDP1` delta patch** (`system_gsi` `v0.1.2 -> v0.1.3` + `system_ext_gsi` `v0.1 -> v0.1.3`, preserving `userdata_gsi` & `product_gsi`):
+1. **[P0] DisplayOffloadService NPEs (112/170 crashes in `SetupWizardActivity`, `RaiseWristVoiceInteractionService`, `McuWatchFaceClient`)**: Set `config.enable_display_offload=1` so `DisplayOffloadService` registers cleanly while setting `persist.miwear.config.enable_displayoffload=0`, `persist.miwear.config.enable_watchface_offload=0`, and `ro.miwear.config.dis_watchoffload_list=lingxi;lingxilte;miproduct` (both `build.prop` and `gw_l705f_port.rc`).
+2. **[P0] `RescueParty WARM_REBOOT` (59/170 crashes)**: Removed Qualcomm leftover `/system/priv-app/PSMService` (crash-looping on missing `IPowerStateService`). Together with #1, eliminates **170/170 (100%)** of observed Java crashes.
+3. **[P0] Bluetooth (`scsc_bt`)**: Replaced `lingxi`'s Vela-bound `com.android.btservices.apex` (`bt_vela_client` / `decnet_socket`) with pure ARM32 AOSP Fluoride `com.android.btservices.apex` (`versionCode=350090000`, HIDL 1.0/1.1 + AIDL), deleted stale `service-bluetooth` oat, and added its Xiaomi KeyCenter `Bluetooth.apk` cert (`seinfo=bluetooth`) to `/system/etc/selinux/plat_mac_permissions.xml`.
+4. **[P1] `MiwearCPCBridge` HyperOS 4.0 ABI & Boot Binding (`system_ext.img`)**: Updated `IMiWearServiceCallback` to `onMessageReceived(String, byte[])`, fixed `bindCpcService()` ART lock verification & callback order (`attachCallback` before `notifyCpcReady`), short-circuited `MiWearManagerService$5.run()` 5s `CpcRemote` polling loop & `addCpcRemoteCallback()`, and mapped `persist.miwear.`, `persist.miwear_`, `mcu.` to `exported_system_prop` in `plat_property_contexts`.
+
+| Artifact | Size | SHA-256 |
+|---|---:|---|
+| `v0.1.3 system.img` (target) | `1,028,247,552 B` (980.6 MiB) | `18f5d96674e2600ddcacd13e4c9631d0f368a9c0259c9f8a60774dba7f55faba` |
+| `v0.1.3 system_ext.img` (target) | `68,227,072 B` (65.1 MiB) | `4e15d0aa37a3fa1b38b2ed3d96721d7acd0bc9276d02f2c9c389714b51d50975` |
+| `system_v012_to_v013.bdp` | `46,061,825 B` (43.93 MiB) | bit-exact verified under ARM32 `qemu-arm-static` |
+| `system_ext_v01_to_v013.bdp` | `2,658,892 B` (2.54 MiB) | bit-exact verified under ARM32 `qemu-arm-static` |
+| **`lingxi_hyperos4_patch_v0.1.2_to_v0.1.3_sm-l705f.zip`** | **38 MiB** (`39,559,186 B`) | `1fcf3c437041775043127db6e3bd0742338289872d3eb5a8a09f401dae286f22` |
+
+- **Google Drive**: https://drive.google.com/file/d/1NU3hScL92EvvqAS5PnUloZJCvpf-zC4V/view (`gw-advanced/artifacts/flashable/lingxi_hyperos4_patch_v0.1.2_to_v0.1.3_sm-l705f.zip`)
+- **Upgrade on watch** (from stock One UI Watch after `v0.1.2`, zero-wipe):
+  ```sh
+  # Extract to /sdcard/lingxi_patch_v013/, then run:
+  su -c "sh /sdcard/lingxi_patch_v013/apply_patch.sh"
+  ```
+
+
 

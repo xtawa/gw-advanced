@@ -26,6 +26,8 @@ on post-fs
     setprop khungtask.enable false
     mount none /system/etc/selinux/vendor_mac_permissions_l705f.xml /vendor/etc/selinux/vendor_mac_permissions.xml bind
     setprop persist.bluetooth.a2dp_offload.disabled true
+    setprop persist.miwear.config.enable_displayoffload 0
+    setprop persist.miwear.config.enable_watchface_offload 0
     setprop persist.miwear.debug.skip_home_offload 1
     setprop debug.sf.high_fps_late_app_phase_offset_ns 2000000
     setprop debug.sf.high_fps_late_sf_phase_offset_ns 6000000
@@ -47,6 +49,8 @@ on post-fs-data
     write /proc/sys/kernel/hung_task_timeout_secs 0
     setprop khungtask.enable false
     setprop persist.bluetooth.a2dp_offload.disabled true
+    setprop persist.miwear.config.enable_displayoffload 0
+    setprop persist.miwear.config.enable_watchface_offload 0
     setprop persist.miwear.debug.skip_home_offload 1
     setprop persist.miwear.config.cpc_ready 1
     setprop debug.sf.high_fps_late_app_phase_offset_ns 2000000
@@ -76,6 +80,8 @@ on boot
     write /proc/sys/kernel/hung_task_timeout_secs 0
     setprop khungtask.enable false
     setprop persist.bluetooth.a2dp_offload.disabled true
+    setprop persist.miwear.config.enable_displayoffload 0
+    setprop persist.miwear.config.enable_watchface_offload 0
     setprop persist.miwear.debug.skip_home_offload 1
     setprop persist.miwear.config.cpc_ready 1
     setprop debug.sf.high_fps_late_app_phase_offset_ns 2000000
