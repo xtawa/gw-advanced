@@ -266,4 +266,31 @@ Live `SM-L705F` `v0.1.5` verification confirmed **0 Java crashes, 0 Native crash
   su -c "sh /sdcard/lingxi_patch_v016/apply_patch.sh"
   ```
 
+## v0.1.7 · Vela-v5 SPP L1 `seq=0` Bind Transport Fix & `SystemProtos` Alignment
+
+Live `SM-L705F` `v0.1.6` verification + companion phone Mi Fitness `3.62.0` logs (`Transfer.device.log` + `XiaomiFit.device.log`) confirmed that Watch 6 eSIM identity (`PID=34487` / `miwear.watch.q61lte`), native HyperOS `PairRequestFragment` SSP confirmation, Classic `BOND_BONDED`, SPP version `2.0.0`, L1 `CMD_L1START_REQ/RSP`, and `GET_BIND_INFO (id=17)` all succeeded — and pinpointed the exact cause of `"绑定账号失败"` (`code=1005 / getBindInfo apiCode: -3`):
+
+1. **Vela-v5 SPP L1 DATA Sequence Number (`PairingBeaconHandler`)**:
+   - In `v0.1.6`, `mSppTxSeqNum` started at `1`, so the watch sent its `BindInfoV2` reply with `DATA seq=1`. Mi Fitness `TaskQueueV2` immediately rejected it (`onDataReceive: Data package seqnum error: got: 1, expected: 0` -> `SEND: NAK seq=0`) and aborted `WearBinderV2.getBindInfo` before `APP_VERIFY (id=18)`.
+   - `v0.1.7` introduces a dedicated `mVelaTxSeq` initialized to `0` on SPP connect and reset to `0` on every `CMD_L1START_REQ` (with `mVelaSession++` guarding queued handler callbacks), verified across `seq=0`, `seq=1`, `START` reset, and 8-bit `0..255 -> 0` wrap in `tests/lingxi/RadioTest.java`.
+2. **Atomic L1 Frame Write, Stream Synchronization & NAK Handling**:
+   - Synchronized `handleIncomingL1Packet` with `sendWearPacketOverSpp`, merged the 8-byte `A5 A5` L1 header and body into a single atomic RFCOMM `write(frame)` call (eliminating the split header/body reads observed in `SppChannel`), and stopped sending L1 ACKs for empty control frames (such as peer `NAK`, which had caused `onACKReceive: ack miss range`).
+3. **Post-Bind `SystemProtos` Reply Alignment**:
+   - Added `GET_WRIST_SCREEN (id=24)` reply on `WRIST_SCREEN_FIELD_NUMBER = 7` and changed default system ACK fallback from field `1` (`RESET_MODE_FIELD_NUMBER`) to field `100 = 0`, matching `lingxi` `SystemProtos$System`.
+
+| Artifact | Size | SHA-256 |
+|---|---:|---|
+| `v0.1.5 system.img` (unchanged) | `1,029,402,624 B` (981.7 MiB) | `2f4af32a9b867af3336b2a9b97eb2fc59d597747334e9e9cfbeaaec43274543b` |
+| `v0.1.7 system_ext.img` (target) | `63,082,496 B` (60.2 MiB) | `88f71fdaab0bc75e1dbb7426c1ae829b9d885d6d148411b50cd050bb595f8b55` |
+| `system_ext_v016_to_v017.bdp` | `766,268 B` (749 KiB) | `c675d6829b608fde7b81cfe01a370b7937c3eca18e3a69ac828e6276411dafbe` (bit-exact verified under ARM32 `qemu-arm-static`) |
+| **`lingxi_hyperos4_patch_v0.1.6_to_v0.1.7_sm-l705f.zip`** | **678 KiB** (`694,166 B`) | `a62a02b300567451bf6d0a20a246c8ece240a41ae2df57534cfeb36a6fefbe6a` |
+
+- **Google Drive**: https://drive.google.com/file/d/1Je7cID5aVJ9CWext16lqM5bralsCdRjX/view (`gw-advanced/artifacts/flashable/lingxi_hyperos4_patch_v0.1.6_to_v0.1.7_sm-l705f.zip`)
+- **Upgrade on watch** (from stock One UI Watch after `v0.1.6`, zero-wipe — preserves `system_gsi`, `product_gsi`, & `userdata_gsi`):
+  ```sh
+  # Extract to /sdcard/lingxi_patch_v017/, then run:
+  su -c "sh /sdcard/lingxi_patch_v017/apply_patch.sh"
+  ```
+
+
 

@@ -1569,8 +1569,13 @@ public final class PairingBeaconHandler {
                 ByteArrayOutputStream ack = new ByteArrayOutputStream();
                 ProtoUtils.writeVarintField(ack, 1, 0);
                 ProtoUtils.writeBytesField(sysOut, 23, ack.toByteArray());
+            } else if (id == 24) {
+                // GET_WRIST_SCREEN -> WRIST_SCREEN_FIELD_NUMBER = 7
+                ByteArrayOutputStream wrist = new ByteArrayOutputStream();
+                ProtoUtils.writeVarintField(wrist, 1, 1);
+                ProtoUtils.writeBytesField(sysOut, 7, wrist.toByteArray());
             } else {
-                ProtoUtils.writeVarintField(sysOut, 1, 0);
+                ProtoUtils.writeVarintField(sysOut, 100, 0);
             }
             ByteArrayOutputStream wp = new ByteArrayOutputStream();
             ProtoUtils.writeVarintField(wp, 1, 2);

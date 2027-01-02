@@ -104,6 +104,10 @@ class RadioTest {
   byte[] ack=buildSppVelaFrame(1,0,new byte[0]);
   parse.invoke(ph,out,null,ack,ack.length);
   assert out.size()==0;
+  // Empty NAK control frames must never trigger a bogus ACK.
+  byte[] nak=buildSppVelaFrame(4,0,new byte[0]);
+  parse.invoke(ph,out,null,nak,nak.length);
+  assert out.size()==0 : "empty NAK frame must not be ACKed";
   // A fresh START on the same stream resets both peers' DATA sequence.
   parse.invoke(ph,out,null,startReq,startReq.length);
   out.reset();
