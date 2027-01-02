@@ -216,8 +216,24 @@ Check for CPC upstream callback delivered, GATT ready, advertising started and t
 The v0.1.4 hardware log confirms a displayed wizard and three QR requests. The adapter, HAL and QR addresses agree. There is no recorded incoming bridge connection. The default 22326 PID is unchanged pending confirmation of the actual phone product filter.
 
 * Rebuild system and system_ext together. The existing v0.1.4 delta does not contain these changes. Do not wipe userdata or alter EFS.
-* The build attempts only the static string getters in android.os.CpcProperties in cpc-extension.jar. Check for the build line “[CPC] Patched MAC getter overloads”. A warning indicates that the original jar was retained. The two Xiaomi callers can read a valid mcu.ro.factory.mac_bt mirror, with the original code retained for other keys and missing values. Set LINGXI_CPC_MAC_FALLBACK=0 for a stock bootclasspath comparison. Confirm actual DEX assembly and ART startup before rollout.
-* Check latest/timeline.txt for mac_sync=match after adapter startup. This verifies the two property values only. Confirm the displayed MAC separately. The early native CPC read can still fail before the first HAL publication.
-* On an unbound device verify FE95 PID and registered=false, service data and the explicit FE95 UUID in the primary legacy advertisement. Check the FDAB scan response and name on a second device. The BLE transport address may be private. Compare the embedded address with the QR locally.
-* Opening the QR page requests Classic discoverability for up to 120 seconds when supported. Verify return to the previous mode after expiry and after bonding. A discovery request can be rejected by the installed Bluetooth framework. Check the scan mode log. Test Classic settings and Mi Fitness independently.
+* **Adopted `v0.1.5` build policy (`LINGXI_CPC_MAC_FALLBACK=0` by default)**: `cpc-extension.jar` bootclasspath patching is **deferred** in `v0.1.5` (preserving stock boot image / `boot-cpc-extension.oat` cleanly); instead, `McuSettingsStore` writes `Settings.Secure["mcu.ro.factory.mac_bt"]` (populating `AboutFragment` `Mac地址`) and `persist.device.psn` (`序列号`), `system/build.prop` sets `ro.boot.boardid=11` (`MP`), and `gw_l705f_port.rc` + `refreshAdapterIdentity` + `sendSystemCpcBluetoothStatus(1)` keep `mcu.ro.factory.mac_bt` in sync with Samsung `scsc_bt` `persist.service.bdroid.bdaddr`.
+* **Bluetooth SELinux & NFC AOSP Takeover**: Labels `vendor.bluetooth_fw_ver` (`vendor_bluetooth_prop`), relabels the 3 Qualcomm A2DP priority keys in `system_ext_property_contexts` to `bluetooth_config_prop`, removes Qualcomm `system_ext/app/NQNfcNci` so `lingxi`'s AOSP `/apex/com.android.nfcservices/priv-app/NfcNciApex` binds cleanly to SM-L705F `sn220u` NFC HAL (fixing `tombstone_22` 90s watchdog abort), and labels `ro.csc.` -> `exported_system_prop`. `IMiWearFsqOp` remains deferred.
+* **OOBE Diagnostics**: `gw_hyperos_bootlog.sh` uses `dumpsys -t 3 window displays` for `oobe.txt`, latches `cpc_delivery=observed` per `system_server` PID across logcat rotation, and redacts `persist.device.psn` and `persist.service.bdroid.bdaddr`.
+* Check `latest/timeline.txt` for `mac_sync=match` after adapter startup. Verify on an unbound device: `FE95` PID + `registered=false` (`0x58`), explicit `FE95` UUID in primary legacy advertisement, `FDAB` scan response + unified `"Xiaomi Watch 6 XXXX"` adapter name, and bounded 120s Classic discoverability while the QR page is open (reverting on expiry/bond/wizard finish).
 * Do not infer a successful phone bind from a successful advertising callback. If the raw advertisement is visible but the companion filters it, check device PID and real scan data before changing protocol fields. Review raw logcat privately because stock processes also print identifiers.
+
+| Artifact | Size | SHA-256 |
+|---|---:|---|
+| `v0.1.5 system.img` (target) | `1,029,402,624 B` (981.7 MiB) | `2f4af32a9b867af3336b2a9b97eb2fc59d597747334e9e9cfbeaaec43274543b` |
+| `v0.1.5 system_ext.img` (target) | `63,074,304 B` (60.2 MiB) | `338bc599ff0c6b35783186abb671ad672881844a17f0bda20de8723e4262906e` |
+| `system_v014_to_v015.bdp` | `35,953,283 B` (34.29 MiB) | bit-exact verified under ARM32 `qemu-arm-static` |
+| `system_ext_v014_to_v015.bdp` | `2,384,498 B` (2.27 MiB) | bit-exact + idempotency verified under ARM32 `qemu-arm-static` |
+| **`lingxi_hyperos4_patch_v0.1.4_to_v0.1.5_sm-l705f.zip`** | **28.9 MiB** (`30,344,903 B`) | `c2947c9b283b962882da675d363a67269b200e26646511e703cfebba97c8f83c` |
+
+- **Google Drive**: https://drive.google.com/file/d/1-XE3iXXlYp_ijTiNsCdvSTgW0ktJBVQ0/view (`gw-advanced/artifacts/flashable/lingxi_hyperos4_patch_v0.1.4_to_v0.1.5_sm-l705f.zip`)
+- **Upgrade on watch** (from stock One UI Watch after `v0.1.4`, zero-wipe — preserves `userdata_gsi` & `product_gsi`):
+  ```sh
+  # Extract to /sdcard/lingxi_patch_v015/, then run:
+  su -c "sh /sdcard/lingxi_patch_v015/apply_patch.sh"
+  ```
+
