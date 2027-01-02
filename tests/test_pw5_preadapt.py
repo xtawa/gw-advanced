@@ -134,7 +134,7 @@ class TestPw5PreAdapt(unittest.TestCase):
             self.assertEqual(len(list(v)), 0)
         self.assertEqual(sys_bp["set_keys"]["ro.gw_port.speaker_disabled"], "1")
 
-        # 9. Early /cache boot-log collector & sanitized vendor_mac_permissions.xml injected
+        # 9. Early /cache boot-log collector, sanitized vendor_mac_permissions.xml & v0.1.3 pairing/NFC fixes
         sys_files_map = {f["path"]: f for f in sys_cfg["add_files"]}
         self.assertIn("system/bin/gw_pw5_bootlog.sh", sys_files_map)
         self.assertEqual(sys_files_map["system/bin/gw_pw5_bootlog.sh"]["selinux"], "u:object_r:gw_pw5_bootlog_exec:s0")
@@ -144,12 +144,46 @@ class TestPw5PreAdapt(unittest.TestCase):
             sys_files_map["system/etc/selinux/vendor_mac_permissions_l705f.xml"]["selinux"],
             "u:object_r:mac_perms_file:s0",
         )
+        self.assertIn("system/etc/libnfc-nci_l705f.conf", sys_files_map)
+        self.assertEqual(sys_files_map["system/etc/libnfc-nci_l705f.conf"]["selinux"], "u:object_r:system_file:s0")
+
+        # 10. v0.1.3 Pairing identity props (BT CoD Watch, DID 0x3105, FastPair 66F8A5, Companion auth, no dangling PDMS)
+        self.assertEqual(sys_bp["set_keys"]["bluetooth.device.class_of_device"], "10,7,4")
+        self.assertEqual(sys_bp["set_keys"]["bluetooth.device_id.product_id"], "0x3105")
+        self.assertEqual(sys_bp["set_keys"]["ro.oem.fastpair_id"], "66F8A5")
+        self.assertEqual(sys_bp["set_keys"]["ro.oem.companion_package"], "com.google.android.apps.wear.companion")
+        self.assertEqual(sys_bp["set_keys"]["ro.oem.companion_digest"], "78f631ae7d905e163085a790049b875db65cab52")
+        self.assertEqual(sys_bp["set_keys"]["ro.oem.supports_emergency_calls"], "true")
+        self.assertNotIn("pixel.pdms", sys_bp["set_keys"]["ro.oem.home_package_names"])
+        self.assertEqual(prod_bp["set_keys"]["bluetooth.device.class_of_device"], "10,7,4")
+        self.assertEqual(prod_bp["set_keys"]["ro.oem.fastpair_id"], "66F8A5")
+        self.assertEqual(prod_bp["set_keys"]["ro.oem.companion_package"], "com.google.android.apps.wear.companion")
+
+        # 11. Android 17 libnfc-nci.conf must NOT duplicate AIDL INfc::getConfig() vendor routing keys
+        with open(os.path.join(PW5_DIR, "overlay_files", "libnfc-nci.conf"), encoding="utf-8") as fp:
+            nfc_lines = [ln.strip() for ln in fp if ln.strip() and not ln.strip().startswith("#")]
+        for forbidden_key in ("DEFAULT_ROUTE=", "DEFAULT_ISODEP_ROUTE=", "DEFAULT_OFFHOST_ROUTE="):
+            self.assertFalse(
+                any(ln.startswith(forbidden_key) for ln in nfc_lines),
+                f"libnfc-nci.conf must not duplicate vendor AIDL key {forbidden_key}",
+            )
+
         with open(os.path.join(PW5_DIR, "overlay_files", "gw_l705f_port.rc"), encoding="utf-8") as fp:
             rc_txt = fp.read()
         self.assertIn(
             "mount none /system/etc/selinux/vendor_mac_permissions_l705f.xml /vendor/etc/selinux/vendor_mac_permissions.xml bind",
             rc_txt,
         )
+        self.assertIn(
+            "mount none /system/etc/libnfc-nci_l705f.conf /product/etc/libnfc-nci.conf bind",
+            rc_txt,
+        )
+        self.assertIn("setprop bluetooth.device.class_of_device 10,7,4", rc_txt)
+        self.assertIn("setprop bluetooth.device_id.product_id 0x3105", rc_txt)
+
+        with open(os.path.join(PW5_DIR, "overlay_files", "gw_pw5_bootlog.sh"), encoding="utf-8") as fp:
+            bl_txt = fp.read()
+        self.assertIn("pair_logcat.txt", bl_txt)
 
     def test_pw5_scripts_syntax_and_guards(self) -> None:
         for rel in (
@@ -157,6 +191,7 @@ class TestPw5PreAdapt(unittest.TestCase):
             "upgrade_keep_data.sh",
             "apply_patch_v011.sh",
             "apply_patch_v012.sh",
+            "apply_patch_v013.sh",
             "grab_boot_logs.sh",
             "wipe_dsu.sh",
             "overlay_files/gw_pw5_bootlog.sh",
@@ -179,7 +214,7 @@ class TestPw5PreAdapt(unittest.TestCase):
         self.assertIn("gsi_tool cancel", itxt)
 
         # Zero-wipe updaters must NEVER call gsi_tool wipe or overwrite userdata
-        for rel in ("upgrade_keep_data.sh", "apply_patch_v011.sh", "apply_patch_v012.sh"):
+        for rel in ("upgrade_keep_data.sh", "apply_patch_v011.sh", "apply_patch_v012.sh", "apply_patch_v013.sh"):
             with open(os.path.join(PW5_DIR, rel), encoding="utf-8") as fp:
                 utxt = fp.read()
             self.assertNotIn("gsi_tool wipe", utxt, f"{rel} must never wipe userdata")
@@ -198,6 +233,9 @@ class TestPw5PreAdapt(unittest.TestCase):
         self.assertIn("(type gw_pw5_bootlog)", patched)
         self.assertIn("(typepermissive gw_pw5_bootlog)", patched)
         self.assertIn("(allow init vendor_configs_file (file (getattr open read mounton)))", patched)
+        self.assertIn("(allow init system_file (file (getattr open read mounton)))", patched)
+        self.assertIn("(allow nfc vendor_nfc_vendor_data_file (dir (search)))", patched)
+        self.assertIn("(allow system_app wear_global_status_bar_prop (file (read getattr map open)))", patched)
         # Idempotent on second pass
         patched2, added2 = p5.patch_202504_mapping(patched, pub_cil)
         self.assertEqual(added2, [])

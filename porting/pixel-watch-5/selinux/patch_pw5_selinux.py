@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
 PATCH_MARKER = "; === SM-L705F plat_pub_versioned 202504 bindings (patch_pw5_selinux.py) ==="
-BOOTLOG_MARKER = "; === PW5 isolated permissive /cache boot-log & MMAC bind-mount rules (patch_pw5_selinux.py) ==="
+BOOTLOG_MARKER = "; === PW5 isolated permissive /cache boot-log, bind-mount & NFC rules (patch_pw5_selinux.py) ==="
 
 BOOTLOG_DOMAIN_CIL = """\
 (type gw_pw5_bootlog)
@@ -56,6 +56,9 @@ BOOTLOG_DOMAIN_CIL = """\
 (allow init vendor_configs_file (file (getattr open read mounton)))
 (allow init mac_perms_file (file (getattr open read mounton)))
 (allow init vendor_file (file (getattr open read mounton)))
+(allow init system_file (file (getattr open read mounton)))
+(allow nfc vendor_nfc_vendor_data_file (dir (search)))
+(allow system_app wear_global_status_bar_prop (file (read getattr map open)))
 (allow gw_pw5_bootlog gw_pw5_bootlog_exec (file (read getattr map execute entrypoint open)))
 (allow gw_pw5_bootlog shell_exec (file (read getattr map execute entrypoint open)))
 (allow gw_pw5_bootlog toolbox_exec (file (read getattr map execute open)))

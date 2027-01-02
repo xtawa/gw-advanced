@@ -90,5 +90,28 @@
   1. Unzip `pw5_wearos71_patch_v0.1.1_to_v0.1.2_sm-l705f.zip` to `/sdcard/pw5_patch_v012/`.
   2. Run `su -c "sh /sdcard/pw5_patch_v012/apply_patch.sh"`, then reboot (battery ≥ 50%).
 
+---
+
+## 7. v0.1.3 Zero-Wipe MB-Level Fix (Pairing Identity + Android 17 NFC Crashloop + `pair_logcat`)
+
+- **Root Causes Confirmed from Live `v0.1.2` `/cache/pw5_boot_logs/` (4-Way Audit)**:
+  1. **Watch BT Class of Device Hijacked to Smartphone (`90,2,12`)**: SM-L705F `/vendor/build.prop` sets `bluetooth.device.class_of_device=90,2,12`, overriding PW5 `system/build.prop` (`10,7,4` = Wearable Wristwatch; confirmed in `BTA_dm_on_hw_on: Read default class of device [0x5a, 0x2, 0xc]`).
+  2. **FastPair Model ID (`66F8A5`) Missing (`0xFE2C` omitted)**: `SetupWizardOverlayFastPairGoteriaBtWifi.apk` is gated on `ro.boot.product.hardware.sku=swp5100` (unset on SM-L705F), and `user` builds ignore `debug_google_fast_pair_service_model_id`. `FastPairConfiguration.fetchModelId()` checks `ro.oem.fastpair_id` first ahead of RRO overlays.
+  3. **Missing PW5 `/vendor/build.prop` Companion & BT DID Props**: Under DSU, stock SM-L705F `/vendor/build.prop` omits `ro.oem.companion_package`, `ro.oem.companion_digest`, `ro.oem.supports_emergency_calls`, and `bluetooth.device_id.product_id=0x3105`. Also cleaned dangling `com.google.android.wearable.pixel.pdms` from `ro.oem.home_package_names`.
+  4. **`com.google.android.nfc` 1-Second `SIGABRT` Crashloop + 407× Enforcing AVC**: Android 17 `libnfc_nci_jni.so` loads `/product/etc/libnfc-nci.conf`, merges SM-L705F AIDL `INfc::getConfig()` (17 vendor-owned keys), and hits `CHECK(!key_exists)` on 3 colliding keys (`DEFAULT_ROUTE`, `DEFAULT_ISODEP_ROUTE`, `DEFAULT_OFFHOST_ROUTE`). `stat("/data/vendor/nfc/libnfc-nci-update.conf")` also triggered Enforcing AVCs.
+  5. **Non-Blocking / External Factors Identified**: Samsung TEEGRIS `CANNOT_ATTEST_IDS` (`ret -66`) is gracefully bypassed by `KeyAttestationHandler` (non-fatal); `com.google.android.gsf` `EACCES` is intentional Android 17 `sharedUserMaxSdkVersion=36` UID separation. However, `sysproxy` requires an active VPN/proxy on the phone **before** pairing starts (otherwise GMS Checkin fails twice and enters 2-hour backoff), and tapping the Language button mid-pairing crashes `WizardManagerActivity` (`Intent does not contain WizardStack`).
+- **Fixes (`v0.1.3`)**:
+  - [`preadapt_config.json`](../../porting/pixel-watch-5/preadapt_config.json) & [`gw_l705f_port.rc`](../../porting/pixel-watch-5/overlay_files/gw_l705f_port.rc): force `bluetooth.device.class_of_device=10,7,4` and `bluetooth.device_id.product_id=0x3105` in `on post-fs`/`post-fs-data`/`boot` + `system/build.prop` (+ `product/etc/build.prop`); set `ro.oem.fastpair_id=66F8A5`, `ro.oem.companion_package=com.google.android.apps.wear.companion`, `ro.oem.companion_digest=78f631ae7d905e163085a790049b875db65cab52`, `ro.oem.supports_emergency_calls=true`, and clean `ro.oem.home_package_names=com.google.android.wearable.sysui;com.google.android.apps.safetyhub` (speaker remains muted).
+  - [`libnfc-nci.conf`](../../porting/pixel-watch-5/overlay_files/libnfc-nci.conf) + [`gw_l705f_port.rc`](../../porting/pixel-watch-5/overlay_files/gw_l705f_port.rc) + [`patch_pw5_selinux.py`](../../porting/pixel-watch-5/selinux/patch_pw5_selinux.py): removed the 3 colliding vendor AIDL keys, staged at `/system/etc/libnfc-nci_l705f.conf` (`u:object_r:system_file:s0`), bind-mounted over `/product/etc/libnfc-nci.conf` in `on post-fs`, and added 3 neverallow-verified CIL rules (`init system_file mounton`, `nfc vendor_nfc_vendor_data_file dir search`, `system_app wear_global_status_bar_prop`).
+  - [`gw_pw5_bootlog.sh`](../../porting/pixel-watch-5/overlay_files/gw_pw5_bootlog.sh): added dedicated non-truncated `pair_logcat.txt` (`-r 4096 -n 2`), post-boot OOBE `settings get` + `dumpsys bluetooth_manager`/`companiondevice`/`nfc` in `snapshot_latest.txt`, and `nfc_pid`/prop checks in `timeline.txt`.
+  - Updated `system.img`: `1,556,414,464 B`, SHA-256 `553ce394361287bf916689d850872b9d116b5ba5d904fb4e69160839f0260350` (ARM32 `secilc -c 30` = `1,857,720 B` & `-c 33` = `1,864,232 B` PASS, 0 Linux 6.1 symlink violations, AVB + dual `fsck.erofs` PASS).
+- **MB-Level Zero-Wipe Delta Patch (`v0.1.2 -> v0.1.3`, `12.71 MiB`)**:
+  - Archive: `pw5_wearos71_patch_v0.1.2_to_v0.1.3_sm-l705f.zip` (`13,327,922 B`, SHA-256 `1f4bc3ec96885a14f432381bba620022b7649e3fe771ae72249dbbe58ce64a16`, `qemu-arm-static` bit-exact roundtrip PASS)
+  - Google Drive: https://drive.google.com/file/d/1YLipY62fd6d35w5BUJdIRGpBKN3HSjs-/view?usp=drivesdk
+  - Steps:
+    1. Unzip `pw5_wearos71_patch_v0.1.2_to_v0.1.3_sm-l705f.zip` to `/sdcard/pw5_patch_v013/`.
+    2. Run `su -c "sh /sdcard/pw5_patch_v013/apply_patch.sh"`, then reboot (battery ≥ 50%).
+    3. **Before pairing**: enable phone VPN/proxy first, unpair any stale Pixel Watch BT entry on phone, and do not tap the watch's Language button mid-pairing.
+
 
 
