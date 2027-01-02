@@ -113,5 +113,28 @@
     2. Run `su -c "sh /sdcard/pw5_patch_v013/apply_patch.sh"`, then reboot (battery ≥ 50%).
     3. **Before pairing**: enable phone VPN/proxy first, unpair any stale Pixel Watch BT entry on phone, and do not tap the watch's Language button mid-pairing.
 
+---
+
+## 8. v0.1.4 Zero-Wipe MB-Level Fix (Full Pairing Diagnostics + HCI `btsnoop` + Lockfile Fix + `swp5100` SKU)
+
+- **Findings from Live `v0.1.3` Logs (`pw5_boot_logs.zip (2)`)**:
+  - Confirmed all `v0.1.3` fixes active: `com.google.android.nfc` (PID 1713) stayed up with **0 crashes** (`logcat_crash.txt` = 0 B), `BTA_dm_on_hw_on: [0xa, 0x7, 0x4]` (Watch CoD), `0x3105`, `ro.oem.fastpair_id=66F8A5`, PW5 companion package/digest props, and 0 BT/NFC/SetupWizard AVCs.
+  - Caught 3 logging bugs explaining why the subsequent wiped boot was not captured:
+    1. Persistent `/cache/pw5_boot_logs/.collector.pid` survived across reboots; if an early daemon reused the previous boot's PID (`413`), `gw_pw5_bootlog.sh` silently exited without rotating or recording the new boot.
+    2. `logcat -e <regex>` only matches log message bodies (not tags) and stdio-buffered `-f`, leaving `pair_logcat.txt` at 0 bytes.
+    3. Enforcing `system_server` / `nfc` / `bluetooth` lacked `fd { use }` + `fifo_file` permissions on `gw_pw5_bootlog`, causing `dumpsys` / `settings` to fail with `FAILED_TRANSACTION`.
+- **Fixes (`v0.1.4`)**:
+  - [`gw_pw5_bootlog.sh`](../../porting/pixel-watch-5/overlay_files/gw_pw5_bootlog.sh): moved lockfile to boot-volatile `/dev/.gw_pw5_bootlog.pid` with `/proc/$OLD_PID/cmdline` check; replaced `logcat -e` with full tag+message `pair_logcat.txt` extraction from 30 MiB rolling `logcat_all.txt*`; copies `/data/misc/bluetooth/logs/btsnoop_hci.log*` into `btsnoop/`; writes post-boot `dumpsys_pairing.txt` (`settings`, `activity top`, `bluetooth_manager`, `companiondevice`, `connectivity`, `nfc`).
+  - [`patch_pw5_selinux.py`](../../porting/pixel-watch-5/selinux/patch_pw5_selinux.py): added neverallow-verified `fd`/`fifo_file`/`binder` IPC rules for `system_server`/`bluetooth`/`nfc` <-> `gw_pw5_bootlog`.
+  - [`gw_l705f_port.rc`](../../porting/pixel-watch-5/overlay_files/gw_l705f_port.rc) & [`preadapt_config.json`](../../porting/pixel-watch-5/preadapt_config.json): enabled `persist.bluetooth.btsnooplogmode=full`, `persist.bluetooth.btsnoopdefaultmode=full`, `persist.logd.size=4M`, `VERBOSE` log tags for SetupWizard/FastPair/WearBluetooth/WearableService/Checkin, and `ro.boot.product.hardware.sku=swp5100` (natively activating `SetupWizardOverlayFastPairGoteriaBtWifi.apk`).
+  - Updated `system.img`: `1,556,414,464 B`, SHA-256 `1a1fbdbc0fa9963ee5bb72a29be08faa480b71da5cee04994af71567b2d64da4` (ARM32 `secilc -c 30` = `1,857,852 B` & `-c 33` = `1,864,364 B` PASS, 0 Linux 6.1 symlink violations, AVB + dual `fsck.erofs` PASS).
+- **MB-Level Zero-Wipe Delta Patch (`v0.1.3 -> v0.1.4`, `12.44 MiB`)**:
+  - Archive: `pw5_wearos71_patch_v0.1.3_to_v0.1.4_sm-l705f.zip` (`13,039,667 B`, SHA-256 `bcb7f14a063554fbbee160755398f9adbd51fbcb80ef805aa5ace65ba19bff8a`, `qemu-arm-static` bit-exact roundtrip PASS)
+  - Google Drive: https://drive.google.com/file/d/1fxVBsYDAHMXDF8z91wfyh2Eow0WauZwv/view?usp=drivesdk
+  - Steps:
+    1. Unzip `pw5_wearos71_patch_v0.1.3_to_v0.1.4_sm-l705f.zip` to `/sdcard/pw5_patch_v014/`.
+    2. Run `su -c "sh /sdcard/pw5_patch_v014/apply_patch.sh"`.
+    3. If `userdata_gsi` still contains an old pairing, run `install.sh` in the updated full bundle dir to wipe `userdata_gsi` cleanly, then reboot (battery ≥ 50%) and test pairing with phone VPN enabled.
+
 
 

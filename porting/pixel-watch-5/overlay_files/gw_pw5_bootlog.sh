@@ -1,8 +1,17 @@
 #!/system/bin/sh
-# Pixel Watch 5 (Wear OS 7.1 / Android 17) Early Boot & Pairing Log Collector -> /cache/pw5_boot_logs/
+# Pixel Watch 5 (Wear OS 7.1 / Android 17) Comprehensive Boot & Pairing Log Collector -> /cache/pw5_boot_logs/
 # Runs from `on post-fs` (right after /cache is mounted) in isolated permissive domain
 # `u:r:gw_pw5_bootlog:s0` while keeping the rest of Android 17 in SELinux Enforcing.
 # Logs written to /cache survive DSU single-boot rollback to stock Samsung One UI Watch.
+#
+# v0.1.4 upgrades:
+#   - Boot-volatile lockfile `/dev/.gw_pw5_bootlog.pid` + cmdline check (fixes stale `/cache/.collector.pid`
+#     PID reuse across reboots that could silently skip recording a subsequent boot!).
+#   - Extracts tag+message `pair_logcat.txt` reliably from rolling 30 MiB `logcat_all.txt*` (fixes 0-byte
+#     `logcat -e` issue where tags were unmatched or stdio-buffered).
+#   - Copies raw Bluetooth HCI packet capture (`/data/misc/bluetooth/logs/btsnoop_hci.log*`) into `btsnoop/`.
+#   - Writes full post-boot `dumpsys_pairing.txt` (global/secure settings, bluetooth_manager, companiondevice,
+#     activity top/activities, connectivity, nfc) using SELinux-permitted pipe FDs.
 export PATH=/system/bin:/system/xbin:/vendor/bin:/sbin
 umask 000
 
@@ -19,23 +28,27 @@ done
 
 mkdir -p "$BASE" 2>/dev/null || true
 chmod 0777 "$BASE" 2>/dev/null || true
+# Clean up legacy persistent lockfile on /cache so it never causes confusion
+rm -f "${BASE}/.collector.pid" 2>/dev/null || true
 
-# Prevent duplicate concurrent instances if triggered by both post-fs and post-fs-data
-LOCK="${BASE}/.collector.pid"
+# Prevent duplicate concurrent instances within the SAME boot ONLY (tmpfs /dev resets every reboot)
+LOCK="/dev/.gw_pw5_bootlog.pid"
 if [ -f "$LOCK" ]; then
     OLD_PID="$(cat "$LOCK" 2>/dev/null || true)"
-    if [ -n "$OLD_PID" ] && [ -d "/proc/${OLD_PID}" ] && [ "$OLD_PID" != "$$" ]; then
-        exit 0
+    if [ -n "$OLD_PID" ] && [ "$OLD_PID" != "$$" ] && [ -r "/proc/${OLD_PID}/cmdline" ]; then
+        if tr '\0' ' ' < "/proc/${OLD_PID}/cmdline" 2>/dev/null | grep -q "gw_pw5_bootlog"; then
+            exit 0
+        fi
     fi
 fi
 echo "$$" > "$LOCK" 2>/dev/null || true
 
-# Rotate previous boot logs once per boot (keep latest + prev to stay small on /cache)
+# Rotate previous boot logs once per boot (keep latest + prev to stay safely inside /cache)
 if [ -d "$CUR" ]; then
     rm -rf "$PREV" 2>/dev/null || true
     mv "$CUR" "$PREV" 2>/dev/null || true
 fi
-mkdir -p "${CUR}/tombstones" "${CUR}/pstore" 2>/dev/null || true
+mkdir -p "${CUR}/tombstones" "${CUR}/pstore" "${CUR}/btsnoop" 2>/dev/null || true
 chmod -R 0777 "$CUR" 2>/dev/null || true
 
 TL="${CUR}/timeline.txt"
@@ -45,14 +58,14 @@ log_tl() {
 }
 
 log_tl "=== gw_pw5_bootlog started pid=$$ uid=$(id -u) ctx=$(cat /proc/self/attr/current 2>/dev/null | tr -d '\0') ==="
-log_tl "ro.gw_port.version=$(getprop ro.gw_port.version) enforce=$(getenforce 2>/dev/null)"
+log_tl "ro.gw_port.version=$(getprop ro.gw_port.version) enforce=$(getenforce 2>/dev/null) sku=$(getprop ro.boot.product.hardware.sku)"
 _mmac_pkg="$(grep -c '<package' /vendor/etc/selinux/vendor_mac_permissions.xml 2>/dev/null || echo '?')"
 _mmac_mnt="$(grep 'vendor_mac_permissions' /proc/mounts 2>/dev/null || echo 'not_mounted')"
 log_tl "vendor_mac_permissions pkg_tags=${_mmac_pkg} mount=${_mmac_mnt}"
 _nfc_dup="$(grep -cE '^(DEFAULT_ROUTE|DEFAULT_ISODEP_ROUTE|DEFAULT_OFFHOST_ROUTE)=' /product/etc/libnfc-nci.conf 2>/dev/null || echo '?')"
 _nfc_mnt="$(grep 'libnfc-nci.conf' /proc/mounts 2>/dev/null || echo 'not_mounted')"
 log_tl "libnfc-nci dup_keys=${_nfc_dup} mount=${_nfc_mnt}"
-log_tl "bt_cod=$(getprop bluetooth.device.class_of_device) bt_pid=$(getprop bluetooth.device_id.product_id) fastpair=$(getprop ro.oem.fastpair_id) comp_pkg=$(getprop ro.oem.companion_package) comp_dig=$(getprop ro.oem.companion_digest)"
+log_tl "bt_cod=$(getprop bluetooth.device.class_of_device) bt_pid=$(getprop bluetooth.device_id.product_id) fastpair=$(getprop ro.oem.fastpair_id) comp_pkg=$(getprop ro.oem.companion_package) comp_dig=$(getprop ro.oem.companion_digest) btsnoop=$(getprop persist.bluetooth.btsnooplogmode)"
 
 # Capture any prior kernel panic/ramoops from /sys/fs/pstore
 if [ -d /sys/fs/pstore ]; then
@@ -64,6 +77,7 @@ dmesg > "${CUR}/dmesg_early.txt" 2>&1 || true
 sync
 
 # Start continuous full logcat writer in background (waits for logd automatically)
+# Rotating 10 MiB x (1 active + 2 rotated) = up to 30 MiB per boot (fits comfortably in 116 MiB free /cache)
 (
     _retry=0
     while [ "$_retry" -lt 60 ]; do
@@ -73,31 +87,15 @@ sync
         sleep 1
         _retry=$((_retry + 1))
     done
-    # Rotating 8 MiB x 2 files = max 16 MiB on /cache
-    exec /system/bin/logcat -b all -v threadtime -f "${CUR}/logcat_all.txt" -r 8192 -n 2
+    exec /system/bin/logcat -b all -v threadtime -f "${CUR}/logcat_all.txt" -r 10240 -n 2
 ) >/dev/null 2>&1 &
 LOGCAT_PID=$!
+log_tl "Spawned full logcat pid=${LOGCAT_PID}"
 
-# Start dedicated non-truncated pairing/BT/Wearable/Checkin/NFC logcat watcher (4 MiB x 2 = max 8 MiB)
-(
-    _retry=0
-    while [ "$_retry" -lt 60 ]; do
-        if [ -S /dev/socket/logdr ] || [ -S /dev/socket/logd ]; then
-            break
-        fi
-        sleep 1
-        _retry=$((_retry + 1))
-    done
-    exec /system/bin/logcat -b main,system,events,crash -v threadtime \
-        -e "SetupWizard|WizardManager|FastPair|PairingGattServer|DefaultPairingHandler|WearBluetooth|CompanionProxy|Wear_ConnectionMgr|Wear_Control|BluetoothServer|BluetoothBondStateMachine|BluetoothSocket|bt_btif_sock_rfcomm|BTA_dm_on_hw_on|bt_btif_dm|Checkin|OemSetup|WCS|WearableService|sysproxy|libnfc_nci|NfcService|AndroidRuntime|FATAL EXCEPTION|CDM_" \
-        -f "${CUR}/pair_logcat.txt" -r 4096 -n 2
-) >/dev/null 2>&1 &
-PAIR_LOGCAT_PID=$!
-log_tl "Spawned logcat pid=${LOGCAT_PID} pair_logcat pid=${PAIR_LOGCAT_PID}"
+PAIR_REGEX="SetupWizard|WizardManager|FastPair|Pairing|WearBluetooth|Companion|Wear_Connection|Wear_Control|Bluetooth|bt_btif|bt_bta|bt_btm|bt_sdp|bt_l2c|bt_rfcomm|bt_hci|bt_shim|bt_stack|GattServer|BtGatt|Advertise|Checkin|OemSetup|WCS|WearableService|sysproxy|KeyAttestation|KeyMint|KeyStore|libnfc_nci|NfcService|AndroidRuntime|FATAL|Exception|CDM_|GoogleAuth|Fido|GmsClient|StatusActivity|AdvertisingActivity|PostPair|WearSetup|cw_pairing|device_provisioned"
 
 # Periodic flush loop: captures full boot & pairing progression up to reboot / rollback
 TICK=0
-PROPS_SAVED=0
 while true; do
     TICK=$((TICK + 1))
     UP="$(cat /proc/uptime 2>/dev/null | awk '{print $1}' || echo '?')"
@@ -111,9 +109,31 @@ while true; do
     /system/bin/logcat -d -b crash -v threadtime > "${CUR}/logcat_crash.txt" 2>&1 || true
     /system/bin/logcat -d -b main,system,crash -v threadtime 2>/dev/null | \
         grep -E "FATAL|AndroidRuntime|Watchdog|SystemServer|Zygote|ServiceManager|hwservicemanager|VINTF|vintf|SIGABRT|SIGSEGV|TOMBSTONE|PackageManager|OverlayConfig|Privapp|avc:|Failed to|Cannot |Exception" | \
-        tail -n 300 > "${CUR}/logcat_errors.txt" 2>/dev/null || true
+        tail -n 400 > "${CUR}/logcat_errors.txt" 2>/dev/null || true
 
-    # 3. Compact live snapshot (including live BT/pairing/OOBE settings once booted)
+    # 3. Extract comprehensive tag+message pair_logcat.txt directly from rolling logcat_all.txt*
+    {
+        for _lf in "${CUR}/logcat_all.txt.2" "${CUR}/logcat_all.txt.1" "${CUR}/logcat_all.txt"; do
+            [ -f "$_lf" ] && grep -iE "$PAIR_REGEX" "$_lf" 2>/dev/null || true
+        done
+    } > "${CUR}/pair_logcat.txt.tmp" 2>/dev/null || true
+    mv -f "${CUR}/pair_logcat.txt.tmp" "${CUR}/pair_logcat.txt" 2>/dev/null || true
+
+    # 4. Copy Bluetooth raw HCI btsnoop logs if present (cap each file at 12 MiB to protect /cache)
+    BTSNOOP_BYTES=0
+    if [ -d /data/misc/bluetooth/logs ]; then
+        for _bf in /data/misc/bluetooth/logs/btsnoop_hci.log /data/misc/bluetooth/logs/btsnoop_hci.log.last; do
+            if [ -f "$_bf" ]; then
+                _bsz="$(stat -c%s "$_bf" 2>/dev/null || echo 0)"
+                if [ "$_bsz" -gt 0 ] && [ "$_bsz" -le 12582912 ]; then
+                    cp -f "$_bf" "${CUR}/btsnoop/$(basename "$_bf")" 2>/dev/null || true
+                    BTSNOOP_BYTES=$((BTSNOOP_BYTES + _bsz))
+                fi
+            fi
+        done
+    fi
+
+    # 5. Compact live snapshot + dedicated post-boot dumpsys_pairing.txt (piped via head/cat for SELinux pipe FD)
     BOOT_DONE="$(getprop sys.boot_completed 2>/dev/null || true)"
     SNAP="${CUR}/snapshot_latest.txt"
     {
@@ -121,20 +141,9 @@ while true; do
         echo "--- df ---"
         df -h /cache /data 2>&1 || true
         echo "--- key props ---"
-        getprop 2>/dev/null | grep -E "^\[(init\.svc\.|sys\.boot|dev\.boot|service\.bootanim|hwservicemanager|vendor\.tzdaemon|vendor\.TEEGRIS|ro\.gw_port|ro\.boot\.|ro\.oem\.|bluetooth\.device|vold\.|sys\.usb|persist\.adb|apexd\.|ro\.crypto)" | sort || true
-        if [ "$BOOT_DONE" = "1" ]; then
-            echo "--- oobe settings ---"
-            for _k in device_provisioned oem_setup_completed_status companion_address companion_os_type; do
-                echo "global.${_k}=$(/system/bin/settings get global "$_k" 2>/dev/null || echo '?')"
-            done
-            echo "secure.user_setup_complete=$(/system/bin/settings get secure user_setup_complete 2>/dev/null || echo '?')"
-            echo "--- dumpsys bluetooth_manager (head) ---"
-            /system/bin/dumpsys bluetooth_manager 2>&1 | head -n 100 || true
-            echo "--- dumpsys companiondevice (head) ---"
-            /system/bin/dumpsys companiondevice 2>&1 | head -n 50 || true
-            echo "--- dumpsys nfc (head) ---"
-            /system/bin/dumpsys nfc 2>&1 | head -n 40 || true
-        fi
+        getprop 2>/dev/null | grep -E "^\[(init\.svc\.|sys\.boot|dev\.boot|service\.bootanim|hwservicemanager|vendor\.tzdaemon|vendor\.TEEGRIS|ro\.gw_port|ro\.boot\.|ro\.oem\.|bluetooth\.device|persist\.bluetooth\.btsnoop|persist\.logd|log\.tag\.|vold\.|sys\.usb|persist\.adb|apexd\.|ro\.crypto)" | sort || true
+        echo "--- btsnoop dir ---"
+        ls -la /data/misc/bluetooth/logs 2>&1 || true
         echo "--- ps ---"
         ps -A -o PID,PPID,USER,S,RSS,NAME 2>&1 || ps -A 2>&1 || true
         echo "--- service list ---"
@@ -142,14 +151,36 @@ while true; do
         echo "--- lshal --neat ---"
         /system/bin/lshal --neat 2>&1 | head -n 120 || true
         echo "--- tombstones ---"
-        ls -la /data/tombstones 2>&1 || true
+        ls -lt /data/tombstones 2>&1 | head -n 20 || true
     } > "${SNAP}.tmp" 2>&1
     mv -f "${SNAP}.tmp" "$SNAP" 2>/dev/null || true
 
-    # 4. Copy up to 4 newest tombstones (head 250 lines each) once /data/tombstones exists
+    if [ "$BOOT_DONE" = "1" ]; then
+        DP="${CUR}/dumpsys_pairing.txt"
+        {
+            echo "=== PW5 PAIRING DUMPSYS tick=${TICK} up=${UP}s ==="
+            echo "--- settings global (key) ---"
+            /system/bin/settings list global 2>&1 | grep -iE "device_provisioned|setup|companion|wear|bluetooth|wifi|proxy|adb|oobe|pair|checkin|ble" | head -n 120 || true
+            echo "--- settings secure (key) ---"
+            /system/bin/settings list secure 2>&1 | grep -iE "user_setup|setup|companion|wear|bluetooth|pair|android_id|location|nfc" | head -n 120 || true
+            echo "--- dumpsys activity top (head 120) ---"
+            /system/bin/dumpsys activity top 2>&1 | head -n 120 || true
+            echo "--- dumpsys bluetooth_manager (head 400) ---"
+            /system/bin/dumpsys bluetooth_manager 2>&1 | head -n 400 || true
+            echo "--- dumpsys companiondevice (head 150) ---"
+            /system/bin/dumpsys companiondevice 2>&1 | head -n 150 || true
+            echo "--- dumpsys connectivity (head 150) ---"
+            /system/bin/dumpsys connectivity 2>&1 | head -n 150 || true
+            echo "--- dumpsys nfc (head 100) ---"
+            /system/bin/dumpsys nfc 2>&1 | head -n 100 || true
+        } > "${DP}.tmp" 2>&1
+        mv -f "${DP}.tmp" "$DP" 2>/dev/null || true
+    fi
+
+    # 6. Copy up to 4 NEWEST tombstones (head 250 lines each) once /data/tombstones exists
     if [ -d /data/tombstones ]; then
         _cnt=0
-        for tf in /data/tombstones/tombstone_*; do
+        for tf in $(ls -t /data/tombstones/tombstone_* 2>/dev/null || true); do
             [ -f "$tf" ] || continue
             bn="$(basename "$tf")"
             case "$bn" in
@@ -163,13 +194,12 @@ while true; do
         done
     fi
 
-    # 5. Save full getprop once at tick 2 and tick 6
+    # 7. Save full getprop once at tick 2 and tick 6
     if [ "$TICK" -eq 2 ] || [ "$TICK" -eq 6 ]; then
         getprop > "${CUR}/props_full.txt" 2>&1 || true
-        PROPS_SAVED=1
     fi
 
-    # 6. Timeline summary line
+    # 8. Timeline summary line (including logcat/pair_logcat/btsnoop health counters)
     ANIM_EXIT="$(getprop service.bootanim.exit 2>/dev/null || true)"
     HWSVC="$(getprop init.svc.hwservicemanager 2>/dev/null || true)"
     ZYG="$(getprop init.svc.zygote 2>/dev/null || true)"
@@ -177,14 +207,16 @@ while true; do
     TZ="$(getprop vendor.tzdaemon 2>/dev/null || true)"
     SS_PID="$(pidof system_server 2>/dev/null || true)"
     NFC_PID="$(pidof com.google.android.nfc 2>/dev/null || true)"
-    log_tl "tick=${TICK} boot=${BOOT_DONE:-0} anim_exit=${ANIM_EXIT:-0} hwsvc=${HWSVC:-?} tz=${TZ:-?} sf=${SF:-?} zygote=${ZYG:-?} ss_pid=${SS_PID:-none} nfc_pid=${NFC_PID:-none}"
+    LC_SZ="$(stat -c%s "${CUR}/logcat_all.txt" 2>/dev/null || echo 0)"
+    PL_LINES="$(wc -l < "${CUR}/pair_logcat.txt" 2>/dev/null | tr -d ' ' || echo 0)"
+    log_tl "tick=${TICK} boot=${BOOT_DONE:-0} anim_exit=${ANIM_EXIT:-0} hwsvc=${HWSVC:-?} tz=${TZ:-?} sf=${SF:-?} zygote=${ZYG:-?} ss_pid=${SS_PID:-none} nfc_pid=${NFC_PID:-none} lc_b=${LC_SZ} pair_l=${PL_LINES} btsnoop_b=${BTSNOOP_BYTES}"
 
-    chmod -R 0666 "${CUR}"/*.txt 2>/dev/null || true
+    chmod -R 0666 "${CUR}"/*.txt "${CUR}"/btsnoop/* 2>/dev/null || true
     sync
 
-    # Fast 4s cadence during boot (first ~3 min), then gentle 30s cadence after boot_completed
+    # Fast 4s cadence during boot, then 12s cadence after boot_completed to catch every pairing step
     if [ "$BOOT_DONE" = "1" ] && [ "$TICK" -gt 10 ]; then
-        sleep 30
+        sleep 12
     else
         sleep 4
     fi
