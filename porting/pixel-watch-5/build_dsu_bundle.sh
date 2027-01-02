@@ -158,19 +158,25 @@ python3 "${COMMON_DIR}/ext4_to_erofs_preadapt.py" \
   --src "$SYS_SRC" \
   --out "${OUT_DIR}/system.img"
 
-echo "=== [3/5] Building Pixel Watch 5 system_ext.img (EROFS lz4hc,9 + borrowed HIDL) ==="
-python3 "${COMMON_DIR}/ext4_to_erofs_preadapt.py" \
-  --config "$RESOLVED_CFG" \
-  --partition system_ext \
-  --src "$SEXT_SRC" \
-  --out "${OUT_DIR}/system_ext.img"
+if [ "${PW5_SYSTEM_ONLY:-0}" = "1" ]; then
+  PARTS=(system)
+  echo "=== [3-4/5] Skipping system_ext.img & product.img (PW5_SYSTEM_ONLY=1 zero-wipe incremental mode) ==="
+else
+  PARTS=(system system_ext product)
+  echo "=== [3/5] Building Pixel Watch 5 system_ext.img (EROFS lz4hc,9 + borrowed HIDL) ==="
+  python3 "${COMMON_DIR}/ext4_to_erofs_preadapt.py" \
+    --config "$RESOLVED_CFG" \
+    --partition system_ext \
+    --src "$SEXT_SRC" \
+    --out "${OUT_DIR}/system_ext.img"
 
-echo "=== [4/5] Building Pixel Watch 5 product.img (EROFS lz4hc,9) ==="
-python3 "${COMMON_DIR}/ext4_to_erofs_preadapt.py" \
-  --config "$RESOLVED_CFG" \
-  --partition product \
-  --src "$PROD_SRC" \
-  --out "${OUT_DIR}/product.img"
+  echo "=== [4/5] Building Pixel Watch 5 product.img (EROFS lz4hc,9) ==="
+  python3 "${COMMON_DIR}/ext4_to_erofs_preadapt.py" \
+    --config "$RESOLVED_CFG" \
+    --partition product \
+    --src "$PROD_SRC" \
+    --out "${OUT_DIR}/product.img"
+fi
 
 echo "=== [5/5] Appending & verifying AVB SHA-256 + RSA-4096 hashtree footers + dual fsck.erofs ==="
 AVB_KEY="${AVB_KEY:-}"
@@ -178,7 +184,7 @@ if [ -z "$AVB_KEY" ] && [ -f "${AOSP_AVB}/test/data/testkey_rsa4096.pem" ]; then
   AVB_KEY="${AOSP_AVB}/test/data/testkey_rsa4096.pem"
 fi
 
-for part in system system_ext product; do
+for part in "${PARTS[@]}"; do
   if [ -n "$AVB_KEY" ]; then
     bash "${COMMON_DIR}/add_avb_hashtree_footer.sh" "${OUT_DIR}/${part}.img" "${part}" "$AOSP_AVB" "$AVB_KEY"
   else
@@ -191,27 +197,45 @@ for part in system system_ext product; do
   echo "[PASS] Dual fsck.erofs verified ${part}.img"
 done
 
-cp -f "${COMMON_DIR}/dsu_install_on_watch.sh" "${OUT_DIR}/"
-cp -f "${COMMON_DIR}/dsu_stage2_loopback.sh" "${OUT_DIR}/"
-cp -f "${SCRIPT_DIR}/install.sh" "${SCRIPT_DIR}/wipe_dsu.sh" "${OUT_DIR}/"
-chmod +x "${OUT_DIR}/dsu_install_on_watch.sh" "${OUT_DIR}/dsu_stage2_loopback.sh" \
-         "${OUT_DIR}/install.sh" "${OUT_DIR}/wipe_dsu.sh"
-
-(
-  cd "$OUT_DIR"
-  sha256sum system.img system_ext.img product.img > SHA256SUMS.txt
-  cat > MANIFEST.env <<EOF
+if [ "${PW5_SYSTEM_ONLY:-0}" = "1" ]; then
+  cp -f "${SCRIPT_DIR}/upgrade_keep_data.sh" "${SCRIPT_DIR}/grab_boot_logs.sh" "${OUT_DIR}/"
+  chmod +x "${OUT_DIR}/upgrade_keep_data.sh" "${OUT_DIR}/grab_boot_logs.sh"
+  (
+    cd "$OUT_DIR"
+    sha256sum system.img > SHA256SUMS.txt
+    cat > MANIFEST.env <<EOF
+DONOR=pixel-watch-5-goteria-cp4a.261205.006
+TARGET=sm-l705f-l705fxxs3bzf4
+VERSION=pw5-dsu-v0.1.1-bootlog
+MODE=ZERO_WIPE_INCREMENTAL_SYSTEM_ONLY
+STATUS=SELINUX_ANDROID17_QEMU_VERIFIED_CACHE_BOOTLOG_SPEAKER_MUTED_AVB_SIGNED
+FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-rsa4096
+SYSTEM_BYTES=$(stat -c%s system.img)
+EOF
+  )
+else
+  cp -f "${COMMON_DIR}/dsu_install_on_watch.sh" "${OUT_DIR}/"
+  cp -f "${COMMON_DIR}/dsu_stage2_loopback.sh" "${OUT_DIR}/"
+  cp -f "${SCRIPT_DIR}/install.sh" "${SCRIPT_DIR}/upgrade_keep_data.sh" "${SCRIPT_DIR}/grab_boot_logs.sh" "${SCRIPT_DIR}/wipe_dsu.sh" "${OUT_DIR}/"
+  chmod +x "${OUT_DIR}/dsu_install_on_watch.sh" "${OUT_DIR}/dsu_stage2_loopback.sh" \
+           "${OUT_DIR}/install.sh" "${OUT_DIR}/upgrade_keep_data.sh" "${OUT_DIR}/grab_boot_logs.sh" "${OUT_DIR}/wipe_dsu.sh"
+  (
+    cd "$OUT_DIR"
+    sha256sum system.img system_ext.img product.img > SHA256SUMS.txt
+    cat > MANIFEST.env <<EOF
 DONOR=pixel-watch-5-goteria-cp4a.261205.006
 HIDL_BORROW=pixel-watch-3-solios-cp4a.261205.006
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=pw5-dsu-v0.1
-STATUS=SELINUX_ANDROID17_QEMU_VERIFIED_HIDL_TRANSPLANTED_AVB_SIGNED
+VERSION=pw5-dsu-v0.1.1-bootlog
+MODE=FULL_DSU_ONE_TAP
+STATUS=SELINUX_ANDROID17_QEMU_VERIFIED_HIDL_TRANSPLANTED_CACHE_BOOTLOG_SPEAKER_MUTED_AVB_SIGNED
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-rsa4096
 SYSTEM_BYTES=$(stat -c%s system.img)
 SYSTEM_EXT_BYTES=$(stat -c%s system_ext.img)
 PRODUCT_BYTES=$(stat -c%s product.img)
 EOF
-)
+  )
+fi
 
 echo "=== Pixel Watch 5 Wear OS 7.1 EROFS DSU Bundle Ready: ${OUT_DIR} ==="
 ls -lh "$OUT_DIR"

@@ -78,6 +78,14 @@
           "selinux": "u:object_r:system_file:s0"
         },
         {
+          "path": "system/bin/gw_pw5_bootlog.sh",
+          "source": "overlay_files/gw_pw5_bootlog.sh",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_pw5_bootlog_exec:s0"
+        },
+        {
           "path": "system/usr/keylayout/gpio_keys.kl",
           "source": "overlay_files/gpio_keys.kl",
           "mode": "0644",
@@ -183,7 +191,7 @@
             "ro.gw_port.speaker_disabled": "1",
             "ro.gw_port.donor": "pixel-watch-5-goteria-cp4a.261205.006",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
-            "ro.gw_port.version": "pw5-dsu-v0.1"
+            "ro.gw_port.version": "pw5-dsu-v0.1.1-bootlog"
           }
         }
       }

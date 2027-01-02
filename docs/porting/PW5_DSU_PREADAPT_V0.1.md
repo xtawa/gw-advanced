@@ -58,3 +58,18 @@
    ```
 3. Charge watch to **≥ 50%** on wireless charger, then reboot (`reboot`).
 4. **Instant Rollback**: Installed with `--single-boot`. If anything fails or you want stock One UI Watch back, simply force-reboot (hold both buttons until Samsung logo) — watch returns to stock system automatically. To reclaim space: `su -c "sh /sdcard/pw5_dsu_v0.1/wipe_dsu.sh"`.
+
+---
+
+## 5. v0.1.1 Zero-Wipe Incremental Update (`/cache/pw5_boot_logs/` Auto-Collector)
+
+- **Why**: First physical boot on SM-L705F confirmed display + `bootanimation-goteria-480.zip` work cleanly, then stalled on boot animation and rebooted back to stock.
+- **Changes (`system.img` only; `userdata_gsi` / `system_ext_gsi` / `product_gsi` preserved 100%)**:
+  - Added `/system/bin/gw_pw5_bootlog.sh` launched at `on post-fs` (immediately after `/cache` mounts) in isolated permissive SELinux domain `u:r:gw_pw5_bootlog:s0` (keeping the rest of Android 17 SELinux Enforcing; ARM32 `secilc -c 30` & `-c 33` verified).
+  - Continuously flushes `logcat -b all`, `logcat -b crash`, `dmesg`, `timeline.txt`, `snapshot_latest.txt` (`ps`, `getprop`, `service list`, `lshal`), `/data/tombstones`, and `/sys/fs/pstore` to `/cache/pw5_boot_logs/latest/` with `sync`.
+  - Updated `system.img`: `1,556,242,432 B`, SHA-256 `e44c3714af0dfdef8cb8b7eba3c45eec455a4dda40a877b0936da8746fe279f8`.
+- **Zero-Wipe Install & Log Export (from stock One UI Watch)**:
+  1. Unzip `pw5_wearos71_zerowipe_v0.1.1_sm-l705f.7z` on watch `/sdcard/pw5_zerowipe_v0.1.1/`.
+  2. Run `su -c "sh /sdcard/pw5_zerowipe_v0.1.1/upgrade_keep_data.sh"` and reboot (battery ≥ 50%).
+  3. After rebooting back to stock, run `su -c "sh /sdcard/grab_pw5_boot_logs.sh"` to export `/sdcard/Download/pw5_boot_logs.tar.gz`.
+

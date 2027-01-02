@@ -134,8 +134,14 @@ class TestPw5PreAdapt(unittest.TestCase):
             self.assertEqual(len(list(v)), 0)
         self.assertEqual(sys_bp["set_keys"]["ro.gw_port.speaker_disabled"], "1")
 
+        # 9. Early /cache boot-log collector script injected with dedicated SELinux exec label
+        sys_files_map = {f["path"]: f for f in sys_cfg["add_files"]}
+        self.assertIn("system/bin/gw_pw5_bootlog.sh", sys_files_map)
+        self.assertEqual(sys_files_map["system/bin/gw_pw5_bootlog.sh"]["selinux"], "u:object_r:gw_pw5_bootlog_exec:s0")
+        self.assertEqual(sys_files_map["system/bin/gw_pw5_bootlog.sh"]["mode"], "0755")
+
     def test_pw5_scripts_syntax_and_guards(self) -> None:
-        for rel in ("install.sh", "wipe_dsu.sh"):
+        for rel in ("install.sh", "upgrade_keep_data.sh", "grab_boot_logs.sh", "wipe_dsu.sh", "overlay_files/gw_pw5_bootlog.sh"):
             subprocess.run(["sh", "-n", os.path.join(PW5_DIR, rel)], check=True)
         subprocess.run(["bash", "-n", os.path.join(PW5_DIR, "build_dsu_bundle.sh")], check=True)
 
@@ -145,12 +151,20 @@ class TestPw5PreAdapt(unittest.TestCase):
         self.assertIn("patch_pw5_selinux.py", btxt)
         self.assertIn("202504.compat.cil", btxt)
         self.assertIn("hwservicemanager", btxt)
+        self.assertIn("PW5_SYSTEM_ONLY", btxt)
 
         with open(os.path.join(PW5_DIR, "install.sh"), encoding="utf-8") as fp:
             itxt = fp.read()
         self.assertIn("setenforce 0", itxt)
         self.assertIn("trap restore_selinux EXIT INT TERM", itxt)
         self.assertIn("gsi_tool cancel", itxt)
+
+        # Zero-wipe updater must NEVER call gsi_tool wipe or allocate/overwrite userdata
+        with open(os.path.join(PW5_DIR, "upgrade_keep_data.sh"), encoding="utf-8") as fp:
+            utxt = fp.read()
+        self.assertNotIn("gsi_tool wipe", utxt)
+        self.assertIn("--partition-name system", utxt)
+        self.assertIn("--single-boot", utxt)
 
     def test_pw5_selinux_patcher_logic(self) -> None:
         sys.path.insert(0, PW5_SELINUX_DIR)
@@ -161,6 +175,8 @@ class TestPw5PreAdapt(unittest.TestCase):
         patched, added = p5.patch_202504_mapping(base_202504, pub_cil)
         self.assertEqual(added, ["efs_file_202504"])
         self.assertIn("(typeattributeset efs_file_202504 (efs_file))", patched)
+        self.assertIn("(type gw_pw5_bootlog)", patched)
+        self.assertIn("(typepermissive gw_pw5_bootlog)", patched)
         # Idempotent on second pass
         patched2, added2 = p5.patch_202504_mapping(patched, pub_cil)
         self.assertEqual(added2, [])

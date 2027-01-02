@@ -35,6 +35,37 @@ from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
 PATCH_MARKER = "; === SM-L705F plat_pub_versioned 202504 bindings (patch_pw5_selinux.py) ==="
+BOOTLOG_MARKER = "; === PW5 isolated permissive /cache boot-log collector domain (patch_pw5_selinux.py) ==="
+
+BOOTLOG_DOMAIN_CIL = """\
+(type gw_pw5_bootlog)
+(type gw_pw5_bootlog_exec)
+(roletype r gw_pw5_bootlog)
+(roletype object_r gw_pw5_bootlog)
+(roletype object_r gw_pw5_bootlog_exec)
+(typeattributeset domain (gw_pw5_bootlog))
+(typeattributeset coredomain (gw_pw5_bootlog))
+(typeattributeset mlstrustedsubject (gw_pw5_bootlog))
+(typeattributeset file_type (gw_pw5_bootlog_exec))
+(typeattributeset exec_type (gw_pw5_bootlog_exec))
+(typeattributeset system_file_type (gw_pw5_bootlog_exec))
+(typepermissive gw_pw5_bootlog)
+(typetransition init gw_pw5_bootlog_exec process gw_pw5_bootlog)
+(allow init gw_pw5_bootlog_exec (file (read getattr map execute open)))
+(allow init gw_pw5_bootlog (process (transition rlimitinh siginh noatsecure)))
+(allow gw_pw5_bootlog gw_pw5_bootlog_exec (file (read getattr map execute entrypoint open)))
+(allow gw_pw5_bootlog shell_exec (file (read getattr map execute entrypoint open)))
+(allow gw_pw5_bootlog toolbox_exec (file (read getattr map execute open)))
+(allow gw_pw5_bootlog cache_file (dir (create read write add_name remove_name reparent rename search getattr setattr open)))
+(allow gw_pw5_bootlog cache_file (file (create read write append unlink rename getattr setattr open)))
+(allow gw_pw5_bootlog kmsg_device (chr_file (read getattr open)))
+(allow gw_pw5_bootlog logdr_socket (sock_file (write getattr)))
+(allow gw_pw5_bootlog logd (unix_stream_socket (connectto)))
+(allow gw_pw5_bootlog servicemanager (binder (call transfer)))
+(allow gw_pw5_bootlog hwservicemanager (binder (call transfer)))
+(allow gw_pw5_bootlog self (capability (dac_override dac_read_search sys_admin)))
+(allow gw_pw5_bootlog self (capability2 (syslog)))
+"""
 
 
 def patch_202504_mapping(
@@ -42,7 +73,7 @@ def patch_202504_mapping(
     pub_versioned_txt: str,
     extra_mapping_txts: List[str] | None = None,
 ) -> Tuple[str, List[str]]:
-    """Idempotently append missing `(typeattributeset X_202504 (X))` bindings to PW5 202504.cil."""
+    """Idempotently append missing `(typeattributeset X_202504 (X))` bindings and gw_pw5_bootlog domain."""
     pub_types = set(re.findall(r"\(type\s+([^\s\)]+)\)", pub_versioned_txt))
     pub_attrs = sorted(set(re.findall(r"\(typeattribute\s+([^\s\)]+_202504)\)", pub_versioned_txt)))
 
@@ -61,14 +92,18 @@ def patch_202504_mapping(
             add_lines.append(f"(typeattributeset {attr} ({base}))")
             added_attrs.append(attr)
 
-    if not add_lines:
-        return pw5_202504_txt, []
+    out = pw5_202504_txt
+    if add_lines:
+        if out and not out.endswith("\n"):
+            out += "\n"
+        out += "\n" + PATCH_MARKER + "\n" + "\n".join(add_lines) + "\n"
 
-    base_txt = pw5_202504_txt
-    if base_txt and not base_txt.endswith("\n"):
-        base_txt += "\n"
-    patched = base_txt + "\n" + PATCH_MARKER + "\n" + "\n".join(add_lines) + "\n"
-    return patched, added_attrs
+    if "(type gw_pw5_bootlog)" not in out:
+        if out and not out.endswith("\n"):
+            out += "\n"
+        out += "\n" + BOOTLOG_MARKER + "\n" + BOOTLOG_DOMAIN_CIL
+
+    return out, added_attrs
 
 
 def deduplicate_file_contexts(
