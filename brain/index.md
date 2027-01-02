@@ -2,6 +2,7 @@
 
 ## Principles
 - [[principles]]
+- [[principles/always-commit-changes]]
 - [[principles/boundary-discipline]]
 - [[principles/cost-aware-delegation]]
 - [[principles/encode-lessons-in-structure]]

@@ -1,0 +1,60 @@
+# Pixel Watch 5 (goteria, Wear OS 7.1 / Android 17) → SM-L705F DSU Pre-Adaptation (v0.1)
+
+## 1. Donor & Target Summary
+
+| Field | Value |
+|---|---|
+| **Donor** | Google Pixel Watch 5 (`goteria` / 45mm `wisteria`), Wear OS 7.1 / Android 17 (`SDK 37.2`), `CP4A.261205.006`, security patch `2026-12-05` |
+| **Donor OTA SHA-256** | `58a6fa85ddfeed6631b30b4a91e731054c6460da69c609d4e8393c344db627bb` |
+| **HIDL Transplant Donor** | Same-build Pixel Watch 3 (`solios`, `CP4A.261205.006`, SHA-256 `47cb8014d21446a3aa9bb2993e2b3e75cd8e19176a5049c0b423001e0cb8c38b`) |
+| **ABI** | Pure 32-bit `armeabi-v7a` (100% match with SM-L705F userspace) |
+| **Target** | Samsung Galaxy Watch Ultra (`SM-L705F`, `L705FXXS3BZF4`, Exynos W1000 `s5e5535`, Android 16 / `board_api_level=202504`, 480×480 circular AMOLED, Linux 6.1.134) |
+| **Display Match** | **1:1 native 480×480** (`bootanimation-goteria-480.zip` — no upscaling needed) |
+
+---
+
+## 2. Key Android 17 / PW5 Adaptations (Lessons Applied)
+
+1. **Same-Build HIDL Restoration (`hwservicemanager` + `android.hidl.allocator@1.0`)**
+   - Because PW5 ships with `first_api_level=37`, Google omitted `hwservicemanager` and `android.hidl.allocator@1.0-service` from `system_ext` and set `hwservicemanager.always_sets_disabled=true` in `system/build.prop`.
+   - PW5 still retains `start hwservicemanager` in `/system/etc/init/hw/init.rc`, `android.hidl.manager@1.2` in `/system_ext/etc/vintf/manifest.xml`, `hwservicemanager_exec`/`hal_allocator_default_exec` in `plat_sepolicy.cil` & `plat_file_contexts`, and all HIDL client libs (`libaudiohal@7.0.so`, `android.hardware.gnss@2.1.so`, `com.google.android.bt.apex` HIDL HCI).
+   - Transplanted the 5 identical-build (`CP4A.261205.006`) files from PW3 `system_ext` (`bin/hwservicemanager`, `bin/hw/android.hidl.allocator@1.0-service`, both `.rc` files, and `etc/vintf/manifest/android.hidl.allocator@1.0-service.xml`) with exact UID/GID/mode/SELinux xattrs and removed `hwservicemanager.always_sets_disabled`.
+2. **Android 17 (`202604`) → SM-L705F (`202504`) SELinux Compilation**
+   - [`patch_pw5_selinux.py`](../../porting/pixel-watch-5/selinux/patch_pw5_selinux.py) appends **+620** missing `(typeattributeset X_202504 (X))` bindings from SM-L705F `plat_pub_versioned.cil` into `/system/etc/selinux/mapping/202504.cil`, updates `plat_sepolicy_and_mapping.sha256` (`d200db249f9269ed...`), and deduplicates `/data/nfc(/.*)?` from `system_ext_file_contexts`.
+   - Verified offline by executing PW5's own ARM32 `/system/bin/secilc` (via `qemu-arm-static`) with `202504.compat.cil` and `plat_sepolicy_genfs_202504.cil` against real SM-L705F `vendor` + `odm` CILs:
+     - `secilc -c 30`: **PASS** (`1,856,683 B`)
+     - `secilc -c 33`: **PASS** (`1,863,195 B`)
+     - 5-partition `file_contexts` + service/property contexts: **0 duplicates, 0 undefined types** across 4,379 CIL types.
+3. **PW5-Specific VINTF, Init, OMAPI & Android 17 `mmd.zram` Fixes**
+   - **OMAPI**: PW5 natively ships `/system/etc/vintf/manifest/omapi.xml` — did **not** inject a duplicate `gw_l705f_omapi.xml`.
+   - **Pixel/QTI VINTF & Init Cleanup**: Removed 3 non-optional Pixel `system_ext/etc/vintf/compatibility_matrix_{google_battery,wac_management,watch_charger}.xml`, `product/etc/vintf/compatibility_matrix.xml`, and Qualcomm `loc_sys_service.rc`, `qspa_system.rc`, `imsvtdaemon.rc`, `init.sota.rc`, `bluetooth_gci.rc`, `init.qti.display.rc`.
+   - **Android 17 `mmd.zram` Conflict**: Disabled `mmd.zram.enabled=false` and `mmd.zram.writeback.enabled=false` in `product/etc/build.prop` so Android 17's `mmd` (1.5 GiB zram + 1 GiB writeback file) does not conflict with SM-L705F's native 1 GiB LZ4 `swapon_all` or consume 25% of the 4 GiB DSU `userdata_gsi`.
+4. **Temporary Speaker Disable (Crash-Free & Reversible)**
+   - In [`audio_policy_configuration_a2dp_offload_disabled.xml`](../../porting/pixel-watch-5/overlay_files/audio_policy_configuration_a2dp_offload_disabled.xml), kept `Speaker` port so `audioserver` / `audio.primary.s5e5535.so` initializes cleanly, detached `compressed_offload` and `haptic` bypass routes from `Speaker`, and mapped all **14/14** `DEVICE_CATEGORY_SPEAKER` volume curves to `SILENT_VOLUME_CURVE` (`-96 dB` digital mute) while keeping Bluetooth A2DP / SCO / Headset untouched.
+   - Set default stream volumes to `0` and tagged `ro.gw_port.speaker_disabled=1` in `system/build.prop`.
+   - **To re-enable speaker later**: restore normal speaker volume curves in `audio_policy_configuration_a2dp_offload_disabled.xml` and remove `ro.config.*_vol_default` / `ro.gw_port.speaker_disabled` in `preadapt_config.json`, then rebuild `system.img`.
+5. **Linux 6.1.134 EROFS Inline Symlink Protection + AVB Signing**
+   - Built with `erofs-utils 1.8.9` patched to emit `EROFS_INODE_FLAT_PLAIN` for `S_ISLNK`, eliminating the 2 cross-block inline symlinks (`/system/bin/ulimit`, `/odm/etc`) that trigger `-EFSCORRUPTED` on Linux ≤ 6.1.
+   - Appended & cryptographically verified AVB `SHA256_RSA4096` hashtree footers (`AVBf`) on all 3 partitions, verified by dual `fsck.erofs` (`1.8.9` + `1.7.1`) and 6-point post-build `dump.erofs` audit.
+
+---
+
+## 3. Build Outputs (`pw5-dsu-v0.1`)
+
+| Partition | Size (Bytes) | Human | SHA-256 |
+|---|---:|---:|---|
+| `system.img` | `1,556,238,336` | 1.45 GiB | `9da7408a61e8afc40b3db9203d48ad4628d69a59bcdfe14e20945b0f42f30b4c` |
+| `system_ext.img` | `155,271,168` | 148.1 MiB | `d12c46a387d503d59f08b7bdd110d2ebfe93480d54d1f0c30ec66f6a0256715b` |
+| `product.img` | `1,160,839,168` | 1.08 GiB | `675da0f184207bd0762bade28403e8c6be8d1e83e24f78ff9f012b937fb31077` |
+
+---
+
+## 4. Flashing & Rollback (One-Shot Safe DSU)
+
+1. Extract `pw5_wearos71_dsu_v0.1_sm-l705f.7z` on watch `/sdcard/pw5_dsu_v0.1/` (needs ~7 GiB free on `/data`).
+2. Run as root (via MT Manager or ADB shell):
+   ```sh
+   su -c "sh /sdcard/pw5_dsu_v0.1/install.sh"
+   ```
+3. Charge watch to **≥ 50%** on wireless charger, then reboot (`reboot`).
+4. **Instant Rollback**: Installed with `--single-boot`. If anything fails or you want stock One UI Watch back, simply force-reboot (hold both buttons until Samsung logo) — watch returns to stock system automatically. To reclaim space: `su -c "sh /sdcard/pw5_dsu_v0.1/wipe_dsu.sh"`.
