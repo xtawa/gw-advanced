@@ -463,6 +463,7 @@ def build_partition(
     add_dirs: List[dict] = part_cfg.get("add_dirs", [])
     add_files: List[dict] = part_cfg.get("add_files", [])
     add_symlinks: List[dict] = part_cfg.get("add_symlinks", [])
+    merge_ext4_list: List[dict] = part_cfg.get("merge_ext4", [])
     replace_files_set = {f["path"].strip("/") for f in add_files}
     replace_dirs_set = {d["path"].strip("/") for d in add_dirs}
     replace_symlinks_set = {s["path"].strip("/") for s in add_symlinks}
@@ -476,12 +477,14 @@ def build_partition(
         "files_written": 0,
         "symlinks_written": 0,
         "deleted_count": 0,
+        "merged_entries": 0,
         "patched_props": [],
         "added_dirs": [],
         "added_files": [],
         "added_symlinks": [],
         "capabilities_preserved": 0,
     }
+    emitted_paths: Set[str] = set()
 
     with tempfile.NamedTemporaryFile(prefix="erofs_pax_", suffix=".tar", delete=False) as tf:
         tar_path = tf.name
@@ -502,8 +505,14 @@ def build_partition(
             )
 
             # 2. Traverse ext4 tree deterministically
-            def walk(ino_dict: dict, prefix: str) -> None:
-                entries = sorted(img.iter_dir(ino_dict), key=lambda x: x[0])
+            def walk(
+                src_img: Ext4Image,
+                ino_dict: dict,
+                prefix: str,
+                *,
+                is_merge: bool = False,
+            ) -> None:
+                entries = sorted(src_img.iter_dir(ino_dict), key=lambda x: x[0])
                 for name, child_ino_num, _ftype in entries:
                     if prefix == "" and name == "lost+found":
                         continue
@@ -516,27 +525,33 @@ def build_partition(
                         stats["deleted_count"] += 1
                         continue
 
-                    cino = img.read_inode(child_ino_num)
+                    cino = src_img.read_inode(child_ino_num)
                     mode = cino["mode"]
                     xattrs = cino["xattrs"]
                     if b"security.capability" in xattrs:
                         stats["capabilities_preserved"] += 1
 
                     if stat.S_ISDIR(mode):
-                        write_pax_entry(
-                            out_fp,
-                            rel + "/",
-                            mode=mode,
-                            uid=cino["uid"],
-                            gid=cino["gid"],
-                            typeflag=b"5",
-                            xattrs=xattrs,
-                            mtime=0,
-                        )
-                        stats["dirs_written"] += 1
-                        walk(cino, rel)
+                        if rel not in emitted_paths:
+                            write_pax_entry(
+                                out_fp,
+                                rel + "/",
+                                mode=mode,
+                                uid=cino["uid"],
+                                gid=cino["gid"],
+                                typeflag=b"5",
+                                xattrs=xattrs,
+                                mtime=0,
+                            )
+                            emitted_paths.add(rel)
+                            stats["dirs_written"] += 1
+                            if is_merge:
+                                stats["merged_entries"] += 1
+                        walk(src_img, cino, rel, is_merge=is_merge)
                     elif stat.S_ISLNK(mode):
-                        target = img.read_data(cino).decode("utf-8", errors="surrogateescape")
+                        if rel in emitted_paths:
+                            continue
+                        target = src_img.read_data(cino).decode("utf-8", errors="surrogateescape")
                         write_pax_entry(
                             out_fp,
                             rel,
@@ -548,9 +563,14 @@ def build_partition(
                             xattrs=xattrs,
                             mtime=0,
                         )
+                        emitted_paths.add(rel)
                         stats["symlinks_written"] += 1
+                        if is_merge:
+                            stats["merged_entries"] += 1
                     elif stat.S_ISREG(mode):
-                        data = img.read_data(cino)
+                        if rel in emitted_paths:
+                            continue
+                        data = src_img.read_data(cino)
                         if rel in prop_patches:
                             data = patch_build_prop(data, prop_patches[rel])
                             stats["patched_props"].append(rel)
@@ -565,11 +585,40 @@ def build_partition(
                             xattrs=xattrs,
                             mtime=0,
                         )
+                        emitted_paths.add(rel)
                         stats["files_written"] += 1
+                        if is_merge:
+                            stats["merged_entries"] += 1
                     else:
                         raise RuntimeError(f"Unsupported file type mode={oct(mode)} at {rel}")
 
-            walk(root_ino, "")
+            walk(img, root_ino, "")
+
+            # 2b. Optional lossless merge of secondary ext4 subtrees (e.g. mi_ext, product/pangu)
+            for mspec in merge_ext4_list:
+                m_path = mspec["source_image"]
+                if not os.path.isabs(m_path):
+                    m_path = os.path.join(overlay_base_dir, m_path)
+                src_prefix = mspec.get("src_prefix", "").strip("/")
+                dst_prefix = mspec.get("dst_prefix", "").strip("/")
+                m_img = Ext4Image(m_path)
+                try:
+                    cur_ino = m_img.read_inode(2)
+                    if src_prefix:
+                        for seg in src_prefix.split("/"):
+                            found_num = None
+                            for ename, eino, _eft in m_img.iter_dir(cur_ino):
+                                if ename == seg:
+                                    found_num = eino
+                                    break
+                            if found_num is None:
+                                raise RuntimeError(
+                                    f"merge_ext4 src_prefix '{src_prefix}' missing segment '{seg}' in {m_path}"
+                                )
+                            cur_ino = m_img.read_inode(found_num)
+                    walk(m_img, cur_ino, dst_prefix, is_merge=True)
+                finally:
+                    m_img.close()
 
             # 3. Emit added directories (e.g. /efs, /prism, /optics, /omr, /cache)
             for d in add_dirs:

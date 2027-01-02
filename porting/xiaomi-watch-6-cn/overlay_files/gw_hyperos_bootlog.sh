@@ -1,0 +1,228 @@
+#!/system/bin/sh
+# Xiaomi Watch 6 (lingxi, HyperOS 4.0 / Android 15) Hardware Bring-Up & Boot Log Helper
+# Runs from `on post-fs` in isolated permissive domain `u:r:gw_hyperos_bootlog:s0`
+# while the rest of HyperOS 4.0 runs in SELinux Enforcing.
+#
+# Functions:
+#   - Enables SM-L705F native 360-degree Zinitix virtual bezel (`bezel_enable,1`).
+#   - Disables Samsung `scsc_wlan` Link Layer Statistics polling (`lls_disabled=1`,
+#     `llslogs_disabled=1`) to eliminate Wi-Fi idle battery drain.
+#   - Configures China-reachable NTP (`ntp.aliyun.com`) once SettingsProvider is ready.
+#   - Captures early-boot dmesg, logcat, MiwearCPCBridge / PairingBeaconHandler logs,
+#     tombstones, and pstore into `/cache/hyperos_boot_logs/latest/`.
+#   - AUTO-EXITS cleanly once `sys.boot_completed=1` AND `device_provisioned=1`
+#     (unless `/cache/hyperos_boot_logs/.enable_continuous` exists).
+export PATH=/system/bin:/system/xbin:/vendor/bin:/sbin
+umask 000
+
+BASE="/cache/hyperos_boot_logs"
+CUR="${BASE}/latest"
+PREV="${BASE}/prev"
+CONT_FLAG="${BASE}/.enable_continuous"
+
+_w=0
+while [ ! -d /cache ] && [ "$_w" -lt 20 ]; do
+    sleep 0.5 2>/dev/null || sleep 1
+    _w=$((_w + 1))
+done
+
+mkdir -p "$BASE" 2>/dev/null || true
+chmod 0777 "$BASE" 2>/dev/null || true
+
+# Boot-volatile tmpfs PID lock (NEVER put lockfile on /cache — /cache persists across reboots!)
+LOCK="/dev/.gw_hyperos_bootlog.pid"
+if [ -f "$LOCK" ]; then
+    OLD_PID="$(cat "$LOCK" 2>/dev/null || true)"
+    if [ -n "$OLD_PID" ] && [ "$OLD_PID" != "$$" ] && [ -r "/proc/${OLD_PID}/cmdline" ]; then
+        if tr '\0' ' ' < "/proc/${OLD_PID}/cmdline" 2>/dev/null | grep -q "gw_hyperos_bootlog"; then
+            exit 0
+        fi
+    fi
+fi
+echo "$$" > "$LOCK" 2>/dev/null || true
+
+if [ -d "$CUR" ]; then
+    rm -rf "$PREV" 2>/dev/null || true
+    mv "$CUR" "$PREV" 2>/dev/null || true
+fi
+mkdir -p "${CUR}/tombstones" "${CUR}/pstore" 2>/dev/null || true
+chmod -R 0777 "$CUR" 2>/dev/null || true
+
+TL="${CUR}/timeline.txt"
+log_tl() {
+    _up="$(cat /proc/uptime 2>/dev/null | awk '{print $1}' || echo '?')"
+    echo "[up=${_up}s] $*" >> "$TL" 2>/dev/null || true
+}
+
+BEZEL_DONE_FLAG="/dev/.hyperos_bezel_enabled"
+SCSC_POWER_DONE_FLAG="/dev/.hyperos_scsc_lls_disabled"
+SETTINGS_DONE_FLAG="/dev/.hyperos_postboot_settings_done"
+
+ensure_virtual_bezel() {
+    [ -f "$BEZEL_DONE_FLAG" ] && return 0
+    if [ -e /sys/class/sec/tsp/cmd ]; then
+        echo "bezel_enable,1" > /sys/class/sec/tsp/cmd 2>/dev/null || true
+        _res="$(cat /sys/class/sec/tsp/cmd_result 2>/dev/null | tr -d '\r\n' || true)"
+        if echo "$_res" | grep -qi "OK"; then
+            log_tl "bezel: enabled Zinitix 360 virtual bezel (${_res})"
+            touch "$BEZEL_DONE_FLAG" 2>/dev/null || true
+            return 0
+        fi
+    fi
+    return 1
+}
+
+tune_scsc_wlan_power() {
+    [ -f "$SCSC_POWER_DONE_FLAG" ] && return 0
+    [ -d /sys/module/scsc_wlan/parameters ] || return 1
+    _ok=1
+    for _p in /sys/module/scsc_wlan/parameters/lls_disabled /sys/module/scsc_wlan/parameters/llslogs_disabled; do
+        if [ -e "$_p" ]; then
+            echo 1 > "$_p" 2>/dev/null || _ok=0
+            _val="$(cat "$_p" 2>/dev/null | tr -d '\r\n ' || true)"
+            if [ "$_val" != "1" ] && [ "$_val" != "Y" ]; then
+                _ok=0
+            fi
+        else
+            _ok=0
+        fi
+    done
+    if [ "$_ok" = "1" ]; then
+        log_tl "scsc_wlan: disabled LLS firmware polling (lls_disabled=1, llslogs_disabled=1)"
+        touch "$SCSC_POWER_DONE_FLAG" 2>/dev/null || true
+        return 0
+    fi
+    return 1
+}
+
+apply_post_boot_settings() {
+    [ -f "$SETTINGS_DONE_FLAG" ] && return 0
+    _prov="$(/system/bin/settings get global device_provisioned 2>/dev/null | tr -d '\r\n' || true)"
+    case "$_prov" in
+        0|1) ;;
+        *) return 1 ;;
+    esac
+
+    _ntp="$(/system/bin/settings get global ntp_server 2>/dev/null | tr -d '\r\n' || true)"
+    if [ -z "$_ntp" ] || [ "$_ntp" = "null" ]; then
+        /system/bin/settings put global ntp_server ntp.aliyun.com 2>/dev/null || true
+        log_tl "ntp: defaulted global ntp_server=ntp.aliyun.com"
+    fi
+
+    touch "$SETTINGS_DONE_FLAG" 2>/dev/null || true
+    return 0
+}
+
+log_tl "=== gw_hyperos_bootlog started pid=$$ uid=$(id -u) ctx=$(cat /proc/self/attr/current 2>/dev/null | tr -d '\0') ==="
+log_tl "ro.gw_port.version=$(getprop ro.gw_port.version) enforce=$(getenforce 2>/dev/null) model=$(getprop ro.product.model) device=$(getprop ro.product.device) mi_os=$(getprop ro.mi.os.version.name)"
+
+if [ -d /sys/fs/pstore ]; then
+    cp -f /sys/fs/pstore/* "${CUR}/pstore/" 2>/dev/null || true
+fi
+
+ensure_virtual_bezel || true
+tune_scsc_wlan_power || true
+dmesg > "${CUR}/dmesg_early.txt" 2>&1 || true
+
+(
+    _retry=0
+    while [ "$_retry" -lt 60 ]; do
+        if [ -S /dev/socket/logdr ] || [ -S /dev/socket/logd ]; then
+            break
+        fi
+        sleep 1
+        _retry=$((_retry + 1))
+    done
+    exec /system/bin/logcat -b all -v threadtime -f "${CUR}/logcat_all.txt" -r 10240 -n 2
+) >/dev/null 2>&1 &
+LOGCAT_PID=$!
+log_tl "Spawned boot logcat pid=${LOGCAT_PID}"
+
+CPC_REGEX="MiwearCPCBridge|PairingBeaconHandler|McuSettingsStore|WearNotifHandler|MiWearManagerService|ThermalManagerServiceImpl|MountErrorAlertService|MiWearSetupWizard|MiWearHome|WearServices|MiWatchFace|Bluetooth|bt_hci|bt_stack|GattServer|DisplayDeviceConfig|libnfc_nci|VINTF|vintf|AndroidRuntime|FATAL|SIGABRT|SIGSEGV"
+
+TICK=0
+POST_BOOT_TICKS=0
+while true; do
+    TICK=$((TICK + 1))
+    UP="$(cat /proc/uptime 2>/dev/null | awk '{print $1}' || echo '?')"
+
+    ensure_virtual_bezel || true
+    tune_scsc_wlan_power || true
+
+    BOOT_DONE="$(getprop sys.boot_completed 2>/dev/null || true)"
+    if [ "$BOOT_DONE" = "1" ]; then
+        POST_BOOT_TICKS=$((POST_BOOT_TICKS + 1))
+        apply_post_boot_settings || true
+    fi
+
+    dmesg > "${CUR}/dmesg_latest.txt" 2>&1 || true
+    grep -E "avc:|init:|EROFS|verity|panic|watchdog|hung_task|died|killed|exited|hwservice|tzdaemon|binder|fatal|Fatal|crash|segfault|Abort|bezel" \
+        "${CUR}/dmesg_latest.txt" > "${CUR}/dmesg_key.txt" 2>/dev/null || true
+
+    /system/bin/logcat -d -b crash -v threadtime > "${CUR}/logcat_crash.txt" 2>&1 || true
+    /system/bin/logcat -d -b main,system,crash -v threadtime 2>/dev/null | \
+        grep -E "FATAL|AndroidRuntime|Watchdog|SystemServer|Zygote|ServiceManager|hwservicemanager|VINTF|vintf|SIGABRT|SIGSEGV|TOMBSTONE|PackageManager|Privapp|avc:|Exception|MiwearCPCBridge|PairingBeaconHandler" | \
+        tail -n 400 > "${CUR}/logcat_errors.txt" 2>/dev/null || true
+
+    {
+        [ -f "${CUR}/logcat_all.txt" ] && tail -n 20000 "${CUR}/logcat_all.txt" 2>/dev/null | grep -iE "$CPC_REGEX" 2>/dev/null || true
+    } > "${CUR}/cpc_pair_logcat.txt.tmp" 2>/dev/null || true
+    mv -f "${CUR}/cpc_pair_logcat.txt.tmp" "${CUR}/cpc_pair_logcat.txt" 2>/dev/null || true
+
+    SNAP="${CUR}/snapshot_latest.txt"
+    {
+        echo "=== HYPEROS 4.0 BOOT SNAPSHOT tick=${TICK} up=${UP}s enforce=$(getenforce 2>/dev/null) bezel=$([ -f "$BEZEL_DONE_FLAG" ] && echo 1 || echo 0) lls_off=$([ -f "$SCSC_POWER_DONE_FLAG" ] && echo 1 || echo 0) ==="
+        df -h /cache /data 2>&1 || true
+        getprop 2>/dev/null | grep -E "^\[(init\.svc\.|sys\.boot|dev\.boot|service\.bootanim|hwservicemanager|vendor\.tzdaemon|ro\.gw_port|ro\.product\.|ro\.mi\.|ro\.miwear\.|persist\.miwear\.|persist\.sys\.miwear\.|ro\.khungtask|khungtask\.|bluetooth\.|persist\.bluetooth\.|persist\.adb|sys\.usb)" | sort || true
+        ps -A -o PID,PPID,USER,S,RSS,NAME 2>&1 || ps -A 2>&1 || true
+        /system/bin/service list 2>&1 | head -n 120 || true
+        /system/bin/lshal --neat 2>&1 | head -n 120 || true
+    } > "${SNAP}.tmp" 2>&1
+    mv -f "${SNAP}.tmp" "$SNAP" 2>/dev/null || true
+
+    if [ -d /data/tombstones ]; then
+        _cnt=0
+        for tf in $(ls -t /data/tombstones/tombstone_* 2>/dev/null || true); do
+            [ -f "$tf" ] || continue
+            case "$(basename "$tf")" in *.pb) continue ;; esac
+            bn="$(basename "$tf")"
+            if [ ! -f "${CUR}/tombstones/${bn}" ]; then
+                head -n 250 "$tf" > "${CUR}/tombstones/${bn}" 2>/dev/null || true
+            fi
+            _cnt=$((_cnt + 1))
+            [ "$_cnt" -ge 4 ] && break
+        done
+    fi
+
+    if [ "$TICK" -eq 2 ] || [ "$POST_BOOT_TICKS" -eq 1 ]; then
+        getprop > "${CUR}/props_full.txt" 2>&1 || true
+    fi
+
+    PROV=""
+    if [ "$BOOT_DONE" = "1" ]; then
+        PROV="$(/system/bin/settings get global device_provisioned 2>/dev/null | tr -d '\r\n' || true)"
+    fi
+    ANIM_EXIT="$(getprop service.bootanim.exit 2>/dev/null || true)"
+    CPC_RDY="$(getprop persist.miwear.config.cpc_ready 2>/dev/null || true)"
+    SS_PID="$(pidof system_server 2>/dev/null || true)"
+    log_tl "tick=${TICK} boot=${BOOT_DONE:-0} prov=${PROV:-?} anim_exit=${ANIM_EXIT:-0} cpc_ready=${CPC_RDY:-0} ss_pid=${SS_PID:-none}"
+
+    chmod -R 0666 "${CUR}"/*.txt 2>/dev/null || true
+
+    if [ "$BOOT_DONE" = "1" ] && [ "$PROV" = "1" ] && [ ! -f "$CONT_FLAG" ]; then
+        if [ "$POST_BOOT_TICKS" -ge 4 ]; then
+            ensure_virtual_bezel || true
+            log_tl "=== Provisioned boot settled; stopping background logcat and exiting cleanly ==="
+            kill "$LOGCAT_PID" 2>/dev/null || true
+            sync
+            exit 0
+        fi
+    fi
+
+    sync
+    if [ "$BOOT_DONE" = "1" ] && [ "$TICK" -gt 10 ]; then
+        sleep 12
+    else
+        sleep 4
+    fi
+done

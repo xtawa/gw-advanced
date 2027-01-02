@@ -6,3 +6,4 @@
 - [[codebase/l705f-charging-thermal-power]]
 - [[codebase/x3-esim-radio-aidl-v2-bridge]]
 - [[codebase/pw5-wearos71-android17-porting]]
+- [[codebase/lingxi-hyperos4-android15-porting]]

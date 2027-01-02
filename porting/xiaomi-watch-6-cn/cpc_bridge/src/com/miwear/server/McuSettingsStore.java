@@ -1,0 +1,255 @@
+package com.miwear.server;
+
+import android.bluetooth.BluetoothAdapter;
+import android.util.Log;
+import java.lang.reflect.Method;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * Manages virtual MCU property storage and Xiaomi Watch 6 (lingxi) device
+ * identity for HyperOS 4.0 SettingsListSync queries when running without a
+ * physical Vela/BES2700 co-processor.
+ */
+public final class McuSettingsStore {
+    private static final String TAG = "McuSettingsStore";
+
+    // Watch 5 CN PID (0x5736 = 22326) is widely recognized by public Mi Fitness
+    // builds; override via persist.sys.miwear.pid when Watch 6 PID is desired.
+    public static final int DEFAULT_MIWEAR_PID = 0x5736;
+    public static final String DEFAULT_MIWEAR_MODEL = "miwear.watch.o61";
+    public static final String DEFAULT_WATCH_MODEL = "M2609W1";
+    public static final String DEFAULT_WATCH_PRODUCT = "lingxi";
+    public static final String DEFAULT_WATCH_DID = "1173098916";
+    public static final String DEFAULT_FW_VERSION = "2.0.100";
+
+    private static final Map<String, String> DEFAULTS = new HashMap<>();
+
+    static {
+        DEFAULTS.put("persist.screen.wrist_tilt_enable", "1");
+        DEFAULTS.put("persist.screen.wrist_tilt_mode", "0");
+        DEFAULTS.put("persist.screen.wrist_display", "1");
+        DEFAULTS.put("persist.screen.dimmer_timeout", "10000");
+        DEFAULTS.put("persist.screen.back_home_time", "10000");
+        DEFAULTS.put("persist.screen.brightness_value", "120");
+        DEFAULTS.put("persist.screen.auto_brightness", "1");
+        DEFAULTS.put("persist.screen.aod_mode", "0");
+        DEFAULTS.put("persist.screen.aod_duration", "0");
+        DEFAULTS.put("persist.screen.touch_single_click", "1");
+        DEFAULTS.put("persist.miwear.priv.policy", "1");
+        DEFAULTS.put("persist.private.user_experience_improve_plan", "0");
+        DEFAULTS.put("persist.gesture_switch_state", "0");
+        DEFAULTS.put("persist.system_time_format", "24");
+        DEFAULTS.put("persist.locale", "zh-CN");
+        DEFAULTS.put("persist.system_tz", "Asia/Shanghai");
+        DEFAULTS.put("persist.media.MuteMode", "0");
+        DEFAULTS.put("persist.media.RingVolume", "4");
+        DEFAULTS.put("persist.media.AlarmVolume", "4");
+        DEFAULTS.put("persist.media.MediaVolume", "4");
+        DEFAULTS.put("audio.safevolume.state", "0");
+        DEFAULTS.put("persist.vibration.mode", "2");
+        DEFAULTS.put("persist.vibration_disable", "0");
+        DEFAULTS.put("persist.reminder_manager.offbody_mode", "1");
+        DEFAULTS.put("persist.charge.disabled", "0");
+        DEFAULTS.put("persist.miwearsettings.airplane_mode_on", "0");
+        DEFAULTS.put("persist.vitality_index_model", "1");
+        DEFAULTS.put("persist.shake_wrist_operation", "0");
+        DEFAULTS.put("persist.flip_wrist_operation", "0");
+        DEFAULTS.put("persist.snap_operation", "0");
+        DEFAULTS.put("persist.reddot_notify_model", "1");
+        DEFAULTS.put("persist.longpress.watch_face", "1");
+        DEFAULTS.put("persist.notifications_auto_screen", "1");
+        DEFAULTS.put("persist.access_gesture_tutorial", "0");
+        DEFAULTS.put("persist.miwear_auto_mode_switch", "0");
+        DEFAULTS.put("persist.power.off", "0");
+        DEFAULTS.put("persist.app_capability", "2251799815127040");
+        DEFAULTS.put("persist.ecg_version", "1.0.0");
+        DEFAULTS.put("persist.wear_perference.model", "0");
+        DEFAULTS.put("persist.system.sw_ver", DEFAULT_FW_VERSION);
+        DEFAULTS.put("persist.system.os_ver", "OS4.0.53.5.VQFACNXM");
+        DEFAULTS.put("persist.system.hw_ver", "1.0");
+        DEFAULTS.put("persist.system.imei", "");
+        DEFAULTS.put("persist.system.eid", "");
+        DEFAULTS.put("persist.miwear_companion_device_type", "1");
+        DEFAULTS.put("persist.miwear_companion_user_id", "");
+        DEFAULTS.put("persist.miwear_companion_device_mac", "");
+        DEFAULTS.put("miwear_conn_status", "0");
+        DEFAULTS.put("bt_conn_status", "0");
+        DEFAULTS.put("ro.factory.sku", "CN");
+        DEFAULTS.put("ro.factory.model_id", "mijia.watch.q61");
+        DEFAULTS.put("ro.factory.psn", "55100/GWULTRA00001");
+        DEFAULTS.put("ro.factory.bsn", "GWL705FLINGXI01");
+    }
+
+    private final Map<String, String> mRuntimeValues = new HashMap<>();
+
+    public static String getSysProp(String key, String def) {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            Method get = sp.getMethod("get", String.class, String.class);
+            String val = (String) get.invoke(null, key, def);
+            return val != null ? val : def;
+        } catch (Throwable t) {
+            return def;
+        }
+    }
+
+    public static void setSysProp(String key, String value) {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            Method set = sp.getMethod("set", String.class, String.class);
+            set.invoke(null, key, value == null ? "" : value);
+        } catch (Throwable t) {
+            Log.w(TAG, "setSysProp(" + key + ") failed: " + t.getMessage());
+        }
+    }
+
+    public static int getWatchPid() {
+        String raw = getSysProp("persist.sys.miwear.pid", "");
+        if (!raw.isEmpty()) {
+            try {
+                if (raw.startsWith("0x") || raw.startsWith("0X")) {
+                    return Integer.parseInt(raw.substring(2), 16);
+                }
+                return Integer.parseInt(raw);
+            } catch (NumberFormatException ignored) {
+                // Fall back to default PID.
+            }
+        }
+        return DEFAULT_MIWEAR_PID;
+    }
+
+    public static String getMiwearModel() {
+        String model = getSysProp("persist.sys.miwear.model", "");
+        return model.isEmpty() ? DEFAULT_MIWEAR_MODEL : model;
+    }
+
+    public static String getWatchDid() {
+        String did = getSysProp("persist.sys.miwear.did", "");
+        if (!did.isEmpty()) {
+            return did;
+        }
+        did = getSysProp("ro.factory.did", "");
+        return did.isEmpty() ? DEFAULT_WATCH_DID : did;
+    }
+
+    public static String getWatchPsn() {
+        String psn = getSysProp("ro.factory.psn", "");
+        return psn.isEmpty() ? "55100/GWULTRA00001" : psn;
+    }
+
+    public static String getWatchMac() {
+        String propMac = getSysProp("persist.sys.miwear.bt_mac", "");
+        if (isValidMac(propMac)) {
+            return propMac.toUpperCase(Locale.US);
+        }
+        propMac = getSysProp("ro.factory.mac_bt", "");
+        if (isValidMac(propMac)) {
+            return propMac.toUpperCase(Locale.US);
+        }
+        try {
+            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            if (adapter != null) {
+                String addr = adapter.getAddress();
+                if (isValidMac(addr) && !"02:00:00:00:00:00".equals(addr)) {
+                    return addr.toUpperCase(Locale.US);
+                }
+            }
+        } catch (Throwable ignored) {
+            // Fall back to deterministic local MAC derived from serialno.
+        }
+        String serial = getSysProp("ro.serialno", "L705FLINGXI");
+        int h = serial.hashCode();
+        return String.format(
+                Locale.US,
+                "C4:6A:B7:%02X:%02X:%02X",
+                (h >>> 16) & 0xFF,
+                (h >>> 8) & 0xFF,
+                h & 0xFF);
+    }
+
+    public static String getWatchBtName() {
+        String custom = getSysProp("persist.sys.miwear.bt_name", "");
+        if (!custom.isEmpty()) {
+            return custom;
+        }
+        String mac = getWatchMac().replace(":", "");
+        String suffix = mac.length() >= 4 ? mac.substring(mac.length() - 4) : "64A3";
+        return "Xiaomi Watch 6 " + suffix;
+    }
+
+    private static boolean isValidMac(String mac) {
+        return mac != null && mac.length() == 17 && mac.charAt(2) == ':' && mac.charAt(5) == ':';
+    }
+
+    public synchronized void seedIdentityAndProperties() {
+        String mac = getWatchMac();
+        String did = getWatchDid();
+        String btName = getWatchBtName();
+
+        mRuntimeValues.put("ro.factory.mac_bt", mac);
+        mRuntimeValues.put("ro.factory.mac_wifi", mac);
+        mRuntimeValues.put("ro.factory.did", did);
+        mRuntimeValues.put("ro.factory.psn", getWatchPsn());
+        mRuntimeValues.put("ro.factory.bsn", "GWL705FLINGXI01");
+        mRuntimeValues.put("ro.factory.model_id", "mijia.watch.q61");
+        mRuntimeValues.put("ro.factory.sku", "CN");
+
+        setIfEmpty("persist.device.did", did);
+        setIfEmpty("persist.sys.miwear.did", did);
+        setIfEmpty("persist.sys.miwear.bt_mac", mac);
+        setIfEmpty("mcu.ro.factory.mac_bt", mac);
+        Log.i(TAG, "seedIdentityAndProperties: name=" + btName + " mac=" + mac + " did=" + did);
+    }
+
+    private static void setIfEmpty(String prop, String value) {
+        if (getSysProp(prop, "").isEmpty()) {
+            setSysProp(prop, value);
+        }
+    }
+
+    public synchronized void put(String key, String value) {
+        if (key == null) {
+            return;
+        }
+        mRuntimeValues.put(key, value == null ? "" : value);
+        if (key.startsWith("persist.") || key.startsWith("mcu.")) {
+            setSysProp(key, value);
+        }
+    }
+
+    public synchronized String resolve(String key) {
+        if (key == null || key.isEmpty()) {
+            return "";
+        }
+        if (mRuntimeValues.containsKey(key)) {
+            return mRuntimeValues.get(key);
+        }
+        if ("persist.setup_wizard".equals(key)) {
+            String mcuVal = getSysProp("mcu.persist.setup_wizard", "");
+            if (!mcuVal.isEmpty()) {
+                return mcuVal;
+            }
+            return getSysProp("persist.setup_wizard", "0");
+        }
+        if ("ro.build.version.incremental".equals(key)) {
+            return getSysProp("ro.build.version.incremental", "OS4.0.53.5.VQFACNXM");
+        }
+        if ("ro.build.version.release".equals(key)) {
+            return getSysProp("ro.build.version.release", "15");
+        }
+        if ("ro.factory.did".equals(key)) {
+            return getWatchDid();
+        }
+        if ("ro.factory.mac_bt".equals(key) || "ro.factory.mac_wifi".equals(key)) {
+            return getWatchMac();
+        }
+        String live = getSysProp(key, "");
+        if (!live.isEmpty()) {
+            return live;
+        }
+        String def = DEFAULTS.get(key);
+        return def != null ? def : "";
+    }
+}

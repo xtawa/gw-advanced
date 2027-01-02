@@ -1,0 +1,103 @@
+<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<!--
+  Samsung Galaxy Watch Ultra (SM-L705F, 480x480 circular AMOLED, local:4633128672291735937, port 129)
+  Android 17 DisplayDeviceConfig for Pixel Watch 5 (Wear OS 7.1) DSU (v0.1.6).
+  Schema verified directly against PW5 /system/framework/services.jar:
+    - LocalDisplayAdapter$LocalDisplayDevice.getDisplayDeviceConfig() searches
+      /product/etc/displayconfig/display_{id_<id>,port_<port>,<id>}.xml
+    - XmlParser.read(), NitsMap.read(), SensorDetails.read(), DisplayBrightnessMappingConfig.<init>()
+  Unlocks AutomaticBrightnessController using SM-L705F's hardware STK31E15 Light sensor (type=5, 0..60000 lux),
+  eliminating the v0.1.5 FallbackBrightnessStrategy 80% brightness lock.
+-->
+<displayConfiguration>
+    <name>SM-L705F Built-in AMOLED</name>
+    <screenBrightnessDefault>0.35</screenBrightnessDefault>
+    <screenBrightnessMap interpolation="linear">
+        <point>
+            <value>0.004</value>
+            <nits>2.0</nits>
+        </point>
+        <point>
+            <value>0.10</value>
+            <nits>30.0</nits>
+        </point>
+        <point>
+            <value>0.25</value>
+            <nits>90.0</nits>
+        </point>
+        <point>
+            <value>0.50</value>
+            <nits>210.0</nits>
+        </point>
+        <point>
+            <value>0.75</value>
+            <nits>350.0</nits>
+        </point>
+        <point>
+            <value>1.0</value>
+            <nits>500.0</nits>
+        </point>
+    </screenBrightnessMap>
+    <lightSensor>
+        <type>android.sensor.light</type>
+        <name>STK31E15 Light</name>
+    </lightSensor>
+    <autoBrightness enabled="true">
+        <brighteningLightDebounceMillis>500</brighteningLightDebounceMillis>
+        <darkeningLightDebounceMillis>3000</darkeningLightDebounceMillis>
+        <luxToBrightnessMapping>
+            <mode>default</mode>
+            <setting>normal</setting>
+            <map>
+                <point>
+                    <first>0</first>
+                    <second>15</second>
+                </point>
+                <point>
+                    <first>5</first>
+                    <second>28</second>
+                </point>
+                <point>
+                    <first>20</first>
+                    <second>55</second>
+                </point>
+                <point>
+                    <first>50</first>
+                    <second>85</second>
+                </point>
+                <point>
+                    <first>100</first>
+                    <second>120</second>
+                </point>
+                <point>
+                    <first>250</first>
+                    <second>175</second>
+                </point>
+                <point>
+                    <first>500</first>
+                    <second>230</second>
+                </point>
+                <point>
+                    <first>1000</first>
+                    <second>295</second>
+                </point>
+                <point>
+                    <first>2500</first>
+                    <second>365</second>
+                </point>
+                <point>
+                    <first>5000</first>
+                    <second>430</second>
+                </point>
+                <point>
+                    <first>10000</first>
+                    <second>475</second>
+                </point>
+                <point>
+                    <first>20000</first>
+                    <second>500</second>
+                </point>
+            </map>
+        </luxToBrightnessMapping>
+    </autoBrightness>
+</displayConfiguration>

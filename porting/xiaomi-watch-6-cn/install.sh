@@ -1,0 +1,80 @@
+#!/system/bin/sh
+# One-Tap Zero-Argument DSU Installer for Xiaomi Watch 6 CN (HyperOS 4.0 / Android 15) on SM-L705F
+# Pure 3-Partition EROFS DSU (system + system_ext + product; zero /boot or /vendor modifications).
+# Includes SELinux gsid Binder-FD fix for SM-L705F + BakaSU/KernelSU/APatch.
+set -eu
+export PATH=/system/bin:/vendor/bin:/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk
+unset LD_LIBRARY_PATH
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "[*] Elevating to root via su..."
+  SELF_ABS="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")"
+  exec su -c "/system/bin/sh '$SELF_ABS'"
+fi
+
+ORIG_ENFORCE="$(getenforce 2>/dev/null || echo Unknown)"
+CUR_CTX="$(cat /proc/self/attr/current 2>/dev/null | tr -d '\0' || id -Z 2>/dev/null || echo unknown)"
+CUR_DOM="$(echo "$CUR_CTX" | sed -n 's/^[^:]*:[^:]*:\([^:]*\):.*/\1/p')"
+[ -n "$CUR_DOM" ] || CUR_DOM="su"
+echo "[*] SELinux=$ORIG_ENFORCE ctx=$CUR_CTX domain=$CUR_DOM"
+
+restore_selinux() {
+  if [ "$ORIG_ENFORCE" = "Enforcing" ]; then
+    setenforce 1 2>/dev/null || true
+    echo "[*] Restored SELinux -> $(getenforce 2>/dev/null || echo Unknown)"
+  fi
+}
+trap restore_selinux EXIT INT TERM
+
+gsi_tool cancel 2>/dev/null || true
+
+if [ "$ORIG_ENFORCE" = "Enforcing" ]; then
+  echo "[*] Setting SELinux Permissive temporarily for gsid Binder FD..."
+  setenforce 0 2>/dev/null || true
+fi
+
+NOW_ENFORCE="$(getenforce 2>/dev/null || echo Unknown)"
+if [ "$NOW_ENFORCE" = "Enforcing" ]; then
+  echo "[*] SELinux stayed Enforcing; injecting live gsid Binder-FD SELinux policy..."
+  RULES="allow gsid $CUR_DOM fd use; allow gsid $CUR_DOM fifo_file { read getattr ioctl }; allow gsid fuse file { read getattr ioctl }; allow gsid media_rw_data_file file { read getattr ioctl }; allow gsid shell_data_file file { read getattr ioctl }; allow gsid sdcardfs file { read getattr ioctl }; allow gsid vfat file { read getattr ioctl }; allow gsid tmpfs file { read getattr ioctl }; allow $CUR_DOM gsid binder { call transfer }; allow gsid $CUR_DOM binder { call transfer }"
+  for tool in /data/adb/ksud /data/adb/ksu/bin/ksud /data/adb/apd /data/adb/ap/bin/magiskpolicy /system/bin/ksud /vendor/bin/ksud; do
+    if [ -x "$tool" ]; then
+      case "$(basename "$tool")" in
+        ksud|apd) "$tool" sepolicy patch "$RULES" && break || true ;;
+        magiskpolicy) "$tool" --live "$RULES" && break || true ;;
+      esac
+    fi
+  done
+fi
+
+match_dir() {
+  d="$1"
+  [ -f "$d/system.img" ] && [ -f "$d/system_ext.img" ] && [ -f "$d/product.img" ] && [ -f "$d/SHA256SUMS.txt" ] && [ -f "$d/dsu_install_on_watch.sh" ]
+}
+
+DIR="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)"
+if ! match_dir "$DIR"; then
+  if match_dir "$(pwd)"; then
+    DIR="$(pwd)"
+  else
+    FOUND=""
+    for cand in \
+      /sdcard/lingxi_hyperos4_dsu_v0.1 /sdcard/Download/lingxi_hyperos4_dsu_v0.1 \
+      /sdcard /sdcard/Download /sdcard/* /sdcard/Download/* /data/local/tmp /data/local/tmp/*; do
+      if match_dir "$cand"; then
+        FOUND="$cand"
+        break
+      fi
+    done
+    if [ -z "$FOUND" ]; then
+      echo "[ERROR] 找不到包含 system.img + system_ext.img + product.img + SHA256SUMS.txt + dsu_install_on_watch.sh 的目录！" >&2
+      exit 1
+    fi
+    DIR="$FOUND"
+  fi
+fi
+
+echo "[*] Installing Xiaomi Watch 6 CN (HyperOS 4.0) DSU bundle from: $DIR"
+/system/bin/sh "$DIR/dsu_install_on_watch.sh" --dir "$DIR" --userdata-gib 4 --wipe-existing
+echo ""
+echo "[DONE] HyperOS 4.0 DSU 安装成功！请确认电量 >= 50% 后重启手表（一次性安全引导，异常强制长按重启即自动退回三星原系统）。"

@@ -1,0 +1,107 @@
+# SM-L705F (Galaxy Watch Ultra, s5e5535) Bring-Up RC for Xiaomi Watch 6 (lingxi, HyperOS 4.0)
+# Pure 3-Partition EROFS DSU (system + system_ext + product; zero /vendor or /boot edits).
+#
+# Key adaptations:
+#  - Disables kernel hung_task panic (SM-L705F TEEGRIS tzdev.ko permanent D-state kthreads).
+#  - Bind-mounts sanitized vendor_mac_permissions_l705f.xml (removes broken com.att.iqi entry).
+#  - Enables SW A2DP encoding (persist.bluetooth.a2dp_offload.disabled=true) matching SM-L705F
+#    self-contained v7.0 audio_policy_configuration_a2dp_offload_disabled.xml (Speaker enabled).
+#  - Aligns Samsung S616 Bluetooth controller props (bqr=0, hfp=0x0107, exit_sniff=false,
+#    reject_sco=false, opp/asha=false, CoD 10,7,4; isolated BT MAC via ro.bt.bdaddr_path=/dev/null).
+#  - Tunes SurfaceFlinger 60Hz VSYNC phase offsets (app=2ms, sf=6ms) + debug.sf.latch_unsignaled=1.
+#  - Enables Wi-Fi/TCP ADB (:5555) while keeping ro.debuggable=0 (avoids init.s5e5535.rc kgdboc hang).
+#  - Runs isolated permissive gw_hyperos_bootlog helper (enables 360° virtual bezel, scsc_wlan LLS
+#    power saving, ntp.aliyun.com, captures /cache/hyperos_boot_logs/latest/, auto-exits after boot).
+
+service gw_hyperos_bootlog /system/bin/sh /system/bin/gw_hyperos_bootlog.sh
+    class core
+    user root
+    group root system log graphics readproc inet cache
+    seclabel u:r:gw_hyperos_bootlog:s0
+    oneshot
+
+on post-fs
+    write /proc/sys/kernel/hung_task_panic 0
+    write /proc/sys/kernel/hung_task_timeout_secs 0
+    setprop khungtask.enable false
+    mount none /system/etc/selinux/vendor_mac_permissions_l705f.xml /vendor/etc/selinux/vendor_mac_permissions.xml bind
+    setprop persist.bluetooth.a2dp_offload.disabled true
+    setprop persist.miwear.debug.skip_home_offload 1
+    setprop debug.sf.high_fps_late_app_phase_offset_ns 2000000
+    setprop debug.sf.high_fps_late_sf_phase_offset_ns 6000000
+    setprop debug.sf.latch_unsignaled 1
+    setprop bluetooth.device.class_of_device 10,7,4
+    setprop bluetooth.profile.opp.enabled false
+    setprop bluetooth.profile.asha.central.enabled false
+    setprop bluetooth.hfp.version.config 0x0107
+    setprop bluetooth.headset_client.exit_sniff_while_ring false
+    setprop bluetooth.hfp.reject_sco_if_hfpc_connected false
+    setprop bluetooth.hfp.hf_services_mask.config 0x00000060
+    setprop bluetooth.hardware.degraded_performance_mode.enabled false
+    setprop bluetooth.btm.sec.concurrent_peer_auth.enabled true
+    mkdir /cache/hyperos_boot_logs 0777 root root
+    start gw_hyperos_bootlog
+
+on post-fs-data
+    write /proc/sys/kernel/hung_task_panic 0
+    write /proc/sys/kernel/hung_task_timeout_secs 0
+    setprop khungtask.enable false
+    setprop persist.bluetooth.a2dp_offload.disabled true
+    setprop persist.miwear.debug.skip_home_offload 1
+    setprop persist.miwear.config.cpc_ready 1
+    setprop debug.sf.high_fps_late_app_phase_offset_ns 2000000
+    setprop debug.sf.high_fps_late_sf_phase_offset_ns 6000000
+    setprop debug.sf.latch_unsignaled 1
+    setprop bluetooth.device.class_of_device 10,7,4
+    setprop bluetooth.profile.opp.enabled false
+    setprop bluetooth.profile.asha.central.enabled false
+    setprop bluetooth.hfp.version.config 0x0107
+    setprop bluetooth.headset_client.exit_sniff_while_ring false
+    setprop bluetooth.hfp.reject_sco_if_hfpc_connected false
+    setprop bluetooth.hfp.hf_services_mask.config 0x00000060
+    setprop bluetooth.hardware.degraded_performance_mode.enabled false
+    setprop bluetooth.btm.sec.concurrent_peer_auth.enabled true
+    setprop persist.bluetooth.bqr.event_mask 0
+    setprop persist.bluetooth.bqr.min_interval_ms 0
+    setprop persist.bluetooth.btsnooplogmode disabled
+    setprop persist.bluetooth.btsnoopdefaultmode disabled
+    setprop persist.logd.size 2M
+    mkdir /cache/hyperos_boot_logs 0777 root root
+    start gw_hyperos_bootlog
+    setprop persist.adb.tcp.port 5555
+    setprop service.adb.tcp.port 5555
+    setprop persist.sys.usb.config mtp,adb
+
+on boot
+    write /proc/sys/kernel/hung_task_panic 0
+    write /proc/sys/kernel/hung_task_timeout_secs 0
+    setprop khungtask.enable false
+    setprop persist.bluetooth.a2dp_offload.disabled true
+    setprop persist.miwear.debug.skip_home_offload 1
+    setprop persist.miwear.config.cpc_ready 1
+    setprop debug.sf.high_fps_late_app_phase_offset_ns 2000000
+    setprop debug.sf.high_fps_late_sf_phase_offset_ns 6000000
+    setprop debug.sf.latch_unsignaled 1
+    setprop persist.bluetooth.bqr.event_mask 0
+    setprop persist.bluetooth.bqr.min_interval_ms 0
+    setprop persist.bluetooth.btsnooplogmode disabled
+    setprop persist.bluetooth.btsnoopdefaultmode disabled
+    setprop persist.logd.size 2M
+    setprop persist.adb.tcp.port 5555
+    setprop service.adb.tcp.port 5555
+    setprop sys.usb.config mtp,adb
+    start adbd
+
+on property:sys.boot_completed=1
+    write /proc/sys/kernel/hung_task_panic 0
+    write /proc/sys/kernel/hung_task_timeout_secs 0
+    setprop persist.adb.tcp.port 5555
+    setprop service.adb.tcp.port 5555
+    setprop sys.usb.config mtp,adb
+    restart adbd
+
+# Galaxy Watch Ultra has no physical USB port; re-arm TCP :5555 ADB if UsbDeviceManager resets sys.usb.config.
+on property:sys.usb.config=none && property:persist.adb.tcp.port=5555
+    setprop service.adb.tcp.port 5555
+    setprop sys.usb.config mtp,adb
+    start adbd

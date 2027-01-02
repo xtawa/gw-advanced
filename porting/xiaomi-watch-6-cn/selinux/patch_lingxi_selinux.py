@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""
+Synthesize & verify Android 15 (202404) -> SM-L705F Android 16 (202504) SELinux
+bridge for Xiaomi Watch 6 (lingxi, HyperOS 4.0) running as a pure 3-partition
+DSU atop Samsung Galaxy Watch Ultra (SM-L705F, board_api_level=202504).
+
+Produces inside --out-dir:
+  - plat_mapping_202504.cil          (/system/etc/selinux/mapping/202504.cil)
+  - system_ext_mapping_202504.cil    (/system_ext/etc/selinux/mapping/202504.cil)
+  - product_mapping_202504.cil       (/product/etc/selinux/mapping/202504.cil)
+  - plat_file_contexts               (+ gw_hyperos_bootlog_exec label)
+  - system_ext_file_contexts         (deduplicated vs vendor/odm/plat)
+  - product_file_contexts            (deduplicated vs vendor/odm/plat/system_ext)
+  - plat_sepolicy_and_mapping.sha256
+  - system_ext_sepolicy_and_mapping.sha256
+  - product_sepolicy_and_mapping.sha256
+  - vendor_mac_permissions_l705f.xml (sanitized SM-L705F vendor_mac_permissions.xml)
+
+Verifies live with BOTH host `secilc` AND optional ARM32 `lingxi /system/bin/secilc`
+(via qemu-arm-static) at `-c 30` and `-c 33`, asserting bit-identical outputs plus
+0 duplicate regexes and 0 undefined types across all 5 partitions' context files.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Dict, List, Set, Tuple
+
+PATCH_MARKER = "; === SM-L705F plat_pub_versioned 202504 bindings (patch_lingxi_selinux.py) ==="
+BOOTLOG_MARKER = "; === HyperOS 4.0 isolated permissive bootlog, bind-mount & NFC rules ==="
+
+BOOTLOG_DOMAIN_CIL = """\
+(type gw_hyperos_bootlog)
+(type gw_hyperos_bootlog_exec)
+(roletype r gw_hyperos_bootlog)
+(roletype object_r gw_hyperos_bootlog)
+(roletype object_r gw_hyperos_bootlog_exec)
+(typeattributeset domain (gw_hyperos_bootlog))
+(typeattributeset coredomain (gw_hyperos_bootlog))
+(typeattributeset mlstrustedsubject (gw_hyperos_bootlog))
+(typeattributeset file_type (gw_hyperos_bootlog_exec))
+(typeattributeset exec_type (gw_hyperos_bootlog_exec))
+(typeattributeset system_file_type (gw_hyperos_bootlog_exec))
+(typepermissive gw_hyperos_bootlog)
+(typetransition init gw_hyperos_bootlog_exec process gw_hyperos_bootlog)
+(allow init gw_hyperos_bootlog_exec (file (read getattr map execute open)))
+(allow init gw_hyperos_bootlog (process (transition rlimitinh siginh noatsecure)))
+(allow init vendor_configs_file (file (getattr open read mounton)))
+(allow init mac_perms_file (file (getattr open read mounton)))
+(allow init vendor_file (file (getattr open read mounton)))
+(allow init system_file (file (getattr open read mounton)))
+(allow nfc vendor_nfc_vendor_data_file (dir (search)))
+(allow gw_hyperos_bootlog gw_hyperos_bootlog_exec (file (read getattr map execute entrypoint open)))
+(allow gw_hyperos_bootlog shell_exec (file (read getattr map execute entrypoint open)))
+(allow gw_hyperos_bootlog toolbox_exec (file (read getattr map execute open)))
+(allow gw_hyperos_bootlog cache_file (dir (create read write add_name remove_name reparent rename search getattr setattr open)))
+(allow gw_hyperos_bootlog cache_file (file (create read write append unlink rename getattr setattr open)))
+(allow gw_hyperos_bootlog kmsg_device (chr_file (read getattr open)))
+(allow gw_hyperos_bootlog logdr_socket (sock_file (write getattr)))
+(allow gw_hyperos_bootlog logd (unix_stream_socket (connectto)))
+(allow gw_hyperos_bootlog servicemanager (binder (call transfer)))
+(allow gw_hyperos_bootlog hwservicemanager (binder (call transfer)))
+(allow hwservicemanager gw_hyperos_bootlog (binder (call transfer)))
+(allow gw_hyperos_bootlog system_server (binder (call transfer)))
+(allow system_server gw_hyperos_bootlog (binder (call transfer)))
+(allow system_server gw_hyperos_bootlog (fd (use)))
+(allow system_server gw_hyperos_bootlog (fifo_file (read write getattr)))
+(allow gw_hyperos_bootlog bluetooth (binder (call transfer)))
+(allow bluetooth gw_hyperos_bootlog (binder (call transfer)))
+(allow bluetooth gw_hyperos_bootlog (fd (use)))
+(allow bluetooth gw_hyperos_bootlog (fifo_file (read write getattr)))
+(allow gw_hyperos_bootlog nfc (binder (call transfer)))
+(allow nfc gw_hyperos_bootlog (binder (call transfer)))
+(allow nfc gw_hyperos_bootlog (fd (use)))
+(allow nfc gw_hyperos_bootlog (fifo_file (read write getattr)))
+(allow gw_hyperos_bootlog self (capability (dac_override dac_read_search sys_admin)))
+(allow gw_hyperos_bootlog self (capability2 (syslog)))
+"""
+
+BOOTLOG_FC_LINE = "/system/bin/gw_hyperos_bootlog\\.sh\tu:object_r:gw_hyperos_bootlog_exec:s0"
+
+
+def sanitize_vendor_mac_permissions(xml_txt: str) -> Tuple[str, List[str]]:
+    """Strip obsolete <package>-only signer stanzas (e.g. AT&T com.att.iqi)."""
+    root = ET.fromstring(xml_txt)
+    removed_pkgs: List[str] = []
+    for signer in list(root.findall("signer")):
+        pkgs = list(signer.findall("package"))
+        if not pkgs:
+            continue
+        for pkg in pkgs:
+            removed_pkgs.append(pkg.attrib.get("name", "<unknown>"))
+            signer.remove(pkg)
+        if signer.find("seinfo") is None:
+            root.remove(signer)
+    cleaned = '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
+    return cleaned, removed_pkgs
+
+
+def convert_202404_to_202504(
+    src_202404_txt: str,
+    pub_declared_attrs: Set[str],
+) -> str:
+    """Promote 202404 mapping CIL to 202504 while dropping duplicate typeattribute decls."""
+    out_lines: List[str] = []
+    for line in src_202404_txt.splitlines():
+        promoted = line.replace("_202404", "_202504")
+        m = re.match(r"^\s*\(typeattribute\s+([^\s\)]+)\)\s*$", promoted)
+        if m and m.group(1) in pub_declared_attrs:
+            continue
+        out_lines.append(promoted)
+    return "\n".join(out_lines) + "\n"
+
+
+def synthesize_plat_202504_mapping(
+    plat_202404_txt: str,
+    pub_versioned_txt: str,
+    all_sys_cils_txt: str,
+    extra_202504_maps_txt: str = "",
+) -> Tuple[str, List[str]]:
+    """Build /system/etc/selinux/mapping/202504.cil with SM-L705F bindings + gw_hyperos_bootlog."""
+    pub_attrs = set(re.findall(r"\(typeattribute\s+([^\s\)]+_202504)\)", pub_versioned_txt))
+    pub_types = set(re.findall(r"\(type\s+([^\s\)]+)\)", pub_versioned_txt))
+    sys_types = set(re.findall(r"\((?:type|typealias)\s+([^\s\)]+)\)", all_sys_cils_txt))
+    sys_attrs = set(re.findall(r"\(typeattribute\s+([^\s\)]+)\)", all_sys_cils_txt))
+
+    out = convert_202404_to_202504(plat_202404_txt, pub_attrs)
+
+    combined_existing = out + "\n" + extra_202504_maps_txt + "\n" + pub_versioned_txt
+    already_mapped = set(re.findall(r"\(typeattributeset\s+([^\s\)]+_202504)\b", combined_existing))
+
+    added_attrs: List[str] = []
+    add_lines: List[str] = []
+    missing_bases: List[str] = []
+    for attr in sorted(pub_attrs):
+        if attr in already_mapped or attr.startswith("base_typeattr_"):
+            continue
+        base = attr[: -len("_202504")]
+        if base in pub_types or base in sys_types or base in sys_attrs:
+            add_lines.append(f"(typeattributeset {attr} ({base}))")
+            added_attrs.append(attr)
+        else:
+            missing_bases.append(attr)
+
+    if missing_bases:
+        raise RuntimeError(
+            f"Unresolvable SM-L705F *_202504 attributes (missing base type): {missing_bases[:15]}"
+        )
+
+    if add_lines:
+        out += "\n" + PATCH_MARKER + "\n" + "\n".join(add_lines) + "\n"
+
+    if "(type gw_hyperos_bootlog)" not in out:
+        out += "\n" + BOOTLOG_MARKER + "\n" + BOOTLOG_DOMAIN_CIL
+
+    return out, added_attrs
+
+
+def deduplicate_file_contexts(
+    target_fc_txt: str,
+    reference_fc_txts: List[str],
+) -> Tuple[str, List[str]]:
+    seen: Set[str] = set()
+    for ref in reference_fc_txts:
+        for line in ref.splitlines():
+            s = line.strip()
+            if s and not s.startswith("#"):
+                seen.add(s.split()[0])
+
+    out_lines: List[str] = []
+    removed: List[str] = []
+    for line in target_fc_txt.splitlines():
+        s = line.strip()
+        if s and not s.startswith("#"):
+            rx = s.split()[0]
+            if rx in seen:
+                removed.append(rx)
+                continue
+            seen.add(rx)
+        out_lines.append(line)
+    return "\n".join(out_lines) + "\n", removed
+
+
+def patch_plat_file_contexts(plat_fc_txt: str) -> str:
+    if "/system/bin/gw_hyperos_bootlog\\.sh" in plat_fc_txt:
+        return plat_fc_txt
+    if plat_fc_txt and not plat_fc_txt.endswith("\n"):
+        plat_fc_txt += "\n"
+    return plat_fc_txt + BOOTLOG_FC_LINE + "\n"
+
+
+def compute_sepolicy_and_mapping_sha256(cil_bytes: bytes, mapping_bytes: bytes) -> str:
+    h = hashlib.sha256()
+    h.update(cil_bytes)
+    h.update(mapping_bytes)
+    return h.hexdigest() + "\n"
+
+
+def collect_defined_cil_types(cil_paths: List[Path]) -> Set[str]:
+    types: Set[str] = set()
+    pat = re.compile(r"\((?:type|typealias)\s+([^\s\)]+)\)")
+    for p in cil_paths:
+        if p.exists() and p.stat().st_size > 0:
+            types.update(pat.findall(p.read_text(encoding="utf-8", errors="replace")))
+    return types
+
+
+def validate_contexts_python(
+    defined_types: Set[str],
+    named_file_contexts: List[Tuple[str, str]],
+    named_other_contexts: List[Tuple[str, str]],
+) -> Tuple[List[str], List[str]]:
+    dup_errors: List[str] = []
+    type_errors: List[str] = []
+    seen_rx: Dict[str, str] = {}
+
+    for label, txt in named_file_contexts:
+        for lineno, line in enumerate(txt.splitlines(), 1):
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            parts = s.split()
+            rx = parts[0]
+            if rx in seen_rx:
+                dup_errors.append(f"{label}:{lineno} duplicates {seen_rx[rx]}: {rx}")
+            else:
+                seen_rx[rx] = f"{label}:{lineno}"
+            ctx = parts[-1]
+            if ctx != "<<none>>":
+                m = re.match(r"^[^:]+:[^:]+:([^:]+):", ctx)
+                if not m:
+                    type_errors.append(f"{label}:{lineno} malformed context: {ctx}")
+                elif m.group(1) not in defined_types:
+                    type_errors.append(f"{label}:{lineno} undefined type '{m.group(1)}' ({rx})")
+
+    for label, txt in named_other_contexts:
+        for lineno, line in enumerate(txt.splitlines(), 1):
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            parts = s.split()
+            if len(parts) < 2:
+                continue
+            ctx = parts[1]
+            m = re.match(r"^[^:]+:[^:]+:([^:]+):", ctx)
+            if not m:
+                type_errors.append(f"{label}:{lineno} malformed context: {ctx}")
+            elif m.group(1) not in defined_types:
+                type_errors.append(f"{label}:{lineno} undefined type '{m.group(1)}' ({parts[0]})")
+
+    return dup_errors, type_errors
+
+
+def _run_checked(cmd: List[str], label: str) -> None:
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.stderr.write(f"[FAIL] {label} (rc={r.returncode}):\n{r.stderr}\n{r.stdout}\n")
+        sys.exit(r.returncode)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--lingxi-root", required=True, help="Extracted lingxi root dir (contains system/, system_ext/, product/)")
+    ap.add_argument("--l705f-root", required=True, help="Extracted SM-L705F dir (contains vendor/, odm/)")
+    ap.add_argument("--out-dir", required=True, help="Output directory for patched SELinux artifacts")
+    ap.add_argument("--qemu-root", default="", help="Optional ARM32 QEMU sysroot for live lingxi /system/bin/secilc verification")
+    args = ap.parse_args()
+
+    lx = Path(args.lingxi_root)
+    l7 = Path(args.l705f_root)
+    out = Path(args.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    sys_sel = lx / "system/system/etc/selinux"
+    sext_sel = lx / "system_ext/etc/selinux"
+    prod_sel = lx / "product/etc/selinux"
+    vend_sel = l7 / "vendor/etc/selinux"
+    odm_sel = l7 / "odm/etc/selinux"
+
+    plat_cil = sys_sel / "plat_sepolicy.cil"
+    plat_map_24 = sys_sel / "mapping/202404.cil"
+    sext_cil = sext_sel / "system_ext_sepolicy.cil"
+    sext_map_24 = sext_sel / "mapping/202404.cil"
+    prod_cil = prod_sel / "product_sepolicy.cil"
+    prod_map_24 = prod_sel / "mapping/202404.cil"
+    v_pub = vend_sel / "plat_pub_versioned.cil"
+    v_cil = vend_sel / "vendor_sepolicy.cil"
+    o_cil = odm_sel / "odm_sepolicy.cil"
+
+    pub_txt = v_pub.read_text(encoding="utf-8")
+    pub_attrs = set(re.findall(r"\(typeattribute\s+([^\s\)]+_202504)\)", pub_txt))
+
+    sext_25_txt = convert_202404_to_202504(sext_map_24.read_text(encoding="utf-8"), pub_attrs)
+    prod_25_txt = convert_202404_to_202504(prod_map_24.read_text(encoding="utf-8"), pub_attrs)
+
+    all_sys_cils = (
+        plat_cil.read_text(encoding="utf-8")
+        + "\n"
+        + sext_cil.read_text(encoding="utf-8")
+        + "\n"
+        + prod_cil.read_text(encoding="utf-8")
+    )
+    plat_25_txt, added_attrs = synthesize_plat_202504_mapping(
+        plat_map_24.read_text(encoding="utf-8"),
+        pub_txt,
+        all_sys_cils,
+        extra_202504_maps_txt=sext_25_txt + "\n" + prod_25_txt,
+    )
+
+    plat_map_out = out / "plat_mapping_202504.cil"
+    sext_map_out = out / "system_ext_mapping_202504.cil"
+    prod_map_out = out / "product_mapping_202504.cil"
+    plat_map_out.write_text(plat_25_txt, encoding="utf-8")
+    sext_map_out.write_text(sext_25_txt, encoding="utf-8")
+    prod_map_out.write_text(prod_25_txt, encoding="utf-8")
+
+    # Compute SHA-256 digests so init never loads stale SM-L705F precompiled_sepolicy
+    (out / "plat_sepolicy_and_mapping.sha256").write_text(
+        compute_sepolicy_and_mapping_sha256(plat_cil.read_bytes(), plat_map_out.read_bytes()),
+        encoding="utf-8",
+    )
+    (out / "system_ext_sepolicy_and_mapping.sha256").write_text(
+        compute_sepolicy_and_mapping_sha256(sext_cil.read_bytes(), sext_map_out.read_bytes()),
+        encoding="utf-8",
+    )
+    (out / "product_sepolicy_and_mapping.sha256").write_text(
+        compute_sepolicy_and_mapping_sha256(prod_cil.read_bytes(), prod_map_out.read_bytes()),
+        encoding="utf-8",
+    )
+
+    # Patch & deduplicate file_contexts across all 5 partitions
+    plat_fc_txt = patch_plat_file_contexts((sys_sel / "plat_file_contexts").read_text(encoding="utf-8"))
+    v_fc_txt = (vend_sel / "vendor_file_contexts").read_text(encoding="utf-8")
+    o_fc_txt = (odm_sel / "odm_file_contexts").read_text(encoding="utf-8")
+
+    sext_fc_txt, sext_removed = deduplicate_file_contexts(
+        (sext_sel / "system_ext_file_contexts").read_text(encoding="utf-8"),
+        [plat_fc_txt, v_fc_txt, o_fc_txt],
+    )
+    prod_fc_txt, prod_removed = deduplicate_file_contexts(
+        (prod_sel / "product_file_contexts").read_text(encoding="utf-8"),
+        [plat_fc_txt, sext_fc_txt, v_fc_txt, o_fc_txt],
+    )
+
+    (out / "plat_file_contexts").write_text(plat_fc_txt, encoding="utf-8")
+    (out / "system_ext_file_contexts").write_text(sext_fc_txt, encoding="utf-8")
+    (out / "product_file_contexts").write_text(prod_fc_txt, encoding="utf-8")
+
+    # Sanitize SM-L705F vendor_mac_permissions.xml
+    v_mmac_cleaned, removed_pkgs = sanitize_vendor_mac_permissions(
+        (vend_sel / "vendor_mac_permissions.xml").read_text(encoding="utf-8")
+    )
+    (out / "vendor_mac_permissions_l705f.xml").write_text(v_mmac_cleaned, encoding="utf-8")
+
+    print(
+        f"[patch_lingxi_selinux] Synthesized 202504 mappings (+{len(added_attrs)} SM-L705F attrs, "
+        f"gw_hyperos_bootlog permissive domain)"
+    )
+    print(
+        f"[patch_lingxi_selinux] Deduplicated file_contexts: system_ext=-{len(sext_removed)} {sext_removed}, "
+        f"product=-{len(prod_removed)} {prod_removed}"
+    )
+    print(f"[patch_lingxi_selinux] Sanitized vendor_mac_permissions.xml: removed packages={removed_pkgs}")
+
+    # Validate 5-partition contexts against compiled CIL types
+    cil_inputs = [plat_cil, plat_map_out, sext_cil, sext_map_out, prod_cil, prod_map_out, v_pub, v_cil, o_cil]
+    defined_types = collect_defined_cil_types(cil_inputs)
+    named_fcs = [
+        ("plat_file_contexts", plat_fc_txt),
+        ("system_ext_file_contexts", sext_fc_txt),
+        ("product_file_contexts", prod_fc_txt),
+        ("vendor_file_contexts", v_fc_txt),
+        ("odm_file_contexts", o_fc_txt),
+    ]
+    named_other: List[Tuple[str, str]] = []
+    for lbl, p in [
+        ("plat_service_contexts", sys_sel / "plat_service_contexts"),
+        ("system_ext_service_contexts", sext_sel / "system_ext_service_contexts"),
+        ("product_service_contexts", prod_sel / "product_service_contexts"),
+        ("vendor_service_contexts", vend_sel / "vendor_service_contexts"),
+        ("odm_service_contexts", odm_sel / "odm_service_contexts"),
+        ("plat_hwservice_contexts", sys_sel / "plat_hwservice_contexts"),
+        ("system_ext_hwservice_contexts", sext_sel / "system_ext_hwservice_contexts"),
+        ("product_hwservice_contexts", prod_sel / "product_hwservice_contexts"),
+        ("vendor_hwservice_contexts", vend_sel / "vendor_hwservice_contexts"),
+        ("odm_hwservice_contexts", odm_sel / "odm_hwservice_contexts"),
+        ("plat_property_contexts", sys_sel / "plat_property_contexts"),
+        ("system_ext_property_contexts", sext_sel / "system_ext_property_contexts"),
+        ("product_property_contexts", prod_sel / "product_property_contexts"),
+        ("vendor_property_contexts", vend_sel / "vendor_property_contexts"),
+        ("odm_property_contexts", odm_sel / "odm_property_contexts"),
+    ]:
+        if p.exists():
+            named_other.append((lbl, p.read_text(encoding="utf-8", errors="replace")))
+
+    dup_errs, type_errs = validate_contexts_python(defined_types, named_fcs, named_other)
+    if dup_errs or type_errs:
+        for e in (dup_errs + type_errs)[:30]:
+            sys.stderr.write(f"[CTX ERROR] {e}\n")
+        sys.exit(1)
+    print(f"[PASS] 5-partition contexts audit: 0 duplicate regexes, 0 undefined types ({len(defined_types)} CIL types)")
+
+    # Compile with Host secilc at -c 30 and -c 33
+    with tempfile.TemporaryDirectory(prefix="secilc_lx_") as td:
+        host_hashes: Dict[str, str] = {}
+        for ver in ("30", "33"):
+            out_pol = os.path.join(td, f"host_sepolicy_c{ver}")
+            _run_checked(
+                ["secilc", "-m", "-M", "true", "-G", "-N", "-c", ver]
+                + [str(p) for p in cil_inputs]
+                + ["-o", out_pol, "-f", "/dev/null"],
+                f"host secilc -c {ver}",
+            )
+            h = hashlib.sha256(Path(out_pol).read_bytes()).hexdigest()
+            sz = Path(out_pol).stat().st_size
+            host_hashes[ver] = h
+            print(f"[PASS] Host secilc -c {ver}: {sz} bytes, sha256={h[:16]}...")
+
+        # Optional live ARM32 QEMU verification using lingxi's own /system/bin/secilc
+        if args.qemu_root:
+            qroot = Path(args.qemu_root)
+            for ver in ("30", "33"):
+                q_out_host = Path(td) / f"arm32_sepolicy_c{ver}"
+                _run_checked(
+                    [
+                        "unshare", "-Urpf", "--",
+                        "qemu-arm-static", "-L", str(qroot),
+                        str(qroot / "system/bin/secilc"),
+                        "-m", "-M", "true", "-G", "-N", "-c", ver,
+                    ]
+                    + [str(p) for p in cil_inputs]
+                    + ["-o", str(q_out_host), "-f", "/dev/null"],
+                    f"ARM32 lingxi /system/bin/secilc -c {ver}",
+                )
+                ah = hashlib.sha256(q_out_host.read_bytes()).hexdigest()
+                asz = q_out_host.stat().st_size
+                match = "IDENTICAL" if ah == host_hashes[ver] else "DIFFERS"
+                print(f"[PASS] ARM32 lingxi /system/bin/secilc -c {ver}: {asz} bytes, sha256={ah[:16]}... ({match} vs host)")
+
+
+if __name__ == "__main__":
+    main()

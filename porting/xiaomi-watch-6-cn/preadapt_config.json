@@ -1,0 +1,409 @@
+{
+  "description": "Xiaomi Watch 6 CN (lingxi, HyperOS 4.0 / OS4.0.53.5.VQFACNXM / Android 15 / SDK 35) -> Samsung Galaxy Watch Ultra (SM-L705F / Exynos W1000 / Android 16 / board_api_level=202504) Pure 3-Partition EROFS One-Shot DSU",
+  "partitions": {
+    "system": {
+      "label": "system",
+      "delete_paths": [
+        "cache",
+        "system/etc/init/init.qcom.monaco.cpu.rc",
+        "system/etc/init/init.cpc.rc",
+        "system/etc/init/init.hyperos.ext.rc",
+        "system/etc/init/miwearotad.rc",
+        "system/etc/init/milogcatd.rc"
+      ],
+      "merge_ext4": [
+        {
+          "source_image": "@MI_EXT_IMG@",
+          "src_prefix": "system",
+          "dst_prefix": "system"
+        },
+        {
+          "source_image": "@PRODUCT_IMG@",
+          "src_prefix": "pangu/system",
+          "dst_prefix": "system"
+        }
+      ],
+      "add_dirs": [
+        {
+          "path": "cache",
+          "mode": "0770",
+          "uid": 1000,
+          "gid": 2001,
+          "selinux": "u:object_r:cache_file:s0"
+        },
+        {
+          "path": "efs",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:efs_file:s0"
+        },
+        {
+          "path": "omr",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:omr_file:s0"
+        },
+        {
+          "path": "optics",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:vendor_file:s0"
+        },
+        {
+          "path": "prism",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "mi_ext/etc",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        }
+      ],
+      "add_symlinks": [
+        {
+          "path": "mi_ext/product",
+          "target": "/product",
+          "mode": "0777",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "mi_ext/system",
+          "target": "/system",
+          "mode": "0777",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        }
+      ],
+      "add_files": [
+        {
+          "path": "mi_ext/etc/build.prop",
+          "source": "@MI_EXT_BUILD_PROP@",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/lib/libbinder_ndk.so",
+          "source": "@BUILD_SHIMS_DIR@/libbinder_ndk.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/lib/libbinder_nd0.so",
+          "source": "@BUILD_SHIMS_DIR@/libbinder_nd0.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/lib/libvintfxml.so",
+          "source": "@BUILD_SHIMS_DIR@/libvintfxml.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/lib/libvintf.so",
+          "source": "@BUILD_SHIMS_DIR@/libvintf.so",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_lib_file:s0"
+        },
+        {
+          "path": "system/etc/init/gw_l705f_port.rc",
+          "source": "overlay_files/gw_l705f_port.rc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/init/logd.rc",
+          "source": "overlay_files/logd.rc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/init/init.system_common.rc",
+          "source": "overlay_files/init.system_common.rc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/bin/gw_hyperos_bootlog.sh",
+          "source": "overlay_files/gw_hyperos_bootlog.sh",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_hyperos_bootlog_exec:s0"
+        },
+        {
+          "path": "system/usr/keylayout/gpio_keys.kl",
+          "source": "overlay_files/gpio_keys.kl",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/usr/keylayout/s2mpw05-power-keys.kl",
+          "source": "overlay_files/s2mpw05-power-keys.kl",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/usr/idc/sec_touchscreen.idc",
+          "source": "overlay_files/sec_touchscreen.idc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/usr/idc/detent_bezel.idc",
+          "source": "overlay_files/detent_bezel.idc",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/audio_policy_configuration_a2dp_offload_disabled.xml",
+          "source": "overlay_files/audio_policy_configuration_a2dp_offload_disabled.xml",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/selinux/mapping/202504.cil",
+          "source": "@BUILD_SELINUX_DIR@/plat_mapping_202504.cil",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:sepolicy_file:s0"
+        },
+        {
+          "path": "system/etc/selinux/plat_sepolicy_and_mapping.sha256",
+          "source": "@BUILD_SELINUX_DIR@/plat_sepolicy_and_mapping.sha256",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:sepolicy_file:s0"
+        },
+        {
+          "path": "system/etc/selinux/plat_file_contexts",
+          "source": "@BUILD_SELINUX_DIR@/plat_file_contexts",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:file_contexts_file:s0"
+        },
+        {
+          "path": "system/etc/selinux/vendor_mac_permissions_l705f.xml",
+          "source": "@BUILD_SELINUX_DIR@/vendor_mac_permissions_l705f.xml",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:mac_perms_file:s0"
+        }
+      ],
+      "prop_patches": {
+        "system/build.prop": {
+          "remove_keys": [
+            "persist.sys.force_sw_gles",
+            "logd.logpersistd",
+            "logd.logpersistd.buffer",
+            "logd.logpersistd.size"
+          ],
+          "set_keys": {
+            "ro.debuggable": "0",
+            "ro.adb.secure": "0",
+            "ro.logd.kernel": "false",
+            "ro.logd.size": "2M",
+            "ro.product.property_source_order": "product,system_ext,system,odm,vendor",
+            "ro.mi.os.version.name": "OS4.0",
+            "ro.mi.os.version.code": "4",
+            "ro.mi.os.version.incremental": "OS4.0.53.5.VQFACNXM",
+            "ro.product.mod_device": "lingxi",
+            "config.enable_display_offload": "0",
+            "persist.miwear.debug.skip_home_offload": "1",
+            "persist.miwear.config.cpc_ready": "1",
+            "persist.bluetooth.a2dp_offload.disabled": "true",
+            "ro.bt.bdaddr_path": "/dev/null",
+            "ro.khungtask.enable": "false",
+            "ro.surface_flinger.vsync_event_phase_offset_ns": "2000000",
+            "ro.surface_flinger.vsync_sf_event_phase_offset_ns": "6000000",
+            "debug.sf.latch_unsignaled": "1",
+            "persist.adb.tcp.port": "5555",
+            "service.adb.tcp.port": "5555",
+            "ro.gw_port.version": "lingxi-hyperos4-dsu-v0.1",
+            "ro.gw_port.target": "SM-L705F"
+          }
+        }
+      }
+    },
+    "system_ext": {
+      "label": "system_ext",
+      "delete_paths": [
+        "etc/init/init.mcumonitor.rc",
+        "etc/init/init.qseelogd.rc",
+        "etc/init/perfservice.rc",
+        "etc/init/init.misight.rc",
+        "app/QtiTelephonyService",
+        "priv-app/qcrilmsgtunnel",
+        "framework/oat/arm/miwear-services.odex",
+        "framework/oat/arm/miwear-services.vdex"
+      ],
+      "add_files": [
+        {
+          "path": "framework/miwear-services.jar",
+          "source": "@BUILD_CPC_DIR@/miwear-services.jar",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "etc/selinux/mapping/202504.cil",
+          "source": "@BUILD_SELINUX_DIR@/system_ext_mapping_202504.cil",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:sepolicy_file:s0"
+        },
+        {
+          "path": "etc/selinux/system_ext_sepolicy_and_mapping.sha256",
+          "source": "@BUILD_SELINUX_DIR@/system_ext_sepolicy_and_mapping.sha256",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:sepolicy_file:s0"
+        },
+        {
+          "path": "etc/selinux/system_ext_file_contexts",
+          "source": "@BUILD_SELINUX_DIR@/system_ext_file_contexts",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:file_contexts_file:s0"
+        }
+      ],
+      "prop_patches": {
+        "etc/build.prop": {
+          "remove_keys": [
+            "persist.sys.qseelogd"
+          ],
+          "set_keys": {
+            "persist.sys.qseelogd": "false"
+          }
+        }
+      }
+    },
+    "product": {
+      "label": "product",
+      "delete_paths": [
+        "app/uimremoteclient",
+        "app/uimremoteserver",
+        "app/MiWearUpdater/oat",
+        "data-app/MiWearMiShow",
+        "pangu"
+      ],
+      "merge_ext4": [
+        {
+          "source_image": "@MI_EXT_IMG@",
+          "src_prefix": "product",
+          "dst_prefix": ""
+        }
+      ],
+      "add_files": [
+        {
+          "path": "app/MiWearUpdater/MiWearUpdater.apk",
+          "source": "@BUILD_UPDATER_DIR@/MiWearUpdater.apk",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "etc/displayconfig/display_id_4633128672291735937.xml",
+          "source": "overlay_files/display_id_4633128672291735937.xml",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "etc/displayconfig/display_port_129.xml",
+          "source": "overlay_files/display_id_4633128672291735937.xml",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "etc/selinux/mapping/202504.cil",
+          "source": "@BUILD_SELINUX_DIR@/product_mapping_202504.cil",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:sepolicy_file:s0"
+        },
+        {
+          "path": "etc/selinux/product_sepolicy_and_mapping.sha256",
+          "source": "@BUILD_SELINUX_DIR@/product_sepolicy_and_mapping.sha256",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:sepolicy_file:s0"
+        },
+        {
+          "path": "etc/selinux/product_file_contexts",
+          "source": "@BUILD_SELINUX_DIR@/product_file_contexts",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:file_contexts_file:s0"
+        }
+      ],
+      "prop_patches": {
+        "etc/build.prop": {
+          "remove_keys": [
+            "ro.product.ab_ota_partitions"
+          ],
+          "set_keys": {
+            "ro.mi.os.version.name": "OS4.0",
+            "ro.mi.os.version.code": "4",
+            "ro.mi.os.version.incremental": "OS4.0.53.5.VQFACNXM",
+            "ro.product.mod_device": "lingxi",
+            "persist.bluetooth.a2dp_offload.disabled": "true",
+            "persist.miwear.debug.skip_home_offload": "1"
+          }
+        }
+      }
+    }
+  }
+}

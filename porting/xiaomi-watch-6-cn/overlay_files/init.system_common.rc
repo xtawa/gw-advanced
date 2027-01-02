@@ -1,0 +1,16 @@
+# Adapted from lingxi init.system_common.rc for SM-L705F standalone DSU
+# Preserves Xiaomi /data/system_common and /data/miwear_common directories while
+# omitting Qualcomm ttyMSM/msm_mcu chowns and the Watch 6 miwearotad daemon.
+
+on post-fs-data
+    mkdir /data/system_common 0770 system system
+    mkdir /data/miwear_common 0770 system system_miwear_file
+    mkdir /data/miwear_common/mcu_ota 0550 system_miwear_file system_miwear_file
+    mkdir /data/miwear_common/app_log 0770 system system_miwear_file
+    mkdir /data/system_common/bugreport_upload 0770 system system
+
+    # Init data folders for bugreport transfer.
+    mkdir /data/vendor/bugreport_file 0740 shell system
+    restorecon /data/vendor/bugreport_file
+
+import /init.environ.rc

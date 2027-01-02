@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""Offline unit tests for Xiaomi Watch 6 CN (lingxi, HyperOS 4.0 / Android 15) -> SM-L705F DSU pipeline."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+LX_DIR = REPO_ROOT / "porting" / "xiaomi-watch-6-cn"
+COMMON_DIR = REPO_ROOT / "porting" / "common"
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestXiaomiWatch6PreAdapt(unittest.TestCase):
+    def _load_cfg(self) -> dict:
+        return json.loads((LX_DIR / "preadapt_config.json").read_text(encoding="utf-8"))
+
+    def test_config_safety_and_sm_l705f_invariants(self) -> None:
+        cfg = self._load_cfg()
+        sys_cfg = cfg["partitions"]["system"]
+        sext_cfg = cfg["partitions"]["system_ext"]
+        prod_cfg = cfg["partitions"]["product"]
+
+        # 1. Root mountpoints + Samsung SELinux labels + /cache real dir (not broken symlink)
+        self.assertIn("cache", sys_cfg["delete_paths"])
+        added_dirs = {d["path"]: d for d in sys_cfg["add_dirs"]}
+        for req, label in (
+            ("cache", "u:object_r:cache_file:s0"),
+            ("efs", "u:object_r:efs_file:s0"),
+            ("omr", "u:object_r:omr_file:s0"),
+            ("optics", "u:object_r:vendor_file:s0"),
+            ("prism", "u:object_r:system_file:s0"),
+            ("mi_ext/etc", "u:object_r:system_file:s0"),
+        ):
+            self.assertIn(req, added_dirs, f"Missing SM-L705F dir /{req}")
+            self.assertEqual(added_dirs[req]["selinux"], label)
+        self.assertEqual((added_dirs["cache"]["uid"], added_dirs["cache"]["gid"]), (1000, 2001))
+
+        # 2. NEVER set ro.debuggable=1 (triggers init.s5e5535.rc kgdboc hang on ttyFIQ1)
+        for pname, pcfg in cfg["partitions"].items():
+            for bp, patch in pcfg.get("prop_patches", {}).items():
+                self.assertNotEqual(
+                    patch.get("set_keys", {}).get("ro.debuggable"),
+                    "1",
+                    f"ro.debuggable=1 forbidden on SM-L705F ({pname}:{bp})",
+                )
+
+        # 3. Critical system/build.prop fixes
+        sys_bp = sys_cfg["prop_patches"]["system/build.prop"]
+        self.assertIn("persist.sys.force_sw_gles", sys_bp["remove_keys"])
+        self.assertIn("logd.logpersistd", sys_bp["remove_keys"])
+        sk = sys_bp["set_keys"]
+        self.assertEqual(sk["ro.debuggable"], "0")
+        self.assertEqual(sk["ro.adb.secure"], "0")
+        self.assertEqual(sk["ro.logd.kernel"], "false")
+        self.assertEqual(sk["ro.product.property_source_order"], "product,system_ext,system,odm,vendor")
+        self.assertEqual(sk["config.enable_display_offload"], "0")
+        self.assertEqual(sk["persist.miwear.debug.skip_home_offload"], "1")
+        self.assertEqual(sk["persist.miwear.config.cpc_ready"], "1")
+        self.assertEqual(sk["persist.bluetooth.a2dp_offload.disabled"], "true")
+        self.assertEqual(sk["ro.bt.bdaddr_path"], "/dev/null")
+        self.assertEqual(sk["ro.khungtask.enable"], "false")
+        self.assertEqual(sk["service.adb.tcp.port"], "5555")
+        self.assertEqual(sk["ro.mi.os.version.name"], "OS4.0")
+
+        # 4. LLNDK & VINTF shims + SELinux 202504 + SM-L705F overlays installed
+        sys_files = {f["path"]: f for f in sys_cfg["add_files"]}
+        for req in (
+            "system/lib/libbinder_ndk.so",
+            "system/lib/libbinder_nd0.so",
+            "system/lib/libvintfxml.so",
+            "system/lib/libvintf.so",
+            "system/etc/init/gw_l705f_port.rc",
+            "system/etc/init/logd.rc",
+            "system/etc/init/init.system_common.rc",
+            "system/bin/gw_hyperos_bootlog.sh",
+            "system/usr/keylayout/gpio_keys.kl",
+            "system/usr/keylayout/s2mpw05-power-keys.kl",
+            "system/usr/idc/sec_touchscreen.idc",
+            "system/usr/idc/detent_bezel.idc",
+            "system/etc/audio_policy_configuration_a2dp_offload_disabled.xml",
+            "system/etc/selinux/mapping/202504.cil",
+            "system/etc/selinux/plat_sepolicy_and_mapping.sha256",
+            "system/etc/selinux/plat_file_contexts",
+            "system/etc/selinux/vendor_mac_permissions_l705f.xml",
+            "mi_ext/etc/build.prop",
+        ):
+            self.assertIn(req, sys_files, f"Missing system overlay: {req}")
+        self.assertEqual(
+            sys_files["system/bin/gw_hyperos_bootlog.sh"]["selinux"],
+            "u:object_r:gw_hyperos_bootlog_exec:s0",
+        )
+
+        # 5. Pure-DSU mi_ext flattening: symlinks + merge_ext4
+        sys_links = {s["path"]: s["target"] for s in sys_cfg["add_symlinks"]}
+        self.assertEqual(sys_links.get("mi_ext/product"), "/product")
+        self.assertEqual(sys_links.get("mi_ext/system"), "/system")
+        self.assertEqual(len(sys_cfg.get("merge_ext4", [])), 2)
+        self.assertEqual(len(prod_cfg.get("merge_ext4", [])), 1)
+        self.assertEqual(prod_cfg["merge_ext4"][0]["src_prefix"], "product")
+        self.assertEqual(prod_cfg["merge_ext4"][0]["dst_prefix"], "")
+
+        # 6. Qualcomm/MCU RCs & bloat deleted; stale oat deleted alongside patched jars/apks
+        for dead in (
+            "system/etc/init/init.qcom.monaco.cpu.rc",
+            "system/etc/init/init.cpc.rc",
+            "system/etc/init/init.hyperos.ext.rc",
+            "system/etc/init/miwearotad.rc",
+            "system/etc/init/milogcatd.rc",
+        ):
+            self.assertIn(dead, sys_cfg["delete_paths"])
+        for dead in (
+            "etc/init/init.mcumonitor.rc",
+            "etc/init/init.qseelogd.rc",
+            "etc/init/perfservice.rc",
+            "app/QtiTelephonyService",
+            "priv-app/qcrilmsgtunnel",
+            "framework/oat/arm/miwear-services.odex",
+            "framework/oat/arm/miwear-services.vdex",
+        ):
+            self.assertIn(dead, sext_cfg["delete_paths"])
+        self.assertIn("framework/miwear-services.jar", {f["path"] for f in sext_cfg["add_files"]})
+
+        for dead in (
+            "app/uimremoteclient",
+            "app/uimremoteserver",
+            "app/MiWearUpdater/oat",
+            "data-app/MiWearMiShow",
+            "pangu",
+        ):
+            self.assertIn(dead, prod_cfg["delete_paths"])
+        prod_files = {f["path"] for f in prod_cfg["add_files"]}
+        self.assertIn("app/MiWearUpdater/MiWearUpdater.apk", prod_files)
+        self.assertIn("etc/displayconfig/display_id_4633128672291735937.xml", prod_files)
+        self.assertIn("etc/displayconfig/display_port_129.xml", prod_files)
+        self.assertIn("ro.product.ab_ota_partitions", prod_cfg["prop_patches"]["etc/build.prop"]["remove_keys"])
+
+    def test_overlay_files_and_shell_scripts(self) -> None:
+        ov = LX_DIR / "overlay_files"
+        # Audio policy XML parses cleanly and leaves Speaker ENABLED (not routed to SILENT_VOLUME_CURVE for MUSIC)
+        ap_xml = (ov / "audio_policy_configuration_a2dp_offload_disabled.xml").read_text(encoding="utf-8")
+        ap_root = ET.fromstring(ap_xml)
+        self.assertEqual(ap_root.attrib.get("version"), "7.0")
+        music_speaker_muted = False
+        for vol in ap_root.findall(".//volume"):
+            if vol.attrib.get("stream") == "AUDIO_STREAM_MUSIC" and vol.attrib.get("deviceCategory") == "DEVICE_CATEGORY_SPEAKER":
+                if vol.attrib.get("ref") == "SILENT_VOLUME_CURVE":
+                    music_speaker_muted = True
+        self.assertFalse(music_speaker_muted, "Speaker should remain enabled for HyperOS 4.0")
+
+        # DisplayDeviceConfig XML targets SM-L705F STK31E15 Light sensor
+        disp_root = ET.fromstring((ov / "display_id_4633128672291735937.xml").read_text(encoding="utf-8"))
+        self.assertEqual(disp_root.findtext("./lightSensor/name"), "STK31E15 Light")
+
+        # logd.rc strips /proc/kmsg r and system group (ignoring header comments)
+        logd_active = "\n".join(
+            l for l in (ov / "logd.rc").read_text(encoding="utf-8").splitlines()
+            if not l.strip().startswith("#")
+        )
+        self.assertNotIn("/proc/kmsg", logd_active)
+        self.assertNotIn("group logd system", logd_active)
+
+        # Bootlog helper uses boot-volatile /dev lockfile and auto-exits when booted & provisioned
+        bl_txt = (ov / "gw_hyperos_bootlog.sh").read_text(encoding="utf-8")
+        self.assertIn('LOCK="/dev/.gw_hyperos_bootlog.pid"', bl_txt)
+        self.assertIn("bezel_enable,1", bl_txt)
+        self.assertIn("lls_disabled", bl_txt)
+        self.assertIn("ntp.aliyun.com", bl_txt)
+
+        # Updater stub manifest has zero dangerous/network permissions
+        upd_manifest = (LX_DIR / "updater_stub" / "AndroidManifest.xml").read_text(encoding="utf-8")
+        ET.fromstring(upd_manifest)
+        self.assertIn('package="com.xiaomi.miwear.updater"', upd_manifest)
+        self.assertNotIn("android.permission.INTERNET", upd_manifest)
+        self.assertNotIn("android.permission.REBOOT", upd_manifest)
+
+        # All shell scripts pass `sh -n` / `bash -n`
+        for sh_script in (
+            ov / "gw_hyperos_bootlog.sh",
+            LX_DIR / "install.sh",
+            LX_DIR / "grab_boot_logs.sh",
+            LX_DIR / "skip_setup_wizard.sh",
+            LX_DIR / "wipe_dsu.sh",
+        ):
+            subprocess.run(["sh", "-n", str(sh_script)], check=True)
+        for bash_script in (
+            LX_DIR / "build_dsu_bundle.sh",
+            LX_DIR / "shims" / "build_shims.sh",
+            LX_DIR / "cpc_bridge" / "build_cpc_bridge.sh",
+            LX_DIR / "updater_stub" / "build_updater_stub.sh",
+        ):
+            subprocess.run(["bash", "-n", str(bash_script)], check=True)
+
+    def test_selinux_bridge_unit_logic(self) -> None:
+        mod = _load_module("patch_lingxi_selinux", LX_DIR / "selinux" / "patch_lingxi_selinux.py")
+
+        plat_24 = (
+            "(typeattribute foo_202404)\n"
+            "(typeattributeset foo_202404 (foo))\n"
+            "(typeattribute bar_202404)\n"
+            "(typeattributeset bar_202404 (bar))\n"
+        )
+        pub_ver = (
+            "(type foo)\n(type bar)\n(type tzdaemon_prop)\n"
+            "(typeattribute foo_202504)\n"
+            "(typeattribute tzdaemon_prop_202504)\n"
+        )
+        sys_cils = "(type foo)\n(type bar)\n(type system_file)\n"
+        out_cil, added = mod.synthesize_plat_202504_mapping(plat_24, pub_ver, sys_cils)
+
+        # Duplicate `(typeattribute foo_202504)` dropped because pub_ver declares it
+        self.assertNotIn("(typeattribute foo_202504)", out_cil)
+        # Missing SM-L705F binding appended
+        self.assertEqual(added, ["tzdaemon_prop_202504"])
+        self.assertIn("(typeattributeset tzdaemon_prop_202504 (tzdaemon_prop))", out_cil)
+        # Isolated permissive bootlog domain emitted
+        self.assertIn("(typepermissive gw_hyperos_bootlog)", out_cil)
+
+        # File contexts dedup removes /data/nfc(/.*)?
+        cleaned_fc, removed = mod.deduplicate_file_contexts(
+            "/data/nfc(/.*)? u:object_r:nfc_data_file:s0\n/system_ext/bin/foo u:object_r:system_file:s0\n",
+            ["/data/nfc(/.*)? u:object_r:vendor_nfc_data_file:s0\n"],
+        )
+        self.assertEqual(removed, ["/data/nfc(/.*)?"])
+        self.assertNotIn("/data/nfc", cleaned_fc)
+        self.assertIn("/system_ext/bin/foo", cleaned_fc)
+
+        # Sanitize vendor_mac_permissions strips <package>-only signer but keeps <seinfo> signer
+        mmac_in = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            "<policy>"
+            '<signer signature="AAAA"><seinfo value="samsung"/></signer>'
+            '<signer signature="BBBB"><package name="com.att.iqi"/></signer>'
+            "</policy>"
+        )
+        mmac_out, rem_pkgs = mod.sanitize_vendor_mac_permissions(mmac_in)
+        self.assertEqual(rem_pkgs, ["com.att.iqi"])
+        self.assertNotIn("com.att.iqi", mmac_out)
+        self.assertIn('value="samsung"', mmac_out)
+
+        # SHA-256 matches exact concatenation
+        d = mod.compute_sepolicy_and_mapping_sha256(b"abc", b"123")
+        self.assertEqual(d.strip(), hashlib.sha256(b"abc123").hexdigest())
+
+    def test_patch_build_prop_deduplicates_repeated_keys(self) -> None:
+        mod = _load_module("ext4_to_erofs_preadapt", COMMON_DIR / "ext4_to_erofs_preadapt.py")
+        raw = b"ro.adb.secure=1\npersist.sys.force_sw_gles=1\nro.adb.secure=1\nro.debuggable=0\n"
+        out = mod.patch_build_prop(
+            raw,
+            {
+                "remove_keys": ["persist.sys.force_sw_gles"],
+                "set_keys": {"ro.adb.secure": "0", "ro.debuggable": "0"},
+            },
+        ).decode("utf-8")
+        self.assertEqual(out.count("ro.adb.secure="), 1)
+        self.assertIn("ro.adb.secure=0", out)
+        self.assertNotIn("persist.sys.force_sw_gles", out)
+
+    def test_patch_miwear_services_smali_transforms(self) -> None:
+        mod = _load_module("patch_miwear_services", LX_DIR / "cpc_bridge" / "patch_miwear_services.py")
+        sample_thermal = (
+            ".class public Lcom/android/server/power/ThermalManagerServiceImpl;\n"
+            ".method public startMiuiThermalManager(Landroid/content/Context;)V\n"
+            "    .registers 4\n"
+            "    const-string v0, \"old\"\n"
+            "    return-void\n"
+            ".end method\n"
+        )
+        patched = mod.patch_thermal_manager(sample_thermal)
+        self.assertIn("iput-object p1, p0, Lcom/android/server/power/ThermalManagerServiceImpl;->mContext:Landroid/content/Context;", patched)
+        self.assertNotIn('"old"', patched)
+
+        sample_mount = (
+            ".method public onStart()V\n    .registers 2\n    invoke-direct {p0}, LX;->y()V\n    return-void\n.end method\n"
+            ".method public onBootPhase(I)V\n    .registers 3\n    invoke-direct {p0}, LX;->z()V\n    return-void\n.end method\n"
+        )
+        patched_m = mod.patch_mount_error_alert(sample_mount)
+        self.assertNotIn("invoke-direct", patched_m)
+
+
+if __name__ == "__main__":
+    unittest.main()
