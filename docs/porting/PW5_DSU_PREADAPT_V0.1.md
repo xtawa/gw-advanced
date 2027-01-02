@@ -73,4 +73,22 @@
   2. Run `su -c "sh /sdcard/pw5_patch_v011/apply_patch.sh"` (auto-discovers `/sdcard/pw5_dsu_v0.1/system.img` OR installed `/data/gsi/dsu/system_gsi.0000`, patches bit-exact to v0.1.1, updates `system_gsi` only with `--single-boot`, preserves `userdata_gsi` / `system_ext_gsi` / `product_gsi`).
   3. Reboot (battery ≥ 50%); after rebooting back to stock, run `su -c "sh /sdcard/grab_pw5_boot_logs.sh"` to export `/sdcard/Download/pw5_boot_logs.tar.gz`.
 
+---
+
+## 6. v0.1.2 Zero-Wipe MB-Level Fix (Android 17 `SELinuxMMAC` Bootloop Resolved)
+
+- **Root Cause Confirmed from Live `/cache/pw5_boot_logs/`**:
+  - Every hardware HAL (`TEEGRIS`/`tzdaemon`, `SurfaceFlinger`, `exynosdisplayoffload2`, `hwservicemanager`, `audio@7.0`, `bluetooth@1.0`, `gnss@2.1`, `sensors`, `wifi`, `healthservices`) came up `running` cleanly.
+  - `system_server` died in a 5-second loop in `PackageManagerService.<init>` with:
+    `SELinuxMMAC: <package> tag found but flag ignore_mac_permissions_package is enabled. This tag will be ignored.` -> `IllegalStateException: Only seinfo tag XOR package tags are allowed within a signer stanza` while parsing SM-L705F `/vendor/etc/selinux/vendor_mac_permissions.xml` (1 legacy AT&T `com.att.iqi` `<package>`-only signer out of 150 signers).
+- **Fix (`v0.1.2`)**:
+  - [`patch_pw5_selinux.py`](../../porting/pixel-watch-5/selinux/patch_pw5_selinux.py) strips the 1 obsolete `<package>`-only signer (`com.att.iqi`), preserving all 149 valid signers into `/system/etc/selinux/vendor_mac_permissions_l705f.xml` (`u:object_r:mac_perms_file:s0`), and grants `init` `file mounton` on `vendor_configs_file`/`mac_perms_file`/`vendor_file` plus `hwservicemanager` binder transfer to `gw_pw5_bootlog`.
+  - [`gw_l705f_port.rc`](../../porting/pixel-watch-5/overlay_files/gw_l705f_port.rc) runs `mount none /system/etc/selinux/vendor_mac_permissions_l705f.xml /vendor/etc/selinux/vendor_mac_permissions.xml bind` synchronously in `on post-fs` (before `zygote`/`system_server`).
+  - Removed unrouted `compressed_offload` `<mixPort>` from audio policy XML to silence `AudioPolicyEngine` skipped-element warning (speaker remains muted).
+  - Updated `system.img`: `1,556,406,272 B`, SHA-256 `d17fb807394cd7371ca8caf4f64a38f5d07daa97e960ada29b0f1be5e5f89adc`.
+- **MB-Level Zero-Wipe Delta Patch (`v0.1.1 -> v0.1.2`)**:
+  1. Unzip `pw5_wearos71_patch_v0.1.1_to_v0.1.2_sm-l705f.zip` to `/sdcard/pw5_patch_v012/`.
+  2. Run `su -c "sh /sdcard/pw5_patch_v012/apply_patch.sh"`, then reboot (battery ≥ 50%).
+
+
 

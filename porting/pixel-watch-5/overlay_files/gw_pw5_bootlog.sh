@@ -46,6 +46,9 @@ log_tl() {
 
 log_tl "=== gw_pw5_bootlog started pid=$$ uid=$(id -u) ctx=$(cat /proc/self/attr/current 2>/dev/null | tr -d '\0') ==="
 log_tl "ro.gw_port.version=$(getprop ro.gw_port.version) enforce=$(getenforce 2>/dev/null)"
+_mmac_pkg="$(grep -c '<package' /vendor/etc/selinux/vendor_mac_permissions.xml 2>/dev/null || echo '?')"
+_mmac_mnt="$(grep 'vendor_mac_permissions' /proc/mounts 2>/dev/null || echo 'not_mounted')"
+log_tl "vendor_mac_permissions pkg_tags=${_mmac_pkg} mount=${_mmac_mnt}"
 
 # Capture any prior kernel panic/ramoops from /sys/fs/pstore
 if [ -d /sys/fs/pstore ]; then

@@ -1,9 +1,11 @@
-# SM-L705F (Galaxy Watch Ultra) DSU Bring-Up & Boot-Log Hook (PW5 Wear OS 7.1 v0.1.1)
+# SM-L705F (Galaxy Watch Ultra) DSU Bring-Up, Android 17 MMAC Fix & Boot-Log Hook (PW5 v0.1.2)
+# - Synchronously bind-mounts Android-17-safe `vendor_mac_permissions_l705f.xml` (149 valid signers,
+#   obsolete AT&T `com.att.iqi` <package>-only signer removed) over SM-L705F's read-only
+#   `/vendor/etc/selinux/vendor_mac_permissions.xml` in `on post-fs` BEFORE `zygote`/`system_server`
+#   start, preventing Android 17 `SELinuxMMAC` (`ignore_mac_permissions_package=true`) crashloop.
 # - Starts isolated permissive `/cache/pw5_boot_logs/` collector (`gw_pw5_bootlog`) at `post-fs`
-#   (immediately after `/cache` mounts in `fs`, before `zygote`/`system_server`), while keeping
-#   the rest of Android 17 in SELinux Enforcing.
-# - Enables default-on Wi-Fi/TCP ADB (:5555) without setting ro.debuggable=1 (avoiding SM-L705F
-#   init.s5e5535.rc kgdboc/fiq_debugger trigger).
+#   while keeping the rest of Android 17 in SELinux Enforcing.
+# - Enables default-on Wi-Fi/TCP ADB (:5555) without setting ro.debuggable=1.
 
 service gw_pw5_bootlog /system/bin/sh /system/bin/gw_pw5_bootlog.sh
     class core
@@ -13,6 +15,7 @@ service gw_pw5_bootlog /system/bin/sh /system/bin/gw_pw5_bootlog.sh
     oneshot
 
 on post-fs
+    mount none /system/etc/selinux/vendor_mac_permissions_l705f.xml /vendor/etc/selinux/vendor_mac_permissions.xml bind
     mkdir /cache/pw5_boot_logs 0777 root root
     start gw_pw5_bootlog
 

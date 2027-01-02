@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
 PATCH_MARKER = "; === SM-L705F plat_pub_versioned 202504 bindings (patch_pw5_selinux.py) ==="
-BOOTLOG_MARKER = "; === PW5 isolated permissive /cache boot-log collector domain (patch_pw5_selinux.py) ==="
+BOOTLOG_MARKER = "; === PW5 isolated permissive /cache boot-log & MMAC bind-mount rules (patch_pw5_selinux.py) ==="
 
 BOOTLOG_DOMAIN_CIL = """\
 (type gw_pw5_bootlog)
@@ -53,6 +53,9 @@ BOOTLOG_DOMAIN_CIL = """\
 (typetransition init gw_pw5_bootlog_exec process gw_pw5_bootlog)
 (allow init gw_pw5_bootlog_exec (file (read getattr map execute open)))
 (allow init gw_pw5_bootlog (process (transition rlimitinh siginh noatsecure)))
+(allow init vendor_configs_file (file (getattr open read mounton)))
+(allow init mac_perms_file (file (getattr open read mounton)))
+(allow init vendor_file (file (getattr open read mounton)))
 (allow gw_pw5_bootlog gw_pw5_bootlog_exec (file (read getattr map execute entrypoint open)))
 (allow gw_pw5_bootlog shell_exec (file (read getattr map execute entrypoint open)))
 (allow gw_pw5_bootlog toolbox_exec (file (read getattr map execute open)))
@@ -63,9 +66,36 @@ BOOTLOG_DOMAIN_CIL = """\
 (allow gw_pw5_bootlog logd (unix_stream_socket (connectto)))
 (allow gw_pw5_bootlog servicemanager (binder (call transfer)))
 (allow gw_pw5_bootlog hwservicemanager (binder (call transfer)))
+(allow hwservicemanager gw_pw5_bootlog (binder (call transfer)))
 (allow gw_pw5_bootlog self (capability (dac_override dac_read_search sys_admin)))
 (allow gw_pw5_bootlog self (capability2 (syslog)))
 """
+
+
+def sanitize_vendor_mac_permissions(xml_txt: str) -> Tuple[str, List[str]]:
+    """Strip obsolete <package> stanzas that crash Android 17 SELinuxMMAC.
+
+    Android 17 enables read-only AConfig flag `ignore_mac_permissions_package=true`,
+    causing `SELinuxMMAC` to ignore `<package>` tags and throw `IllegalStateException:
+    Only seinfo tag XOR package tags are allowed within a signer stanza` on legacy
+    vendor `<signer>` blocks that only declare `<package>` (e.g. SM-L705F's AT&T
+    `com.att.iqi` stanza in `/vendor/etc/selinux/vendor_mac_permissions.xml`).
+    """
+    import xml.etree.ElementTree as ET
+
+    root = ET.fromstring(xml_txt)
+    removed_pkgs: List[str] = []
+    for signer in list(root.findall("signer")):
+        pkgs = list(signer.findall("package"))
+        if not pkgs:
+            continue
+        for pkg in pkgs:
+            removed_pkgs.append(pkg.attrib.get("name", "<unknown>"))
+            signer.remove(pkg)
+        if signer.find("seinfo") is None:
+            root.remove(signer)
+    cleaned = '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
+    return cleaned, removed_pkgs
 
 
 def patch_202504_mapping(
@@ -275,11 +305,21 @@ def main() -> None:
     out_prod_fc = args.out_dir / "product_file_contexts"
     out_prod_fc.write_text(cleaned_prod_fc, encoding="utf-8")
 
+    vendor_mac_path = args.vendor_selinux / "vendor_mac_permissions.xml"
+    removed_mac_pkgs: List[str] = []
+    if vendor_mac_path.exists():
+        cleaned_mac_xml, removed_mac_pkgs = sanitize_vendor_mac_permissions(
+            vendor_mac_path.read_text(encoding="utf-8")
+        )
+        out_mac = args.out_dir / "vendor_mac_permissions_l705f.xml"
+        out_mac.write_text(cleaned_mac_xml, encoding="utf-8")
+
     print(
         f"[PW5 SELinux Patch] Patched 202504.cil (+{len(added_attrs)} SM-L705F bindings), "
         f"updated plat_sepolicy_and_mapping.sha256 ({sha_str.strip()[:16]}...), "
         f"cleaned system_ext_file_contexts (-{len(removed_sext_rxs)}: {removed_sext_rxs}), "
-        f"cleaned product_file_contexts (-{len(removed_prod_rxs)}: {removed_prod_rxs})"
+        f"cleaned product_file_contexts (-{len(removed_prod_rxs)}: {removed_prod_rxs}), "
+        f"sanitized vendor_mac_permissions (-{len(removed_mac_pkgs)} <package> stanzas: {removed_mac_pkgs})"
     )
 
     # Assemble exact Android 17 LoadSplitPolicy CIL input order

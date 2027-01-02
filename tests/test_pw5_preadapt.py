@@ -134,17 +134,29 @@ class TestPw5PreAdapt(unittest.TestCase):
             self.assertEqual(len(list(v)), 0)
         self.assertEqual(sys_bp["set_keys"]["ro.gw_port.speaker_disabled"], "1")
 
-        # 9. Early /cache boot-log collector script injected with dedicated SELinux exec label
+        # 9. Early /cache boot-log collector & sanitized vendor_mac_permissions.xml injected
         sys_files_map = {f["path"]: f for f in sys_cfg["add_files"]}
         self.assertIn("system/bin/gw_pw5_bootlog.sh", sys_files_map)
         self.assertEqual(sys_files_map["system/bin/gw_pw5_bootlog.sh"]["selinux"], "u:object_r:gw_pw5_bootlog_exec:s0")
         self.assertEqual(sys_files_map["system/bin/gw_pw5_bootlog.sh"]["mode"], "0755")
+        self.assertIn("system/etc/selinux/vendor_mac_permissions_l705f.xml", sys_files_map)
+        self.assertEqual(
+            sys_files_map["system/etc/selinux/vendor_mac_permissions_l705f.xml"]["selinux"],
+            "u:object_r:mac_perms_file:s0",
+        )
+        with open(os.path.join(PW5_DIR, "overlay_files", "gw_l705f_port.rc"), encoding="utf-8") as fp:
+            rc_txt = fp.read()
+        self.assertIn(
+            "mount none /system/etc/selinux/vendor_mac_permissions_l705f.xml /vendor/etc/selinux/vendor_mac_permissions.xml bind",
+            rc_txt,
+        )
 
     def test_pw5_scripts_syntax_and_guards(self) -> None:
         for rel in (
             "install.sh",
             "upgrade_keep_data.sh",
             "apply_patch_v011.sh",
+            "apply_patch_v012.sh",
             "grab_boot_logs.sh",
             "wipe_dsu.sh",
             "overlay_files/gw_pw5_bootlog.sh",
@@ -167,7 +179,7 @@ class TestPw5PreAdapt(unittest.TestCase):
         self.assertIn("gsi_tool cancel", itxt)
 
         # Zero-wipe updaters must NEVER call gsi_tool wipe or overwrite userdata
-        for rel in ("upgrade_keep_data.sh", "apply_patch_v011.sh"):
+        for rel in ("upgrade_keep_data.sh", "apply_patch_v011.sh", "apply_patch_v012.sh"):
             with open(os.path.join(PW5_DIR, rel), encoding="utf-8") as fp:
                 utxt = fp.read()
             self.assertNotIn("gsi_tool wipe", utxt, f"{rel} must never wipe userdata")
@@ -185,10 +197,24 @@ class TestPw5PreAdapt(unittest.TestCase):
         self.assertIn("(typeattributeset efs_file_202504 (efs_file))", patched)
         self.assertIn("(type gw_pw5_bootlog)", patched)
         self.assertIn("(typepermissive gw_pw5_bootlog)", patched)
+        self.assertIn("(allow init vendor_configs_file (file (getattr open read mounton)))", patched)
         # Idempotent on second pass
         patched2, added2 = p5.patch_202504_mapping(patched, pub_cil)
         self.assertEqual(added2, [])
         self.assertEqual(patched2, patched)
+
+        # Android 17 vendor_mac_permissions.xml sanitizer drops legacy <package>-only <signer>
+        sample_mac = (
+            '<?xml version="1.0" encoding="utf-8"?><policy>'
+            '<signer signature="AAAA"><seinfo value="samsung"/></signer>'
+            '<signer signature="BBBB"><package name="com.att.iqi"><seinfo value="att"/></package></signer>'
+            "</policy>"
+        )
+        cleaned_mac, removed_pkgs = p5.sanitize_vendor_mac_permissions(sample_mac)
+        self.assertEqual(removed_pkgs, ["com.att.iqi"])
+        self.assertNotIn("<package", cleaned_mac)
+        self.assertNotIn("BBBB", cleaned_mac)
+        self.assertIn("AAAA", cleaned_mac)
 
         # SHA-256 matches concatenation of plat + 202504
         sha = p5.compute_plat_sepolicy_and_mapping_sha256(b"PLAT", b"MAP")

@@ -140,6 +140,14 @@
           "uid": 0,
           "gid": 0,
           "selinux": "u:object_r:sepolicy_file:s0"
+        },
+        {
+          "path": "system/etc/selinux/vendor_mac_permissions_l705f.xml",
+          "source": "@BUILD_SELINUX_DIR@/vendor_mac_permissions_l705f.xml",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:mac_perms_file:s0"
         }
       ],
       "prop_patches": {
@@ -191,7 +199,7 @@
             "ro.gw_port.speaker_disabled": "1",
             "ro.gw_port.donor": "pixel-watch-5-goteria-cp4a.261205.006",
             "ro.gw_port.target": "sm-l705f-s5e5535-dsu",
-            "ro.gw_port.version": "pw5-dsu-v0.1.1-bootlog"
+            "ro.gw_port.version": "pw5-dsu-v0.1.2-mmacfix"
           }
         }
       }
