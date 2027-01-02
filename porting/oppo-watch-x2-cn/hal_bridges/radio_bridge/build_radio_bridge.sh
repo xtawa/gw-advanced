@@ -206,30 +206,30 @@ ELF_PHDR="$(readelf -l "$OUT_BIN")"
 ELF_DYN="$(readelf -d "$OUT_BIN")"
 ELF_SYMS="$(readelf -sW "$OUT_BIN")"
 
-printf '%s\n' "$ELF_HDR" | grep -E 'Class:|Machine:|Type:'
-printf '%s\n' "$ELF_PHDR" | grep 'Requesting program interpreter'
-printf '%s\n' "$ELF_DYN" | grep 'NEEDED'
+grep -E 'Class:|Machine:|Type:' <<< "$ELF_HDR"
+grep 'Requesting program interpreter' <<< "$ELF_PHDR"
+grep 'NEEDED' <<< "$ELF_DYN"
 
-printf '%s\n' "$ELF_HDR" | grep -q 'ELF32'
-printf '%s\n' "$ELF_HDR" | grep -q 'ARM'
-printf '%s\n' "$ELF_PHDR" | grep -q '/system/bin/linker'
+grep -q 'ELF32' <<< "$ELF_HDR"
+grep -q 'ARM' <<< "$ELF_HDR"
+grep -q '/system/bin/linker' <<< "$ELF_PHDR"
 
-# Hard ABI gates: NEVER link NDK libc++_shared.so or std::__ndk1 symbols (pipefail-safe)
-if printf '%s\n' "$ELF_DYN" | grep -q 'libc++_shared\.so'; then
+# Hard ABI gates: NEVER link NDK libc++_shared.so or std::__ndk1 symbols (here-strings prevent SIGPIPE under pipefail)
+if grep -q 'libc++_shared\.so' <<< "$ELF_DYN"; then
     echo "[ERROR] Binary unexpectedly links libc++_shared.so!" >&2
     exit 1
 fi
-if printf '%s\n' "$ELF_SYMS" | grep -q '__ndk1'; then
+if grep -q '__ndk1' <<< "$ELF_SYMS"; then
     echo "[ERROR] Binary contains NDK std::__ndk1 symbols (must use Android 11 std::__1)!" >&2
     exit 1
 fi
-if ! printf '%s\n' "$ELF_SYMS" | grep -q 'registerAsService'; then
+if ! grep -q 'registerAsService' <<< "$ELF_SYMS"; then
     echo "[ERROR] Missing HIDL registerAsService symbol!" >&2
     exit 1
 fi
 
 # Strict DT_NEEDED allowlist for Android 11 system runtime
-BAD_NEEDED="$(printf '%s\n' "$ELF_DYN" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | grep -Ev '^(android\.hardware\.radio(@1\.[0-4]|\.config@1\.[0-2])\.so|android\.hidl\.safe_union@1\.0\.so|libhidlbase\.so|libbinder_ndk\.so|libutils\.so|libcutils\.so|liblog\.so|libc\+\+\.so|libc\.so|libdl\.so|libm\.so)$' || true)"
+BAD_NEEDED="$(sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' <<< "$ELF_DYN" | grep -Ev '^(android\.hardware\.radio(@1\.[0-4]|\.config@1\.[0-2])\.so|android\.hidl\.safe_union@1\.0\.so|libhidlbase\.so|libbinder_ndk\.so|libutils\.so|libcutils\.so|liblog\.so|libc\+\+\.so|libc\.so|libdl\.so|libm\.so)$' || true)"
 if [ -n "$BAD_NEEDED" ]; then
     echo "[ERROR] Unexpected DT_NEEDED in radio bridge binary: $BAD_NEEDED" >&2
     exit 1

@@ -46,15 +46,28 @@ RADIO_SERVICE_CONTEXT_ENTRIES: Tuple[Tuple[str, str], ...] = (
     ("android.system.suspend.ISystemSuspend/default", "u:object_r:system_suspend_control_service:s0"),
 )
 
-REQUIRED_RADIO_CIL_TYPES = (
-    "rild",
+REQUIRED_PLAT_RADIO_CIL_TYPES = (
+    "domain",
+    "coredomain",
+    "mlstrustedsubject",
+    "binder_in_vendor_violators",
+    "file_type",
+    "exec_type",
+    "system_file_type",
+    "init",
     "radio",
-    "hal_radio_service",
     "hal_telephony_hwservice",
     "hidl_base_hwservice",
     "servicemanager",
     "hwservicemanager",
 )
+
+REQUIRED_VENDOR_RADIO_CIL_TYPES = (
+    "rild",
+    "hal_radio_service",
+)
+
+REQUIRED_RADIO_CIL_TYPES = REQUIRED_PLAT_RADIO_CIL_TYPES + REQUIRED_VENDOR_RADIO_CIL_TYPES
 
 
 def compute_plat_sepolicy_sha256(plat_cil_bytes: bytes, mapping_cil_bytes: bytes) -> str:
@@ -79,19 +92,20 @@ def _parse_context_map(text: str, source_name: str = "service_contexts") -> Dict
     return mapping
 
 
+def _strip_cil_comments(cil_text: str) -> str:
+    return "\n".join(line.split(";", 1)[0] for line in cil_text.splitlines())
+
+
 def extract_cil_declared_types(cil_text: str) -> Set[str]:
-    """Parse real CIL type/typealias/typeattribute declarations after stripping ';' comments."""
-    stripped_lines = [line.split(";", 1)[0] for line in cil_text.splitlines()]
-    clean = "\n".join(stripped_lines)
+    """Parse real CIL type/typealias/typeattribute declarations after stripping ';' comments.
+
+    Never treats typeattributeset or allow references as declarations.
+    """
+    clean = _strip_cil_comments(cil_text)
     found: Set[str] = set()
     found |= set(re.findall(r"\(type\s+([A-Za-z0-9_.\-]+)\)", clean))
     found |= set(re.findall(r"\(typealias\s+([A-Za-z0-9_.\-]+)\)", clean))
     found |= set(re.findall(r"\(typeattribute\s+([A-Za-z0-9_.\-]+)\)", clean))
-    for attr_name, body in re.findall(r"\(typeattributeset\s+([A-Za-z0-9_.\-]+)\s+\(([^()]+)\)\)", clean):
-        found.add(attr_name)
-        for tok in body.split():
-            if re.match(r"^[A-Za-z0-9_.\-]+$", tok) and tok not in ("and", "or", "xor", "not", "all"):
-                found.add(tok)
     return found
 
 
@@ -249,16 +263,26 @@ def patch_existing_radio_mapping(
 ) -> str:
     """Idempotently replace or append the marked GW_RADIO_BRIDGE_V1 CIL block in 202504.cil.
 
-    Note: On SM-L705F, `(type rild)` lives in `/vendor/etc/selinux/vendor_sepolicy.cil`, not
-    in `/system/etc/selinux/plat_sepolicy.cil`. When patching an existing 202504.cil without
-    a vendor CIL file (e.g. incremental system-only CI), callers may pass `assume_vendor_types={"rild"}`
-    while still strictly verifying all platform/mapping types against real CIL declarations.
+    Note: On SM-L705F, `(type rild)` lives in `/vendor/etc/selinux/vendor_sepolicy.cil` and
+    `(type hal_radio_service)` lives in `/vendor/etc/selinux/plat_pub_versioned.cil`, NOT in
+    `/system/etc/selinux/plat_sepolicy.cil`. When patching an existing 202504.cil without a
+    vendor CIL file (e.g. system-only incremental CI), callers may pass
+    `assume_vendor_types={"rild", "hal_radio_service"}` (restricted to REQUIRED_VENDOR_RADIO_CIL_TYPES)
+    while ALL platform types in REQUIRED_PLAT_RADIO_CIL_TYPES are strictly verified against real
+    `(type ...)` / `(typeattribute ...)` declarations in `plat_sepolicy.cil`.
     """
     known: Set[str] = set()
     for txt in (existing_cil, plat_cil, vendor_cil):
         if txt:
             known |= extract_cil_declared_types(txt)
     if not vendor_cil and assume_vendor_types:
+        allowed_vendor = set(REQUIRED_VENDOR_RADIO_CIL_TYPES)
+        unknown_assumed = set(assume_vendor_types) - allowed_vendor
+        if unknown_assumed:
+            raise ValueError(
+                f"assume_vendor_types may only contain vendor radio types {sorted(allowed_vendor)}, "
+                f"got {sorted(unknown_assumed)}"
+            )
         known |= set(assume_vendor_types)
 
     block_lines = generate_radio_bridge_cil(known, require_all=require_all)

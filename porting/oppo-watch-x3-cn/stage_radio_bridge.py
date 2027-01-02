@@ -62,10 +62,25 @@ def stage_overlays(
         if (vendor_cil_path and vendor_cil_path.is_file())
         else ""
     )
-    # On SM-L705F, `(type rild)` is declared in /vendor/etc/selinux/vendor_sepolicy.cil.
-    # In system-only incremental CI (no vendor_sepolicy.cil mounted), assume only `rild`
-    # while strictly requiring all platform & mapping types from plat_sepolicy.cil + 202504.cil.
-    assume_vendor = None if vendor_cil_text else {"rild"}
+    # On SM-L705F, `(type rild)` lives in /vendor/etc/selinux/vendor_sepolicy.cil and
+    # `(type hal_radio_service)` lives in /vendor/etc/selinux/plat_pub_versioned.cil.
+    # In system-only incremental CI (no vendor CIL mounted), verify existing 202504.cil
+    # already bridges hal_radio_service & rild before assuming those two vendor types,
+    # while strictly requiring ALL 13 platform types as real declarations in plat_sepolicy.cil.
+    assume_vendor = None
+    if not vendor_cil_text:
+        clean_map = sel._strip_cil_comments(map_cil_text)
+        has_hal_radio_bridge = (
+            "(roletype object_r hal_radio_service)" in clean_map
+            or "(typeattributeset hal_radio_service_202504 (hal_radio_service))" in clean_map
+            or "(type hal_radio_service)" in clean_map
+        )
+        if not has_hal_radio_bridge:
+            raise ValueError(
+                "Base mapping/202504.cil does not bridge hal_radio_service; "
+                "pass --vendor-cil or use a valid SM-L705F 202504.cil base image"
+            )
+        assume_vendor = {"rild", "hal_radio_service"}
     patched_map_text = sel.patch_existing_radio_mapping(
         existing_cil=map_cil_text,
         plat_cil=plat_cil_text,

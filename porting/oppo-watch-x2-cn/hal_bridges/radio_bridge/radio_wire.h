@@ -656,6 +656,54 @@ struct PendingRequest {
     int64_t deadlineMs = 0;
 };
 
+/* Bounded tracker for timed-out / abandoned iccOpenLogicalChannel requests so a late
+ * successful open can be closed once on the same SIM generation without leaking UICC channels. */
+class OrphanOpenTracker {
+public:
+    static constexpr size_t kMaxOrphans = 64;
+
+    void record(uint64_t vendorGen, int32_t vendorSerial, int64_t nowMs) {
+        std::lock_guard<std::mutex> g(lock_);
+        if (orphans_.size() >= kMaxOrphans) {
+            auto oldest = orphans_.begin();
+            for (auto it = orphans_.begin(); it != orphans_.end(); ++it) {
+                if (it->second < oldest->second) oldest = it;
+            }
+            if (oldest != orphans_.end()) orphans_.erase(oldest);
+        }
+        orphans_[Key{vendorGen, vendorSerial}] = nowMs;
+    }
+
+    bool consume(uint64_t vendorGen, int32_t vendorSerial) {
+        std::lock_guard<std::mutex> g(lock_);
+        auto it = orphans_.find(Key{vendorGen, vendorSerial});
+        if (it == orphans_.end()) return false;
+        orphans_.erase(it);
+        return true;
+    }
+
+    void clearGeneration(uint64_t vendorGen) {
+        std::lock_guard<std::mutex> g(lock_);
+        for (auto it = orphans_.begin(); it != orphans_.end();) {
+            if (it->first.first == vendorGen) {
+                it = orphans_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    size_t size() const {
+        std::lock_guard<std::mutex> g(lock_);
+        return orphans_.size();
+    }
+
+private:
+    using Key = std::pair<uint64_t, int32_t>;
+    mutable std::mutex lock_;
+    std::map<Key, int64_t> orphans_;
+};
+
 class RequestTracker {
 public:
     static constexpr size_t kMaxPending = 256;
@@ -756,11 +804,17 @@ public:
         return out;
     }
 
-    std::vector<PendingRequest> takeExpired(int64_t nowMs) {
+    /* Atomically removes expired requests and, when orphanOpens is provided, records any
+     * expired SimIccOpenLogicalChannel BEFORE releasing lock_ so a racing late response
+     * can never slip between pending removal and orphan registration. */
+    std::vector<PendingRequest> takeExpired(int64_t nowMs, OrphanOpenTracker* orphanOpens = nullptr) {
         std::lock_guard<std::mutex> g(lock_);
         std::vector<PendingRequest> out;
         for (auto it = pending_.begin(); it != pending_.end();) {
             if (it->second.deadlineMs <= nowMs) {
+                if (orphanOpens && it->second.kind == RequestKind::SimIccOpenLogicalChannel) {
+                    orphanOpens->record(it->second.vendorGeneration, it->second.vendorSerial, nowMs);
+                }
                 out.push_back(it->second);
                 it = pending_.erase(it);
             } else {
@@ -780,54 +834,6 @@ private:
     mutable std::mutex lock_;
     int32_t nextVendorSerial_ = 1;
     std::map<Key, PendingRequest> pending_;
-};
-
-/* Bounded tracker for timed-out / abandoned iccOpenLogicalChannel requests so a late
- * successful open can be closed once on the same SIM generation without leaking UICC channels. */
-class OrphanOpenTracker {
-public:
-    static constexpr size_t kMaxOrphans = 64;
-
-    void record(uint64_t vendorGen, int32_t vendorSerial, int64_t nowMs) {
-        std::lock_guard<std::mutex> g(lock_);
-        if (orphans_.size() >= kMaxOrphans) {
-            auto oldest = orphans_.begin();
-            for (auto it = orphans_.begin(); it != orphans_.end(); ++it) {
-                if (it->second < oldest->second) oldest = it;
-            }
-            if (oldest != orphans_.end()) orphans_.erase(oldest);
-        }
-        orphans_[Key{vendorGen, vendorSerial}] = nowMs;
-    }
-
-    bool consume(uint64_t vendorGen, int32_t vendorSerial) {
-        std::lock_guard<std::mutex> g(lock_);
-        auto it = orphans_.find(Key{vendorGen, vendorSerial});
-        if (it == orphans_.end()) return false;
-        orphans_.erase(it);
-        return true;
-    }
-
-    void clearGeneration(uint64_t vendorGen) {
-        std::lock_guard<std::mutex> g(lock_);
-        for (auto it = orphans_.begin(); it != orphans_.end();) {
-            if (it->first.first == vendorGen) {
-                it = orphans_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
-
-    size_t size() const {
-        std::lock_guard<std::mutex> g(lock_);
-        return orphans_.size();
-    }
-
-private:
-    using Key = std::pair<uint64_t, int32_t>;
-    mutable std::mutex lock_;
-    std::map<Key, int64_t> orphans_;
 };
 
 /* ---------- Bounded AParcel Codec (Android NDK & Host Mock) ---------- */

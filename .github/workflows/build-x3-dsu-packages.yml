@@ -42,7 +42,7 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends \
             autoconf automake build-essential clang curl gcc g++ git libtool \
             liblz4-dev libselinux1-dev lz4 openssl pkg-config python3 python3-pip \
-            python3-pytest qemu-user-static android-sdk-libsparse-utils uuid-dev zip zlib1g-dev
+            python3-pytest qemu-user-static secilc android-sdk-libsparse-utils uuid-dev zip zlib1g-dev
           python3 -m pip install --break-system-packages -q gdown
 
       - name: Run Linux host BT/OAF/RFCOMM, recorder & eSIM radio bridge unit tests
@@ -191,7 +191,7 @@ jobs:
           arm/include/generated-headers/system/libhidl/
           EOF
           git -C /tmp/vndk30 fetch --depth=1 --filter=blob:none origin "$VNDK_SHA" || \
-            git -C /tmp/vndk30 fetch --depth=1 origin "$VNDK_SHA"
+            git -C /tmp/vndk30 fetch --depth=1 --filter=blob:none origin "$VNDK_SHA"
           git -C /tmp/vndk30 checkout --detach FETCH_HEAD
 
           bash porting/oppo-watch-x2-cn/hal_bridges/radio_bridge/build_radio_bridge.sh \
@@ -230,6 +230,32 @@ jobs:
             --libbluetooth /tmp/x3_build/out_lib/libbluetooth.so \
             --radio-bridge /tmp/x3_build/out_bin/android.hardware.radio@1.4-service.bridge \
             --out-overlays-json /tmp/x3_build/overlays.json
+
+          # Compile-check our newly added GW_RADIO_BRIDGE_V1 CIL rules against real plat_sepolicy.cil via secilc
+          python3 - /tmp/x3_build/stage_files/202504.cil /tmp/x3_build/radio_block.cil <<'PY'
+          import re, sys
+          txt = open(sys.argv[1], "r", encoding="utf-8").read()
+          m = re.search(r"; BEGIN GW_RADIO_BRIDGE_V1.*?; END GW_RADIO_BRIDGE_V1", txt, re.DOTALL)
+          assert m, "Missing GW_RADIO_BRIDGE_V1 block in staged 202504.cil"
+          vendor_stubs = (
+              "(type rild)\n"
+              "(type hal_radio_service)\n"
+              "(roletype object_r hal_radio_service)\n"
+              "(typeattributeset domain (rild))\n"
+              "(typeattributeset service_manager_type (hal_radio_service))\n"
+          )
+          open(sys.argv[2], "w", encoding="utf-8").write(vendor_stubs + m.group(0) + "\n")
+          PY
+          secilc -m -M true -G -N -c 30 \
+            -o /tmp/x3_build/test_radio_sepolicy -f /dev/null \
+            /tmp/x3_build/mnt_sys/system/etc/selinux/plat_sepolicy.cil \
+            /tmp/x3_build/radio_block.cil
+          rm -f /tmp/x3_build/test_radio_sepolicy /tmp/x3_build/radio_block.cil
+          echo "[PASS] secilc compiled GW_RADIO_BRIDGE_V1 against real X3 A.318 plat_sepolicy.cil!"
+
+          # Verify sufficient free disk space (>= 3 GB) before EROFS repack
+          AVAIL_KB="$(df -Pk /tmp | awk 'NR==2 {print $4}')"
+          test "$AVAIL_KB" -ge 3145728 || { echo "[ERROR] Low disk space before EROFS repack: ${AVAIL_KB} KB" >&2; exit 1; }
 
           sudo env PATH="$PATH" python3 porting/common/repack_x3_from_base.py repack \
             --mount-dir /tmp/x3_build/mnt_sys \

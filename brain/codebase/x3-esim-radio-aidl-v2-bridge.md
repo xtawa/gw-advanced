@@ -4,7 +4,7 @@
 1. **HeyLPA APDU transport**: `com.heytap.wearable.lpa` (`HeyLPA.apk`) uses `TelephonyApduService` (`TelephonyManager.iccOpenLogicalChannel` / `iccTransmitApduLogicalChannel` / `iccCloseLogicalChannel` / `getEid`) via `com.android.phone` (`RILJ`) — zero OMAPI dependency.
 2. **SELinux enforcing denials (`permissive=0`)**:
    - `rild` (`u:r:rild:s0`) failed to add AIDL services (`status: -1`): `android.hardware.radio.{config,data,messaging,modem,network,sim,voice,sap}.*` fell back to `default_android_service` (not labeled in `plat_service_contexts`), and `vendor.samsung.hardware.radio.*` hit `hal_radio_service` `add` denial; `ISystemSuspend/default` hit `find` denial.
-   - `(type rild)` is declared only in `/vendor/etc/selinux/vendor_sepolicy.cil` (not in `plat_sepolicy.cil`), whereas `hal_radio_service`, `hal_telephony_hwservice`, `hidl_base_hwservice`, `system_suspend_control_service`, `radio`, `servicemanager`, and `hwservicemanager` live in `plat_sepolicy.cil` / `mapping/202504.cil`.
+   - `(type rild)` is declared only in `/vendor/etc/selinux/vendor_sepolicy.cil:1798` and `(type hal_radio_service)` only in `/vendor/etc/selinux/plat_pub_versioned.cil:4622` (neither is in `plat_sepolicy.cil`; `mapping/202504.cil` bridges `hal_radio_service` via `roletype`/`typeattributeset`), whereas `hal_telephony_hwservice`, `hidl_base_hwservice`, `system_suspend_control_service`, `radio`, `servicemanager`, and `hwservicemanager` are declared in `plat_sepolicy.cil`.
    - Android 11 `init` checks `/system/etc/selinux/plat_sepolicy_and_mapping.sha256` = `sha256(plat_sepolicy.cil + mapping/202504.cil)`.
 3. **HAL ABI gap**:
    - SM-L705F `/vendor/etc/vintf/manifest/vendor.samsung.hardware.radio_manifest_1_34.xml` exports only **AIDL Radio V2** (`IRadioConfig/default`, `IRadioSim/slot1`, `IRadioModem/slot1`, `IRadioNetwork/slot1`, `IRadioData/slot1`, `IRadioVoice/slot1`, `IRadioMessaging/slot1`, `ISap/slot1`).
@@ -18,7 +18,8 @@
   - AOSP VNDK30 `hidl/HidlSupport.h:951` has an unqualified `toString(SIZE1)` inside `namespace android::hardware::details` shadowed by `details::toString(const_accessor)` in Clang 18+; keep the `android::hardware::details::toString(size_t)` shim before HIDL includes.
   - All `AIBinder_Class_define` calls must be function-local `static AIBinder_Class*` (enforced by `test_aidl_binder_class_lifecycle_and_safety_invariants`).
 - **Wire & lifecycle invariants**:
+  - `build_radio_bridge.sh` uses bash here-strings (`grep -q ... <<< "$ELF_SYMS"`) under `set -o pipefail` to avoid SIGPIPE (exit 141) on large symbol dumps.
   - `ParcelableReader` enforces nested `parentEnd` bounds without `AParcel_getDataSize()`.
   - `portIndexToHalPortId` applies AOSP `PortUtils` MEP-A1/A2 (`+1`) vs NONE/MEP-B (`+0`).
-  - `sendAidlAck` is bound to `cookie->vendorGen` and emitted after `expectedResponseTx()` validation and exact-once `tracker_.take()`.
-  - `OrphanOpenTracker` closes late-arriving successful `iccOpenLogicalChannel` opens on the same SIM vendor generation so eUICC logical channels do not leak.
+  - `tryConnectDomain` validates `Connecting` ownership + `AIBinder_isAlive` under `ep.lock` before publishing `Ready` (preventing death-during-registration resurrection), holds `connectingRemote` so `sendAidlAck` works during `Connecting`, and `CoreLifetime` drains in-flight binder/death callbacks before teardown.
+  - `RequestTracker::takeExpired(now, &orphanOpens_)` atomically transfers timed-out `iccOpenLogicalChannel` requests to `OrphanOpenTracker` so late opens (and malformed SELECT responses after a valid channel ID) are closed on the same SIM generation without leaking UICC channels.

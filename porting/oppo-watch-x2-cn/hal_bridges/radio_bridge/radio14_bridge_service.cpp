@@ -37,6 +37,7 @@ inline std::string toString(size_t v) { return std::to_string(v); }
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -442,8 +443,46 @@ enum class EndpointState : uint8_t {
     Ready = 2,
 };
 
+struct CoreLifetime {
+    std::mutex lock;
+    std::condition_variable cv;
+    bool alive = true;
+    uint32_t inFlight = 0;
+
+    bool tryEnter() {
+        std::lock_guard<std::mutex> g(lock);
+        if (!alive) return false;
+        ++inFlight;
+        return true;
+    }
+
+    void leave() {
+        std::lock_guard<std::mutex> g(lock);
+        if (inFlight > 0) --inFlight;
+        if (!alive && inFlight == 0) cv.notify_all();
+    }
+
+    void shutdownAndDrain() {
+        std::unique_lock<std::mutex> g(lock);
+        alive = false;
+        cv.wait(g, [this]() { return inFlight == 0; });
+    }
+};
+
+struct CoreScopeGuard {
+    std::shared_ptr<CoreLifetime> life;
+    bool entered = false;
+
+    explicit CoreScopeGuard(const std::shared_ptr<CoreLifetime>& l) : life(l) {
+        if (life) entered = life->tryEnter();
+    }
+    ~CoreScopeGuard() {
+        if (entered && life) life->leave();
+    }
+};
+
 struct EndpointCookie {
-    std::shared_ptr<std::atomic<bool>> coreAlive;
+    std::shared_ptr<CoreLifetime> coreLife;
     RadioBridgeCore* core = nullptr;
     RadioDomain domain = RadioDomain::Sim;
     uint64_t vendorGen = 0;
@@ -470,6 +509,7 @@ struct DomainEndpoint {
     std::mutex lock;
     EndpointState state = EndpointState::Disconnected;
     AIBinder* remote = nullptr;
+    AIBinder* connectingRemote = nullptr;
     AIBinder* respBinder = nullptr;
     AIBinder* indBinder = nullptr;
     uint64_t vendorGen = 0;
@@ -482,7 +522,7 @@ struct DomainEndpoint {
 
 class RadioBridgeCore {
 public:
-    RadioBridgeCore() : coreAlive_(std::make_shared<std::atomic<bool>>(true)) {
+    RadioBridgeCore() : coreLife_(std::make_shared<CoreLifetime>()) {
         initDomainMeta<RadioDomain::Config>(V2::kInstConfig, V2::kDescConfigReq, V2::kDescConfigResp,
                        V2::kDescConfigInd, V2::kHashConfig, V2::ConfigReq::k_setResponseFunctions, 0, 0);
         initDomainMeta<RadioDomain::Sim>(V2::kInstSim, V2::kDescSimReq, V2::kDescSimResp,
@@ -507,11 +547,12 @@ public:
 
     ~RadioBridgeCore() {
         stopMonitor();
-        coreAlive_->store(false);
+        coreLife_->shutdownAndDrain();
         for (size_t i = 0; i < static_cast<size_t>(RadioDomain::Count); ++i) {
             auto& ep = endpoints_[i];
             std::lock_guard<std::mutex> cg(ep.connectLock);
             AIBinder* rem = nullptr;
+            AIBinder* connRem = nullptr;
             AIBinder* respB = nullptr;
             AIBinder* indB = nullptr;
             std::shared_ptr<EndpointCookie> dc;
@@ -520,6 +561,7 @@ public:
                 ep.state = EndpointState::Disconnected;
                 ep.connectingGen = 0;
                 rem = ep.remote; ep.remote = nullptr;
+                connRem = ep.connectingRemote; ep.connectingRemote = nullptr;
                 respB = ep.respBinder; ep.respBinder = nullptr;
                 indB = ep.indBinder; ep.indBinder = nullptr;
                 dc = ep.activeDeathCookie;
@@ -528,8 +570,12 @@ public:
             if (rem && ep.deathRecipient && dc) {
                 (void)AIBinder_unlinkToDeath(rem, ep.deathRecipient, dc.get());
             }
+            if (connRem && ep.deathRecipient && dc) {
+                (void)AIBinder_unlinkToDeath(connRem, ep.deathRecipient, dc.get());
+            }
             if (respB) AIBinder_decStrong(respB);
             if (indB) AIBinder_decStrong(indB);
+            if (connRem) AIBinder_decStrong(connRem);
             if (rem) AIBinder_decStrong(rem);
             if (ep.deathRecipient) {
                 AIBinder_DeathRecipient_delete(ep.deathRecipient);
@@ -606,8 +652,6 @@ public:
                         replayRadioState = true;
                         stateVal = cachedRadioState_;
                     }
-                    /* If Modem AIDL is already READY, always deliver rilConnected so RILJ boots cleanly. */
-                    replayConnected = true;
                 }
             }
             if (replayConnected) {
@@ -680,11 +724,13 @@ public:
         AIBinder* rem = nullptr;
         {
             std::lock_guard<std::mutex> g(ep.lock);
-            const bool genMatches =
-                (ep.state == EndpointState::Ready && ep.vendorGen == expectedGen) ||
-                (ep.state == EndpointState::Connecting && ep.connectingGen == expectedGen);
-            if (genMatches && ep.remote) {
+            if (ep.state == EndpointState::Ready && ep.vendorGen == expectedGen && ep.remote) {
                 rem = ep.remote;
+                AIBinder_incStrong(rem);
+            } else if (ep.state == EndpointState::Connecting &&
+                       ep.connectingGen == expectedGen &&
+                       ep.connectingRemote) {
+                rem = ep.connectingRemote;
                 AIBinder_incStrong(rem);
             }
         }
@@ -790,7 +836,7 @@ public:
         const RequestKind kind = req.kind;
         if (domain == RadioDomain::Config) {
             auto cbs = getConfigCallbacks();
-            if (req.clientGeneration != 0 && cbs.generation != req.clientGeneration) return;
+            if (req.clientGeneration == 0 || cbs.generation != req.clientGeneration) return;
             auto info = makeErrorInfo(fwSerial, err);
             switch (kind) {
                 case RequestKind::CfgGetSimSlotsStatus:
@@ -831,7 +877,7 @@ public:
 
         auto cbs = getRadioCallbacks();
         if (!cbs.resp10) return;
-        if (req.clientGeneration != 0 && cbs.generation != req.clientGeneration) return;
+        if (req.clientGeneration == 0 || cbs.generation != req.clientGeneration) return;
         auto info = makeErrorInfo(fwSerial, err);
         switch (kind) {
             case RequestKind::SimGetIccCardStatus:
@@ -1251,7 +1297,19 @@ public:
 
         PendingRequest req{};
         if (!tracker_.take(ep->domain, winfo.serial, cookie->vendorGen, &req)) {
-            return STATUS_OK; /* Raced with timeout/death; do not emit duplicate ACK */
+            if (responseNeedsAidlAck(winfo.type)) {
+                sendAidlAck(ep->domain, cookie->vendorGen);
+            }
+            /* Raced with timeout: if takeExpired moved this open to orphanOpens_, close leaked channel. */
+            if (ep->domain == RadioDomain::Sim &&
+                code == V2::SimResp::k_iccOpenLogicalChannelResponse &&
+                orphanOpens_.consume(cookie->vendorGen, winfo.serial)) {
+                int32_t chan = -1;
+                if (winfo.error == kErrNone && AParcel_readInt32(in, &chan) == STATUS_OK && chan > 0) {
+                    closeOrphanLogicalChannel(cookie->vendorGen, chan);
+                }
+            }
+            return STATUS_OK;
         }
 
         /* P1-05: Send generation-bound ACK only after validating expected tx & claiming exact-once ownership. */
@@ -1559,6 +1617,7 @@ public:
         auto* ep = &endpoints_[static_cast<size_t>(cookie->domain)];
         const uint64_t deadGen = cookie->vendorGen;
         AIBinder* oldRemote = nullptr;
+        AIBinder* oldConnecting = nullptr;
         AIBinder* oldResp = nullptr;
         AIBinder* oldInd = nullptr;
         {
@@ -1572,6 +1631,7 @@ public:
             ep->backoffMs = 500;
             ep->nextRetryMs = steadyNowMs();
             oldRemote = ep->remote; ep->remote = nullptr;
+            oldConnecting = ep->connectingRemote; ep->connectingRemote = nullptr;
             oldResp = ep->respBinder; ep->respBinder = nullptr;
             oldInd = ep->indBinder; ep->indBinder = nullptr;
             if (ep->activeDeathCookie) {
@@ -1585,6 +1645,7 @@ public:
         ALOGW("AIDL endpoint died: %s (gen=%llu)", ep->instanceName, static_cast<unsigned long long>(deadGen));
         if (oldResp) AIBinder_decStrong(oldResp);
         if (oldInd) AIBinder_decStrong(oldInd);
+        if (oldConnecting) AIBinder_decStrong(oldConnecting);
         if (oldRemote) AIBinder_decStrong(oldRemote);
 
         if (ep->domain == RadioDomain::Config) {
@@ -1620,13 +1681,17 @@ private:
 
     static binder_status_t onRespTransact(AIBinder* b, transaction_code_t code, const AParcel* in, AParcel* out) {
         auto* ck = static_cast<EndpointCookie*>(AIBinder_getUserData(b));
-        if (!ck || !ck->core || !ck->coreAlive || !ck->coreAlive->load()) return STATUS_UNEXPECTED_NULL;
+        if (!ck || !ck->core || !ck->coreLife) return STATUS_UNEXPECTED_NULL;
+        CoreScopeGuard guard(ck->coreLife);
+        if (!guard.entered) return STATUS_UNEXPECTED_NULL;
         return ck->core->handleResponse(ck, code, in, out);
     }
 
     static binder_status_t onIndTransact(AIBinder* b, transaction_code_t code, const AParcel* in, AParcel* out) {
         auto* ck = static_cast<EndpointCookie*>(AIBinder_getUserData(b));
-        if (!ck || !ck->core || !ck->coreAlive || !ck->coreAlive->load()) return STATUS_UNEXPECTED_NULL;
+        if (!ck || !ck->core || !ck->coreLife) return STATUS_UNEXPECTED_NULL;
+        CoreScopeGuard guard(ck->coreLife);
+        if (!guard.entered) return STATUS_UNEXPECTED_NULL;
         return ck->core->handleIndication(ck, code, in, out);
     }
 
@@ -1636,7 +1701,9 @@ private:
 
     static void onDeathCb(void* cookie) {
         auto* ck = static_cast<EndpointCookie*>(cookie);
-        if (!ck || !ck->core || !ck->coreAlive || !ck->coreAlive->load()) return;
+        if (!ck || !ck->core || !ck->coreLife) return;
+        CoreScopeGuard guard(ck->coreLife);
+        if (!guard.entered) return;
         ck->core->onBinderDied(ck);
     }
 
@@ -1711,9 +1778,9 @@ private:
 
         const uint64_t newGen = nextVendorGen_.fetch_add(1);
         auto deathCookie = std::make_shared<EndpointCookie>(
-            EndpointCookie{coreAlive_, this, ep.domain, newGen});
-        auto* respCookie = new EndpointCookie{coreAlive_, this, ep.domain, newGen};
-        auto* indCookie = new EndpointCookie{coreAlive_, this, ep.domain, newGen};
+            EndpointCookie{coreLife_, this, ep.domain, newGen});
+        auto* respCookie = new EndpointCookie{coreLife_, this, ep.domain, newGen};
+        auto* indCookie = new EndpointCookie{coreLife_, this, ep.domain, newGen};
 
         AIBinder* respB = AIBinder_new(ep.respClass, respCookie);
         if (!respB) {
@@ -1743,12 +1810,14 @@ private:
             return;
         }
 
-        /* Mark Connecting so immediate callbacks from setResponseFunctions are accepted for newGen,
+        /* Mark Connecting so immediate callbacks & ACKs from setResponseFunctions work for newGen,
          * while acquireRemote() keeps returning nullptr until Ready. */
+        AIBinder_incStrong(b);
         {
             std::lock_guard<std::mutex> g(ep.lock);
             ep.state = EndpointState::Connecting;
             ep.connectingGen = newGen;
+            ep.connectingRemote = b;
             ep.activeDeathCookie = deathCookie;
         }
 
@@ -1767,39 +1836,79 @@ private:
         if (rc != STATUS_OK) {
             ALOGE("setResponseFunctions failed on %s (rc=%d); rolling back to Disconnected", ep.instanceName, rc);
             (void)AIBinder_unlinkToDeath(b, ep.deathRecipient, deathCookie.get());
+            AIBinder* oldConn = nullptr;
             {
                 std::lock_guard<std::mutex> g(ep.lock);
-                ep.state = EndpointState::Disconnected;
-                ep.connectingGen = 0;
-                if (ep.activeDeathCookie == deathCookie) {
+                if (ep.connectingGen == newGen && ep.activeDeathCookie == deathCookie) {
+                    ep.state = EndpointState::Disconnected;
+                    ep.connectingGen = 0;
+                    oldConn = ep.connectingRemote; ep.connectingRemote = nullptr;
                     ep.retiredDeathCookies.push_back(deathCookie);
+                    if (ep.retiredDeathCookies.size() > 32) {
+                        ep.retiredDeathCookies.erase(ep.retiredDeathCookies.begin());
+                    }
                     ep.activeDeathCookie.reset();
                 }
                 ep.nextRetryMs = steadyNowMs() + ep.backoffMs;
                 ep.backoffMs = std::min<int64_t>(ep.backoffMs * 2, 5000);
             }
+            if (oldConn) AIBinder_decStrong(oldConn);
             AIBinder_decStrong(respB);
             AIBinder_decStrong(indB);
             AIBinder_decStrong(b);
             return;
         }
 
+        /* P0: Validate Connecting ownership and binder liveness under ep.lock before publishing Ready
+         * so a concurrent onBinderDied() during setResponseFunctions can never resurrect a dead endpoint. */
+        bool publishOk = false;
+        AIBinder* oldConn = nullptr;
         AIBinder* prevRemote = nullptr;
         AIBinder* prevResp = nullptr;
         AIBinder* prevInd = nullptr;
         {
             std::lock_guard<std::mutex> g(ep.lock);
-            prevRemote = ep.remote;
-            prevResp = ep.respBinder;
-            prevInd = ep.indBinder;
-            ep.remote = b;
-            ep.respBinder = respB;
-            ep.indBinder = indB;
-            ep.vendorGen = newGen;
-            ep.connectingGen = 0;
-            ep.state = EndpointState::Ready;
-            ep.backoffMs = 500;
-            ep.nextRetryMs = 0;
+            if (ep.state == EndpointState::Connecting &&
+                ep.connectingGen == newGen &&
+                ep.activeDeathCookie == deathCookie &&
+                AIBinder_isAlive(b)) {
+                publishOk = true;
+                oldConn = ep.connectingRemote; ep.connectingRemote = nullptr;
+                prevRemote = ep.remote;
+                prevResp = ep.respBinder;
+                prevInd = ep.indBinder;
+                ep.remote = b;
+                ep.respBinder = respB;
+                ep.indBinder = indB;
+                ep.vendorGen = newGen;
+                ep.connectingGen = 0;
+                ep.state = EndpointState::Ready;
+                ep.backoffMs = 500;
+                ep.nextRetryMs = 0;
+            } else {
+                if (ep.connectingGen == newGen && ep.activeDeathCookie == deathCookie) {
+                    ep.state = EndpointState::Disconnected;
+                    ep.connectingGen = 0;
+                    oldConn = ep.connectingRemote; ep.connectingRemote = nullptr;
+                    ep.retiredDeathCookies.push_back(deathCookie);
+                    if (ep.retiredDeathCookies.size() > 32) {
+                        ep.retiredDeathCookies.erase(ep.retiredDeathCookies.begin());
+                    }
+                    ep.activeDeathCookie.reset();
+                }
+                ep.nextRetryMs = steadyNowMs() + ep.backoffMs;
+                ep.backoffMs = std::min<int64_t>(ep.backoffMs * 2, 5000);
+            }
+        }
+        if (oldConn) AIBinder_decStrong(oldConn);
+        if (!publishOk) {
+            ALOGW("Endpoint %s lost ownership or died during setResponseFunctions (gen=%llu); aborting publish",
+                  ep.instanceName, static_cast<unsigned long long>(newGen));
+            (void)AIBinder_unlinkToDeath(b, ep.deathRecipient, deathCookie.get());
+            AIBinder_decStrong(respB);
+            AIBinder_decStrong(indB);
+            AIBinder_decStrong(b);
+            return;
         }
         if (prevResp) AIBinder_decStrong(prevResp);
         if (prevInd) AIBinder_decStrong(prevInd);
@@ -1807,24 +1916,6 @@ private:
 
         ALOGI("Connected & registered V2 callbacks on %s (gen=%llu)",
               ep.instanceName, static_cast<unsigned long long>(newGen));
-
-        if (ep.domain == RadioDomain::Modem) {
-            bool alreadySaw = false;
-            {
-                std::lock_guard<std::mutex> g(stateLock_);
-                alreadySaw = sawRilConnected_ && (rilConnectedGen_ == newGen);
-                if (!alreadySaw) {
-                    sawRilConnected_ = true;
-                    rilConnectedGen_ = newGen;
-                }
-            }
-            if (!alreadySaw) {
-                auto cbs = getRadioCallbacks();
-                if (cbs.ind10) {
-                    (void)cbs.ind10->rilConnected(R10::RadioIndicationType::UNSOLICITED).isOk();
-                }
-            }
-        }
     }
 
     void monitorLoop() {
@@ -1833,14 +1924,11 @@ private:
                 tryConnectDomain(endpoints_[i], false);
             }
             const int64_t now = steadyNowMs();
-            auto expired = tracker_.takeExpired(now);
+            auto expired = tracker_.takeExpired(now, &orphanOpens_);
             for (const auto& req : expired) {
                 ALOGW("Request timed out (domain=%u fwSerial=%d kind=%u)",
                       static_cast<unsigned>(req.domain), req.frameworkSerial,
                       static_cast<unsigned>(req.kind));
-                if (req.kind == RequestKind::SimIccOpenLogicalChannel) {
-                    orphanOpens_.record(req.vendorGeneration, req.vendorSerial, now);
-                }
                 completeWithError(req, R10::RadioError::RADIO_NOT_AVAILABLE);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -1941,7 +2029,12 @@ private:
             int32_t chan = -1;
             std::vector<uint8_t> selResp;
             if (AParcel_readInt32(in, &chan) != STATUS_OK) return STATUS_BAD_VALUE;
-            if (parcel::readByteVec(in, &selResp) != STATUS_OK) return STATUS_BAD_VALUE;
+            if (parcel::readByteVec(in, &selResp) != STATUS_OK) {
+                if (hinfo.error == R10::RadioError::NONE && chan > 0) {
+                    closeOrphanLogicalChannel(req.vendorGeneration, chan);
+                }
+                return STATUS_BAD_VALUE;
+            }
             hidl_vec<int8_t> hsel(selResp.size());
             for (size_t i = 0; i < selResp.size(); ++i) {
                 hsel[i] = static_cast<int8_t>(selResp[i]);
@@ -2246,15 +2339,15 @@ private:
         } else if (code == V2::VoiceResp::k_getLastCallFailCauseResponse) {
             parcel::ParcelableReader r;
             R10::LastCallFailCauseInfo fci{};
-            if (r.begin(in, true) == STATUS_OK && r.present) {
-                int32_t cause = 0;
-                std::string vc;
-                if (r.hasMore()) (void)AParcel_readInt32(in, &cause);
-                if (r.hasMore()) (void)parcel::readString(in, &vc);
-                (void)r.finish();
-                fci.causeCode = static_cast<R10::LastCallFailCause>(cause);
-                fci.vendorCause = vc;
-            }
+            binder_status_t rc = r.begin(in, true);
+            if (rc != STATUS_OK || !r.present) return STATUS_BAD_VALUE;
+            int32_t cause = 0;
+            std::string vc;
+            if (r.hasMore() && AParcel_readInt32(in, &cause) != STATUS_OK) return STATUS_BAD_VALUE;
+            if (r.hasMore() && parcel::readString(in, &vc) != STATUS_OK) return STATUS_BAD_VALUE;
+            if (r.finish() != STATUS_OK) return STATUS_BAD_VALUE;
+            fci.causeCode = static_cast<R10::LastCallFailCause>(cause);
+            fci.vendorCause = vc;
             (void)cbs.resp10->getLastCallFailCauseResponse(hinfo, fci).isOk();
         } else if (code == V2::VoiceResp::k_getMuteResponse) {
             bool en = false;
@@ -2303,7 +2396,7 @@ private:
         return STATUS_OK;
     }
 
-    std::shared_ptr<std::atomic<bool>> coreAlive_;
+    std::shared_ptr<CoreLifetime> coreLife_;
     std::atomic<uint64_t> nextVendorGen_{1};
     std::atomic<int32_t> nextInternalSerial_{0x70000001};
     DomainEndpoint endpoints_[static_cast<size_t>(RadioDomain::Count)];

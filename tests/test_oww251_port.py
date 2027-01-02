@@ -9443,6 +9443,7 @@ def test_x3_v055_esim_radio_bridge(tmp_path):
         "liblog/include_vndk",
         "libsystem/include",
         "android.hidl.safe_union@1.0.so",
+        '<<< "$ELF_SYMS"',
     ):
         assert req in build_sh, f"Missing {req!r} in build_radio_bridge.sh"
 
@@ -9452,6 +9453,7 @@ def test_x3_v055_esim_radio_bridge(tmp_path):
         "build_radio_bridge.sh",
         "stage_radio_bridge.py",
         "plat_sepolicy_and_mapping.sha256",
+        "secilc",
         "test_x3_v055_esim_radio_bridge",
     ):
         assert req in wf_yml, f"Missing {req!r} in build-x3-dsu-packages.yml"
@@ -9546,14 +9548,23 @@ def test_x3_v055_esim_radio_bridge(tmp_path):
     )
     parsed_types = sel_mod.extract_cil_declared_types(synth_plat_cil)
     assert isinstance(parsed_types, set) and "rild" in parsed_types and "hal_radio_service" in parsed_types
-    # Comments mentioning required types must NEVER satisfy type discovery
+    # Comments AND declaration-free typeattributeset references must NEVER satisfy type discovery
     comment_only_cil = "; (type rild) (type radio) (type hal_radio_service) (type hal_telephony_hwservice)\n"
     assert not sel_mod.extract_cil_declared_types(comment_only_cil)
-    try:
-        sel_mod.patch_existing_radio_mapping(comment_only_cil, plat_cil=comment_only_cil, require_all=True)
-        raise AssertionError("Comment-only CIL must fail require_all=True")
-    except ValueError:
-        pass
+    ref_only_cil = (
+        "(typeattributeset domain (rild radio))\n"
+        "(typeattributeset service_manager_type (hal_radio_service))\n"
+        "(typeattributeset hwservice_manager_type (hal_telephony_hwservice hidl_base_hwservice))\n"
+    )
+    assert not sel_mod.extract_cil_declared_types(ref_only_cil), (
+        "typeattributeset references must NEVER be accepted as type declarations"
+    )
+    for bad_cil in (comment_only_cil, ref_only_cil):
+        try:
+            sel_mod.patch_existing_radio_mapping(bad_cil, plat_cil=bad_cil, require_all=True)
+            raise AssertionError("Declaration-free CIL must fail require_all=True")
+        except ValueError:
+            pass
 
     radio_cil_lines = sel_mod.generate_radio_bridge_cil(parsed_types, require_all=True)
     radio_cil_text = "\n".join(radio_cil_lines)
@@ -9568,7 +9579,13 @@ def test_x3_v055_esim_radio_bridge(tmp_path):
     assert "typepermissive" not in radio_cil_text, "gw_radio_bridge and rild MUST stay enforcing"
     assert "default_android_service" not in radio_cil_text, "Must never grant default_android_service"
 
-    base_map = "; existing 202504 mapping\n(typeattributeset init_30_0 (init))\n"
+    base_map = (
+        "; existing 202504 mapping\n"
+        "(roletype object_r hal_radio_service)\n"
+        "(typeattributeset service_manager_type (hal_radio_service))\n"
+        "(typeattributeset hal_radio_service_202504 (hal_radio_service))\n"
+        "(typeattributeset init_30_0 (init))\n"
+    )
     m1 = sel_mod.patch_existing_radio_mapping(base_map, synth_plat_cil, require_all=True)
     m2 = sel_mod.patch_existing_radio_mapping(m1, synth_plat_cil, require_all=True)
     assert m1 == m2, "patch_existing_radio_mapping must be strictly idempotent"
@@ -9586,8 +9603,13 @@ def test_x3_v055_esim_radio_bridge(tmp_path):
 
     mnt = tmp_path / "mnt_sys"
     (mnt / "system" / "etc" / "selinux" / "mapping").mkdir(parents=True)
-    # Mirror real SM-L705F system.img layout: `(type rild)` lives in vendor_sepolicy.cil, NOT plat_sepolicy.cil!
-    plat_only_cil = "\n".join(line for line in synth_plat_cil.splitlines() if "(type rild)" not in line)
+    # Mirror real SM-L705F system.img layout: `(type rild)` lives in vendor_sepolicy.cil AND
+    # `(type hal_radio_service)` lives in plat_pub_versioned.cil — NEITHER is in plat_sepolicy.cil!
+    plat_only_cil = "\n".join(
+        line
+        for line in synth_plat_cil.splitlines()
+        if "(type rild)" not in line and "(type hal_radio_service)" not in line
+    )
     (mnt / "system" / "etc" / "selinux" / "plat_sepolicy.cil").write_text(plat_only_cil, encoding="utf-8")
     (mnt / "system" / "etc" / "selinux" / "mapping" / "202504.cil").write_text(base_map, encoding="utf-8")
     (mnt / "system" / "etc" / "selinux" / "plat_service_contexts").write_text(base_sc, encoding="utf-8")
@@ -9604,6 +9626,22 @@ def test_x3_v055_esim_radio_bridge(tmp_path):
         libbluetooth_so=fake_bt,
         radio_bridge_bin=fake_radio,
     )
+    # Reject a non-SM-L705F base mapping lacking hal_radio_service bridging when vendor_cil is omitted
+    (mnt / "system" / "etc" / "selinux" / "mapping" / "202504.cil").write_text(
+        "; unrelated mapping\n(typeattributeset init_30_0 (init))\n", encoding="utf-8"
+    )
+    try:
+        st_mod.stage_overlays(
+            repo_root=repo_root,
+            mnt_sys=mnt,
+            stage_dir=tmp_path / "staged_bad",
+            libbluetooth_so=fake_bt,
+            radio_bridge_bin=fake_radio,
+        )
+        raise AssertionError("stage_overlays must reject base 202504.cil missing hal_radio_service bridging")
+    except ValueError:
+        pass
+    (mnt / "system" / "etc" / "selinux" / "mapping" / "202504.cil").write_text(base_map, encoding="utf-8")
     assert len(overlays) == 10
     ov_by_path = {o["path"]: o for o in overlays}
     assert set(ov_by_path.keys()) == {
@@ -10253,6 +10291,35 @@ int main() {
         WireCdmaSignalInfoRecord rec{};
         assert(parcel::readCdmaSignalInfoRecord(&pr, &rec) == STATUS_OK);
         assert(rec.isPresent && rec.signalType == 2 && rec.alertPitch == 1 && rec.signal == 3);
+    }
+
+    /* 16. Atomic RequestTracker::takeExpired -> OrphanOpenTracker transfer & MEP-A1/A2 port offset */
+    {
+        RequestTracker rt;
+        OrphanOpenTracker ot;
+        int32_t openSer = 0, cardSer = 0;
+        assert(rt.insert(RadioDomain::Sim, 501, RequestKind::SimIccOpenLogicalChannel, 1, 7, 1000, 500, &openSer));
+        assert(rt.insert(RadioDomain::Sim, 502, RequestKind::SimGetIccCardStatus, 1, 7, 1000, 500, &cardSer));
+        auto exp = rt.takeExpired(1600, &ot);
+        assert(exp.size() == 2 && rt.size() == 0);
+        assert(ot.size() == 1);
+        assert(ot.consume(7, openSer));
+        assert(!ot.consume(7, cardSer));
+
+        assert(portIndexToHalPortId(0, 0) == 0); /* NONE */
+        assert(portIndexToHalPortId(1, 0) == 1); /* MEP_A1: 1-based */
+        assert(portIndexToHalPortId(2, 1) == 2); /* MEP_A2: 1-based */
+        assert(portIndexToHalPortId(3, 0) == 0); /* MEP_B: 0-based */
+
+        WireSimSlotStatus mepA1{};
+        mepA1.cardState = 1;
+        mepA1.supportedMepMode = 1; /* MEP_A1 */
+        mepA1.portInfo.push_back(WireSimPortInfo{"898600", 0, true});
+        ResolvedSlotView rvA1 = flattenSimSlotStatus(mepA1);
+        assert(rvA1.activePortId == 1);
+        std::vector<WireSlotPortMapping> mapsA1;
+        assert(buildSlotPortMappings({0}, {mepA1}, &mapsA1));
+        assert(mapsA1.size() == 1 && mapsA1[0].physicalSlotId == 0 && mapsA1[0].portId == 1);
     }
 
     std::puts("PASS_V055_ESIM_RADIO_BRIDGE");
