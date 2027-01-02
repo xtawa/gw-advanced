@@ -292,5 +292,43 @@ Live `SM-L705F` `v0.1.6` verification + companion phone Mi Fitness `3.62.0` logs
   su -c "sh /sdcard/lingxi_patch_v017/apply_patch.sh"
   ```
 
+## v0.1.8 · Native 320 dpi UI/Blur/Keymap/SmartBrief Fixes, 1 Hz CPC Power Fix, SPP Worker & Phase 1 Low-Power `HealthSensorBridge`
+
+Live `SM-L705F` `v0.1.7` testing achieved **HyperOS 4.0 desktop entry**! Companion `Transfer.device.log` confirmed that `v0.1.7` resolved `code=1005 / getBindInfo apiCode: -3` completely: Attempt 2 completed all 4 local bind stages (`GET_BIND_INFO seq=0`, `APP_VERIFY seq=1`, `CONFIRM seq=2`, `BIND_RESULT_V2 seq=3`) in **141 ms** (`onBindSuccess()` -> watch entered desktop), while exposing a fast-reconnect race on Attempt 1 (`code=1012`), a phone-side `recordToServer` stall, and multiple UI/UX/power/MCU issues addressed in `v0.1.8` (zero-wipe dual-partition delta `system.img` + `system_ext.img`; `product.img` & `userdata_gsi` 100% preserved):
+
+1. **Background Blur & Native 320 dpi Density (`system.img` + SELinux)**:
+   - **Blur (`模糊背景失效`)**: Added `ro.surface_flinger.supports_background_blur=1` (`system/build.prop`) + `Settings.Secure["background_blur_enable"]=1` so SurfaceFlinger enables Mali-G68 SkiaGL blur instead of logging `Disabling blur effects, they are not supported`.
+   - **320 dpi Override (`2列控制中心` + `图标四边裁切` + `关于本机显示不全`)**: SM-L705F `vendor/build.prop` forced `ro.sf.lcd_density=340` (`sw226dp`, `2.125x`) instead of `lingxi`'s native `320 dpi` (`sw240dp`, `2.0x`), causing 3px overflow in `MiWearHome` Control Center (`FlexboxLayoutManager` wrapping 3 -> 2 columns), 6px overflow in 96px launcher grid cells (`48dp = 102px > 96px`), and horizontal/vertical clipping in `settings_device_info.xml`. Added **`qemu.sf.lcd_density=320`** (read first by SurfaceFlinger & `DisplayMetrics.getDeviceDensity()`) and **`ro.config.density_override=320`** (explicitly mapped to `exported_config_prop` in `plat_property_contexts` so `system_server` `WindowManagerService` can read it under Enforcing SELinux).
+2. **Hardware Key Swap (`上下键映射反了`) (`system.img`)**:
+   - Verified via `lingxi` `PressIndicator.smali` (`STEM_PRIMARY` at 59.1° top-right; `POWER` at 120.6° bottom-right): swapped `s2mpw05-power-keys.kl` (`key 116 STEM_PRIMARY WAKE`) and `gpio_keys.kl` (`key 580 POWER WAKE`). Added `getevent -p` capture to `display_sensor_input.txt` to confirm the middle Quick Button scancode on the next boot log.
+3. **SmartBrief (`没有简报`), Timezone, Auto-Brightness, Audio Defaults & Diagnostics (`system.img`)**:
+   - Added one-time zero-wipe migration (`/cache/hyperos_boot_logs/.v018_ux_migrated`) in `gw_hyperos_bootlog.sh` so existing `v0.1.7` users immediately receive SmartBrief (`key_smart_assistant_main_switch=1`, `key_smart_assistant_home_reminder_sw=1`, `key_important_tip_switch=1`, `mcu.persist.smart_assistant.first_launch=false`), `persist.sys.timezone=Asia/Shanghai` (fixing GMT 8h offset), STK31E15 auto-brightness (`screen_brightness_mode=1`, lowering blinding `240/255` initial brightness to `100`), MCU UX defaults (`ambient_tilt_to_wake=1`, `ambient_touch_to_wake=1`, `vibrate_on=1`, `time_12_24=24`, `mcu.persist.music_output_ap=1`), and fixed missing Samsung `ACH_*.ogg` audio defaults (`Sunrise.mp3` / `MiRemix.ogg`), without ever overwriting subsequent user changes.
+   - Captures `display_sensor_input.txt` (`wm density`, `dumpsys display`, `dumpsys sensorservice`, `getevent -p`) once post-boot.
+4. **SPP Worker Reliability, `SET_SYSTEM_TIME`, Real Battery & Encrypted `id=31` (`system_ext.img`)**:
+   - Spawns a dedicated `MiwearSppWorker` thread per accepted RFCOMM socket in `PairingBeaconHandler.runSppServerLoop()` (closing any stale socket cleanly) so HFP/bonding drops never block fast Mi Fitness reconnects.
+   - Separated `SET_SYSTEM_TIME (id=3)` from `GET_DEVICE_INFO (id=2)`: parses `SystemProtos$SystemTime` (`Date`, `Time`, `Timezone` IANA / zigzag `sint32` offset, `is12Hours`) and applies via `AlarmManager.setTimeZone()` / `setTime()`.
+   - Replaced hardcoded `85% / charging=2` in `DeviceStatus (id=1)` with live `BatteryManager` sticky `ACTION_BATTERY_CHANGED` telemetry, encrypted post-auth `COMPANION_CAPABILITY (id=31)` replies when `mSessionEncrypted == true`, and enabled `persist.sys.miwear.psn` runtime override in `McuSettingsStore`.
+5. **Power Optimization, SELinux Cleanup & Phase 1 Low-Power `HealthSensorBridge` (`system_ext.img` + SELinux)**:
+   - Patched `MediaOffloadService` in `patch_miwear_services.py` to bypass `CpcRemote.addRemoteCallback` + `nativeStart()` when `MiwearCPCBridge.isEnabled()`, eliminating `libcpc_extension_jni.xiaomi.so`'s infinite 1 Hz `/sys/class/rpmsg_ping_class/rpmsg-ping-ap` poll thread and `MediaOffloadNative ret=-22` errors with zero bootclasspath changes.
+   - Added `HealthSensorBridge.java` wired into `MiwearCPCBridge`: 60 s hardware-batched `TYPE_STEP_COUNTER (19)`, interrupt-driven `TYPE_LOW_LATENCY_OFFBODY_DETECT (34)`, strictly on-demand `TYPE_HEART_RATE (21)` (auto-stopped immediately on off-body, `ACTION_SCREEN_OFF`, or 45 s safety timeout -> `0 mW` idle optical PPG drain), one-shot `LPS28DFW` `TYPE_PRESSURE (6)` + persistent calibration on `/miwear/smallapps/barometer`, persistent `/miwear/fitness/*` (`FitnessCpcProto`) config store & `TO_MCU -> TO_AP` response synthesis, live battery/thermal telemetry on `/miwear/temperature` & `/miwear/battery_power/cpc`, and event-driven `ContentObserver` sync for `mcu.system.sleepmode <-> low_power`, `zen_mode <-> mcu.persist.disturb_*`, and `ambient_tilt_to_wake <-> mcu.persist.screen.wrist_tilt_enable`.
+   - Relabeled the remaining 4 `vendor_qcom_boot_prop` keys in `system_ext_property_contexts` (`persist.backup.ntpServer`, `persist.demo.hdmirotationlock`, `persist.usb.hvdcp.detect`, `ro.logdumpd.enabled`) to `exported_system_prop` (0 `vendor_qcom_boot_prop` entries left) and added `(allow hal_power_default sysfs_batteryinfo (dir (search)))` in `202504.cil` (Host + ARM32 `secilc -c 30` & `-c 33` PASS).
+
+| Artifact | Size | SHA-256 |
+|---|---:|---|
+| `v0.1.8 system.img` (target) | `1,029,402,624 B` (981.7 MiB) | `4c2b2d441798dab8fd8a08067857daa3dda992747006ceae90689505c1a84e11` |
+| `v0.1.8 system_ext.img` (target) | `63,094,784 B` (60.2 MiB) | `195a387ceac627ffa611fef8116ced6f75a229393580a9aea452a2f7cbb0b651` |
+| `v0.1 product.img` (unchanged) | `1,349,419,008 B` (1.26 GiB) | `5989d6f65e277223ab8560e11d9f1ed592306e2557c85d1f404a5a9ffeff67a1` |
+| `system_v017_to_v018.bdp` | `8,129,120 B` (7.75 MiB) | `d25ee7ff1bcb4a95af1bd81f528e095daf14f4d131ff2ec60383bbc258f5e3d6` (bit-exact verified under ARM32 `qemu-arm-static`) |
+| `system_ext_v017_to_v018.bdp` | `1,270,165 B` (1.21 MiB) | `524f1e245f72b0db2462d56c119e71bdb73d9e869ca12108ee23833de734226a` (bit-exact verified under ARM32 `qemu-arm-static`) |
+| **`lingxi_hyperos4_patch_v0.1.7_to_v0.1.8_sm-l705f.zip`** | **8.66 MiB** (`9,076,208 B`) | `6a6c2448e08bb3a7446228a2f2645482c8b2573f6f620bc6161689ea4663d893` |
+
+- **Google Drive**: https://drive.google.com/file/d/1VvySMh_c3bEYh7unzjnbMh-9-gtDXmaa/view (`gw-advanced/artifacts/flashable/lingxi_hyperos4_patch_v0.1.7_to_v0.1.8_sm-l705f.zip`)
+- **Upgrade on watch** (from stock One UI Watch after `v0.1.7`, zero-wipe — preserves `product_gsi` & `userdata_gsi`):
+  ```sh
+  # Extract to /sdcard/lingxi_patch_v018/, then run:
+  su -c "sh /sdcard/lingxi_patch_v018/apply_patch.sh"
+  ```
+
+
 
 

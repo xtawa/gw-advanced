@@ -83,6 +83,12 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
         self.assertEqual(sk["service.adb.tcp.port"], "5555")
         self.assertEqual(sk["ro.mi.os.version.name"], "OS4.0")
         self.assertEqual(sk["ro.boot.boardid"], "11")
+        self.assertEqual(sk["ro.surface_flinger.supports_background_blur"], "1")
+        self.assertEqual(sk["qemu.sf.lcd_density"], "320")
+        self.assertEqual(sk["ro.config.density_override"], "320")
+        self.assertEqual(sk["persist.sys.timezone"], "Asia/Shanghai")
+        self.assertEqual(sk["ro.config.alarm_alert"], "Sunrise.mp3")
+        self.assertEqual(sk["ro.config.ringtone"], "MiRemix.ogg")
 
         # 4. LLNDK & VINTF shims + SELinux 202504 + AOSP Fluoride BT APEX + SM-L705F overlays
         sys_files = {f["path"]: f for f in sys_cfg["add_files"]}
@@ -185,6 +191,12 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
 
     def test_overlay_files_and_shell_scripts(self) -> None:
         ov = LX_DIR / "overlay_files"
+        # Hardware keys match lingxi Watch 6 layout: top-right (116) -> STEM_PRIMARY, bottom-right (580) -> POWER
+        top_kl = (ov / "s2mpw05-power-keys.kl").read_text(encoding="utf-8")
+        bot_kl = (ov / "gpio_keys.kl").read_text(encoding="utf-8")
+        self.assertRegex(top_kl, r"(?m)^key\s+116\s+STEM_PRIMARY\s+WAKE$")
+        self.assertRegex(bot_kl, r"(?m)^key\s+580\s+POWER\s+WAKE$")
+
         # Audio policy XML parses cleanly and leaves Speaker ENABLED (not routed to SILENT_VOLUME_CURVE for MUSIC)
         ap_xml = (ov / "audio_policy_configuration_a2dp_offload_disabled.xml").read_text(encoding="utf-8")
         ap_root = ET.fromstring(ap_xml)
@@ -214,6 +226,9 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
         self.assertIn("bezel_enable,1", bl_txt)
         self.assertIn("lls_disabled", bl_txt)
         self.assertIn("ntp.aliyun.com", bl_txt)
+        self.assertIn("key_smart_assistant_main_switch", bl_txt)
+        self.assertIn("background_blur_enable", bl_txt)
+        self.assertIn("display_sensor_input.txt", bl_txt)
         self.assertIn("lshal_latest.txt", bl_txt)
         self.assertIn("dmesg_init.txt", bl_txt)
         self.assertIn("dmesg_tick2.txt", bl_txt)
@@ -224,6 +239,7 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
         bridge_java = (LX_DIR / "cpc_bridge" / "src" / "com" / "miwear" / "server" / "MiwearCPCBridge.java").read_text(encoding="utf-8")
         self.assertIn("void onMessageReceived(String channel, byte[] data)", cb_stub)
         self.assertIn("cb.onMessageReceived(channel, data);", bridge_java)
+        self.assertIn("mHealthBridge.handleBarometerCpc(payload);", bridge_java)
 
         # libbinder_ndk shim generator includes ARM32 EABI sched_setattr / sched_getattr
         gen_txt = (LX_DIR / "shims" / "gen_libbinder_ndk_shim.py").read_text(encoding="utf-8")
@@ -248,6 +264,7 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
             LX_DIR / "apply_patch_v015.sh",
             LX_DIR / "apply_patch_v016.sh",
             LX_DIR / "apply_patch_v017.sh",
+            LX_DIR / "apply_patch_v018.sh",
             LX_DIR / "grab_boot_logs.sh",
             LX_DIR / "skip_setup_wizard.sh",
             LX_DIR / "wipe_dsu.sh",
@@ -306,9 +323,10 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
         # Missing SM-L705F binding appended
         self.assertEqual(added, ["tzdaemon_prop_202504"])
         self.assertIn("(typeattributeset tzdaemon_prop_202504 (tzdaemon_prop))", out_cil)
-        # Isolated permissive bootlog domain + hal_sensors_default sysfs_ski_display rules emitted
+        # Isolated permissive bootlog domain + hal_sensors_default + hal_power_default rules emitted
         self.assertIn("(typepermissive gw_hyperos_bootlog)", out_cil)
         self.assertIn("(allow hal_sensors_default sysfs_ski_display_writable (dir (search)))", out_cil)
+        self.assertIn("(allow hal_power_default sysfs_batteryinfo (dir (search)))", out_cil)
 
         # Service contexts insert strictly before wildcard `*`
         sc_out, sc_added = mod.patch_plat_service_contexts(
@@ -324,18 +342,32 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
             sc_out.rindex("\n*"),
         )
 
-        # Property contexts add SM-L705F Samsung + MiWear CPC + BT/CSC props idempotently
+        # Property contexts add SM-L705F Samsung + density_override + MiWear CPC + BT/CSC props idempotently
         pc_out, pc_added = mod.patch_plat_property_contexts("debug. u:object_r:debug_prop:s0\n")
-        for req_prop in ("ro.em.version", "ro.product_ship", "ro.csc.", "vendor.bluetooth_fw_ver", "persist.miwear.", "persist.miwear_", "mcu."):
+        for req_prop in ("ro.em.version", "ro.product_ship", "ro.config.density_override", "ro.csc.", "vendor.bluetooth_fw_ver", "persist.miwear.", "persist.miwear_", "mcu."):
             self.assertIn(req_prop, pc_added)
+        self.assertIn("ro.config.density_override  u:object_r:exported_config_prop:s0 exact int", pc_out)
         _, pc_added_2 = mod.patch_plat_property_contexts(pc_out)
         self.assertEqual(pc_added_2, [])
 
-        # system_ext_property_contexts relabels Qcom BT A2DP priority keys to bluetooth_config_prop
-        sext_pc_in = "bluetooth.a2dp.source.ldac_priority.config u:object_r:vendor_qcom_boot_prop:s0\n"
+        # system_ext_property_contexts relabels Qcom BT A2DP & leftover system keys out of vendor_qcom_boot_prop
+        sext_pc_in = (
+            "bluetooth.a2dp.source.ldac_priority.config u:object_r:vendor_qcom_boot_prop:s0\n"
+            "persist.backup.ntpServer u:object_r:vendor_qcom_boot_prop:s0\n"
+            "ro.logdumpd.enabled u:object_r:vendor_qcom_boot_prop:s0\n"
+        )
         sext_pc_out, relabeled = mod.patch_system_ext_property_contexts(sext_pc_in)
-        self.assertEqual(relabeled, ["bluetooth.a2dp.source.ldac_priority.config"])
-        self.assertIn("u:object_r:bluetooth_config_prop:s0", sext_pc_out)
+        self.assertEqual(
+            relabeled,
+            [
+                "bluetooth.a2dp.source.ldac_priority.config",
+                "persist.backup.ntpServer",
+                "ro.logdumpd.enabled",
+            ],
+        )
+        self.assertIn("bluetooth.a2dp.source.ldac_priority.config  u:object_r:bluetooth_config_prop:s0", sext_pc_out)
+        self.assertIn("persist.backup.ntpServer  u:object_r:exported_system_prop:s0", sext_pc_out)
+        self.assertIn("ro.logdumpd.enabled  u:object_r:exported_system_prop:s0", sext_pc_out)
         _, relabeled_2 = mod.patch_system_ext_property_contexts(sext_pc_out)
         self.assertEqual(relabeled_2, [])
 
@@ -418,6 +450,16 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
         self.assertIn("MiwearCPCBridge;->isEnabled()Z", patched_r5)
         self.assertIn(":cond_bridge_ready", patched_r5)
         self.assertEqual(mod.patch_miwear_manager_service_runnable5(patched_r5), patched_r5)
+
+        sample_mo = (
+            "    iget-object v2, p0, Lcom/android/server/media/MediaOffloadService;->mRemoteCallback:Ljava/lang/Runnable;\n\n"
+            "    invoke-static {v2}, Landroid/os/CpcRemote;->addRemoteCallback(Ljava/lang/Runnable;)V\n\n"
+            "    :goto_55\n"
+        )
+        patched_mo = mod.patch_media_offload_service(sample_mo)
+        self.assertIn("MiwearCPCBridge;->isEnabled()Z", patched_mo)
+        self.assertIn("goto :goto_55", patched_mo)
+        self.assertEqual(mod.patch_media_offload_service(patched_mo), patched_mo)
 
     def test_patch_services_jar_scan_apex_transform(self) -> None:
         mod = _load_module("patch_services_jar", LX_DIR / "framework" / "patch_services_jar.py")

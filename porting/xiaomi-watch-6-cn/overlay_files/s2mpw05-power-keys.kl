@@ -1,6 +1,7 @@
-# Samsung Galaxy Watch Ultra (SM-L705F / s5e5535) s2mpw05-power-keys mapping (PW3 v0.3)
-# Proven from DTBO (dtb_002_000.dts) & live watch probe.txt:
-#   /dev/input/event4 s2mpw05-power-keys: linux,code = 0x74 (116 = KEY_POWER)
-# Top-right physical button maps to Pixel Watch 3 primary crown button (POWER):
-#   1x = Home / App Launcher, 2x = Google Wallet, very-long-press = Power Menu, 2s hold = Exit Water Lock.
-key 116   POWER             WAKE
+# Samsung Galaxy Watch Ultra (SM-L705F / s5e5535) s2mpw05-power-keys mapping for lingxi HyperOS 4.0
+# Proven from DTBO (dtb_002_000.dts), live EventHub, and lingxi PressIndicator.smali:
+#   /dev/input/event4 s2mpw05-power-keys: linux,code = 0x74 (116 = KEY_POWER) -> top-right button (2 o'clock)
+# On lingxi (Xiaomi Watch 6), the upper-right button (59.1 deg) is KEYCODE_STEM_PRIMARY (264 = Home / Launcher),
+# while the lower-right button (120.6 deg) is KEYCODE_POWER (26 = Power / Back / Quick action).
+key 116   STEM_PRIMARY      WAKE
+

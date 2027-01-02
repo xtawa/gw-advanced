@@ -26,6 +26,7 @@ public final class MiwearCPCBridge extends IMiWearService.Stub {
 
     private final Handler mHandler;
     private final PairingBeaconHandler mPairingHandler;
+    private final HealthSensorBridge mHealthBridge;
     private final WearNotificationHandler mNotificationHandler;
     private volatile IMiWearServiceCallback mCallback;
     private boolean mBootAnimCheckScheduled;
@@ -35,6 +36,7 @@ public final class MiwearCPCBridge extends IMiWearService.Stub {
         thread.start();
         mHandler = new Handler(thread.getLooper());
         mPairingHandler = new PairingBeaconHandler(this, mHandler);
+        mHealthBridge = new HealthSensorBridge(mHandler);
         mNotificationHandler = new WearNotificationHandler();
         McuSettingsStore.setSysProp("persist.miwear.config.cpc_ready", "1");
         Log.i(TAG, "Initialized virtual CPC bridge for SM-L705F (lingxi HyperOS 4.0)");
@@ -84,6 +86,11 @@ public final class MiwearCPCBridge extends IMiWearService.Stub {
                 Log.e(TAG, "CPC initialization failed", e);
                 return;
             }
+            try {
+                mHealthBridge.ensureInitialized();
+            } catch (Throwable t) {
+                Log.w(TAG, "HealthSensorBridge initialization skipped: " + t.getMessage());
+            }
             ensureBootAnimationExit();
         });
         Log.i(TAG, "CPC callback attached");
@@ -131,8 +138,13 @@ public final class MiwearCPCBridge extends IMiWearService.Stub {
             } else if ("/mihealth/watch_face".equals(channel)
                     || "/miwear/watch_face".equals(channel)) {
                 mPairingHandler.handleWatchFaceWearPacket(channel, payload, true);
+            } else if ("/miwear/smallapps/barometer".equals(channel)) {
+                mHealthBridge.handleBarometerCpc(payload);
             } else if (channel.startsWith("/miwear/fitness/")) {
-                mPairingHandler.handleFitnessCpc(channel, payload);
+                mHealthBridge.handleFitnessCpc(channel, payload);
+            } else if ("/miwear/temperature".equals(channel)
+                    || "/miwear/battery_power/cpc".equals(channel)) {
+                mHealthBridge.handleBatteryOrTempCpc(channel, payload);
             } else if (channel.startsWith("/mihealth/")) {
                 mPairingHandler.handleOutgoingWearPacketFromAp(channel, payload);
             } else if ("/miwear/system".equals(channel)
@@ -143,7 +155,6 @@ public final class MiwearCPCBridge extends IMiWearService.Stub {
                     || "/miwear/httpproxy/cpc".equals(channel)
                     || "/miwear/lockscreen/to_mcu".equals(channel)
                     || channel.startsWith("/miwear/modes/")
-                    || "/miwear/temperature".equals(channel)
                     || "/miwear/snapshot".equals(channel)
                     || "/miwear/home".equals(channel)
                     || "/miwear/media".equals(channel)

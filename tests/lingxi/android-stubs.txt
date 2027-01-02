@@ -96,17 +96,56 @@ public void startAdvertising(AdvertiseSettings s,AdvertiseData d,AdvertiseData r
 public void stopAdvertising(AdvertiseCallback c){cb=null;}}
 @@ android/content/BroadcastReceiver.java
 public class BroadcastReceiver {public void onReceive(Context c,Intent i){}}
+@@ android/app/AlarmManager.java
+public class AlarmManager {public static String lastTz; public static long lastTime;
+public void setTimeZone(String tz){lastTz=tz;}
+public void setTime(long ms){lastTime=ms;}}
+@@ android/content/ContentResolver.java
+public class ContentResolver {public static Map<String,android.database.ContentObserver> observers=new HashMap<>();
+public void registerContentObserver(android.net.Uri u,boolean d,android.database.ContentObserver o){observers.put(u.key,o);}}
 @@ android/content/Context.java
-public class Context {public static final String BLUETOOTH_SERVICE="bt"; public Object getSystemService(String n){return new BluetoothManager();}
-public Object getContentResolver(){return new Object();}
-public static BroadcastReceiver receiver; public void registerReceiver(BroadcastReceiver b,IntentFilter f){receiver=b;}}
+public class Context {public static final String BLUETOOTH_SERVICE="bt",SENSOR_SERVICE="sensor",ALARM_SERVICE="alarm",POWER_SERVICE="power";
+public static android.hardware.SensorManager sensorManager=new android.hardware.SensorManager();
+public static android.app.AlarmManager alarmManager=new android.app.AlarmManager();
+public static PowerManager powerManager=new PowerManager();
+public static ContentResolver contentResolver=new ContentResolver();
+public static int battLevel=72,battScale=100,battStatus=2,battTemp=315;
+public Object getSystemService(String n){if(SENSOR_SERVICE.equals(n))return sensorManager;if(ALARM_SERVICE.equals(n))return alarmManager;if(POWER_SERVICE.equals(n))return powerManager;return new BluetoothManager();}
+public ContentResolver getContentResolver(){return contentResolver;}
+public static BroadcastReceiver receiver; public static BroadcastReceiver screenOffReceiver;
+public Intent registerReceiver(BroadcastReceiver b,IntentFilter f){if(b==null){Intent i=new Intent();i.action=Intent.ACTION_BATTERY_CHANGED;i.level=battLevel;i.scale=battScale;i.battStatus=battStatus;i.temp=battTemp;return i;}if(f!=null&&f.hasAction(Intent.ACTION_SCREEN_OFF)){screenOffReceiver=b;}else{receiver=b;}return null;}}
 @@ android/content/Intent.java
-public class Intent {public String action="state"; public int state; public int prevState=10; public int variant=2; public int key=0; public BluetoothDevice peer;
+public class Intent {public static final String ACTION_SCREEN_OFF="screen_off",ACTION_BATTERY_CHANGED="battery_changed";
+public String action="state"; public int state; public int prevState=10; public int variant=2; public int key=0; public BluetoothDevice peer;
+public int level=72,scale=100,battStatus=2,temp=315;
 public String getAction(){return action;}
-public int getIntExtra(String n,int v){if("variant".equals(n))return variant;if("key".equals(n))return key;if("prev".equals(n))return prevState;return state;}
+public int getIntExtra(String n,int v){if("variant".equals(n))return variant;if("key".equals(n))return key;if("prev".equals(n))return prevState;if("level".equals(n))return level;if("scale".equals(n))return scale;if("status".equals(n))return battStatus;if("temperature".equals(n))return temp;return state;}
 @SuppressWarnings("unchecked") public <T>T getParcelableExtra(String n){return (T)peer;}}
 @@ android/content/IntentFilter.java
-public class IntentFilter {public void addAction(String x){} public void setPriority(int p){}}
+public class IntentFilter {public List<String> actions=new ArrayList<>(); public void addAction(String x){actions.add(x);} public boolean hasAction(String x){return actions.contains(x);} public void setPriority(int p){}}
+@@ android/database/ContentObserver.java
+public class ContentObserver {public ContentObserver(Handler h){} public void onChange(boolean s,android.net.Uri u){}}
+@@ android/hardware/Sensor.java
+public class Sensor {public static final int TYPE_PRESSURE=6,TYPE_STEP_COUNTER=19,TYPE_HEART_RATE=21,TYPE_LOW_LATENCY_OFFBODY_DETECT=34;
+public final int type; public Sensor(int t){type=t;} public int getType(){return type;}}
+@@ android/hardware/SensorEvent.java
+public class SensorEvent {public Sensor sensor; public float[] values;}
+@@ android/hardware/SensorEventListener.java
+public interface SensorEventListener {void onSensorChanged(SensorEvent e); void onAccuracyChanged(Sensor s,int a);}
+@@ android/hardware/SensorManager.java
+public class SensorManager {public static final int SENSOR_DELAY_NORMAL=3;
+public Map<Integer,SensorEventListener> active=new HashMap<>();
+public Sensor getDefaultSensor(int t){return new Sensor(t);}
+public boolean registerListener(SensorEventListener l,Sensor s,int d){active.put(s.type,l);return true;}
+public boolean registerListener(SensorEventListener l,Sensor s,int d,int lat){active.put(s.type,l);return true;}
+public void unregisterListener(SensorEventListener l){active.entrySet().removeIf(e->e.getValue()==l);}}
+@@ android/net/Uri.java
+public class Uri {public final String key; public Uri(String k){key=k;}
+public boolean equals(Object o){return o instanceof Uri && Objects.equals(key,((Uri)o).key);}
+public int hashCode(){return Objects.hashCode(key);}}
+@@ android/os/BatteryManager.java
+public class BatteryManager {public static final String EXTRA_LEVEL="level",EXTRA_SCALE="scale",EXTRA_STATUS="status",EXTRA_TEMPERATURE="temperature";
+public static final int BATTERY_STATUS_UNKNOWN=1,BATTERY_STATUS_CHARGING=2,BATTERY_STATUS_DISCHARGING=3,BATTERY_STATUS_NOT_CHARGING=4,BATTERY_STATUS_FULL=5;}
 @@ android/os/Binder.java
 public class Binder implements IBinder {}
 @@ android/os/Handler.java
@@ -122,6 +161,8 @@ public interface IBinder {}
 public interface IInterface {IBinder asBinder();}
 @@ android/os/ParcelUuid.java
 public class ParcelUuid {public static ParcelUuid fromString(String s){return new ParcelUuid();}}
+@@ android/os/PowerManager.java
+public class PowerManager {public boolean powerSave; public boolean setPowerSaveModeEnabled(boolean en){powerSave=en;return true;}}
 @@ android/os/RemoteException.java
 public class RemoteException extends Exception {}
 @@ android/os/SystemProperties.java
@@ -129,8 +170,18 @@ public class SystemProperties {public static Map<String,String> map=new HashMap<
 public static void set(String k,String v){map.put(k,v);}}
 @@ android/provider/Settings.java
 public class Settings {public static Map<String,Integer> values=new HashMap<>(); public static Map<String,String> strings=new HashMap<>();
-public static class Secure {public static final String DEVICE_PROVISIONED="provision"; public static String getString(Object o,String s){return strings.get(s);} public static boolean putInt(Object o,String s,int i){values.put(s,i);return true;} public static boolean putString(Object o,String s,String v){strings.put(s,v);return true;}}
-public static class Global {public static final String DEVICE_PROVISIONED="provision"; public static boolean putInt(Object o,String s,int i){values.put(s,i);return true;}}}
+public static class Secure {public static final String DEVICE_PROVISIONED="provision";
+public static android.net.Uri getUriFor(String k){return new android.net.Uri("secure:"+k);}
+public static String getString(Object o,String s){return strings.get(s);}
+public static int getInt(Object o,String s,int d){return values.getOrDefault(s,d);}
+public static boolean putInt(Object o,String s,int i){values.put(s,i);return true;}
+public static boolean putString(Object o,String s,String v){strings.put(s,v);return true;}}
+public static class Global {public static final String DEVICE_PROVISIONED="provision";
+public static android.net.Uri getUriFor(String k){return new android.net.Uri("global:"+k);}
+public static int getInt(Object o,String s,int d){return values.getOrDefault(s,d);}
+public static boolean putInt(Object o,String s,int i){values.put(s,i);return true;}}
+public static class System {public static String getString(Object o,String s){return strings.get(s);}
+public static boolean putString(Object o,String s,String v){strings.put(s,v);return true;}}}
 @@ android/util/Log.java
 public class Log {public static int i(String t,String s,Throwable... a){System.out.println(s);return 0;}
 public static int d(String t,String s,Throwable... a){System.out.println(s);return 0;}

@@ -1,5 +1,6 @@
 package com.miwear.server;
 
+import android.app.AlarmManager;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothGatt;
@@ -22,6 +23,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.os.Handler;
 import android.os.ParcelUuid;
+import android.provider.Settings;
 import android.util.Log;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -32,8 +34,10 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Calendar;
 import java.util.List;
 import java.util.Locale;
+import java.util.TimeZone;
 import java.util.UUID;
 
 /**
@@ -1490,11 +1494,15 @@ public final class PairingBeaconHandler {
                     mBridge.onDeviceBonded(mBoundUserId);
                 }
             } else if (id == 31) {
-                // COMPANION_CAPABILITY
+                // COMPANION_CAPABILITY — encrypt reply if session is already encrypted
                 MiwearCPCBridge.dispatchUpstream("/mihealth/account", packet);
                 ByteArrayOutputStream ok = new ByteArrayOutputStream();
                 ProtoUtils.writeVarintField(ok, 3, 0);
-                sendAccountReply(device, ch, 31, ok.toByteArray());
+                ByteArrayOutputStream wp = new ByteArrayOutputStream();
+                ProtoUtils.writeVarintField(wp, 1, 1);
+                ProtoUtils.writeVarintField(wp, 2, 31);
+                ProtoUtils.writeBytesField(wp, 3, ok.toByteArray());
+                sendWearPacketReply(device, ch, wp.toByteArray(), mSessionEncrypted);
             } else {
                 // Forward other account messages to AP
                 MiwearCPCBridge.dispatchUpstream("/mihealth/account", packet);
@@ -1543,21 +1551,26 @@ public final class PairingBeaconHandler {
         try {
             ByteArrayOutputStream sysOut = new ByteArrayOutputStream();
             if (id == 1) {
-                // Device status (battery 85%, charging state 2)
+                // Device status with live SM-L705F BatteryManager telemetry
+                HealthSensorBridge.BatterySnapshot battSnap = HealthSensorBridge.readBatteryStatus();
                 ByteArrayOutputStream batt = new ByteArrayOutputStream();
-                ProtoUtils.writeVarintField(batt, 1, 85);
-                ProtoUtils.writeVarintField(batt, 3, 2);
+                ProtoUtils.writeVarintField(batt, 1, battSnap.levelPct);
+                ProtoUtils.writeVarintField(batt, 3, battSnap.xiaomiChargeState);
                 ByteArrayOutputStream st = new ByteArrayOutputStream();
                 ProtoUtils.writeBytesField(st, 1, batt.toByteArray());
                 ProtoUtils.writeBytesField(sysOut, 2, st.toByteArray());
-            } else if (id == 2 || id == 3) {
-                // DeviceInfo
+            } else if (id == 2) {
+                // GET_DEVICE_INFO
                 ByteArrayOutputStream di = new ByteArrayOutputStream();
                 ProtoUtils.writeStringField(di, 1, McuSettingsStore.getWatchPsn());
                 ProtoUtils.writeStringField(di, 2, McuSettingsStore.DEFAULT_FW_VERSION);
                 ProtoUtils.writeStringField(di, 4, McuSettingsStore.getMiwearModel());
                 ProtoUtils.writeStringField(di, 5, McuSettingsStore.DEFAULT_WATCH_PRODUCT);
                 ProtoUtils.writeBytesField(sysOut, 3, di.toByteArray());
+            } else if (id == 3) {
+                // SET_SYSTEM_TIME (SystemProtos$System field 4 -> SystemTime)
+                applySystemTimeFromPacket(packet);
+                ProtoUtils.writeVarintField(sysOut, 100, 0);
             } else if (id == 31) {
                 ByteArrayOutputStream cap = new ByteArrayOutputStream();
                 ProtoUtils.writeVarintField(cap, 1, 2);
@@ -1584,6 +1597,116 @@ public final class PairingBeaconHandler {
             sendWearPacketReply(device, ch, wp.toByteArray(), mSessionEncrypted);
         } catch (Throwable t) {
             Log.w(TAG, "handleSystemPacket error", t);
+        }
+    }
+
+    /**
+     * Parses Xiaomi {@code SystemProtos$SystemTime} (field 4 of {@code SystemProtos$System})
+     * and applies timezone, wall clock, and 12h/24h format via {@link AlarmManager}.
+     */
+    private void applySystemTimeFromPacket(byte[] wearPacket) {
+        try {
+            byte[] sysMsg = ProtoUtils.extractLengthDelimitedField(wearPacket, 4);
+            if (sysMsg == null) {
+                return;
+            }
+            byte[] st = ProtoUtils.extractLengthDelimitedField(sysMsg, 4);
+            if (st == null) {
+                return;
+            }
+            byte[] datePb = ProtoUtils.extractLengthDelimitedField(st, 1);
+            byte[] timePb = ProtoUtils.extractLengthDelimitedField(st, 2);
+            byte[] tzPb = ProtoUtils.extractLengthDelimitedField(st, 3);
+            int is12h = ProtoUtils.extractVarintField(st, 4, -1);
+
+            String resolvedTzId = null;
+            if (tzPb != null) {
+                String id = ProtoUtils.extractStringField(tzPb, 3);
+                if (!id.isEmpty()) {
+                    resolvedTzId = id;
+                } else {
+                    int rawOff = ProtoUtils.extractVarintField(tzPb, 1, Integer.MIN_VALUE);
+                    if (rawOff != Integer.MIN_VALUE) {
+                        int offsetQuarters = (rawOff >>> 1) ^ -(rawOff & 1);
+                        int totalMin = offsetQuarters * 15;
+                        if (totalMin >= -720 && totalMin <= 840) {
+                            char sign = totalMin >= 0 ? '+' : '-';
+                            int absMin = Math.abs(totalMin);
+                            resolvedTzId = String.format(
+                                    Locale.US, "GMT%c%02d:%02d", sign, absMin / 60, absMin % 60);
+                        }
+                    }
+                }
+            }
+
+            Context ctx = MiwearCPCBridge.getSystemContext();
+            AlarmManager am = null;
+            if (ctx != null) {
+                Object svc = ctx.getSystemService(Context.ALARM_SERVICE);
+                if (svc instanceof AlarmManager) {
+                    am = (AlarmManager) svc;
+                }
+            }
+
+            TimeZone tz = TimeZone.getDefault();
+            if (resolvedTzId != null && !resolvedTzId.isEmpty()) {
+                mSettings.put("persist.system_tz", resolvedTzId);
+                McuSettingsStore.setSysProp("persist.sys.timezone", resolvedTzId);
+                if (am != null) {
+                    try {
+                        am.setTimeZone(resolvedTzId);
+                    } catch (Throwable ignored) {
+                        // Fall back to property update.
+                    }
+                }
+                tz = TimeZone.getTimeZone(resolvedTzId);
+            }
+
+            if (datePb != null && timePb != null) {
+                int year = ProtoUtils.extractVarintField(datePb, 1, 0);
+                int month = ProtoUtils.extractVarintField(datePb, 2, 0);
+                int day = ProtoUtils.extractVarintField(datePb, 3, 0);
+                int hour = ProtoUtils.extractVarintField(timePb, 1, 0);
+                int minute = ProtoUtils.extractVarintField(timePb, 2, 0);
+                int second = ProtoUtils.extractVarintField(timePb, 3, 0);
+                int millis = ProtoUtils.extractVarintField(timePb, 4, 0);
+                if (year >= 2024 && year <= 2040 && month >= 1 && month <= 12
+                        && day >= 1 && day <= 31 && hour >= 0 && hour <= 23
+                        && minute >= 0 && minute <= 59 && second >= 0 && second <= 59) {
+                    Calendar cal = Calendar.getInstance(tz);
+                    cal.set(Calendar.YEAR, year);
+                    cal.set(Calendar.MONTH, month - 1);
+                    cal.set(Calendar.DAY_OF_MONTH, day);
+                    cal.set(Calendar.HOUR_OF_DAY, hour);
+                    cal.set(Calendar.MINUTE, minute);
+                    cal.set(Calendar.SECOND, second);
+                    cal.set(Calendar.MILLISECOND, Math.max(0, Math.min(999, millis)));
+                    long epochMs = cal.getTimeInMillis();
+                    if (am != null) {
+                        try {
+                            am.setTime(epochMs);
+                        } catch (Throwable ignored) {
+                            // Ignore if permission or service unavailable.
+                        }
+                    }
+                    Log.i(TAG, "SET_SYSTEM_TIME applied tz=" + tz.getID()
+                            + " date=" + year + "-" + month + "-" + day);
+                }
+            }
+
+            if (is12h == 0 || is12h == 1) {
+                String fmt = is12h == 1 ? "12" : "24";
+                mSettings.put("persist.system_time_format", fmt);
+                if (ctx != null && ctx.getContentResolver() != null) {
+                    try {
+                        Settings.System.putString(ctx.getContentResolver(), "time_12_24", fmt);
+                    } catch (Throwable ignored) {
+                        // Non-fatal.
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "applySystemTimeFromPacket error: " + t.getMessage());
         }
     }
 
@@ -1734,17 +1857,38 @@ public final class PairingBeaconHandler {
                     if (epoch != mSppEpoch) return;
                     mSppServerSocket = server;
                 }
+                int connSeq = 0;
                 while (mSppServerRunning && epoch == mSppEpoch) {
                     BluetoothSocket client = server.accept();
                     if (client == null) break;
+                    BluetoothSocket previous;
                     synchronized (this) {
                         if (epoch != mSppEpoch) {
                             client.close();
                             return;
                         }
+                        previous = mSppClientSocket;
                         mSppClientSocket = client;
+                        mSppClientOut = null;
+                        mSppUsesVelaV5 = false;
+                        mSppTxSeqNum = 1;
+                        mVelaTxSeq = 0;
+                        mVelaSession++;
                     }
-                    processSppStream(client, client.getRemoteDevice());
+                    if (previous != null) {
+                        try {
+                            previous.close();
+                        } catch (Throwable ignored) {
+                            // Replaced stale RFCOMM socket cleanly.
+                        }
+                    }
+                    final BluetoothSocket accepted = client;
+                    final BluetoothDevice remote = accepted.getRemoteDevice();
+                    Thread worker = new Thread(
+                            () -> processSppStream(accepted, remote),
+                            "MiwearSppWorker-" + epoch + "-" + (++connSeq));
+                    worker.setDaemon(true);
+                    worker.start();
                 }
             }
         } catch (Exception e) {

@@ -210,9 +210,41 @@ def patch_mount_error_alert(smali: str) -> str:
     return smali
 
 
+def patch_media_offload_service(smali: str) -> str:
+    """Bypass MediaOffloadService CpcRemote.addRemoteCallback + nativeStart on virtual CPC.
+
+    Eliminates libcpc_extension_jni.xiaomi.so's infinite 1 Hz /sys/class/rpmsg_ping_class/
+    rpmsg-ping-ap poll thread and MediaOffloadNative ret=-22 errors without touching
+    ART bootclasspath cpc-extension.jar.
+    """
+    if "Lcom/miwear/server/MiwearCPCBridge;->isEnabled()Z" in smali:
+        return smali
+    pattern = re.compile(
+        r"(    iget-object v2, p0, Lcom/android/server/media/MediaOffloadService;->mRemoteCallback:Ljava/lang/Runnable;\s+"
+        r"invoke-static \{v2\}, Landroid/os/CpcRemote;->addRemoteCallback\(Ljava/lang/Runnable;\)V)"
+    )
+    matches = list(pattern.finditer(smali))
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"[MediaOffloadService] Expected 1 CpcRemote.addRemoteCallback call, found {len(matches)}"
+        )
+    if "    :goto_55\n" not in smali:
+        raise RuntimeError("[MediaOffloadService] Could not locate :goto_55 after nativeStart")
+    m = matches[0]
+    guard = (
+        "    invoke-static {}, Lcom/miwear/server/MiwearCPCBridge;->isEnabled()Z\n\n"
+        "    move-result v2\n\n"
+        "    if-eqz v2, :cond_stock_media_offload\n\n"
+        "    goto :goto_55\n\n"
+        "    :cond_stock_media_offload\n"
+    )
+    return smali[: m.start()] + guard + m.group(1) + smali[m.end() :]
+
+
 TARGETS = {
     "com/miwear/server/MiWearManagerService.smali": patch_miwear_manager_service,
     "com/miwear/server/MiWearManagerService$5.smali": patch_miwear_manager_service_runnable5,
+    "com/android/server/media/MediaOffloadService.smali": patch_media_offload_service,
     "com/miwear/server/ota/UpdateEngineClient.smali": patch_update_engine_client,
     "com/android/server/power/ThermalManagerServiceImpl.smali": patch_thermal_manager,
     "com/miwear/server/mount/MountErrorAlertService.smali": patch_mount_error_alert,

@@ -310,12 +310,19 @@
             "persist.bluetooth.a2dp_offload.disabled": "true",
             "ro.bt.bdaddr_path": "/dev/null",
             "ro.khungtask.enable": "false",
+            "ro.surface_flinger.supports_background_blur": "1",
+            "qemu.sf.lcd_density": "320",
+            "ro.config.density_override": "320",
+            "persist.sys.timezone": "Asia/Shanghai",
+            "ro.config.alarm_alert": "Sunrise.mp3",
+            "ro.config.ringtone": "MiRemix.ogg",
+            "ro.config.notification_sound": "MiRemix.ogg",
             "ro.surface_flinger.vsync_event_phase_offset_ns": "2000000",
             "ro.surface_flinger.vsync_sf_event_phase_offset_ns": "6000000",
             "debug.sf.latch_unsignaled": "1",
             "persist.adb.tcp.port": "5555",
             "service.adb.tcp.port": "5555",
-            "ro.gw_port.version": "lingxi-hyperos4-dsu-v0.1.5",
+            "ro.gw_port.version": "lingxi-hyperos4-dsu-v0.1.8",
             "ro.gw_port.target": "SM-L705F"
           }
         }
@@ -383,7 +390,7 @@
           ],
           "set_keys": {
             "persist.sys.qseelogd": "false",
-            "ro.gw_port.ext_version": "lingxi-hyperos4-dsu-v0.1.7"
+            "ro.gw_port.ext_version": "lingxi-hyperos4-dsu-v0.1.8"
           }
         }
       }

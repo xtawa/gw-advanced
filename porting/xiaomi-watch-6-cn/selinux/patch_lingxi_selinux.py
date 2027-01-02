@@ -60,6 +60,7 @@ BOOTLOG_DOMAIN_CIL = """\
 (allow nfc vendor_nfc_vendor_data_file (dir (search)))
 (allow hal_sensors_default sysfs_ski_display_writable (dir (search)))
 (allow hal_sensors_default sysfs_ski_display_readable (file (read getattr open)))
+(allow hal_power_default sysfs_batteryinfo (dir (search)))
 (allow gw_hyperos_bootlog gw_hyperos_bootlog_exec (file (read getattr map execute entrypoint open)))
 (allow gw_hyperos_bootlog shell_exec (file (read getattr map execute entrypoint open)))
 (allow gw_hyperos_bootlog toolbox_exec (file (read getattr map execute open)))
@@ -133,12 +134,14 @@ L705F_EXTRA_SERVICE_CONTEXTS: List[Tuple[str, str]] = [
 # SM-L705F Samsung vendor properties that lived in Samsung plat_property_contexts
 # (missing in lingxi -> default_prop neverallow denials on emservice/hal_hyper/rild/macloader),
 # plus MiWear virtual-CPC properties (exported_system_prop: writable by system_server/init,
-# readable by all domains including priv_app/system_app/bluetooth without neverallow conflicts).
+# readable by all domains including priv_app/system_app/bluetooth without neverallow conflicts),
+# plus ro.config.density_override (exported_config_prop so WindowManagerService can read 320 dpi).
 L705F_EXTRA_PROPERTY_CONTEXTS: List[Tuple[str, str]] = [
     ("ro.em.version", "u:object_r:em_version_prop:s0 exact string"),
     ("ro.product_ship", "u:object_r:product_ship_prop:s0 exact bool"),
     ("ro.boot.em.did", "u:object_r:boot_em_did_prop:s0 exact string"),
     ("ro.multisim.simslotcount", "u:object_r:multisim_prop:s0 exact string"),
+    ("ro.config.density_override", "u:object_r:exported_config_prop:s0 exact int"),
     ("ro.csc.", "u:object_r:exported_system_prop:s0"),
     ("persist.ril.", "u:object_r:exported_radio_prop:s0"),
     ("vendor.wifi.dualconcurrent.", "u:object_r:vendor_wifi_prop:s0"),
@@ -157,19 +160,33 @@ BT_A2DP_PRIORITY_PROPS: Set[str] = {
     "bluetooth.a2dp.source.ldac_priority.config",
 }
 
+# Remaining Qualcomm vendor_qcom_boot_prop keys in system_ext_property_contexts that
+# trigger Enforcing denials from system_server; relabel to exported_system_prop.
+QCOM_SYSTEM_EXPORTED_PROPS: Set[str] = {
+    "persist.backup.ntpServer",
+    "persist.demo.hdmirotationlock",
+    "persist.usb.hvdcp.detect",
+    "ro.logdumpd.enabled",
+}
+
 
 def patch_system_ext_property_contexts(sext_pc_txt: str) -> Tuple[str, List[str]]:
-    """Relabel Qualcomm A2DP codec priority props to bluetooth_config_prop."""
+    """Relabel Qualcomm BT A2DP & leftover system props out of vendor_qcom_boot_prop."""
     out_lines: List[str] = []
     relabeled: List[str] = []
     for line in sext_pc_txt.splitlines():
         s = line.strip()
         if s and not s.startswith("#"):
             parts = s.split()
-            if parts[0] in BT_A2DP_PRIORITY_PROPS and len(parts) >= 2 and "vendor_qcom_boot_prop" in parts[1]:
-                out_lines.append(f"{parts[0]}  u:object_r:bluetooth_config_prop:s0")
-                relabeled.append(parts[0])
-                continue
+            if len(parts) >= 2 and "vendor_qcom_boot_prop" in parts[1]:
+                if parts[0] in BT_A2DP_PRIORITY_PROPS:
+                    out_lines.append(f"{parts[0]}  u:object_r:bluetooth_config_prop:s0")
+                    relabeled.append(parts[0])
+                    continue
+                if parts[0] in QCOM_SYSTEM_EXPORTED_PROPS:
+                    out_lines.append(f"{parts[0]}  u:object_r:exported_system_prop:s0")
+                    relabeled.append(parts[0])
+                    continue
         out_lines.append(line)
     return "\n".join(out_lines) + "\n", relabeled
 

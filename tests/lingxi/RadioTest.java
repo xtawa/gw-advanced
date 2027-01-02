@@ -223,7 +223,7 @@ class RadioTest {
   assert ProtoUtils.extractVarintField(dc27,2,-1)==0x227;
   out.reset();
 
-  // 7. Encrypted System DeviceStatus (type=2, id=1) over vela-v5 op=2 using AES-CTR(key=IV)
+  // 7. Encrypted System DeviceStatus (type=2, id=1) returns live BatteryManager telemetry (72%, charging=1)
   ByteArrayOutputStream sysReq=new ByteArrayOutputStream();
   ProtoUtils.writeVarintField(sysReq,1,2);
   ProtoUtils.writeVarintField(sysReq,2,1);
@@ -234,6 +234,53 @@ class RadioTest {
   assert rSys.size()==2 && (rSys.get(1)[8]&0xFF)==1 && (rSys.get(1)[9]&0xFF)==2;
   byte[] decSysRsp=MiFitnessCrypto.aesCtrWithKeyIv(devKey16,Arrays.copyOfRange(rSys.get(1),10,rSys.get(1).length));
   assert ProtoUtils.extractVarintField(decSysRsp,1,-1)==2 && ProtoUtils.extractVarintField(decSysRsp,2,-1)==1;
+  byte[] battInfo=ProtoUtils.extractLengthDelimitedField(
+      ProtoUtils.extractLengthDelimitedField(ProtoUtils.extractLengthDelimitedField(decSysRsp,4),2),1);
+  assert ProtoUtils.extractVarintField(battInfo,1,-1)==72 : "expected live battery 72%";
+  assert ProtoUtils.extractVarintField(battInfo,3,-1)==1 : "expected charging=1";
+  out.reset();
+
+  // 8. Encrypted SET_SYSTEM_TIME (type=2, id=3) applies timezone, wall clock, and 24h format via AlarmManager
+  ByteArrayOutputStream dt=new ByteArrayOutputStream();
+  ProtoUtils.writeVarintField(dt,1,2027);
+  ProtoUtils.writeVarintField(dt,2,1);
+  ProtoUtils.writeVarintField(dt,3,3);
+  ByteArrayOutputStream tm=new ByteArrayOutputStream();
+  ProtoUtils.writeVarintField(tm,1,8);
+  ProtoUtils.writeVarintField(tm,2,30);
+  ProtoUtils.writeVarintField(tm,3,15);
+  ByteArrayOutputStream tz=new ByteArrayOutputStream();
+  ProtoUtils.writeVarintField(tz,1,64); // zigzag(+32) = +8h
+  ProtoUtils.writeStringField(tz,3,"Asia/Shanghai");
+  ByteArrayOutputStream stMsg=new ByteArrayOutputStream();
+  ProtoUtils.writeBytesField(stMsg,1,dt.toByteArray());
+  ProtoUtils.writeBytesField(stMsg,2,tm.toByteArray());
+  ProtoUtils.writeBytesField(stMsg,3,tz.toByteArray());
+  ProtoUtils.writeVarintField(stMsg,4,0); // 24h
+  ByteArrayOutputStream sys3Body=new ByteArrayOutputStream();
+  ProtoUtils.writeBytesField(sys3Body,4,stMsg.toByteArray());
+  ByteArrayOutputStream sys3Req=new ByteArrayOutputStream();
+  ProtoUtils.writeVarintField(sys3Req,1,2);
+  ProtoUtils.writeVarintField(sys3Req,2,3);
+  ProtoUtils.writeBytesField(sys3Req,4,sys3Body.toByteArray());
+  byte[] fSys3=buildVelaDataFrame(7,2,MiFitnessCrypto.aesCtrWithKeyIv(appKey16,sys3Req.toByteArray()));
+  parse.invoke(ph,out,null,fSys3,fSys3.length);
+  List<byte[]> rSys3=splitA5Frames(out.toByteArray());
+  assert rSys3.size()==2 && (rSys3.get(1)[9]&0xFF)==2;
+  assert "Asia/Shanghai".equals(android.app.AlarmManager.lastTz) : "SET_SYSTEM_TIME must set timezone";
+  assert android.app.AlarmManager.lastTime > 1700000000000L : "SET_SYSTEM_TIME must set epoch ms";
+  assert "24".equals(android.provider.Settings.strings.get("time_12_24"));
+  out.reset();
+
+  // 9. Post-auth COMPANION_CAPABILITY (type=1, id=31) must reply encrypted when mSessionEncrypted=true
+  byte[] f31=buildVelaDataFrame(8,2,MiFitnessCrypto.aesCtrWithKeyIv(appKey16,buildWearAcct(31,new byte[0])));
+  parse.invoke(ph,out,null,f31,f31.length);
+  List<byte[]> r31=splitA5Frames(out.toByteArray());
+  assert r31.size()==2 && (r31.get(1)[9]&0xFF)==2 : "id=31 must reply encrypted post-auth";
+  byte[] dec31=MiFitnessCrypto.aesCtrWithKeyIv(devKey16,Arrays.copyOfRange(r31.get(1),10,r31.get(1).length));
+  assert ProtoUtils.extractVarintField(dec31,1,-1)==1 && ProtoUtils.extractVarintField(dec31,2,-1)==31;
+  out.reset();
+
   // Exercise the full 8-bit sequence space independently of account state.
   Method send=ph.getClass().getDeclaredMethod("sendWearPacketOverSpp",byte[].class,boolean.class);
   send.setAccessible(true);
@@ -263,6 +310,9 @@ class RadioTest {
   assert McuSettingsStore.getWatchPid()==22326;
   android.provider.Settings.strings.remove("mcu.persist.system.pid");
   assert McuSettingsStore.getWatchPid()==34487;
+  SystemProperties.map.put("persist.sys.miwear.psn","55100/CUSTOMPSN99");
+  assert "55100/CUSTOMPSN99".equals(McuSettingsStore.getWatchPsn());
+  SystemProperties.map.remove("persist.sys.miwear.psn");
   assert BluetoothAdapter.mode==21;
   assert SystemProperties.map.get("mcu.ro.factory.mac_bt").equals("AC:12:34:56:78:90");
   assert android.provider.Settings.strings.get("mcu.ro.factory.mac_bt").equals("AC:12:34:56:78:90");
@@ -318,13 +368,15 @@ class RadioTest {
   MiwearCPCBridge bridge=(MiwearCPCBridge)MiwearCPCBridge.getService();
   List<String> deliveries=new ArrayList<>();
   List<byte[]> wizardPackets=new ArrayList<>();
+  Map<String,byte[]> lastByChannel=new HashMap<>();
   bridge.attachCallback(new com.xiaomi.miwear.service.IMiWearServiceCallback(){
    public IBinder asBinder(){return null;}
-   public void onMessageReceived(String channel,byte[] bytes){deliveries.add(channel);if("/miwear/setupWizard".equals(channel))wizardPackets.add(bytes);}
+   public void onMessageReceived(String channel,byte[] bytes){deliveries.add(channel);lastByChannel.put(channel,bytes);if("/miwear/setupWizard".equals(channel))wizardPackets.add(bytes);}
   });
   assert deliveries.contains("/miwear/system/cpc");
   Handler bh=(Handler)read(bridge,"mHandler");
   PairingBeaconHandler bph=(PairingBeaconHandler)read(bridge,"mPairingHandler");
+  HealthSensorBridge hsb=(HealthSensorBridge)read(bridge,"mHealthBridge");
   bridge.sendMessage("/miwear/setupWizard",new byte[]{18,2,8,3});
   Object qr=read(bph,"mQrFallback");
   assert bh.waiting.remove(qr);
@@ -377,7 +429,69 @@ class RadioTest {
   expire.run();
   assert BluetoothAdapter.mode==21;
 
-  // Test full Vela-v5 SPP A5A5 bind (id=17..25) + re-auth (id=26..27) + encrypted system packet
+  // Test HealthSensorBridge: passive batched sensors active, HR strictly idle (0 mW) until requested
+  assert Context.sensorManager.active.containsKey(android.hardware.Sensor.TYPE_STEP_COUNTER);
+  assert Context.sensorManager.active.containsKey(android.hardware.Sensor.TYPE_LOW_LATENCY_OFFBODY_DETECT);
+  assert !hsb.isHeartRateActive() && !Context.sensorManager.active.containsKey(android.hardware.Sensor.TYPE_HEART_RATE);
+
+  // On-demand HR starts on-body, records BPM, and auto-stops immediately on off-body
+  assert hsb.startOnDemandHeartRate(30000L) && hsb.isHeartRateActive();
+  android.hardware.SensorEvent hrEv=new android.hardware.SensorEvent();
+  hrEv.sensor=new android.hardware.Sensor(android.hardware.Sensor.TYPE_HEART_RATE);
+  hrEv.values=new float[]{78.4f};
+  Context.sensorManager.active.get(android.hardware.Sensor.TYPE_HEART_RATE).onSensorChanged(hrEv);
+  assert hsb.getLatestHeartRateBpm()==78;
+  android.hardware.SensorEvent offEv=new android.hardware.SensorEvent();
+  offEv.sensor=new android.hardware.Sensor(android.hardware.Sensor.TYPE_LOW_LATENCY_OFFBODY_DETECT);
+  offEv.values=new float[]{0.0f};
+  Context.sensorManager.active.get(android.hardware.Sensor.TYPE_LOW_LATENCY_OFFBODY_DETECT).onSensorChanged(offEv);
+  assert !hsb.isOnBody() && !hsb.isHeartRateActive() : "HR must stop immediately on off-body";
+  assert !hsb.startOnDemandHeartRate(30000L) : "HR must not start while off-body";
+  offEv.values=new float[]{1.0f};
+  Context.sensorManager.active.get(android.hardware.Sensor.TYPE_LOW_LATENCY_OFFBODY_DETECT).onSensorChanged(offEv);
+  assert hsb.isOnBody();
+
+  // Barometer CPC calibration persistence + one-shot LPS28DFW pressure reply
+  ByteArrayOutputStream baroReq=new ByteArrayOutputStream();
+  ProtoUtils.writeVarintField(baroReq,7,1); // MANUAL
+  ProtoUtils.writeVarintField(baroReq,8,350); // manualAlti=350m
+  ByteArrayOutputStream smReq=new ByteArrayOutputStream();
+  ProtoUtils.writeVarintField(smReq,1,1);
+  ProtoUtils.writeBytesField(smReq,2,baroReq.toByteArray());
+  ByteArrayOutputStream baroPkt=new ByteArrayOutputStream();
+  ProtoUtils.writeVarintField(baroPkt,1,9);
+  ProtoUtils.writeBytesField(baroPkt,10,smReq.toByteArray());
+  bridge.sendMessage("/miwear/smallapps/barometer",baroPkt.toByteArray());
+  android.hardware.SensorEvent pEv=new android.hardware.SensorEvent();
+  pEv.sensor=new android.hardware.Sensor(android.hardware.Sensor.TYPE_PRESSURE);
+  pEv.values=new float[]{1005.2f};
+  Context.sensorManager.active.get(android.hardware.Sensor.TYPE_PRESSURE).onSensorChanged(pEv);
+  assert !Context.sensorManager.active.containsKey(android.hardware.Sensor.TYPE_PRESSURE) : "one-shot pressure must unregister";
+  byte[] baroRsp=lastByChannel.get("/miwear/smallapps/barometer");
+  assert ProtoUtils.extractVarintField(baroRsp,1,-1)==9;
+  byte[] baroOut=ProtoUtils.extractLengthDelimitedField(ProtoUtils.extractLengthDelimitedField(baroRsp,10),2);
+  assert ProtoUtils.extractVarintField(baroOut,4,-1)==1005;
+  assert ProtoUtils.extractVarintField(baroOut,7,-1)==1 && ProtoUtils.extractVarintField(baroOut,8,-1)==350;
+
+  // FitnessCpcProto HR config sync (CONFIG_HR_SYNC_TO_MCU=6 -> CONFIG_HR_SYNC_TO_AP=5)
+  ByteArrayOutputStream hrCfg=new ByteArrayOutputStream();
+  ProtoUtils.writeVarintField(hrCfg,1,6);
+  ProtoUtils.writeBytesField(hrCfg,4,new byte[]{8,1});
+  ByteArrayOutputStream fitPkt=new ByteArrayOutputStream();
+  ProtoUtils.writeVarintField(fitPkt,1,6);
+  ProtoUtils.writeBytesField(fitPkt,7,hrCfg.toByteArray());
+  bridge.sendMessage("/miwear/fitness/hr",fitPkt.toByteArray());
+  byte[] hrRsp=lastByChannel.get("/miwear/fitness/hr");
+  assert ProtoUtils.extractVarintField(hrRsp,1,-1)==6;
+  assert ProtoUtils.extractVarintField(ProtoUtils.extractLengthDelimitedField(hrRsp,7),1,-1)==5;
+
+  // MCU Settings ContentObserver sync: mcu.system.sleepmode=1 -> low_power=1 & PowerManager powerSave=true
+  android.provider.Settings.strings.put("mcu.system.sleepmode","1");
+  ContentResolver.observers.get("secure:mcu.system.sleepmode")
+      .onChange(false,android.provider.Settings.Secure.getUriFor("mcu.system.sleepmode"));
+  assert android.provider.Settings.values.get("low_power")==1 && Context.powerManager.powerSave;
+
+  // Test full Vela-v5 SPP A5A5 bind (id=17..25) + re-auth (id=26..27) + encrypted system/time/id=31 packets
   testSppVelaBindAndAuth(bph);
   assert !android.provider.Settings.values.containsKey("provision");
   assert BluetoothAdapter.mode==21;

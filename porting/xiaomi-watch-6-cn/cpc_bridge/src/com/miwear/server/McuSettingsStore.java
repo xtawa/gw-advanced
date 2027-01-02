@@ -32,14 +32,26 @@ public final class McuSettingsStore {
     static {
         DEFAULTS.put("persist.screen.wrist_tilt_enable", "1");
         DEFAULTS.put("persist.screen.wrist_tilt_mode", "0");
+        DEFAULTS.put("persist.screen.wrist_tilt_duration", "5000");
         DEFAULTS.put("persist.screen.wrist_display", "1");
         DEFAULTS.put("persist.screen.dimmer_timeout", "10000");
         DEFAULTS.put("persist.screen.back_home_time", "10000");
-        DEFAULTS.put("persist.screen.brightness_value", "120");
+        DEFAULTS.put("persist.screen.brightness_value", "100");
         DEFAULTS.put("persist.screen.auto_brightness", "1");
         DEFAULTS.put("persist.screen.aod_mode", "0");
         DEFAULTS.put("persist.screen.aod_duration", "0");
         DEFAULTS.put("persist.screen.touch_single_click", "1");
+        DEFAULTS.put("persist.smart_assistant.first_launch", "false");
+        DEFAULTS.put("persist.smart_assistant.main_switch", "1");
+        DEFAULTS.put("persist.smart_assistant.home_reminder_sw", "1");
+        DEFAULTS.put("persist.important_tip_switch", "1");
+        DEFAULTS.put("persist.disturb_manual_state", "0");
+        DEFAULTS.put("persist.disturb_state", "0");
+        DEFAULTS.put("persist.disturb_type", "0");
+        DEFAULTS.put("persist.music_output_ap", "1");
+        DEFAULTS.put("persist.show_android_media", "1");
+        DEFAULTS.put("notify_unread_mcu", "0");
+        DEFAULTS.put("system.sleepmode", "0");
         DEFAULTS.put("persist.miwear.priv.policy", "1");
         DEFAULTS.put("persist.private.user_experience_improve_plan", "0");
         DEFAULTS.put("persist.gesture_switch_state", "0");
@@ -162,7 +174,11 @@ public final class McuSettingsStore {
     }
 
     public static String getWatchPsn() {
-        String psn = getSysProp("ro.factory.psn", "");
+        String psn = getSysProp("persist.sys.miwear.psn", "");
+        if (!psn.isEmpty()) {
+            return psn;
+        }
+        psn = getSysProp("ro.factory.psn", "");
         return psn.isEmpty() ? "55100/GWULTRA00001" : psn;
     }
 

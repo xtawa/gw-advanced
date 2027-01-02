@@ -95,6 +95,19 @@ tune_scsc_wlan_power() {
     return 1
 }
 
+seed_setting_if_unset() {
+    _ns="$1"
+    _key="$2"
+    _val="$3"
+    _force="${4:-0}"
+    _cur="$(/system/bin/settings get "$_ns" "$_key" 2>/dev/null | tr -d '\r\n' || true)"
+    if [ "$_force" = "1" ] || [ -z "$_cur" ] || [ "$_cur" = "null" ]; then
+        /system/bin/settings put "$_ns" "$_key" "$_val" 2>/dev/null || true
+        return 0
+    fi
+    return 1
+}
+
 apply_post_boot_settings() {
     [ -f "$SETTINGS_DONE_FLAG" ] && return 0
     _prov="$(/system/bin/settings get global device_provisioned 2>/dev/null | tr -d '\r\n' || true)"
@@ -103,10 +116,59 @@ apply_post_boot_settings() {
         *) return 1 ;;
     esac
 
-    _ntp="$(/system/bin/settings get global ntp_server 2>/dev/null | tr -d '\r\n' || true)"
-    if [ -z "$_ntp" ] || [ "$_ntp" = "null" ]; then
-        /system/bin/settings put global ntp_server ntp.aliyun.com 2>/dev/null || true
+    # One-time migration marker on /cache so zero-wipe v0.1.7 -> v0.1.8 upgrades
+    # enable SmartBrief, blur, auto-brightness, and wrist-tilt once without ever
+    # clobbering subsequent user changes on later boots.
+    _mig_flag="${BASE}/.v018_ux_migrated"
+    _force_mig=0
+    if [ ! -f "$_mig_flag" ]; then
+        _force_mig=1
+    fi
+
+    if seed_setting_if_unset global ntp_server ntp.aliyun.com 0; then
         log_tl "ntp: defaulted global ntp_server=ntp.aliyun.com"
+    fi
+
+    # Fix GMT timezone stuck on fresh/v0.1.7 userdata
+    _tz="$(getprop persist.sys.timezone 2>/dev/null | tr -d '\r\n' || true)"
+    if [ -z "$_tz" ] || [ "$_tz" = "GMT" ] || [ "$_tz" = "UTC" ]; then
+        setprop persist.sys.timezone Asia/Shanghai 2>/dev/null || true
+        log_tl "tz: defaulted persist.sys.timezone=Asia/Shanghai (was ${_tz:-empty})"
+    fi
+
+    # SmartBrief (智能简报) — MiWearHome hides the page when these default to 0 without MCU
+    seed_setting_if_unset global key_smart_assistant_main_switch 1 "$_force_mig" || true
+    seed_setting_if_unset global key_smart_assistant_home_reminder_sw 1 "$_force_mig" || true
+    seed_setting_if_unset global key_important_tip_switch 1 "$_force_mig" || true
+    seed_setting_if_unset secure mcu.persist.smart_assistant.first_launch false "$_force_mig" || true
+
+    # Background blur toggle for MiWearHome widget picker & SystemUI
+    seed_setting_if_unset secure background_blur_enable 1 "$_force_mig" || true
+
+    # Auto-brightness (SM-L705F STK31E15 Light) & comfortable initial level (instead of 240/255)
+    seed_setting_if_unset system screen_brightness_mode 1 "$_force_mig" || true
+    _br="$(/system/bin/settings get system screen_brightness 2>/dev/null | tr -d '\r\n' || true)"
+    if [ -z "$_br" ] || [ "$_br" = "null" ] || { [ "$_force_mig" = "1" ] && [ "${_br:-0}" -ge 220 ] 2>/dev/null; }; then
+        /system/bin/settings put system screen_brightness 100 2>/dev/null || true
+    fi
+
+    # MCU-exclusive AP-seeded UX defaults (raise-to-wake, touch-to-wake, haptics, media, unread dot)
+    seed_setting_if_unset secure ambient_tilt_to_wake 1 "$_force_mig" || true
+    seed_setting_if_unset secure ambient_touch_to_wake 1 0 || true
+    seed_setting_if_unset secure mcu.persist.screen.wrist_tilt_enable 1 "$_force_mig" || true
+    seed_setting_if_unset secure mcu.persist.screen.wrist_tilt_mode 0 0 || true
+    seed_setting_if_unset secure mcu.persist.screen.wrist_tilt_duration 5000 0 || true
+    seed_setting_if_unset system vibrate_on 1 0 || true
+    seed_setting_if_unset system time_12_24 24 0 || true
+    seed_setting_if_unset secure smart_illuminate_enabled 1 0 || true
+    seed_setting_if_unset secure unread_notification_dot_indicator 1 0 || true
+    seed_setting_if_unset secure mcu.persist.music_output_ap 1 0 || true
+    seed_setting_if_unset secure mcu.persist.show_android_media 1 0 || true
+    seed_setting_if_unset secure mcu.notify_unread_mcu 0 0 || true
+
+    if [ "$_force_mig" = "1" ]; then
+        touch "$_mig_flag" 2>/dev/null || true
+        log_tl "ux: applied one-time v0.1.8 defaults (SmartBrief, blur, auto-brightness, wrist-tilt, Asia/Shanghai)"
     fi
 
     touch "$SETTINGS_DONE_FLAG" 2>/dev/null || true
@@ -139,7 +201,7 @@ dmesg 2>&1 | grep -v "ACSD service is not available yet" > "${CUR}/dmesg_init.tx
 LOGCAT_PID=$!
 log_tl "Spawned boot logcat pid=${LOGCAT_PID}"
 
-CPC_REGEX="DisplayOffload|DOHalAdapter|SetupWizardActivity|WizardEnterActivity|RescueParty|BluetoothSystemServer|MiwearCPCBridge|PairingBeaconHandler|McuSettingsStore|WearNotifHandler|MiWearManagerService|ThermalManagerServiceImpl|MountErrorAlertService|MiWearSetupWizard|MiWearHome|WearServices|MiWatchFace|Bluetooth|bt_hci|bt_stack|GattServer|DisplayDeviceConfig|libnfc_nci|VINTF|vintf|AndroidRuntime|FATAL|SIGABRT|SIGSEGV"
+CPC_REGEX="DisplayOffload|DOHalAdapter|SetupWizardActivity|WizardEnterActivity|RescueParty|BluetoothSystemServer|MiwearCPCBridge|PairingBeaconHandler|McuSettingsStore|HealthSensorBridge|WearNotifHandler|MiWearManagerService|MediaOffloadService|ThermalManagerServiceImpl|MountErrorAlertService|TiltSensorListener|SmartBrief|MiWearSetupWizard|MiWearHome|WearServices|MiWatchFace|Bluetooth|bt_hci|bt_stack|GattServer|DisplayDeviceConfig|libnfc_nci|VINTF|vintf|AndroidRuntime|FATAL|SIGABRT|SIGSEGV"
 
 # Snapshot only. Never include the companion bind key or watch/account identity.
 snapshot_props() {
@@ -170,7 +232,7 @@ while true; do
 
     /system/bin/logcat -d -b crash -v threadtime > "${CUR}/logcat_crash.txt" 2>&1 || true
     /system/bin/logcat -d -b main,system,crash -v threadtime 2>/dev/null | \
-        grep -E "FATAL|AndroidRuntime|Watchdog|SystemServer|Zygote|ServiceManager|hwservicemanager|VINTF|vintf|SIGABRT|SIGSEGV|TOMBSTONE|PackageManager|Privapp|avc:|Exception|MiwearCPCBridge|PairingBeaconHandler" | \
+        grep -E "FATAL|AndroidRuntime|Watchdog|SystemServer|Zygote|ServiceManager|hwservicemanager|VINTF|vintf|SIGABRT|SIGSEGV|TOMBSTONE|PackageManager|Privapp|avc:|Exception|MiwearCPCBridge|PairingBeaconHandler|HealthSensorBridge" | \
         tail -n 400 > "${CUR}/logcat_errors.txt" 2>/dev/null || true
 
     {
@@ -182,7 +244,7 @@ while true; do
     {
         echo "=== HYPEROS 4.0 BOOT SNAPSHOT tick=${TICK} up=${UP}s enforce=$(getenforce 2>/dev/null) bezel=$([ -f "$BEZEL_DONE_FLAG" ] && echo 1 || echo 0) lls_off=$([ -f "$SCSC_POWER_DONE_FLAG" ] && echo 1 || echo 0) ==="
         df -h /cache /data 2>&1 || true
-        snapshot_props | grep -E "^\[(init\.svc\.|sys\.boot|dev\.boot|service\.bootanim|hwservicemanager|vendor\.tzdaemon|ro\.gw_port|ro\.product\.|ro\.mi\.|ro\.miwear\.|persist\.miwear\.|persist\.sys\.miwear\.|ro\.khungtask|khungtask\.|bluetooth\.|persist\.bluetooth\.|persist\.adb|sys\.usb)" | sort || true
+        snapshot_props | grep -E "^\[(init\.svc\.|sys\.boot|dev\.boot|service\.bootanim|hwservicemanager|vendor\.tzdaemon|ro\.gw_port|ro\.product\.|ro\.mi\.|ro\.miwear\.|persist\.miwear\.|persist\.sys\.miwear\.|ro\.khungtask|khungtask\.|bluetooth\.|persist\.bluetooth\.|persist\.adb|sys\.usb|qemu\.sf\.|ro\.sf\.|ro\.config\.density|ro\.surface_flinger\.supports_background_blur|persist\.sys\.timezone)" | sort || true
         ps -A -o PID,PPID,USER,S,RSS,NAME 2>&1 || ps -A 2>&1 || true
         /system/bin/service list 2>&1 | head -n 120 || true
     } > "${SNAP}.tmp" 2>&1
@@ -209,6 +271,20 @@ while true; do
 
     if [ "$TICK" -eq 2 ] || [ "$POST_BOOT_TICKS" -eq 1 ]; then
         snapshot_props > "${CUR}/props_full.txt" 2>&1 || true
+    fi
+
+    if [ "$POST_BOOT_TICKS" -eq 1 ]; then
+        {
+            echo "=== wm density & size ==="
+            /system/bin/wm density 2>&1 || true
+            /system/bin/wm size 2>&1 || true
+            echo "=== display blur & density ==="
+            /system/bin/dumpsys -t 3 display 2>/dev/null | grep -iE "density|blur|mBaseDisplayInfo|DisplayDeviceInfo" | head -n 40 || true
+            echo "=== input devices (getevent -p) ==="
+            /system/bin/getevent -p 2>&1 | head -n 120 || true
+            echo "=== sensorservice list ==="
+            /system/bin/dumpsys -t 3 sensorservice 2>/dev/null | head -n 120 || true
+        } > "${CUR}/display_sensor_input.txt" 2>&1 || true
     fi
 
     PROV=""

@@ -1,12 +1,11 @@
-# Samsung Galaxy Watch Ultra (SM-L705F / s5e5535) gpio_keys mapping (PW3 v0.3)
-# Proven from DTBO (dtb_002_000.dts) & live watch probe.txt:
-#   /dev/input/event4 s2mpw05-power-keys: linux,code = 0x74  (116 = KEY_POWER)     -> POWER (top-right button)
-#   /dev/input/event0 gpio_keys:          linux,code = 0x244 (580 = KEY_APPSELECT) -> STEM_PRIMARY (bottom-right button)
+# Samsung Galaxy Watch Ultra (SM-L705F / s5e5535) gpio_keys mapping for lingxi HyperOS 4.0
+# Proven from DTBO (dtb_002_000.dts), live EventHub, and lingxi PressIndicator.smali:
+#   /dev/input/event4 s2mpw05-power-keys: linux,code = 0x74  (116 = KEY_POWER)     -> STEM_PRIMARY (top-right, 2 o'clock)
+#   /dev/input/event0 gpio_keys:          linux,code = 0x244 (580 = KEY_APPSELECT) -> POWER        (bottom-right, 4 o'clock)
 #
-# Reverse-engineered from PW3 framework-res.apk + AndroidOverlayPixelWatchSysUi.apk:
-#   config_shortPressOnPowerBehavior=5 (Home/App Launcher), doublePress=3 (Wallet), veryLongPress=1 (Power Menu)
-#   config_shortPressOnStemPrimaryBehavior=1 (RecentsActivity), doublePress=1 (Last App), longPress=1 (Assistant)
-# Pixel Watch 3 Wear OS 6 uses left-to-right edge swipe (with predictive back) for Back navigation and
-# relies on KEYCODE_STEM_PRIMARY for Recents, app-switching, and Assistant long-press.
+# Verified from lingxi miwear-services.jar PressIndicator.smali:
+#   KEYCODE_STEM_PRIMARY (264) is rendered at 59.1 deg (top-right crown: Home / App Launcher / Recents).
+#   KEYCODE_POWER (26) is rendered at 120.6 deg (bottom-right button: Back / Quick / Power Menu).
 # Kernel hard-reset (KEY_POWER + KEY_APPSELECT 10s hold) operates below Android keylayout and is unaffected.
-key 580   STEM_PRIMARY      WAKE
+key 580   POWER             WAKE
+
