@@ -224,11 +224,26 @@ public final class McuSettingsStore {
                 h & 0xFF);
     }
 
+    // CN eSIM QR sample only. The redirect is independent of the FE95 product ID.
+    public static boolean useV3Qr() {
+        return "v3".equals(getSysProp("persist.miwear.qr_mode", "v3"));
+    }
+
+    public static String qrRedirect() {
+        String raw = getSysProp("persist.miwear.qr_redir", "");
+        return raw.matches("[1-9][0-9]{0,8}") ? raw : "34487";
+    }
+
     public static String getWatchBtName() {
         String custom = getSysProp("persist.sys.miwear.bt_name", "");
         if (!custom.isEmpty()) {
             return custom;
         }
+        if (useV3Qr()) return "Xiaomi Watch 6 eSIM";
+        return legacyBtName();
+    }
+
+    public static String legacyBtName() {
         String mac = getWatchMac().replace(":", "");
         String suffix = mac.length() >= 4 ? mac.substring(mac.length() - 4) : "64A3";
         return "Xiaomi Watch 6 " + suffix;

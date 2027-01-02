@@ -710,6 +710,14 @@ public final class PairingBeaconHandler {
     public String buildQrCodeUrl() {
         String macNoColon = McuSettingsStore.getWatchMac().replace(":", "");
         String nameEnc = percentEncodeVelaStyle(McuSettingsStore.getWatchBtName());
+        if (McuSettingsStore.useV3Qr()) {
+            String redirect = McuSettingsStore.qrRedirect();
+            Log.i(TAG, "QR mode=v3 region=cn redir=" + redirect);
+            return "https://watch.iot.mi.com/download-apps-v3.html?mac=" + macNoColon
+                    + "&name=" + nameEnc.replace("%20", "+")
+                    + "&redir=" + redirect + "&region=cn";
+        }
+        Log.i(TAG, "QR mode=legacy");
         return "https://hlth.io.mi.com/download?redir=7800&pid="
                 + (advertisedPid != 0 ? advertisedPid : McuSettingsStore.getWatchPid())
                 + "&name=" + nameEnc
@@ -921,10 +929,13 @@ public final class PairingBeaconHandler {
                 // Replay after the controller address resolves. The initial CPC
                 // callback can run several seconds before Bluetooth is ON.
                 sendSystemCpcBluetoothStatus(1);
-                if (!mIsBonded && McuSettingsStore.DEFAULT_WATCH_MODEL.equals(adapter.getName())) {
+                String currentName = adapter.getName();
+                if (!mIsBonded && (McuSettingsStore.DEFAULT_WATCH_MODEL.equals(currentName)
+                        || McuSettingsStore.legacyBtName().equals(currentName)
+                        || "Xiaomi Watch 6 eSIM".equals(currentName))) {
                     try {
                         String desired = McuSettingsStore.getWatchBtName();
-                        if (desired.getBytes(StandardCharsets.UTF_8).length <= 25 && adapter.setName(desired)) {
+                        if (!desired.equals(currentName) && desired.getBytes(StandardCharsets.UTF_8).length <= 25 && adapter.setName(desired)) {
                             Log.i(TAG, "Requested wizard name for factory adapter");
                         }
                     } catch (RuntimeException e) {

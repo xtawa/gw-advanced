@@ -48,3 +48,11 @@ Mi Fitness initiated a Classic ACL at 14:45:05.924. WAIT_NUM_CONFIRM and BOND_BO
 WizardPairing handles only OS numeric comparison in an unprovisioned QR window. Confirm the watch shows the same six digits as the phone. Check WizardPairing logs, BOND_BONDED, then the real companion bind separately. Native SSP variant 0 is not the Java broadcast variant. Verify delivery and rendering on hardware. This does not implement other association methods or automatically finish setup.
 
 The logged PID 22326 is the Watch 5 compatibility value. The donor persist.system.pid sync returned null. Prefer an explicit verified override or a valid MCU PID and keep the QR aligned with the advertised value. No verified Watch 6 CN PID was available. Rebuild system_ext and system from the same revision.
+
+### v0.1.6 QR experiment
+
+This branch defaults to the supplied CN Watch 6 eSIM V3 URL shape, region cn, redirect 34487, with the DSU adapter identity. No source device address is embedded. A stock or previously generated Bluetooth name follows the QR name while unbound. Existing custom names take precedence. This does not enable eSIM or change the hardware SKU.
+
+The redirect has not been confirmed as a product ID. FE95 retains its own selection including the 22326 fallback. Compare QR scan and nearby discovery independently. Verify the first phone model displayed, SSP confirmation, BOND_BONDED and companion binding separately. On the running DSU, persist.miwear.qr_mode=legacy selects the prior builder and v3 restores the experiment. Set before a fresh wizard/radio session. persist.miwear.qr_redir overrides only the numeric redirect. Do not write these settings into Samsung stock. Both variants can be built from this source by changing the qr_mode default.
+
+Host test: python3 tests/test_lingxi_radio.py. It decodes the delivered CPC packet and checks the V3 URL against a synthetic MAC, name escaping, malformed redirect fallback, legacy URL and unchanged FE95 ID.

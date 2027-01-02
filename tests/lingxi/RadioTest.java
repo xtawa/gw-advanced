@@ -62,8 +62,22 @@ class RadioTest {
   p.ensureInitialized();
   assert g==null;
   state(12);
-  assert p.buildQrCodeUrl().contains("AC1234567890");
-  assert BluetoothAdapter.name.equals("Xiaomi Watch 6 7890");
+  String sample="https://watch.iot.mi.com/download-apps-v3.html?mac=AC1234567890"
+          +"&name=Xiaomi+Watch+6+eSIM&redir=34487&region=cn";
+  assert p.buildQrCodeUrl().equals(sample);
+  assert BluetoothAdapter.name.equals("Xiaomi Watch 6 eSIM");
+  SystemProperties.map.put("persist.miwear.qr_redir","12345");
+  assert p.buildQrCodeUrl().equals(sample.replace("34487","12345"));
+  SystemProperties.map.put("persist.miwear.qr_redir","1&pid=2");
+  assert p.buildQrCodeUrl().equals(sample);
+  SystemProperties.map.remove("persist.miwear.qr_redir");
+  SystemProperties.map.put("persist.sys.miwear.bt_name","A + B&");
+  assert p.buildQrCodeUrl().contains("name=A+%2B+B%26&redir=");
+  SystemProperties.map.remove("persist.sys.miwear.bt_name");
+  SystemProperties.map.put("persist.miwear.qr_mode","legacy");
+  assert p.buildQrCodeUrl().equals("https://hlth.io.mi.com/download?redir=7800&pid=22326"
+          +"&name=Xiaomi%20Watch%206%207890&mac=AC1234567890");
+  SystemProperties.map.remove("persist.miwear.qr_mode");
   assert BluetoothAdapter.mode==21;
   assert SystemProperties.map.get("mcu.ro.factory.mac_bt").equals("AC:12:34:56:78:90");
   assert android.provider.Settings.strings.get("mcu.ro.factory.mac_bt").equals("AC:12:34:56:78:90");
@@ -71,6 +85,7 @@ class RadioTest {
   Method frame=p.getClass().getDeclaredMethod("buildMiBeaconServiceData");
   frame.setAccessible(true);
   byte[] raw=(byte[])frame.invoke(p);
+  assert ((raw[2]&255) | ((raw[3]&255)<<8))==22326;
   assert raw.length==19 && raw[1]==0x58;
   assert Arrays.equals(Arrays.copyOfRange(raw,5,11),new byte[]{(byte)0x90,0x78,0x56,0x34,0x12,(byte)0xAC});
   Field bound=p.getClass().getDeclaredField("mIsBonded");
@@ -117,9 +132,10 @@ class RadioTest {
   BluetoothLeAdvertiser.cb=null;
   MiwearCPCBridge bridge=(MiwearCPCBridge)MiwearCPCBridge.getService();
   List<String> deliveries=new ArrayList<>();
+  List<byte[]> qrPackets=new ArrayList<>();
   bridge.attachCallback(new com.xiaomi.miwear.service.IMiWearServiceCallback(){
    public IBinder asBinder(){return null;}
-   public void onMessageReceived(String channel,byte[] bytes){deliveries.add(channel);}
+   public void onMessageReceived(String channel,byte[] bytes){deliveries.add(channel);if(channel.equals("/miwear/setupWizard"))qrPackets.add(bytes);}
   });
   assert deliveries.contains("/miwear/system/cpc");
   Handler bh=(Handler)read(bridge,"mHandler");
@@ -132,6 +148,9 @@ class RadioTest {
   for(int i=0;i<3;i++) cb.onServiceAdded(0,g.list.get(i));
   BluetoothLeAdvertiser.cb.onStartSuccess(null);
   assert Collections.frequency(deliveries,"/miwear/setupWizard")==2;
+  byte[] envelope=ProtoUtils.extractLengthDelimitedField(qrPackets.get(1),2);
+  byte[] content=ProtoUtils.extractLengthDelimitedField(envelope,4);
+  assert ProtoUtils.extractStringField(content,1).equals(sample);
   assert BluetoothAdapter.mode==23;
   Runnable expire=(Runnable)read(read(bridge,"mPairingHandler"),"mEndVisibility");
   assert bh.waiting.contains(expire);
