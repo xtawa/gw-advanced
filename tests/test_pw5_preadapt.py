@@ -94,14 +94,33 @@ class TestPw5PreAdapt(unittest.TestCase):
         ):
             self.assertIn(dead_vintf, sext_cfg["delete_paths"])
 
-        # 6. product: disable Android 17 mmd zram/writeback (avoids conflict with SM-L705F 1GiB swapon_all)
+        # 6. product: disable Android 17 mmd zram/writeback, restore FitbitClockwork, add DisplayDeviceConfig & wisteria_btwifi
         prod_cfg = cfg["partitions"]["product"]
         prod_bp = prod_cfg["prop_patches"]["etc/build.prop"]
         self.assertEqual(prod_bp["set_keys"]["mmd.zram.enabled"], "false")
         self.assertEqual(prod_bp["set_keys"]["mmd.zram.writeback.enabled"], "false")
+        self.assertEqual(prod_bp["set_keys"]["ro.product.product.device"], "wisteria_btwifi")
+        self.assertEqual(prod_bp["set_keys"]["ro.product.product.name"], "wisteria_btwifi")
         self.assertIn("ro.product.ab_ota_partitions", prod_bp["remove_keys"])
+        # Fitbit core app restored for Google Health binding; retail demo, Pixel ECG & PDMS stay stripped
+        for restored in (
+            "priv-app/FitbitClockwork",
+            "etc/permissions/privapp-permissions_fitbit_app.xml",
+            "etc/permissions/fitbit_app_feature.xml",
+        ):
+            self.assertNotIn(restored, prod_cfg["delete_paths"], f"{restored} must remain restored in product.img")
+        for kept_stripped in (
+            "priv-app/FitbitRetailClockwork2026",
+            "priv-app/FitbitEcgClockwork",
+            "priv-app/PDMS",
+        ):
+            self.assertIn(kept_stripped, prod_cfg["delete_paths"])
+        prod_dirs = {d["path"]: d for d in prod_cfg["add_dirs"]}
+        self.assertIn("etc/displayconfig", prod_dirs)
         prod_files = {f["path"] for f in prod_cfg["add_files"]}
         for req in (
+            "etc/displayconfig/display_id_4633128672291735937.xml",
+            "etc/displayconfig/display_port_129.xml",
             "etc/build_s5e5535.prop",
             "etc/build_erd5535.prop",
             "etc/libnfc-nci.conf",
@@ -119,12 +138,40 @@ class TestPw5PreAdapt(unittest.TestCase):
 
         with open(os.path.join(PW5_DIR, "overlay_files", "build_s5e5535.prop"), encoding="utf-8") as fp:
             hwprop = fp.read()
+        self.assertIn("ro.product.product.device=wisteria_btwifi", hwprop)
+        self.assertIn("ro.product.product.name=wisteria_btwifi", hwprop)
         self.assertIn("ro.product.bootanim.file=bootanimation-goteria-480.zip", hwprop)
         self.assertIn("ro.power.location.x=448", hwprop)
         self.assertIn("ro.stem_primary.location.x=448", hwprop)
 
-        # 8. Temporary speaker-disable guard: all DEVICE_CATEGORY_SPEAKER volumes -> SILENT_VOLUME_CURVE
+        # 7b. Android 17 DisplayDeviceConfig XML schema & STK31E15 Light auto-brightness validation
         import xml.etree.ElementTree as ET
+        ddc_path = os.path.join(PW5_DIR, "overlay_files", "display_id_4633128672291735937.xml")
+        ddc_root = ET.parse(ddc_path).getroot()
+        self.assertEqual(ddc_root.tag, "displayConfiguration")
+        self.assertEqual(ddc_root.findtext("lightSensor/type"), "android.sensor.light")
+        self.assertEqual(ddc_root.findtext("lightSensor/name"), "STK31E15 Light")
+        ab = ddc_root.find("autoBrightness")
+        self.assertIsNotNone(ab)
+        self.assertEqual(ab.attrib.get("enabled"), "true")
+        lux_pts = ab.findall("luxToBrightnessMapping/map/point")
+        self.assertGreaterEqual(len(lux_pts), 6)
+        self.assertEqual(float(lux_pts[0].findtext("first")), 0.0)
+        nits_pts = ddc_root.findall("screenBrightnessMap/point")
+        self.assertGreaterEqual(len(nits_pts), 4)
+        vals = [float(p.findtext("value")) for p in nits_pts]
+        nits = [float(p.findtext("nits")) for p in nits_pts]
+        self.assertEqual(vals, sorted(vals))
+        self.assertEqual(nits, sorted(nits))
+
+        # 7c. Native Samsung 360-degree virtual bezel IDC resolution (30 detents/rev = 4.774)
+        with open(os.path.join(PW5_DIR, "overlay_files", "detent_bezel.idc"), encoding="utf-8") as fp:
+            bezel_idc = fp.read()
+        self.assertIn("device.type = rotaryEncoder", bezel_idc)
+        self.assertIn("device.res = 4.774", bezel_idc)
+        self.assertIn("device.scalingFactor = -1.0", bezel_idc)
+
+        # 8. Temporary speaker-disable guard: all DEVICE_CATEGORY_SPEAKER volumes -> SILENT_VOLUME_CURVE
         audio_xml_path = os.path.join(PW5_DIR, "overlay_files", "audio_policy_configuration_a2dp_offload_disabled.xml")
         root = ET.parse(audio_xml_path).getroot()
         spk_vols = [v for v in root.findall(".//volume") if v.attrib.get("deviceCategory") == "DEVICE_CATEGORY_SPEAKER"]
@@ -170,7 +217,11 @@ class TestPw5PreAdapt(unittest.TestCase):
         self.assertEqual(sys_bp["set_keys"]["ro.oem.companion_digest"], "78f631ae7d905e163085a790049b875db65cab52")
         self.assertEqual(sys_bp["set_keys"]["ro.oem.supports_emergency_calls"], "true")
         self.assertNotIn("pixel.pdms", sys_bp["set_keys"]["ro.oem.home_package_names"])
-        self.assertEqual(sys_bp["set_keys"]["persist.bluetooth.btsnooplogmode"], "full")
+        self.assertEqual(sys_bp["set_keys"]["persist.bluetooth.btsnooplogmode"], "disabled")
+        self.assertEqual(sys_bp["set_keys"]["persist.bluetooth.btsnoopdefaultmode"], "disabled")
+        self.assertEqual(sys_bp["set_keys"]["ro.surface_flinger.vsync_event_phase_offset_ns"], "2000000")
+        self.assertEqual(sys_bp["set_keys"]["ro.surface_flinger.vsync_sf_event_phase_offset_ns"], "6000000")
+        self.assertEqual(sys_bp["set_keys"]["debug.sf.latch_unsignaled"], "1")
         self.assertEqual(prod_bp["set_keys"]["bluetooth.device.class_of_device"], "10,7,4")
         self.assertEqual(prod_bp["set_keys"]["persist.bluetooth.bqr.event_mask"], "0")
         self.assertEqual(prod_bp["set_keys"]["bluetooth.hfp.version.config"], "0x0107")
@@ -205,13 +256,22 @@ class TestPw5PreAdapt(unittest.TestCase):
         self.assertIn("setprop persist.bluetooth.bqr.event_mask 0", rc_txt)
         self.assertIn("setprop bluetooth.hfp.version.config 0x0107", rc_txt)
         self.assertIn("setprop bluetooth.profile.opp.enabled false", rc_txt)
-        self.assertIn("setprop persist.bluetooth.btsnooplogmode full", rc_txt)
-        self.assertNotIn("setprop log.tag.WearableService VERBOSE", rc_txt)
+        self.assertIn("setprop persist.bluetooth.btsnooplogmode disabled", rc_txt)
+        self.assertIn("setprop debug.sf.latch_unsignaled 1", rc_txt)
+        self.assertIn("setprop debug.sf.high_fps_late_app_phase_offset_ns 2000000", rc_txt)
+        self.assertIn("setprop debug.sf.high_fps_late_sf_phase_offset_ns 6000000", rc_txt)
+        self.assertNotIn("VERBOSE", rc_txt)
 
         with open(os.path.join(PW5_DIR, "overlay_files", "gw_pw5_bootlog.sh"), encoding="utf-8") as fp:
             bl_txt = fp.read()
         self.assertIn('LOCK="/dev/.gw_pw5_bootlog.pid"', bl_txt)
         self.assertNotIn('LOCK="${BASE}/.collector.pid"', bl_txt)
+        self.assertIn("bezel_enable,1", bl_txt)
+        self.assertIn("/sys/class/sec/tsp/cmd", bl_txt)
+        self.assertIn("/sys/module/scsc_wlan/parameters/lls_disabled", bl_txt)
+        self.assertIn("cw_disable_wifimediator", bl_txt)
+        self.assertIn("ntp.aliyun.com", bl_txt)
+        self.assertIn(".enable_continuous", bl_txt)
         self.assertIn("pair_logcat.txt", bl_txt)
         self.assertIn("dumpsys_pairing.txt", bl_txt)
         self.assertIn("btsnoop_hci.log", bl_txt)
@@ -232,6 +292,7 @@ class TestPw5PreAdapt(unittest.TestCase):
             "apply_patch_v013.sh",
             "apply_patch_v014.sh",
             "apply_patch_v015.sh",
+            "apply_patch_v016.sh",
             "grab_boot_logs.sh",
             "wipe_dsu.sh",
             "overlay_files/gw_pw5_bootlog.sh",
@@ -246,6 +307,7 @@ class TestPw5PreAdapt(unittest.TestCase):
         self.assertIn("202504.compat.cil", btxt)
         self.assertIn("hwservicemanager", btxt)
         self.assertIn("PW5_SYSTEM_ONLY", btxt)
+        self.assertIn("PW5_BUILD_PARTS", btxt)
 
         with open(os.path.join(PW5_DIR, "install.sh"), encoding="utf-8") as fp:
             itxt = fp.read()
@@ -254,12 +316,16 @@ class TestPw5PreAdapt(unittest.TestCase):
         self.assertIn("gsi_tool cancel", itxt)
 
         # Zero-wipe updaters must NEVER call gsi_tool wipe or overwrite userdata
-        for rel in ("upgrade_keep_data.sh", "apply_patch_v011.sh", "apply_patch_v012.sh", "apply_patch_v013.sh", "apply_patch_v014.sh", "apply_patch_v015.sh"):
+        for rel in ("upgrade_keep_data.sh", "apply_patch_v011.sh", "apply_patch_v012.sh", "apply_patch_v013.sh", "apply_patch_v014.sh", "apply_patch_v015.sh", "apply_patch_v016.sh"):
             with open(os.path.join(PW5_DIR, rel), encoding="utf-8") as fp:
                 utxt = fp.read()
             self.assertNotIn("gsi_tool wipe", utxt, f"{rel} must never wipe userdata")
             self.assertIn("--partition-name system", utxt)
             self.assertIn("--single-boot", utxt)
+            if rel == "apply_patch_v016.sh":
+                self.assertIn("--partition-name product", utxt)
+                self.assertIn("product_v01_to_v016.bdp", utxt)
+                self.assertIn("system_v015_to_v016.bdp", utxt)
 
     def test_pw5_selinux_patcher_logic(self) -> None:
         sys.path.insert(0, PW5_SELINUX_DIR)

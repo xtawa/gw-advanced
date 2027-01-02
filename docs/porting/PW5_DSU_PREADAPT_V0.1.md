@@ -159,3 +159,25 @@
     1. Unzip `pw5_wearos71_patch_v0.1.4_to_v0.1.5_sm-l705f.zip` to `/sdcard/pw5_patch_v015/`.
     2. Run `su -c "sh /sdcard/pw5_patch_v015/apply_patch.sh"`.
     3. Because `v0.1.5` assigns a new isolated BT MAC (`22:XX:XX:XX:XX:XX`) and the prior OOBE was interrupted mid-way, run `install.sh` inside the updated full bundle dir to recreate a clean `userdata_gsi`, forget the old `Pixel Watch 5 5T7X` entry on the phone, and pair cleanly in Pixel Watch App (with phone VPN enabled and watch battery ≥ 50%).
+
+---
+
+## 10. v0.1.6 Zero-Wipe MB-Level Dual-Partition Upgrade (Gemini DCI + Fitbit Restore + Native 360° Bezel + Auto-Brightness + Smoothness/Battery + Always-On Wi-Fi)
+
+- **Root Causes Proven from Live `v0.1.5` Watch + S24 Dual-Device Diagnostics**:
+  1. **Gemini "未能下载设备信息"**: Phone Google App (`OobeActivity`) computes `SHA-256(Build.DEVICE + "/" + Build.MANUFACTURER)` and fetches `https://www.gstatic.com/bisto/device_customization/<hash>/info.pb`. `goteria/Google` returns HTTP `404` HTML (`Invalid DCI proto`), whereas stock PW5 `wisteria_btwifi/Google` returns HTTP `200 OK` (`336,225 B` valid Pixel Watch 5 DCI protobuf).
+  2. **Google Health / Fitbit Binding Failure**: Phone `com.fitbit.FitbitMobile` requires watch-side `FitbitClockwork` (`com.fitbit.FitbitMobile`) to advertise Wearable capabilities `auth:1.1`/`auth:1.2` (`CronusException$NoAuthCapability`); `v0.1` had stripped `FitbitClockwork` from `product.img`.
+  3. **Wi-Fi Dropping on Leaving Wi-Fi Settings**: `WearWifiMediator` automatically disables Wi-Fi 53s after exiting Wi-Fi settings when Bluetooth `COMPANION_PROXY` is connected. Setting `cw_disable_wifimediator=1` keeps Wi-Fi on continuously (note: when direct Wi-Fi cannot reach Google, keep default Google captive portal URLs rather than MIUI so `COMPANION_PROXY` remains the default internet route while Wi-Fi stays up for LAN/ADB).
+  4. **Virtual Bezel Disabled**: SM-L705F `zinitix_ts_ztm730.ko` boots with `bezel:0` and requires `bezel_enable,1` written to `/sys/class/sec/tsp/cmd`; stock SM-L705F `detent_bezel.idc` uses `device.res = 4.774` (30 detents/rev).
+  5. **Stutter & Fast Battery Drain**:
+     - `gw_pw5_bootlog.sh` looped every 12s forever (`dmesg`, 2× `logcat -d`, 6× `dumpsys`, `btsnoop` copy, `sync`), keeping the watch awake 54% of screen-off time;
+     - Missing `/product/etc/displayconfig/display_id_4633128672291735937.xml` disabled `AutomaticBrightnessController` (`controller_null`), locking OLED brightness at 80% 100% of screen-on time despite hardware `STK31E15 Light`;
+     - Zero SurfaceFlinger VSYNC phase offsets (`0`/`0`) + `debug.sf.latch_unsignaled=0` caused 22.8% SysUI jank (18ms frame wall);
+     - `scsc_wlan` LLS firmware polling and unreachable `time.android.com` NTP retries added extra background wakelocks.
+- **Fixes (`v0.1.6`, ZERO-WIPE `system.img` + `product.img`; `userdata_gsi` & `system_ext_gsi` preserved 100%; speaker remains muted)**:
+  - [`build_s5e5535.prop`](../../porting/pixel-watch-5/overlay_files/build_s5e5535.prop) & [`preadapt_config.json`](../../porting/pixel-watch-5/preadapt_config.json): set `ro.product.product.device=wisteria_btwifi` & `ro.product.product.name=wisteria_btwifi`; restore `priv-app/FitbitClockwork`, `etc/permissions/privapp-permissions_fitbit_app.xml`, and `etc/permissions/fitbit_app_feature.xml` in `product.img` (keeping `FitbitRetailClockwork2026`, `FitbitEcgClockwork`, and `PDMS` stripped).
+  - [`display_id_4633128672291735937.xml`](../../porting/pixel-watch-5/overlay_files/display_id_4633128672291735937.xml): Android 17 `DisplayDeviceConfig` installed at `/product/etc/displayconfig/display_id_4633128672291735937.xml` and `/product/etc/displayconfig/display_port_129.xml`, unlocking `STK31E15 Light` auto-brightness.
+  - [`detent_bezel.idc`](../../porting/pixel-watch-5/overlay_files/detent_bezel.idc) & [`gw_pw5_bootlog.sh`](../../porting/pixel-watch-5/overlay_files/gw_pw5_bootlog.sh): native Samsung 360° bezel (`bezel_enable,1` + `device.res=4.774`), `scsc_wlan` `lls_disabled=1`/`llslogs_disabled=1`, default `cw_disable_wifimediator=1` & `ntp_server=ntp.aliyun.com` when unset, and clean auto-exit + logcat stop once booted & provisioned (re-enable continuous debug logging via `touch /cache/pw5_boot_logs/.enable_continuous`).
+  - [`gw_l705f_port.rc`](../../porting/pixel-watch-5/overlay_files/gw_l705f_port.rc) & [`preadapt_config.json`](../../porting/pixel-watch-5/preadapt_config.json): disable `btsnoop=full` and the 10 `VERBOSE` log tags; set 60Hz VSYNC phase offsets (`app=2ms`, `sf=6ms`) + `debug.sf.latch_unsignaled=1`; re-arm TCP `:5555` ADB on `sys.usb.config=none`.
+  - [`apply_patch_v016.sh`](../../porting/pixel-watch-5/apply_patch_v016.sh) & [`build_dsu_bundle.sh`](../../porting/pixel-watch-5/build_dsu_bundle.sh): dual-partition MB-level `BDP1` ZERO-WIPE updater (`system_v015_to_v016.bdp` + `product_v01_to_v016.bdp`) and `PW5_BUILD_PARTS="system product"` build mode.
+- **Cloud Build Artifacts (`v0.1.5 -> v0.1.6`)**: *Pending cloud build (`d1f9bc63-8898-4db1-8148-ca8b5d4acd03`) — exact SHA-256, sizes, and Google Drive link will be stamped upon build completion.*

@@ -1,7 +1,11 @@
-# Samsung Galaxy Watch Ultra (SM-L705F, Exynos W1000 s5e5535/erd5535) hardware properties (PW5 v0.1)
+# Samsung Galaxy Watch Ultra (SM-L705F, Exynos W1000 s5e5535/erd5535) hardware properties (PW5 v0.1.6)
 # Imported by /product/etc/build.prop via: import /product/etc/build_${ro.boot.hardware}.prop
 # Installed at both /product/etc/build_s5e5535.prop and /product/etc/build_erd5535.prop.
 # Pixel Watch 5 45mm (wisteria) natively targets 480x480 circular (exact 1:1 pixel match with SM-L705F).
+# Matches stock PW5 /product/etc/build_wisteria_btwifi.prop 1:1 so Build.DEVICE/PRODUCT resolve to
+# wisteria_btwifi (fixes Gemini OOBE DCI lookup: wisteria_btwifi/Google -> HTTP 200 vs goteria/Google -> 404).
+ro.product.product.device=wisteria_btwifi
+ro.product.product.name=wisteria_btwifi
 ro.product.device_for_attestation=wisteria_btwifi
 ro.product.name_for_attestation=wisteria_btwifi
 # Top-right Home/Power button (s2mpw05-power-keys, KEY_POWER 116, ~2 o'clock / -30 deg)

@@ -1,4 +1,5 @@
-# SM-L705F (Galaxy Watch Ultra) DSU Bring-Up, MMAC/NFC Bind-Mounts, khungtask Fix & S616 BT Alignment (PW5 v0.1.5)
+# SM-L705F (Galaxy Watch Ultra) DSU Bring-Up, MMAC/NFC Bind-Mounts, khungtask Fix,
+# S616 BT Alignment, SurfaceFlinger 60Hz VSYNC Tuning & Clean Boot Helper (PW5 v0.1.6)
 # - Synchronously bind-mounts Android-17-safe `vendor_mac_permissions_l705f.xml` (149 valid signers,
 #   obsolete AT&T `com.att.iqi` <package>-only signer removed) over SM-L705F's read-only
 #   `/vendor/etc/selinux/vendor_mac_permissions.xml` in `on post-fs` BEFORE `zygote`/`system_server` start.
@@ -12,8 +13,13 @@
 #   `reject_sco=false`, `opp/asha=false`, `degraded_performance_mode=false`) and keeps PW5 CoD `10,7,4` +
 #   DID `0x3105` (while `ro.bt.bdaddr_path=/dev/null` in system/build.prop isolates PW5 DSU onto its own
 #   persistent `22:XX:XX:XX:XX:XX` BT MAC without modifying `/vendor` or `/mnt/vendor/efs`).
-# - Starts isolated permissive `/cache/pw5_boot_logs/` collector (`gw_pw5_bootlog`) at `post-fs`
-#   while keeping the rest of Android 17 in SELinux Enforcing, without `WearableService=VERBOSE` log flooding.
+# - Tunes 60Hz SurfaceFlinger VSYNC phase offsets (`app=2ms`, `sf=6ms`) and enables `debug.sf.latch_unsignaled=1`
+#   BEFORE `surfaceflinger` starts to eliminate the v0.1.5 18ms frame wall / 22.8% SysUI jank.
+# - Disables continuous btsnoop HCI dumping and verbose log tags in normal daily operation (eliminating
+#   battery drain & eMMC I/O); `gw_pw5_bootlog` applies native Zinitix virtual bezel (`bezel_enable,1`),
+#   `scsc_wlan` LLS power saving (`lls_disabled=1`, `llslogs_disabled=1`), always-on Wi-Fi default
+#   (`cw_disable_wifimediator=1`), and reachable NTP (`ntp.aliyun.com`), then exits cleanly once booted
+#   and provisioned (unless `/cache/pw5_boot_logs/.enable_continuous` exists).
 # - Enables default-on Wi-Fi/TCP ADB (:5555) without setting ro.debuggable=1.
 
 service gw_pw5_bootlog /system/bin/sh /system/bin/gw_pw5_bootlog.sh
@@ -29,6 +35,9 @@ on post-fs
     setprop khungtask.enable false
     mount none /system/etc/selinux/vendor_mac_permissions_l705f.xml /vendor/etc/selinux/vendor_mac_permissions.xml bind
     mount none /system/etc/libnfc-nci_l705f.conf /product/etc/libnfc-nci.conf bind
+    setprop debug.sf.high_fps_late_app_phase_offset_ns 2000000
+    setprop debug.sf.high_fps_late_sf_phase_offset_ns 6000000
+    setprop debug.sf.latch_unsignaled 1
     setprop bluetooth.device.class_of_device 10,7,4
     setprop bluetooth.device_id.product_id 0x3105
     setprop bluetooth.profile.opp.enabled false
@@ -46,6 +55,9 @@ on post-fs-data
     write /proc/sys/kernel/hung_task_panic 0
     write /proc/sys/kernel/hung_task_timeout_secs 0
     setprop khungtask.enable false
+    setprop debug.sf.high_fps_late_app_phase_offset_ns 2000000
+    setprop debug.sf.high_fps_late_sf_phase_offset_ns 6000000
+    setprop debug.sf.latch_unsignaled 1
     setprop bluetooth.device.class_of_device 10,7,4
     setprop bluetooth.device_id.product_id 0x3105
     setprop bluetooth.profile.opp.enabled false
@@ -58,9 +70,9 @@ on post-fs-data
     setprop bluetooth.btm.sec.concurrent_peer_auth.enabled true
     setprop persist.bluetooth.bqr.event_mask 0
     setprop persist.bluetooth.bqr.min_interval_ms 0
-    setprop persist.bluetooth.btsnooplogmode full
-    setprop persist.bluetooth.btsnoopdefaultmode full
-    setprop persist.logd.size 4M
+    setprop persist.bluetooth.btsnooplogmode disabled
+    setprop persist.bluetooth.btsnoopdefaultmode disabled
+    setprop persist.logd.size 2M
     mkdir /cache/pw5_boot_logs 0777 root root
     start gw_pw5_bootlog
     setprop persist.adb.tcp.port 5555
@@ -71,6 +83,9 @@ on boot
     write /proc/sys/kernel/hung_task_panic 0
     write /proc/sys/kernel/hung_task_timeout_secs 0
     setprop khungtask.enable false
+    setprop debug.sf.high_fps_late_app_phase_offset_ns 2000000
+    setprop debug.sf.high_fps_late_sf_phase_offset_ns 6000000
+    setprop debug.sf.latch_unsignaled 1
     setprop bluetooth.device.class_of_device 10,7,4
     setprop bluetooth.device_id.product_id 0x3105
     setprop bluetooth.profile.opp.enabled false
@@ -83,19 +98,9 @@ on boot
     setprop bluetooth.btm.sec.concurrent_peer_auth.enabled true
     setprop persist.bluetooth.bqr.event_mask 0
     setprop persist.bluetooth.bqr.min_interval_ms 0
-    setprop persist.bluetooth.btsnooplogmode full
-    setprop persist.bluetooth.btsnoopdefaultmode full
-    setprop persist.logd.size 4M
-    setprop log.tag.SetupWizard VERBOSE
-    setprop log.tag.WizardManager VERBOSE
-    setprop log.tag.FastPair VERBOSE
-    setprop log.tag.NearbyFastPair VERBOSE
-    setprop log.tag.WearBluetooth VERBOSE
-    setprop log.tag.BluetoothServer VERBOSE
-    setprop log.tag.Wear_ConnectionMgr VERBOSE
-    setprop log.tag.CompanionProxy VERBOSE
-    setprop log.tag.Checkin VERBOSE
-    setprop log.tag.KeyAttestationHandler VERBOSE
+    setprop persist.bluetooth.btsnooplogmode disabled
+    setprop persist.bluetooth.btsnoopdefaultmode disabled
+    setprop persist.logd.size 2M
     setprop persist.adb.tcp.port 5555
     setprop service.adb.tcp.port 5555
     setprop sys.usb.config mtp,adb
@@ -108,3 +113,9 @@ on property:sys.boot_completed=1
     setprop service.adb.tcp.port 5555
     setprop sys.usb.config mtp,adb
     restart adbd
+
+# Galaxy Watch Ultra has no physical USB port; re-arm TCP :5555 ADB if UsbDeviceManager resets sys.usb.config.
+on property:sys.usb.config=none && property:persist.adb.tcp.port=5555
+    setprop service.adb.tcp.port 5555
+    setprop sys.usb.config mtp,adb
+    start adbd

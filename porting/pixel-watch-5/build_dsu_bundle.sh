@@ -151,32 +151,37 @@ with open(dst_cfg, "w", encoding="utf-8") as fp:
     json.dump(cfg, fp, indent=2)
 PY
 
-echo "=== [2/5] Building Pixel Watch 5 system.img (EROFS lz4hc,9) ==="
-python3 "${COMMON_DIR}/ext4_to_erofs_preadapt.py" \
-  --config "$RESOLVED_CFG" \
-  --partition system \
-  --src "$SYS_SRC" \
-  --out "${OUT_DIR}/system.img"
-
-if [ "${PW5_SYSTEM_ONLY:-0}" = "1" ]; then
+if [ -n "${PW5_BUILD_PARTS:-}" ]; then
+  # Space-separated partition subset, e.g. PW5_BUILD_PARTS="system product"
+  read -r -a PARTS <<< "${PW5_BUILD_PARTS}"
+elif [ "${PW5_SYSTEM_ONLY:-0}" = "1" ]; then
   PARTS=(system)
-  echo "=== [3-4/5] Skipping system_ext.img & product.img (PW5_SYSTEM_ONLY=1 zero-wipe incremental mode) ==="
 else
   PARTS=(system system_ext product)
-  echo "=== [3/5] Building Pixel Watch 5 system_ext.img (EROFS lz4hc,9 + borrowed HIDL) ==="
-  python3 "${COMMON_DIR}/ext4_to_erofs_preadapt.py" \
-    --config "$RESOLVED_CFG" \
-    --partition system_ext \
-    --src "$SEXT_SRC" \
-    --out "${OUT_DIR}/system_ext.img"
-
-  echo "=== [4/5] Building Pixel Watch 5 product.img (EROFS lz4hc,9) ==="
-  python3 "${COMMON_DIR}/ext4_to_erofs_preadapt.py" \
-    --config "$RESOLVED_CFG" \
-    --partition product \
-    --src "$PROD_SRC" \
-    --out "${OUT_DIR}/product.img"
 fi
+
+build_part() {
+  local part="$1"
+  local src_img="$2"
+  echo "=== Building Pixel Watch 5 ${part}.img (EROFS lz4hc,9) ==="
+  python3 "${COMMON_DIR}/ext4_to_erofs_preadapt.py" \
+    --config "$RESOLVED_CFG" \
+    --partition "$part" \
+    --src "$src_img" \
+    --out "${OUT_DIR}/${part}.img"
+}
+
+for part in "${PARTS[@]}"; do
+  case "$part" in
+    system)     build_part system "$SYS_SRC" ;;
+    system_ext) build_part system_ext "$SEXT_SRC" ;;
+    product)    build_part product "$PROD_SRC" ;;
+    *)
+      echo "[ERROR] Unknown partition in PW5_BUILD_PARTS: ${part}" >&2
+      exit 2
+      ;;
+  esac
+done
 
 echo "=== [5/5] Appending & verifying AVB SHA-256 + RSA-4096 hashtree footers + dual fsck.erofs ==="
 AVB_KEY="${AVB_KEY:-}"
@@ -197,21 +202,27 @@ for part in "${PARTS[@]}"; do
   echo "[PASS] Dual fsck.erofs verified ${part}.img"
 done
 
-if [ "${PW5_SYSTEM_ONLY:-0}" = "1" ]; then
+if [ "${#PARTS[@]}" -lt 3 ]; then
   cp -f "${SCRIPT_DIR}/upgrade_keep_data.sh" "${SCRIPT_DIR}/grab_boot_logs.sh" "${OUT_DIR}/"
   chmod +x "${OUT_DIR}/upgrade_keep_data.sh" "${OUT_DIR}/grab_boot_logs.sh"
   (
     cd "$OUT_DIR"
-    sha256sum system.img > SHA256SUMS.txt
+    : > SHA256SUMS.txt
+    for part in "${PARTS[@]}"; do
+      sha256sum "${part}.img" >> SHA256SUMS.txt
+    done
     cat > MANIFEST.env <<EOF
 DONOR=pixel-watch-5-goteria-cp4a.261205.006
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=pw5-dsu-v0.1.5-khungtask-btmac
-MODE=ZERO_WIPE_INCREMENTAL_SYSTEM_ONLY
-STATUS=SELINUX_ANDROID17_QEMU_VERIFIED_KHUNGTASK_FIXED_ISOLATED_BTMAC_S616_BT_ALIGNED_MMAC_NFC_BINDMOUNT_SPEAKER_MUTED_AVB_SIGNED
+VERSION=pw5-dsu-v0.1.6-fitbit-gemini-bezel-perf
+MODE=ZERO_WIPE_INCREMENTAL_$(echo "${PARTS[*]}" | tr ' a-z' '_A-Z')
+STATUS=SELINUX_ANDROID17_QEMU_VERIFIED_FITBIT_RESTORED_GEMINI_DCI_FIXED_NATIVE_BEZEL_AUTOBRIGHTNESS_VSYNC_TUNED_BATTERY_OPT_SPEAKER_MUTED_AVB_SIGNED
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-rsa4096
-SYSTEM_BYTES=$(stat -c%s system.img)
 EOF
+    for part in "${PARTS[@]}"; do
+      UPPER="$(echo "$part" | tr 'a-z' 'A-Z')"
+      echo "${UPPER}_BYTES=$(stat -c%s "${part}.img")" >> MANIFEST.env
+    done
   )
 else
   cp -f "${COMMON_DIR}/dsu_install_on_watch.sh" "${OUT_DIR}/"
@@ -226,9 +237,9 @@ else
 DONOR=pixel-watch-5-goteria-cp4a.261205.006
 HIDL_BORROW=pixel-watch-3-solios-cp4a.261205.006
 TARGET=sm-l705f-l705fxxs3bzf4
-VERSION=pw5-dsu-v0.1.5-khungtask-btmac
+VERSION=pw5-dsu-v0.1.6-fitbit-gemini-bezel-perf
 MODE=FULL_DSU_ONE_TAP
-STATUS=SELINUX_ANDROID17_QEMU_VERIFIED_HIDL_TRANSPLANTED_KHUNGTASK_FIXED_ISOLATED_BTMAC_S616_BT_ALIGNED_MMAC_NFC_BINDMOUNT_SPEAKER_MUTED_AVB_SIGNED
+STATUS=SELINUX_ANDROID17_QEMU_VERIFIED_HIDL_TRANSPLANTED_FITBIT_RESTORED_GEMINI_DCI_FIXED_NATIVE_BEZEL_AUTOBRIGHTNESS_VSYNC_TUNED_BATTERY_OPT_SPEAKER_MUTED_AVB_SIGNED
 FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-rsa4096
 SYSTEM_BYTES=$(stat -c%s system.img)
 SYSTEM_EXT_BYTES=$(stat -c%s system_ext.img)
