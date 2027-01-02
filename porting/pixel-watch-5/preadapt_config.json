@@ -86,6 +86,22 @@
           "selinux": "u:object_r:gw_pw5_bootlog_exec:s0"
         },
         {
+          "path": "system/bin/gw_wifi_keepalive.sh",
+          "source": "overlay_files/gw_wifi_keepalive.sh",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 2000,
+          "selinux": "u:object_r:gw_pw5_bootlog_exec:s0"
+        },
+        {
+          "path": "system/framework/gw_wifi_keepalive.jar",
+          "source": "@BUILD_TOOLS_DIR@/gw_wifi_keepalive.jar",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
           "path": "system/usr/keylayout/gpio_keys.kl",
           "source": "overlay_files/gpio_keys.kl",
           "mode": "0644",

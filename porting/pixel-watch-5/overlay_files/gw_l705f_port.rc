@@ -17,9 +17,13 @@
 #   BEFORE `surfaceflinger` starts to eliminate the v0.1.5 18ms frame wall / 22.8% SysUI jank.
 # - Disables continuous btsnoop HCI dumping and verbose log tags in normal daily operation (eliminating
 #   battery drain & eMMC I/O); `gw_pw5_bootlog` applies native Zinitix virtual bezel (`bezel_enable,1`),
-#   `scsc_wlan` LLS power saving (`lls_disabled=1`, `llslogs_disabled=1`), always-on Wi-Fi default
-#   (`cw_disable_wifimediator=1`), and reachable NTP (`ntp.aliyun.com`), then exits cleanly once booted
-#   and provisioned (unless `/cache/pw5_boot_logs/.enable_continuous` exists).
+#   `scsc_wlan` LLS power saving (`lls_disabled=1`, `llslogs_disabled=1`), always-on Wi-Fi defaults
+#   (`cw_disable_wifimediator=1`, `captive_portal_mode=1`), and reachable NTP (`ntp.aliyun.com`), then
+#   exits cleanly once booted and provisioned (unless `/cache/pw5_boot_logs/.enable_continuous` exists).
+# - Runs lightweight zero-polling `gw_wifi_keepalive` (holds a single non-INTERNET TRANSPORT_WIFI
+#   NetworkRequest after boot_completed) so unvalidated mainland Wi-Fi stays connected indefinitely for
+#   LAN/ADB without ConnectivityService CMD_UNWANTED_NETWORK teardowns, while Bluetooth COMPANION_PROXY
+#   remains Active Default Network for Google/Gemini/Fitbit/Play Store.
 # - Enables default-on Wi-Fi/TCP ADB (:5555) without setting ro.debuggable=1.
 
 service gw_pw5_bootlog /system/bin/sh /system/bin/gw_pw5_bootlog.sh
@@ -28,6 +32,13 @@ service gw_pw5_bootlog /system/bin/sh /system/bin/gw_pw5_bootlog.sh
     group root system log graphics readproc inet cache
     seclabel u:r:gw_pw5_bootlog:s0
     oneshot
+
+service gw_wifi_keepalive /system/bin/sh /system/bin/gw_wifi_keepalive.sh
+    class late_start
+    user system
+    group system inet
+    seclabel u:r:gw_pw5_bootlog:s0
+    disabled
 
 on post-fs
     write /proc/sys/kernel/hung_task_panic 0
@@ -113,6 +124,13 @@ on property:sys.boot_completed=1
     setprop service.adb.tcp.port 5555
     setprop sys.usb.config mtp,adb
     restart adbd
+    start gw_wifi_keepalive
+
+on property:persist.gw_port.wifi_keepalive=0
+    stop gw_wifi_keepalive
+
+on property:persist.gw_port.wifi_keepalive=1 && property:sys.boot_completed=1
+    start gw_wifi_keepalive
 
 # Galaxy Watch Ultra has no physical USB port; re-arm TCP :5555 ADB if UsbDeviceManager resets sys.usb.config.
 on property:sys.usb.config=none && property:persist.adb.tcp.port=5555

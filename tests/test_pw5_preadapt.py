@@ -131,7 +131,11 @@ class TestPw5PreAdapt(unittest.TestCase):
         # 7. Every non-placeholder overlay file exists on disk
         for pname, pcfg in cfg["partitions"].items():
             for fspec in pcfg.get("add_files", []):
-                if "@BUILD_SELINUX_DIR@" not in fspec["source"] and "@BUILD_HIDL_DIR@" not in fspec["source"]:
+                if (
+                    "@BUILD_SELINUX_DIR@" not in fspec["source"]
+                    and "@BUILD_HIDL_DIR@" not in fspec["source"]
+                    and "@BUILD_TOOLS_DIR@" not in fspec["source"]
+                ):
                     full = os.path.join(PW5_DIR, fspec["source"])
                     self.assertTrue(os.path.isfile(full), f"Missing overlay file ({pname}): {full}")
                 self.assertTrue(fspec["selinux"].startswith("u:object_r:"))
@@ -181,11 +185,31 @@ class TestPw5PreAdapt(unittest.TestCase):
             self.assertEqual(len(list(v)), 0)
         self.assertEqual(sys_bp["set_keys"]["ro.gw_port.speaker_disabled"], "1")
 
-        # 9. Early /cache boot-log collector, sanitized vendor_mac_permissions.xml & v0.1.3 pairing/NFC fixes
+        # 9. Early /cache boot-log collector, zero-polling Wi-Fi keepalive, sanitized vendor_mac_permissions.xml & NFC fix
         sys_files_map = {f["path"]: f for f in sys_cfg["add_files"]}
         self.assertIn("system/bin/gw_pw5_bootlog.sh", sys_files_map)
         self.assertEqual(sys_files_map["system/bin/gw_pw5_bootlog.sh"]["selinux"], "u:object_r:gw_pw5_bootlog_exec:s0")
         self.assertEqual(sys_files_map["system/bin/gw_pw5_bootlog.sh"]["mode"], "0755")
+        self.assertIn("system/bin/gw_wifi_keepalive.sh", sys_files_map)
+        self.assertEqual(sys_files_map["system/bin/gw_wifi_keepalive.sh"]["selinux"], "u:object_r:gw_pw5_bootlog_exec:s0")
+        self.assertEqual(sys_files_map["system/bin/gw_wifi_keepalive.sh"]["mode"], "0755")
+        self.assertIn("system/framework/gw_wifi_keepalive.jar", sys_files_map)
+        self.assertEqual(sys_files_map["system/framework/gw_wifi_keepalive.jar"]["source"], "@BUILD_TOOLS_DIR@/gw_wifi_keepalive.jar")
+        self.assertEqual(sys_files_map["system/framework/gw_wifi_keepalive.jar"]["selinux"], "u:object_r:system_file:s0")
+        self.assertEqual(sys_files_map["system/framework/gw_wifi_keepalive.jar"]["mode"], "0644")
+        wk_java = os.path.join(PW5_DIR, "tools", "gw_wifi_keepalive", "GwWifiKeepalive.java")
+        wk_build = os.path.join(PW5_DIR, "tools", "gw_wifi_keepalive", "build_jar.sh")
+        self.assertTrue(os.path.isfile(wk_java), f"Missing {wk_java}")
+        self.assertTrue(os.path.isfile(wk_build), f"Missing {wk_build}")
+        with open(wk_java, encoding="utf-8") as fp:
+            wk_src = fp.read()
+        self.assertIn("TRANSPORT_WIFI", wk_src)
+        self.assertIn("removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)", wk_src)
+        self.assertIn("persist.gw_port.wifi_keepalive", wk_src)
+        with open(os.path.join(PW5_DIR, "overlay_files", "gw_wifi_keepalive.sh"), encoding="utf-8") as fp:
+            wk_sh = fp.read()
+        self.assertIn("CLASSPATH=/system/framework/gw_wifi_keepalive.jar", wk_sh)
+        self.assertIn("com.gwadvanced.pw5.GwWifiKeepalive", wk_sh)
         self.assertIn("system/etc/selinux/vendor_mac_permissions_l705f.xml", sys_files_map)
         self.assertEqual(
             sys_files_map["system/etc/selinux/vendor_mac_permissions_l705f.xml"]["selinux"],
@@ -260,6 +284,9 @@ class TestPw5PreAdapt(unittest.TestCase):
         self.assertIn("setprop debug.sf.latch_unsignaled 1", rc_txt)
         self.assertIn("setprop debug.sf.high_fps_late_app_phase_offset_ns 2000000", rc_txt)
         self.assertIn("setprop debug.sf.high_fps_late_sf_phase_offset_ns 6000000", rc_txt)
+        self.assertIn("service gw_wifi_keepalive /system/bin/sh /system/bin/gw_wifi_keepalive.sh", rc_txt)
+        self.assertIn("start gw_wifi_keepalive", rc_txt)
+        self.assertIn("on property:persist.gw_port.wifi_keepalive=0", rc_txt)
         self.assertNotIn("VERBOSE", rc_txt)
 
         with open(os.path.join(PW5_DIR, "overlay_files", "gw_pw5_bootlog.sh"), encoding="utf-8") as fp:
@@ -270,6 +297,7 @@ class TestPw5PreAdapt(unittest.TestCase):
         self.assertIn("/sys/class/sec/tsp/cmd", bl_txt)
         self.assertIn("/sys/module/scsc_wlan/parameters/lls_disabled", bl_txt)
         self.assertIn("cw_disable_wifimediator", bl_txt)
+        self.assertIn("captive_portal_mode", bl_txt)
         self.assertIn("ntp.aliyun.com", bl_txt)
         self.assertIn(".enable_continuous", bl_txt)
         self.assertIn("pair_logcat.txt", bl_txt)
@@ -296,9 +324,14 @@ class TestPw5PreAdapt(unittest.TestCase):
             "grab_boot_logs.sh",
             "wipe_dsu.sh",
             "overlay_files/gw_pw5_bootlog.sh",
+            "overlay_files/gw_wifi_keepalive.sh",
         ):
             subprocess.run(["sh", "-n", os.path.join(PW5_DIR, rel)], check=True)
-        subprocess.run(["bash", "-n", os.path.join(PW5_DIR, "build_dsu_bundle.sh")], check=True)
+        for rel in (
+            "build_dsu_bundle.sh",
+            "tools/gw_wifi_keepalive/build_jar.sh",
+        ):
+            subprocess.run(["bash", "-n", os.path.join(PW5_DIR, rel)], check=True)
 
         with open(os.path.join(PW5_DIR, "build_dsu_bundle.sh"), encoding="utf-8") as fp:
             btxt = fp.read()
@@ -306,6 +339,8 @@ class TestPw5PreAdapt(unittest.TestCase):
         self.assertIn("patch_pw5_selinux.py", btxt)
         self.assertIn("202504.compat.cil", btxt)
         self.assertIn("hwservicemanager", btxt)
+        self.assertIn("build_jar.sh", btxt)
+        self.assertIn("@BUILD_TOOLS_DIR@", btxt)
         self.assertIn("PW5_SYSTEM_ONLY", btxt)
         self.assertIn("PW5_BUILD_PARTS", btxt)
 

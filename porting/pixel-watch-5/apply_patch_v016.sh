@@ -22,8 +22,12 @@
 #      - Disables continuous `btsnoop=full` and 10 `VERBOSE` log tags;
 #      - Tunes 60Hz SurfaceFlinger VSYNC phase offsets (`app=2ms`, `sf=6ms`) + `latch_unsignaled=1`;
 #      - Disables `scsc_wlan` LLS polling (`lls_disabled=1`, `llslogs_disabled=1`) & sets `ntp_server=ntp.aliyun.com`.
-#   6. Default Always-On Wi-Fi (`system.img`): defaults `cw_disable_wifimediator=1` when unset so
-#      Wi-Fi stays connected after leaving Wi-Fi settings (re-enable auto-off via `settings put global cw_disable_wifimediator 0`).
+#   6. Dual-Layer Always-On Wi-Fi + Bluetooth Proxy Coexistence (`system.img`):
+#      - Layer 1: defaults `cw_disable_wifimediator=1` & `captive_portal_mode=1`;
+#      - Layer 2: runs zero-polling `gw_wifi_keepalive` (holds a single non-INTERNET TRANSPORT_WIFI
+#        NetworkRequest) so direct mainland Wi-Fi never receives `CMD_UNWANTED_NETWORK` disconnects
+#        after leaving Wi-Fi settings, while Bluetooth `COMPANION_PROXY` stays Active Default Network
+#        for Google/Gemini/Fitbit/Play Store (opt out via `setprop persist.gw_port.wifi_keepalive 0`).
 #   7. Speaker stays muted (`ro.gw_port.speaker_disabled=1`); `userdata_gsi` & `system_ext_gsi` 100% preserved!
 #
 # Usage on watch (from stock Samsung One UI Watch, e.g. tap in MT Manager):
@@ -249,7 +253,8 @@ echo "========================================================================"
 echo "[SUCCESS] PW5 v0.1.5 -> v0.1.6 无损双分区增量补丁刷入完成！"
 echo "  - userdata_gsi（已配对数据与 Google 账号）与 system_ext_gsi 已完整保留"
 echo "  - 已修复：Gemini 设备信息 (wisteria_btwifi)、Fitbit / Google Health 组件恢复、"
-echo "            原生 360° 虚拟表圈、STK31E15 自动亮度、60Hz 流畅度与功耗优化、Wi-Fi 默认常连"
+echo "            原生 360° 虚拟表圈、STK31E15 自动亮度、60Hz 流畅度与功耗优化、"
+echo "            双层 Wi-Fi 常连 (gw_wifi_keepalive + 蓝牙 COMPANION_PROXY 默认路由共存)"
 echo "Final gsi_tool status:"
 echo "$FINAL_STAT"
 echo ""

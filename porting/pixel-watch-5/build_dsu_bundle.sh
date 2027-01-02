@@ -59,10 +59,12 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 
 SELINUX_OUT="${WORK_DIR}/selinux_out"
 HIDL_BORROW_DIR="${WORK_DIR}/hidl_borrow"
+TOOLS_OUT="${WORK_DIR}/tools_out"
 SYS_EXT_DIR="${WORK_DIR}/ext_sys"
 SEXT_EXT_DIR="${WORK_DIR}/ext_sext"
 PROD_EXT_DIR="${WORK_DIR}/ext_prod"
 mkdir -p "$SELINUX_OUT" "$HIDL_BORROW_DIR/bin/hw" "$HIDL_BORROW_DIR/etc/init" "$HIDL_BORROW_DIR/etc/vintf/manifest" \
+         "$TOOLS_OUT" \
          "$SYS_EXT_DIR/system/etc" "$SYS_EXT_DIR/system/bin" "$SYS_EXT_DIR/system/lib" \
          "$SEXT_EXT_DIR/etc" "$PROD_EXT_DIR/etc"
 
@@ -130,10 +132,13 @@ python3 "${SCRIPT_DIR}/selinux/patch_pw5_selinux.py" \
   --out-dir                "$SELINUX_OUT" \
   "${SECILC_ARGS[@]}"
 
+echo "=== [1b/5] Building zero-polling Wi-Fi keepalive DEX jar from source ==="
+bash "${SCRIPT_DIR}/tools/gw_wifi_keepalive/build_jar.sh" --out "${TOOLS_OUT}/gw_wifi_keepalive.jar"
+
 RESOLVED_CFG="${WORK_DIR}/preadapt_config.resolved.json"
-python3 - "${SCRIPT_DIR}/preadapt_config.json" "$RESOLVED_CFG" "$SCRIPT_DIR" "$SELINUX_OUT" "$HIDL_BORROW_DIR" <<'PY'
+python3 - "${SCRIPT_DIR}/preadapt_config.json" "$RESOLVED_CFG" "$SCRIPT_DIR" "$SELINUX_OUT" "$HIDL_BORROW_DIR" "$TOOLS_OUT" <<'PY'
 import json, os, sys
-src_cfg, dst_cfg, script_dir, selinux_dir, hidl_dir = sys.argv[1:6]
+src_cfg, dst_cfg, script_dir, selinux_dir, hidl_dir, tools_dir = sys.argv[1:7]
 cfg = json.load(open(src_cfg, "r", encoding="utf-8"))
 for part in cfg["partitions"].values():
     for f in part.get("add_files", []):
@@ -141,6 +146,7 @@ for part in cfg["partitions"].values():
             f["source"]
             .replace("@BUILD_SELINUX_DIR@", os.path.abspath(selinux_dir))
             .replace("@BUILD_HIDL_DIR@", os.path.abspath(hidl_dir))
+            .replace("@BUILD_TOOLS_DIR@", os.path.abspath(tools_dir))
         )
         if not os.path.isabs(s):
             s = os.path.abspath(os.path.join(script_dir, s))

@@ -9,7 +9,9 @@
 #   - Disables Samsung `scsc_wlan` Link Layer Statistics firmware polling (`lls_disabled=1`,
 #     `llslogs_disabled=1`) with verified readback to cut Wi-Fi idle power drain.
 #   - Applies default post-boot Wear OS settings once when unset:
-#       * `cw_disable_wifimediator=1` (keeps Wi-Fi connected by default after leaving Wi-Fi settings)
+#       * `cw_disable_wifimediator=1` (disables WearWifiMediator 53s idle radio teardown)
+#       * `captive_portal_mode=1` (ensures unvalidated Wi-Fi isn't AVOIDed while paired with
+#         `gw_wifi_keepalive` so `COMPANION_PROXY` remains Active Default Network for Google)
 #       * `ntp_server=ntp.aliyun.com` (prevents NetworkTimeUpdateService timeout wakelocks)
 #   - AUTO-EXITS cleanly once `sys.boot_completed=1` AND `device_provisioned=1` (after capturing 1 final
 #     snapshot and stopping background logcat), eliminating the v0.1.5 12s wakelock/eMMC-sync storm that
@@ -116,6 +118,14 @@ apply_post_boot_settings() {
     if [ -z "$_wm" ] || [ "$_wm" = "null" ]; then
         /system/bin/settings put global cw_disable_wifimediator 1 2>/dev/null || true
         log_tl "wifi: defaulted global cw_disable_wifimediator=1 (always-on Wi-Fi)"
+    fi
+
+    # Keep captive_portal_mode=1 (PROMPT) rather than 2 (AVOID) so direct mainland Wi-Fi stays up
+    # under gw_wifi_keepalive while COMPANION_PROXY (phone VPN) stays Active Default Network.
+    _cpm="$(/system/bin/settings get global captive_portal_mode 2>/dev/null | tr -d '\r\n' || true)"
+    if [ -z "$_cpm" ] || [ "$_cpm" = "null" ] || [ "$_cpm" = "2" ]; then
+        /system/bin/settings put global captive_portal_mode 1 2>/dev/null || true
+        log_tl "wifi: ensured global captive_portal_mode=1 (was ${_cpm:-unset})"
     fi
 
     # Set reachable NTP server if unset (avoids NetworkTimeUpdateService timeout wakelocks)
