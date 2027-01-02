@@ -181,4 +181,15 @@
   - [`GwWifiKeepalive.java`](../../porting/pixel-watch-5/tools/gw_wifi_keepalive/GwWifiKeepalive.java), [`build_jar.sh`](../../porting/pixel-watch-5/tools/gw_wifi_keepalive/build_jar.sh), & [`gw_wifi_keepalive.sh`](../../porting/pixel-watch-5/overlay_files/gw_wifi_keepalive.sh): source-built `/system/framework/gw_wifi_keepalive.jar` started on `sys.boot_completed=1` (`service gw_wifi_keepalive`, `user system`, `u:r:gw_pw5_bootlog:s0`, opt-out `setprop persist.gw_port.wifi_keepalive 0`), holding a single zero-polling non-`INTERNET` `TRANSPORT_WIFI` `NetworkRequest` via direct `IConnectivityManager.requestNetwork` so unvalidated mainland Wi-Fi stays up for LAN/ADB while Bluetooth `COMPANION_PROXY` remains `Active default network`.
   - [`gw_l705f_port.rc`](../../porting/pixel-watch-5/overlay_files/gw_l705f_port.rc) & [`preadapt_config.json`](../../porting/pixel-watch-5/preadapt_config.json): disable `btsnoop=full` and the 10 `VERBOSE` log tags; set 60Hz VSYNC phase offsets (`app=2ms`, `sf=6ms`) + `debug.sf.latch_unsignaled=1`; re-arm TCP `:5555` ADB on `sys.usb.config=none`.
   - [`apply_patch_v016.sh`](../../porting/pixel-watch-5/apply_patch_v016.sh) & [`build_dsu_bundle.sh`](../../porting/pixel-watch-5/build_dsu_bundle.sh): dual-partition MB-level `BDP1` ZERO-WIPE updater (`system_v015_to_v016.bdp` + `product_v01_to_v016.bdp`) and `PW5_BUILD_PARTS="system product"` build mode.
-- **Cloud Build Artifacts (`v0.1.5 -> v0.1.6`)**: *Pending cloud build (`d1f9bc63-8898-4db1-8148-ca8b5d4acd03`) — exact SHA-256, sizes, and Google Drive link will be stamped upon build completion.*
+- **Cloud Build Outputs (`pw5-dsu-v0.1.6-fitbit-gemini-bezel-perf`)**:
+  - Updated `system.img`: `1,556,426,752 B` (raw `1,544,249,344 B`), SHA-256 `e37f4785f7fb1b5f5156715a2f97b2626ba849ddb051497d8f1647d60198c3ef` (`gw_wifi_keepalive.jar` `4,397 B` SHA-256 `e2582889229341927cafecfac598467ca19b91ffef7764503e3d5551034e4423`; ARM32 `secilc -c 30` = `1,857,852 B` & `-c 33` = `1,864,364 B` PASS, 0 Linux 6.1 symlink violations, AVB + dual `fsck.erofs` PASS).
+  - Updated `product.img`: `1,185,599,488 B` (raw `1,176,322,048 B`), SHA-256 `9f70714b978aeff03c4e8d801ee515ba3179fbeaf357836e00471af969e2bfd4` (0 Linux 6.1 symlink violations, AVB + dual `fsck.erofs` PASS).
+- **MB-Level Zero-Wipe Dual-Partition Delta Patch (`v0.1.5 -> v0.1.6`, `39.97 MiB`)**:
+  - Archive: `pw5_wearos71_patch_v0.1.5_to_v0.1.6_sm-l705f.zip` (`41,907,114 B`, SHA-256 `51bb6b4606c1e6fd866a0eb2ce7059de0794f6113a2c6b4d8222852e3a141651`)
+    - `system_v015_to_v016.bdp`: `14,757,829 B` (`14.07 MiB`, SHA-256 `1dbc25dd75b7fed73001011a4bdfec3c4c44c7e8c5c31dbbf4f1325f79d75ec4`, `qemu-arm-static` roundtrip + idempotent re-run PASS)
+    - `product_v01_to_v016.bdp`: `35,206,057 B` (`33.58 MiB`, SHA-256 `f79a7c06b96a54ec3d1abd25ab08861f3f073ef613f971acf9d749f50a4dd758`, `qemu-arm-static` roundtrip + idempotent re-run PASS)
+  - Google Drive: https://drive.google.com/file/d/1xUYuDsScYevt02l_bsnLf0ErtetnF1yy/view?usp=drivesdk
+  - Steps (ZERO-WIPE — preserves paired `userdata_gsi` & Google account):
+    1. Unzip `pw5_wearos71_patch_v0.1.5_to_v0.1.6_sm-l705f.zip` to `/sdcard/pw5_patch_v016/` on stock Samsung One UI Watch.
+    2. Run `su -c "sh /sdcard/pw5_patch_v016/apply_patch.sh"`.
+    3. Charge to ≥ 50% and reboot directly into PW5 DSU `v0.1.6` (no wipe needed).
