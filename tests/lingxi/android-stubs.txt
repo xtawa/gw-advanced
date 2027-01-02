@@ -119,8 +119,8 @@ public class RemoteException extends Exception {}
 public class SystemProperties {public static Map<String,String> map=new HashMap<>(); public static String get(String k,String v){return map.getOrDefault(k,v);}
 public static void set(String k,String v){map.put(k,v);}}
 @@ android/provider/Settings.java
-public class Settings {public static Map<String,Integer> values=new HashMap<>();
-public static class Secure {public static final String DEVICE_PROVISIONED="provision"; public static boolean putInt(Object o,String s,int i){values.put(s,i);return true;}}
+public class Settings {public static Map<String,Integer> values=new HashMap<>(); public static Map<String,String> strings=new HashMap<>();
+public static class Secure {public static final String DEVICE_PROVISIONED="provision"; public static boolean putInt(Object o,String s,int i){values.put(s,i);return true;} public static boolean putString(Object o,String s,String v){strings.put(s,v);return true;}}
 public static class Global {public static final String DEVICE_PROVISIONED="provision"; public static boolean putInt(Object o,String s,int i){values.put(s,i);return true;}}}
 @@ android/util/Log.java
 public class Log {public static int i(String t,String s,Throwable... a){System.out.println(s);return 0;}

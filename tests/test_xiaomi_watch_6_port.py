@@ -82,6 +82,7 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
         self.assertEqual(sk["ro.khungtask.enable"], "false")
         self.assertEqual(sk["service.adb.tcp.port"], "5555")
         self.assertEqual(sk["ro.mi.os.version.name"], "OS4.0")
+        self.assertEqual(sk["ro.boot.boardid"], "11")
 
         # 4. LLNDK & VINTF shims + SELinux 202504 + AOSP Fluoride BT APEX + SM-L705F overlays
         sys_files = {f["path"]: f for f in sys_cfg["add_files"]}
@@ -163,7 +164,9 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
             "framework/oat/arm/miwear-services.vdex",
         ):
             self.assertIn(dead, sext_cfg["delete_paths"])
-        self.assertIn("framework/miwear-services.jar", {f["path"] for f in sext_cfg["add_files"]})
+        sext_files = {f["path"] for f in sext_cfg["add_files"]}
+        self.assertIn("framework/miwear-services.jar", sext_files)
+        self.assertIn("etc/selinux/system_ext_property_contexts", sext_files)
 
         for dead in (
             "app/uimremoteclient",
@@ -213,6 +216,7 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
         self.assertIn("lshal_latest.txt", bl_txt)
         self.assertIn("dmesg_init.txt", bl_txt)
         self.assertIn("dmesg_tick2.txt", bl_txt)
+        self.assertIn("dumpsys -t 3 window displays", bl_txt)
 
         # MiwearCPCBridge uses HyperOS 4.0 IMiWearServiceCallback.onMessageReceived ABI
         cb_stub = (LX_DIR / "cpc_bridge" / "stubs" / "com" / "xiaomi" / "miwear" / "service" / "IMiWearServiceCallback.java").read_text(encoding="utf-8")
@@ -316,12 +320,20 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
             sc_out.rindex("\n*"),
         )
 
-        # Property contexts add SM-L705F Samsung + MiWear CPC props idempotently
+        # Property contexts add SM-L705F Samsung + MiWear CPC + BT/CSC props idempotently
         pc_out, pc_added = mod.patch_plat_property_contexts("debug. u:object_r:debug_prop:s0\n")
-        for req_prop in ("ro.em.version", "ro.product_ship", "persist.miwear.", "persist.miwear_", "mcu."):
+        for req_prop in ("ro.em.version", "ro.product_ship", "vendor.bluetooth_fw_ver", "persist.miwear.", "persist.miwear_", "mcu."):
             self.assertIn(req_prop, pc_added)
         _, pc_added_2 = mod.patch_plat_property_contexts(pc_out)
         self.assertEqual(pc_added_2, [])
+
+        # system_ext_property_contexts relabels Qcom BT A2DP priority keys to bluetooth_config_prop
+        sext_pc_in = "bluetooth.a2dp.source.ldac_priority.config u:object_r:vendor_qcom_boot_prop:s0\n"
+        sext_pc_out, relabeled = mod.patch_system_ext_property_contexts(sext_pc_in)
+        self.assertEqual(relabeled, ["bluetooth.a2dp.source.ldac_priority.config"])
+        self.assertIn("u:object_r:bluetooth_config_prop:s0", sext_pc_out)
+        _, relabeled_2 = mod.patch_system_ext_property_contexts(sext_pc_out)
+        self.assertEqual(relabeled_2, [])
 
         # plat_mac_permissions appends AOSP Fluoride BT signer idempotently
         pm_in = '<?xml version="1.0" encoding="utf-8"?><policy><signer signature="AAAA"><seinfo value="bluetooth"/></signer></policy>'

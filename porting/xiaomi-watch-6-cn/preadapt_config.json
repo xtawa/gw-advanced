@@ -300,6 +300,7 @@
             "ro.mi.os.version.code": "4",
             "ro.mi.os.version.incremental": "OS4.0.53.5.VQFACNXM",
             "ro.product.mod_device": "lingxi",
+            "ro.boot.boardid": "11",
             "config.enable_display_offload": "1",
             "persist.miwear.config.enable_displayoffload": "0",
             "persist.miwear.config.enable_watchface_offload": "0",
@@ -364,6 +365,14 @@
           "uid": 0,
           "gid": 0,
           "selinux": "u:object_r:file_contexts_file:s0"
+        },
+        {
+          "path": "etc/selinux/system_ext_property_contexts",
+          "source": "@BUILD_SELINUX_DIR@/system_ext_property_contexts",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:property_contexts_file:s0"
         }
       ],
       "prop_patches": {

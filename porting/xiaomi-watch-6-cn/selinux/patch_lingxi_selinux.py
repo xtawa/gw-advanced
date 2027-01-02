@@ -141,10 +141,36 @@ L705F_EXTRA_PROPERTY_CONTEXTS: List[Tuple[str, str]] = [
     ("ro.multisim.simslotcount", "u:object_r:multisim_prop:s0 exact string"),
     ("persist.ril.", "u:object_r:exported_radio_prop:s0"),
     ("vendor.wifi.dualconcurrent.", "u:object_r:vendor_wifi_prop:s0"),
+    ("vendor.bluetooth_fw_ver", "u:object_r:vendor_bluetooth_prop:s0 exact string"),
     ("persist.miwear.", "u:object_r:exported_system_prop:s0"),
     ("persist.miwear_", "u:object_r:exported_system_prop:s0"),
     ("mcu.", "u:object_r:exported_system_prop:s0"),
 ]
+
+# Qualcomm leftover A2DP codec priority keys in system_ext_property_contexts labeled
+# vendor_qcom_boot_prop (denied to u:r:bluetooth:s0); relabel to bluetooth_config_prop
+# (world-readable via plat_sepolicy.cil).
+BT_A2DP_PRIORITY_PROPS: Set[str] = {
+    "bluetooth.a2dp.source.aptx_priority.config",
+    "bluetooth.a2dp.source.aptx_hd_priority.config",
+    "bluetooth.a2dp.source.ldac_priority.config",
+}
+
+
+def patch_system_ext_property_contexts(sext_pc_txt: str) -> Tuple[str, List[str]]:
+    """Relabel Qualcomm A2DP codec priority props to bluetooth_config_prop."""
+    out_lines: List[str] = []
+    relabeled: List[str] = []
+    for line in sext_pc_txt.splitlines():
+        s = line.strip()
+        if s and not s.startswith("#"):
+            parts = s.split()
+            if parts[0] in BT_A2DP_PRIORITY_PROPS and len(parts) >= 2 and "vendor_qcom_boot_prop" in parts[1]:
+                out_lines.append(f"{parts[0]}  u:object_r:bluetooth_config_prop:s0")
+                relabeled.append(parts[0])
+                continue
+        out_lines.append(line)
+    return "\n".join(out_lines) + "\n", relabeled
 
 # Xiaomi KeyCenter DER X.509 certificate signing Bluetooth.apk inside the pure AOSP
 # Fluoride ARM32 com.android.btservices.apex (versionCode 350090000, replaces lingxi's
@@ -521,15 +547,19 @@ def main() -> None:
     (out / "system_ext_file_contexts").write_text(sext_fc_txt, encoding="utf-8")
     (out / "product_file_contexts").write_text(prod_fc_txt, encoding="utf-8")
 
-    # Patch plat_service_contexts (+ displayoffload2, IHealthServices) & plat_property_contexts
+    # Patch plat_service_contexts, plat_property_contexts, & system_ext_property_contexts
     plat_sc_txt, added_svcs = patch_plat_service_contexts(
         (sys_sel / "plat_service_contexts").read_text(encoding="utf-8")
     )
     plat_pc_txt, added_props = patch_plat_property_contexts(
         (sys_sel / "plat_property_contexts").read_text(encoding="utf-8")
     )
+    sext_pc_txt, relabeled_bt_props = patch_system_ext_property_contexts(
+        (sext_sel / "system_ext_property_contexts").read_text(encoding="utf-8")
+    )
     (out / "plat_service_contexts").write_text(plat_sc_txt, encoding="utf-8")
     (out / "plat_property_contexts").write_text(plat_pc_txt, encoding="utf-8")
+    (out / "system_ext_property_contexts").write_text(sext_pc_txt, encoding="utf-8")
 
     # Patch plat_mac_permissions.xml (+ AOSP Fluoride Bluetooth.apk signer -> seinfo=bluetooth)
     plat_mmac_patched, bt_signer_added = patch_plat_mac_permissions(
@@ -552,8 +582,9 @@ def main() -> None:
         f"product=-{len(prod_removed)} {prod_removed}"
     )
     print(
-        f"[patch_lingxi_selinux] Patched plat_service_contexts (+{len(added_svcs)} {added_svcs}) "
-        f"& plat_property_contexts (+{len(added_props)} {added_props})"
+        f"[patch_lingxi_selinux] Patched plat_service_contexts (+{len(added_svcs)} {added_svcs}), "
+        f"plat_property_contexts (+{len(added_props)} {added_props}), "
+        f"system_ext_property_contexts (relabeled={relabeled_bt_props})"
     )
     print(
         f"[patch_lingxi_selinux] Patched plat_mac_permissions.xml (aosp_bt_signer_added={bt_signer_added}) "
@@ -573,6 +604,7 @@ def main() -> None:
     named_other: List[Tuple[str, str]] = [
         ("plat_service_contexts", plat_sc_txt),
         ("plat_property_contexts", plat_pc_txt),
+        ("system_ext_property_contexts", sext_pc_txt),
     ]
     for lbl, p in [
         ("system_ext_service_contexts", sext_sel / "system_ext_service_contexts"),
@@ -584,7 +616,6 @@ def main() -> None:
         ("product_hwservice_contexts", prod_sel / "product_hwservice_contexts"),
         ("vendor_hwservice_contexts", vend_sel / "vendor_hwservice_contexts"),
         ("odm_hwservice_contexts", odm_sel / "odm_hwservice_contexts"),
-        ("system_ext_property_contexts", sext_sel / "system_ext_property_contexts"),
         ("product_property_contexts", prod_sel / "product_property_contexts"),
         ("vendor_property_contexts", vend_sel / "vendor_property_contexts"),
         ("odm_property_contexts", odm_sel / "odm_property_contexts"),

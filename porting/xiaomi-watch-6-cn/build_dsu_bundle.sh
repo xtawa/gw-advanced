@@ -70,7 +70,7 @@ python3 "${SCRIPT_DIR}/framework/patch_services_jar.py" \
   --baksmali-jar "${SMALI_DIR}/baksmali.jar" \
   --smali-jar "${SMALI_DIR}/smali.jar"
 
-if [ "${LINGXI_CPC_MAC_FALLBACK:-1}" = 1 ]; then
+if [ "${LINGXI_CPC_MAC_FALLBACK:-0}" = 1 ]; then
   python3 "${SCRIPT_DIR}/framework/patch_cpc_mac.py" \
     "${LX_EXT}/system/system/framework/cpc-extension.jar" \
     "${FRAMEWORK_OUT}/cpc-extension.jar" "$SMALI_DIR"

@@ -1,6 +1,8 @@
 package com.miwear.server;
 
 import android.bluetooth.BluetoothAdapter;
+import android.content.Context;
+import android.provider.Settings;
 import android.util.Log;
 import java.lang.reflect.Method;
 import java.util.HashMap;
@@ -153,6 +155,7 @@ public final class McuSettingsStore {
         String fallback = fallbackMac();
         if (isValidMac(saved) && !saved.equalsIgnoreCase(fallback)) {
             setSysProp("mcu.ro.factory.mac_bt", saved);
+            mirrorSecureMac(saved);
             return;
         }
         if (isValidMac(getSysProp("ro.factory.mac_bt", ""))) return;
@@ -229,22 +232,37 @@ public final class McuSettingsStore {
     public synchronized void seedIdentityAndProperties() {
         String mac = getWatchMac();
         String did = getWatchDid();
+        String psn = getWatchPsn();
 
         mRuntimeValues.put("ro.factory.mac_bt", mac);
         mRuntimeValues.put("ro.factory.mac_wifi", mac);
         mRuntimeValues.put("ro.factory.did", did);
-        mRuntimeValues.put("ro.factory.psn", getWatchPsn());
+        mRuntimeValues.put("ro.factory.psn", psn);
         mRuntimeValues.put("ro.factory.bsn", "GWL705FLINGXI01");
         mRuntimeValues.put("ro.factory.model_id", "mijia.watch.q61");
         mRuntimeValues.put("ro.factory.sku", "CN");
 
         setIfEmpty("persist.device.did", did);
+        setIfEmpty("persist.device.psn", psn);
         setIfEmpty("persist.sys.miwear.did", did);
         setIfEmpty("persist.sys.miwear.bt_mac", mac);
         if (!mac.equalsIgnoreCase(fallbackMac())) {
             setSysProp("mcu.ro.factory.mac_bt", mac);
+            mirrorSecureMac(mac);
         }
         Log.i(TAG, "Seeded watch identity");
+    }
+
+    private static void mirrorSecureMac(String mac) {
+        if (!isValidMac(mac)) return;
+        try {
+            Context ctx = MiwearCPCBridge.getSystemContext();
+            if (ctx != null) {
+                Settings.Secure.putString(ctx.getContentResolver(), "mcu.ro.factory.mac_bt", mac);
+            }
+        } catch (Throwable ignored) {
+            // SettingsProvider may not be ready during earliest boot; retried on BT STATE_ON.
+        }
     }
 
     private static void setIfEmpty(String prop, String value) {

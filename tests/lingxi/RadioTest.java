@@ -36,6 +36,8 @@ class RadioTest {
   assert BluetoothAdapter.name.equals("Xiaomi Watch 6 7890");
   assert BluetoothAdapter.mode==21;
   assert SystemProperties.map.get("mcu.ro.factory.mac_bt").equals("AC:12:34:56:78:90");
+  assert android.provider.Settings.strings.get("mcu.ro.factory.mac_bt").equals("AC:12:34:56:78:90");
+  assert !SystemProperties.map.getOrDefault("persist.device.psn","").isEmpty();
   Method frame=p.getClass().getDeclaredMethod("buildMiBeaconServiceData");
   frame.setAccessible(true);
   byte[] raw=(byte[])frame.invoke(p);

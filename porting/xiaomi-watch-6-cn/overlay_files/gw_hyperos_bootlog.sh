@@ -143,7 +143,7 @@ CPC_REGEX="DisplayOffload|DOHalAdapter|SetupWizardActivity|WizardEnterActivity|R
 
 # Snapshot only. Never include the companion bind key or watch/account identity.
 snapshot_props() {
-    getprop 2>/dev/null | grep -ivE '^\[(persist\.sys\.miwear\.(bind_key|bt_mac|did)|persist\.miwear_companion_user_id|persist\.device\.did|persist\.service\.bdroid\.bdaddr|mcu\.ro\.factory\.mac_bt|ro\.(boot\.)?serialno)\]'
+    getprop 2>/dev/null | grep -ivE '^\[(persist\.sys\.miwear\.(bind_key|bt_mac|did)|persist\.miwear_companion_user_id|persist\.device\.(did|psn)|persist\.service\.bdroid\.bdaddr|mcu\.ro\.factory\.mac_bt|ro\.(boot\.)?serialno)\]'
 }
 
 TICK=0
@@ -219,7 +219,7 @@ while true; do
     if [ "$BOOT_DONE" = "1" ] && [ "$PROV" != "1" ] && [ "$POST_BOOT_TICKS" -le 6 ]; then
         {
             echo "=== uptime=${UP} tick=${TICK} ==="
-            /system/bin/dumpsys -t 2 window windows 2>/dev/null | grep -E 'mCurrentFocus=|mFocusedApp=' || true
+            /system/bin/dumpsys -t 3 window displays 2>/dev/null | grep -E 'mCurrentFocus=|mFocusedApp=' || true
             /system/bin/service list 2>/dev/null | grep -i 'displayoffload' || true
         } >> "${CUR}/oobe.txt" 2>/dev/null || true
     fi
@@ -233,10 +233,14 @@ while true; do
     fi
     CPC_RDY="$(getprop persist.miwear.config.cpc_ready 2>/dev/null || true)"
     SS_PID="$(pidof system_server 2>/dev/null || true)"
-    # Distinguish the compatibility property from a successful in-process delivery.
+    # Distinguish the compatibility property from a successful in-process delivery (latch per PID).
     CPC_SENT=unknown
-    if [ -n "$SS_PID" ] && grep -Eq "[[:space:]]${SS_PID}[[:space:]]+[0-9]+ I MiwearCPCBridge: CPC upstream callback delivered" "${CUR}/cpc_pair_logcat.txt"; then
-        CPC_SENT=observed
+    if [ -n "$SS_PID" ]; then
+        CPC_FLAG="/dev/.hyperos_cpc_delivered_${SS_PID}"
+        if [ -f "$CPC_FLAG" ] || grep -Eq "[[:space:]]${SS_PID}[[:space:]]+[0-9]+ I MiwearCPCBridge: CPC upstream callback delivered" "${CUR}/logcat_all.txt" 2>/dev/null; then
+            touch "$CPC_FLAG" 2>/dev/null || true
+            CPC_SENT=observed
+        fi
     fi
     log_tl "tick=${TICK} boot=${BOOT_DONE:-0} prov=${PROV:-?} anim_exit=${ANIM_EXIT:-0} cpc_ready=${CPC_RDY:-0} ss_pid=${SS_PID:-none} cpc_delivery=${CPC_SENT} mac_sync=${MAC_SYNC}"
 
