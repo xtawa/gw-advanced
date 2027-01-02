@@ -177,5 +177,13 @@ Four parallel forensic audits pinpointed all remaining full-boot issues, fixed i
   su -c "sh /sdcard/lingxi_patch_v013/apply_patch.sh"
   ```
 
+## v0.1.4 candidate · SM-L705F OOBE
 
+The v0.1.3 deployment supersedes the earlier prediction of a full boot. At 316 s boot still read 0. Across both latest logcat segments, 52 main system process crashes match 52 of 53 distinct PIDs denied lookup during DisplayOffloadService.onStart. The previous v0.1.2 events buffer recorded 79 wizard crashes, 33 MiWear services crashes and 59 Qualcomm PSM crashes. Do not disable the Java service or skip provisioning.
 
+Build from the same Lingxi CN inputs with build_dsu_bundle.sh. The generated 202504 platform mapping and plat_service_contexts must ship together in system.img with the regenerated policy digest. Verify the merged policies and image checks before deployment. The v0.1.3 delta cannot install this change.
+
+1. Confirm Enforcing, v0.1.4, stable system_server PID, boot=1 and anim_exit=1. Check that the Xiaomi service lookup denial and registerForNotifications exception disappear.
+2. On an unprovisioned device, check latest/oobe.txt for repeated wizard focus and the framework Binder interface. Confirm the first page renders and accepts input on the watch. Missing dumpsys output is inconclusive. Check for a second HAL lookup or a null service before changing policy.
+3. Check the callback registration and upstream dispatch logs independently of cpc_ready. Confirm BLE reaches ON and advertising succeeds. A QR URL alone does not prove GATT availability.
+4. Before pairing release, serialize the FDAB, DIS and BAS registrations in PairingBeaconHandler via onServiceAdded. Check adapter resets and compare the QR identity against the live adapter locally. Do not publish identifiers or pairing secrets.

@@ -89,10 +89,37 @@ BOOTLOG_DOMAIN_CIL = """\
 
 BOOTLOG_FC_LINE = "/system/bin/gw_hyperos_bootlog\\.sh\tu:object_r:gw_hyperos_bootlog_exec:s0"
 
+# Lingxi queries this exact AIDL instance during system_server bootstrap.
+# Samsung exposes a different ABI. Permit notification registration without
+# pretending a Xiaomi HAL exists or granting access to default_android_service.
+MI_OFFLOAD = "vendor.xiaomi.hardware.displayoffload.IMiWearDisplayOffload/default"
+MI_TYPE = "gw_lingxi_displayoffload_service"
+MI_CONTEXT = f"u:object_r:{MI_TYPE}:s0"
+MI_CIL = f"""(type {MI_TYPE})
+(roletype object_r {MI_TYPE})
+(typeattributeset service_manager_type ({MI_TYPE}))
+(allow system_server {MI_TYPE} (service_manager (find)))
+"""
+
+
+def validate_offload_contexts(named: List[Tuple[str, str]]) -> None:
+    matches = []
+    for label, text in named:
+        if not label.endswith("_service_contexts"):
+            continue
+        for line in text.splitlines():
+            fields = line.partition("#")[0].split()
+            if fields and (fields[0] == MI_OFFLOAD or MI_CONTEXT in fields):
+                matches.append((label, fields))
+    if matches != [("plat_service_contexts", [MI_OFFLOAD, MI_CONTEXT])]:
+        raise ValueError(f"Missing, shared or conflicting Lingxi offload label: {matches}")
+
+
 # SM-L705F VINTF AIDL services that live in Wear OS / Samsung plat_service_contexts
 # and are absent from lingxi (would otherwise fall back to default_android_service
 # and abort under Enforcing SELinux). Must be inserted BEFORE `*`.
 L705F_EXTRA_SERVICE_CONTEXTS: List[Tuple[str, str]] = [
+    (MI_OFFLOAD, MI_CONTEXT),
     (
         "vendor.google_clockwork.displayoffload2.IDisplayOffload/default",
         "u:object_r:hal_displayoffload_aidl_service:s0",
@@ -235,6 +262,15 @@ def synthesize_plat_202504_mapping(
     if "(type gw_hyperos_bootlog)" not in out:
         out += "\n" + BOOTLOG_MARKER + "\n" + BOOTLOG_DOMAIN_CIL
 
+    # hal_service_type can be expanded out of a release CIL.
+    rules = MI_CIL
+    if "hal_service_type" in sys_attrs:
+        rules += f"(typeattributeset hal_service_type ({MI_TYPE}))\n"
+    if MI_TYPE in sys_types or (MI_TYPE in out and rules not in out):
+        raise ValueError("Lingxi offload type collision")
+    if rules not in out:
+        out += "\n" + rules
+
     return out, added_attrs
 
 
@@ -297,7 +333,7 @@ def patch_plat_service_contexts(plat_sc_txt: str) -> Tuple[str, List[str]]:
             wildcard_idx = idx
             break
 
-    block = ["# SM-L705F Wear OS / Samsung AIDL HAL service contexts (patch_lingxi_selinux.py)"] + to_add
+    block = ["# SM-L705F Wear OS / Samsung / Lingxi AIDL HAL service contexts (patch_lingxi_selinux.py)"] + to_add
     if wildcard_idx is not None:
         new_lines = lines[:wildcard_idx] + block + lines[wildcard_idx:]
     else:
@@ -556,6 +592,7 @@ def main() -> None:
         if p.exists():
             named_other.append((lbl, p.read_text(encoding="utf-8", errors="replace")))
 
+    validate_offload_contexts(named_other)
     dup_errs, type_errs = validate_contexts_python(defined_types, named_fcs, named_other)
     if dup_errs or type_errs:
         for e in (dup_errs + type_errs)[:30]:

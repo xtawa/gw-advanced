@@ -252,6 +252,29 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
         ):
             subprocess.run(["bash", "-n", str(bash_script)], check=True)
 
+    def test_lingxi_offload_registration(self) -> None:
+        mod = _load_module("patch_lingxi_selinux", LX_DIR / "selinux" / "patch_lingxi_selinux.py")
+        name = "vendor.xiaomi.hardware.displayoffload.IMiWearDisplayOffload/default"
+        typ = "gw_lingxi_displayoffload_service"
+        wildcard = "* u:object_r:default_android_service:s0"
+        sc, _ = mod.patch_plat_service_contexts(wildcard)
+        self.assertLess(sc.index(f"{name}  u:object_r:{typ}:s0"), sc.index(wildcard))
+        self.assertEqual(mod.patch_plat_service_contexts(sc), (sc, []))
+        valid = [("plat_service_contexts", sc)]
+        mod.validate_offload_contexts(valid)
+        for conflict in [f"{name} u:object_r:other:s0", f"another u:object_r:{typ}:s0"]:
+            with self.assertRaises(ValueError):
+                mod.validate_offload_contexts(valid + [("vendor_service_contexts", conflict)])
+        for attrs in ("", "(typeattribute hal_service_type)"):
+            cil, _ = mod.synthesize_plat_202504_mapping("", "", attrs)
+            self.assertIn(f"(roletype object_r {typ})", cil)
+            self.assertIn(f"(typeattributeset service_manager_type ({typ}))", cil)
+            self.assertEqual(f"(typeattributeset hal_service_type ({typ}))" in cil, bool(attrs))
+            self.assertEqual([line for line in cil.splitlines() if line.startswith("(allow ") and typ in line],
+                             [f"(allow system_server {typ} (service_manager (find)))"])
+            self.assertNotIn("default_android_service", cil)
+            self.assertEqual(mod.synthesize_plat_202504_mapping(cil, "", attrs)[0], cil)
+
     def test_selinux_bridge_unit_logic(self) -> None:
         mod = _load_module("patch_lingxi_selinux", LX_DIR / "selinux" / "patch_lingxi_selinux.py")
 
@@ -282,7 +305,7 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
         sc_out, sc_added = mod.patch_plat_service_contexts(
             "window u:object_r:window_service:s0\n* u:object_r:default_android_service:s0\n"
         )
-        self.assertEqual(len(sc_added), 2)
+        self.assertEqual(len(sc_added), 3)
         self.assertLess(
             sc_out.index("vendor.google_clockwork.displayoffload2.IDisplayOffload/default"),
             sc_out.rindex("\n*"),

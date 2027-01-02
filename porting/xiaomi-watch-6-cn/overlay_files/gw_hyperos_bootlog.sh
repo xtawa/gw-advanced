@@ -139,7 +139,7 @@ dmesg 2>&1 | grep -v "ACSD service is not available yet" > "${CUR}/dmesg_init.tx
 LOGCAT_PID=$!
 log_tl "Spawned boot logcat pid=${LOGCAT_PID}"
 
-CPC_REGEX="MiwearCPCBridge|PairingBeaconHandler|McuSettingsStore|WearNotifHandler|MiWearManagerService|ThermalManagerServiceImpl|MountErrorAlertService|MiWearSetupWizard|MiWearHome|WearServices|MiWatchFace|Bluetooth|bt_hci|bt_stack|GattServer|DisplayDeviceConfig|libnfc_nci|VINTF|vintf|AndroidRuntime|FATAL|SIGABRT|SIGSEGV"
+CPC_REGEX="DisplayOffload|DOHalAdapter|SetupWizardActivity|WizardEnterActivity|RescueParty|BluetoothSystemServer|MiwearCPCBridge|PairingBeaconHandler|McuSettingsStore|WearNotifHandler|MiWearManagerService|ThermalManagerServiceImpl|MountErrorAlertService|MiWearSetupWizard|MiWearHome|WearServices|MiWatchFace|Bluetooth|bt_hci|bt_stack|GattServer|DisplayDeviceConfig|libnfc_nci|VINTF|vintf|AndroidRuntime|FATAL|SIGABRT|SIGSEGV"
 
 TICK=0
 POST_BOOT_TICKS=0
@@ -209,6 +209,14 @@ while true; do
     PROV=""
     if [ "$BOOT_DONE" = "1" ]; then
         PROV="$(/system/bin/settings get global device_provisioned 2>/dev/null | tr -d '\r\n' || true)"
+    fi
+    # Bounded samples only. A launch intent or a persistent CPC flag is not OOBE.
+    if [ "$BOOT_DONE" = "1" ] && [ "$PROV" != "1" ] && [ "$POST_BOOT_TICKS" -le 6 ]; then
+        {
+            echo "=== uptime=${UP} tick=${TICK} ==="
+            /system/bin/dumpsys -t 2 window windows 2>/dev/null | grep -E 'mCurrentFocus=|mFocusedApp=' || true
+            /system/bin/service list 2>/dev/null | grep -i 'displayoffload' || true
+        } >> "${CUR}/oobe.txt" 2>/dev/null || true
     fi
     ANIM_EXIT="$(getprop service.bootanim.exit 2>/dev/null || true)"
     CPC_RDY="$(getprop persist.miwear.config.cpc_ready 2>/dev/null || true)"
