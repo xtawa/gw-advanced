@@ -121,6 +121,9 @@ CXX_FLAGS=(
 if [ -n "$VNDK_DIR" ]; then
     VINC="$VNDK_DIR/arm/include"
     CXX_FLAGS+=(
+        # NDK r30 Bionic API 30 <ctype.h> already defines inline is*_l/toupper_l/tolower_l;
+        # skip obsolete VNDK30 pre-API-21 __posix_l_fallback.h redefinitions.
+        -D_LIBCPP_SUPPORT_XLOCALE_POSIX_L_FALLBACK_H
         -isystem "$VINC/external/libcxx/include"
         -isystem "$VINC/external/libcxxabi/include"
         -I"$VINC/generated-headers/hardware/interfaces/radio/1.0/android.hardware.radio@1.0_genc++_headers/gen"
