@@ -25,3 +25,7 @@
 
 ## v0.1.3 hardware regression and v0.1.4 candidate
 The v0.1.3 change enabled the Java service but did not reach OOBE. All 52 recorded main system process crashes matched same-PID enforcing find denials for vendor.xiaomi.hardware.displayoffload.IMiWearDisplayOffload/default. Keep the framework service enabled. The Samsung Google HAL is a distinct interface. The new mapping permits notification lookup only. No Xiaomi HAL implementation is implied. Validate on hardware before claiming boot or pairing.
+
+### Pairing lifecycle candidate
+
+The init compatibility property cpc_ready is set even before system_server exists. Use the current PID's upstream delivery log and actual wizard focus. The prior bridge submitted three GATT services without waiting and retained stale servers after adapter shutdown. The follow-up adds registration and notification sequencing and a host simulation. Real-device validation is pending for the QR fallback, profile startup and wizard completion.

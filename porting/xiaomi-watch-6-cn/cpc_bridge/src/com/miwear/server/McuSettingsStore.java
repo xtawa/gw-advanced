@@ -106,8 +106,7 @@ public final class McuSettingsStore {
             set.invoke(null, key, normalized);
         } catch (Throwable t) {
             Throwable cause = t.getCause() != null ? t.getCause() : t;
-            Log.w(TAG, "setSysProp(" + key + ") failed: "
-                    + cause.getClass().getSimpleName() + ": " + cause.getMessage());
+            Log.w(TAG, "setSysProp(" + key + ") failed: " + cause.getClass().getSimpleName());
         }
     }
 
@@ -145,7 +144,35 @@ public final class McuSettingsStore {
         return psn.isEmpty() ? "55100/GWULTRA00001" : psn;
     }
 
+    private static volatile String adapterIdentity;
+
+    // Refresh only the synthetic fallback on unbound devices. Preserve configured identities.
+    public synchronized void refreshAdapterIdentity(boolean bonded) {
+        if (bonded) return;
+        String saved = getSysProp("persist.sys.miwear.bt_mac", "");
+        String fallback = fallbackMac();
+        if (isValidMac(saved) && !saved.equalsIgnoreCase(fallback)) return;
+        if (isValidMac(getSysProp("ro.factory.mac_bt", ""))) return;
+        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+        if (adapter == null || !adapter.isEnabled()) return;
+        String live;
+        try {
+            live = adapter.getAddress();
+        } catch (SecurityException e) {
+            Log.w(TAG, "Adapter address unavailable");
+            return;
+        }
+        if (!isValidMac(live)) return;
+        adapterIdentity = live.toUpperCase(Locale.US);
+        setSysProp("persist.sys.miwear.bt_mac", adapterIdentity);
+        setSysProp("mcu.ro.factory.mac_bt", adapterIdentity);
+        seedIdentityAndProperties();
+        Log.i(TAG, "Refreshed provisional Bluetooth identity");
+    }
+
     public static String getWatchMac() {
+        String current = adapterIdentity;
+        if (current != null) return current;
         String propMac = getSysProp("persist.sys.miwear.bt_mac", "");
         if (isValidMac(propMac)) {
             return propMac.toUpperCase(Locale.US);
@@ -165,6 +192,10 @@ public final class McuSettingsStore {
         } catch (Throwable ignored) {
             // Fall back to deterministic local MAC derived from serialno.
         }
+        return fallbackMac();
+    }
+
+    private static String fallbackMac() {
         String serial = getSysProp("ro.serialno", "L705FLINGXI");
         int h = serial.hashCode();
         return String.format(
@@ -186,13 +217,15 @@ public final class McuSettingsStore {
     }
 
     private static boolean isValidMac(String mac) {
-        return mac != null && mac.length() == 17 && mac.charAt(2) == ':' && mac.charAt(5) == ':';
+        return mac != null && mac.matches("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}")
+                && !"02:00:00:00:00:00".equals(mac)
+                && !"00:00:00:00:00:00".equals(mac)
+                && !"FF:FF:FF:FF:FF:FF".equalsIgnoreCase(mac);
     }
 
     public synchronized void seedIdentityAndProperties() {
         String mac = getWatchMac();
         String did = getWatchDid();
-        String btName = getWatchBtName();
 
         mRuntimeValues.put("ro.factory.mac_bt", mac);
         mRuntimeValues.put("ro.factory.mac_wifi", mac);
@@ -206,7 +239,7 @@ public final class McuSettingsStore {
         setIfEmpty("persist.sys.miwear.did", did);
         setIfEmpty("persist.sys.miwear.bt_mac", mac);
         setIfEmpty("mcu.ro.factory.mac_bt", mac);
-        Log.i(TAG, "seedIdentityAndProperties: name=" + btName + " mac=" + mac + " did=" + did);
+        Log.i(TAG, "Seeded watch identity");
     }
 
     private static void setIfEmpty(String prop, String value) {

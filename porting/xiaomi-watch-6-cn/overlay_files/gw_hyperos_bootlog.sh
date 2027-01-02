@@ -141,6 +141,11 @@ log_tl "Spawned boot logcat pid=${LOGCAT_PID}"
 
 CPC_REGEX="DisplayOffload|DOHalAdapter|SetupWizardActivity|WizardEnterActivity|RescueParty|BluetoothSystemServer|MiwearCPCBridge|PairingBeaconHandler|McuSettingsStore|WearNotifHandler|MiWearManagerService|ThermalManagerServiceImpl|MountErrorAlertService|MiWearSetupWizard|MiWearHome|WearServices|MiWatchFace|Bluetooth|bt_hci|bt_stack|GattServer|DisplayDeviceConfig|libnfc_nci|VINTF|vintf|AndroidRuntime|FATAL|SIGABRT|SIGSEGV"
 
+# Snapshot only. Never include the companion bind key or watch/account identity.
+snapshot_props() {
+    getprop 2>/dev/null | grep -ivE '^\[(persist\.sys\.miwear\.(bind_key|bt_mac|did)|persist\.miwear_companion_user_id|persist\.device\.did|mcu\.ro\.factory\.mac_bt|ro\.(boot\.)?serialno)\]'
+}
+
 TICK=0
 POST_BOOT_TICKS=0
 while true; do
@@ -177,7 +182,7 @@ while true; do
     {
         echo "=== HYPEROS 4.0 BOOT SNAPSHOT tick=${TICK} up=${UP}s enforce=$(getenforce 2>/dev/null) bezel=$([ -f "$BEZEL_DONE_FLAG" ] && echo 1 || echo 0) lls_off=$([ -f "$SCSC_POWER_DONE_FLAG" ] && echo 1 || echo 0) ==="
         df -h /cache /data 2>&1 || true
-        getprop 2>/dev/null | grep -E "^\[(init\.svc\.|sys\.boot|dev\.boot|service\.bootanim|hwservicemanager|vendor\.tzdaemon|ro\.gw_port|ro\.product\.|ro\.mi\.|ro\.miwear\.|persist\.miwear\.|persist\.sys\.miwear\.|ro\.khungtask|khungtask\.|bluetooth\.|persist\.bluetooth\.|persist\.adb|sys\.usb)" | sort || true
+        snapshot_props | grep -E "^\[(init\.svc\.|sys\.boot|dev\.boot|service\.bootanim|hwservicemanager|vendor\.tzdaemon|ro\.gw_port|ro\.product\.|ro\.mi\.|ro\.miwear\.|persist\.miwear\.|persist\.sys\.miwear\.|ro\.khungtask|khungtask\.|bluetooth\.|persist\.bluetooth\.|persist\.adb|sys\.usb)" | sort || true
         ps -A -o PID,PPID,USER,S,RSS,NAME 2>&1 || ps -A 2>&1 || true
         /system/bin/service list 2>&1 | head -n 120 || true
     } > "${SNAP}.tmp" 2>&1
@@ -203,7 +208,7 @@ while true; do
     fi
 
     if [ "$TICK" -eq 2 ] || [ "$POST_BOOT_TICKS" -eq 1 ]; then
-        getprop > "${CUR}/props_full.txt" 2>&1 || true
+        snapshot_props > "${CUR}/props_full.txt" 2>&1 || true
     fi
 
     PROV=""
@@ -221,7 +226,12 @@ while true; do
     ANIM_EXIT="$(getprop service.bootanim.exit 2>/dev/null || true)"
     CPC_RDY="$(getprop persist.miwear.config.cpc_ready 2>/dev/null || true)"
     SS_PID="$(pidof system_server 2>/dev/null || true)"
-    log_tl "tick=${TICK} boot=${BOOT_DONE:-0} prov=${PROV:-?} anim_exit=${ANIM_EXIT:-0} cpc_ready=${CPC_RDY:-0} ss_pid=${SS_PID:-none}"
+    # Distinguish the compatibility property from a successful in-process delivery.
+    CPC_SENT=unknown
+    if [ -n "$SS_PID" ] && grep -Eq "[[:space:]]${SS_PID}[[:space:]]+[0-9]+ I MiwearCPCBridge: CPC upstream callback delivered" "${CUR}/cpc_pair_logcat.txt"; then
+        CPC_SENT=observed
+    fi
+    log_tl "tick=${TICK} boot=${BOOT_DONE:-0} prov=${PROV:-?} anim_exit=${ANIM_EXIT:-0} cpc_ready=${CPC_RDY:-0} ss_pid=${SS_PID:-none} cpc_delivery=${CPC_SENT}"
 
     chmod -R 0666 "${CUR}"/*.txt 2>/dev/null || true
 

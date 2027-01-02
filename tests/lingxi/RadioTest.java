@@ -1,0 +1,97 @@
+import com.miwear.server.*;
+import android.os.*;
+import android.bluetooth.*;
+import android.bluetooth.le.*;
+import android.content.*;
+import static android.bluetooth.BluetoothManager.*;
+import java.util.*;
+import java.lang.reflect.*;
+class RadioTest {
+ static Handler h=new Handler(null);
+ static PairingBeaconHandler p=new PairingBeaconHandler(null,h);
+ static Object field(String name)throws Exception{Field f=p.getClass().getDeclaredField(name);f.setAccessible(true);return f.get(p);}
+ static Object read(Object obj,String name)throws Exception{
+  Field f=obj.getClass().getDeclaredField(name);
+  f.setAccessible(true);
+  return f.get(obj);
+ }
+ static void state(int value){BluetoothAdapter.on=value==12;Intent i=new Intent();i.state=value;Context.receiver.onReceive(new Context(),i);}
+ static void finish(){
+  for(int i=0;i<3;i++){
+   assert g.list.size()==i+1;
+   assert BluetoothLeAdvertiser.cb==null;
+   assert g.list.get(i).getUuid().toString().startsWith(new String[]{"0000fdab","0000180a","0000180f"}[i]);
+   cb.onServiceAdded(0,g.list.get(i));
+  }
+  BluetoothLeAdvertiser.cb.onStartSuccess(null);
+  assert h.waiting.size()==0;
+ }
+ static void tick(){h.waiting.remove(0).run();}
+ public static void main(String[]args)throws Exception{
+  BluetoothAdapter.on=false;
+  p.ensureInitialized();
+  assert g==null;
+  state(12);
+  assert p.buildQrCodeUrl().contains("AC1234567890");
+  assert g.list.size()==1;
+  cb.onServiceAdded(0,new BluetoothGattService(UUID.randomUUID(),0));
+  assert g.list.size()==1;
+  finish();
+  BluetoothGattServer prev=g;
+  BluetoothGattServerCallback old=cb;
+  AdvertiseCallback oldAdv=BluetoothLeAdvertiser.cb;
+  state(10);
+  assert prev.closed && BluetoothLeAdvertiser.cb==null;
+  state(12);
+  assert g!=prev;
+  old.onServiceAdded(0,prev.list.get(0));oldAdv.onStartFailure(9);
+  assert g.list.size()==1 && !g.closed;
+  cb.onServiceAdded(1,g.list.get(0));
+  assert g.closed;tick();
+  assert !g.closed;tick();assert g.closed;tick();finish();
+  BluetoothDevice dev=new BluetoothDevice();
+  cb.onConnectionStateChange(dev,0,2);
+  BluetoothGattCharacteristic tx=(BluetoothGattCharacteristic)field("mProtoTxChar");
+  Method send=p.getClass().getDeclaredMethod("sendBleNotification",BluetoothDevice.class,BluetoothGattCharacteristic.class,byte[].class);
+  send.setAccessible(true);
+  send.invoke(p,dev,tx,new byte[43]);assert g.sent.isEmpty();
+  BluetoothGattDescriptor desc=new BluetoothGattDescriptor(UUID.randomUUID(),0);
+  desc.ch=tx;cb.onDescriptorWriteRequest(dev,1,desc,false,true,0,new byte[]{1,0});
+  send.invoke(p,dev,tx,new byte[43]);assert g.sent.equals(List.of(20));
+  cb.onNotificationSent(dev,0);cb.onNotificationSent(dev,0);cb.onNotificationSent(dev,0);
+  assert g.sent.equals(List.of(20,20,3)) && h.waiting.isEmpty();
+  cb.onConnectionStateChange(dev,0,0);
+  cb.onConnectionStateChange(dev,0,2);
+  send.invoke(p,dev,tx,new byte[43]);assert g.sent.size()==3;
+  state(10);BluetoothGattServer.reject=true;state(12);
+  for(int i=0;i<4;i++){assert h.waiting.size()==1;tick();}
+  assert h.waiting.isEmpty() && g.closed;
+  BluetoothGattServer.reject=false;state(10);state(12);finish();
+  state(10);
+  BluetoothAdapter.on=false;
+  BluetoothLeAdvertiser.cb=null;
+  MiwearCPCBridge bridge=(MiwearCPCBridge)MiwearCPCBridge.getService();
+  List<String> deliveries=new ArrayList<>();
+  bridge.attachCallback(new com.xiaomi.miwear.service.IMiWearServiceCallback(){
+   public IBinder asBinder(){return null;}
+   public void onMessageReceived(String channel,byte[] bytes){deliveries.add(channel);}
+  });
+  assert deliveries.contains("/miwear/system/cpc");
+  Handler bh=(Handler)read(bridge,"mHandler");
+  bridge.sendMessage("/miwear/setupWizard",new byte[]{18,2,8,3});
+  Object qr=read(read(bridge,"mPairingHandler"),"mQrFallback");
+  assert bh.waiting.remove(qr);
+  ((Runnable)qr).run();
+  assert Collections.frequency(deliveries,"/miwear/setupWizard")==1;
+  state(12);
+  for(int i=0;i<3;i++) cb.onServiceAdded(0,g.list.get(i));
+  BluetoothLeAdvertiser.cb.onStartSuccess(null);
+  assert Collections.frequency(deliveries,"/miwear/setupWizard")==2;
+  bridge.onDeviceBonded("test");
+  assert !android.provider.Settings.values.containsKey("provision");
+  bridge.sendMessage("/miwear/setupWizard",new byte[]{18,2,8,4});
+  assert android.provider.Settings.values.get("provision")==1;
+  assert !android.provider.Settings.values.containsKey("setup_skipped");
+  System.out.println("RADIO PASS");
+ }
+}

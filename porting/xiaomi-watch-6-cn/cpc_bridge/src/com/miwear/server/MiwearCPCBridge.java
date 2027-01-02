@@ -21,7 +21,8 @@ import java.lang.reflect.Method;
  */
 public final class MiwearCPCBridge extends IMiWearService.Stub {
     private static final String TAG = "MiwearCPCBridge";
-    private static MiwearCPCBridge sInstance;
+    private static volatile MiwearCPCBridge sInstance;
+    private volatile IMiWearServiceCallback mConfirmedCallback;
 
     private final Handler mHandler;
     private final PairingBeaconHandler mPairingHandler;
@@ -68,13 +69,24 @@ public final class MiwearCPCBridge extends IMiWearService.Stub {
 
     @Override
     public void attachCallback(IMiWearServiceCallback callback) throws RemoteException {
+        mConfirmedCallback = null;
         mCallback = callback;
+        if (callback == null) {
+            Log.w(TAG, "CPC callback detached");
+            return;
+        }
         McuSettingsStore.setSysProp("persist.miwear.config.cpc_ready", "1");
         mHandler.post(() -> {
-            mPairingHandler.ensureInitialized();
+            if (mCallback != callback) return;
+            try {
+                mPairingHandler.ensureInitialized();
+            } catch (RuntimeException e) {
+                Log.e(TAG, "CPC initialization failed", e);
+                return;
+            }
             ensureBootAnimationExit();
         });
-        Log.i(TAG, "attachCallback registered -> CPC bridge ONLINE");
+        Log.i(TAG, "CPC callback attached");
     }
 
     @Override
@@ -97,6 +109,10 @@ public final class MiwearCPCBridge extends IMiWearService.Stub {
         }
         try {
             cb.onMessageReceived(channel, data);
+            if (inst.mCallback == cb && inst.mConfirmedCallback != cb) {
+                inst.mConfirmedCallback = cb;
+                Log.i(TAG, "CPC upstream callback delivered");
+            }
         } catch (Throwable t) {
             Log.w(TAG, "dispatchUpstream(" + channel + ") failed: " + t.getMessage());
         }
@@ -152,7 +168,7 @@ public final class MiwearCPCBridge extends IMiWearService.Stub {
         mBootAnimCheckScheduled = true;
         mHandler.postDelayed(() -> {
             String exit = McuSettingsStore.getSysProp("service.bootanim.exit", "0");
-            if (!"1".equals(exit)) {
+            if (!"1".equals(exit) && "1".equals(McuSettingsStore.getSysProp("sys.boot_completed", "0"))) {
                 Log.w(TAG, "Boot animation still active after 15s; requesting graceful exit");
                 McuSettingsStore.setSysProp("service.bootanim.exit", "1");
             }
@@ -168,7 +184,6 @@ public final class MiwearCPCBridge extends IMiWearService.Stub {
             Settings.Global.putInt(ctx.getContentResolver(), Settings.Global.DEVICE_PROVISIONED, 1);
             Settings.Secure.putInt(ctx.getContentResolver(), "user_setup_complete", 1);
             Settings.Secure.putInt(ctx.getContentResolver(), "setup_wizard_has_run", 1);
-            Settings.Global.putInt(ctx.getContentResolver(), "setup_skipped", 1);
             McuSettingsStore.setSysProp("mcu.persist.setup_wizard", "1");
             Log.i(TAG, "Marked DEVICE_PROVISIONED=1, user_setup_complete=1");
         } catch (Throwable t) {
@@ -177,10 +192,10 @@ public final class MiwearCPCBridge extends IMiWearService.Stub {
     }
 
     public void onDeviceBonded(String userId) {
-        markDeviceProvisioned();
+        // Report the bind result first. Only the wizard finish/skip event provisions the device.
         dispatchUpstream("/miwear/setupWizard", buildBtPairResultPacket(true));
         dispatchUpstream("/miwear/setupWizard", buildMiwearBindResultPacket(0));
-        Log.i(TAG, "onDeviceBonded userId=" + userId);
+        Log.i(TAG, "Device bound; waiting for wizard completion");
     }
 
     public void onIncomingWearPacket(int type, int id, byte[] payload) {

@@ -1,0 +1,126 @@
+@@ android/app/ActivityThread.java
+public class ActivityThread {public static ActivityThread currentActivityThread(){return new ActivityThread();}
+public Context getSystemContext(){return new Context();}}
+@@ android/bluetooth/BluetoothAdapter.java
+public class BluetoothAdapter {public static final String ACTION_STATE_CHANGED="state",EXTRA_STATE="extra";
+public static final int ERROR=-1,STATE_OFF=10,STATE_ON=12,STATE_TURNING_OFF=13;
+public static boolean on=true;
+public boolean isEnabled(){return on;}
+public static BluetoothAdapter getDefaultAdapter(){return new BluetoothAdapter();}
+public String getName(){return "Watch";}
+public String getAddress(){return on?"AC:12:34:56:78:90":"02:00:00:00:00:00";}
+public BluetoothLeAdvertiser getBluetoothLeAdvertiser(){return new BluetoothLeAdvertiser();}
+public BluetoothServerSocket listenUsingRfcommWithServiceRecord(String n,UUID u){return new BluetoothServerSocket();}}
+@@ android/bluetooth/BluetoothDevice.java
+public class BluetoothDevice {public static final String ACTION_PAIRING_REQUEST="request",ACTION_BOND_STATE_CHANGED="bond",EXTRA_BOND_STATE="x",EXTRA_DEVICE="device";
+public static final int BOND_NONE=10,BOND_BONDED=12;
+public String getAddress(){return "";}}
+@@ android/bluetooth/BluetoothGatt.java
+public class BluetoothGatt {public static final int GATT_SUCCESS=0,GATT_REQUEST_NOT_SUPPORTED=6,GATT_INVALID_OFFSET=7;}
+@@ android/bluetooth/BluetoothGattCharacteristic.java
+public class BluetoothGattCharacteristic {public static final int PERMISSION_READ=1,PERMISSION_WRITE=2,PROPERTY_WRITE=8,PROPERTY_READ=2,PROPERTY_WRITE_NO_RESPONSE=4,PROPERTY_INDICATE=32,PROPERTY_NOTIFY=16; public BluetoothGattCharacteristic(UUID u,int p,int v){} public byte[] getValue(){return null;}
+public void setValue(byte[] a){}
+public void addDescriptor(BluetoothGattDescriptor d){}}
+@@ android/bluetooth/BluetoothGattDescriptor.java
+public class BluetoothGattDescriptor {public static final byte[] ENABLE_NOTIFICATION_VALUE={1,0}, DISABLE_NOTIFICATION_VALUE={0,0};
+public static final int PERMISSION_READ=1,PERMISSION_WRITE=2;
+public BluetoothGattDescriptor(UUID u,int p){}
+public void setValue(byte[] v){}
+public BluetoothGattCharacteristic ch; public BluetoothGattCharacteristic getCharacteristic(){return ch;}}
+@@ android/bluetooth/BluetoothGattServer.java
+public class BluetoothGattServer {public List<BluetoothGattService> list=new ArrayList<>();
+public boolean closed; public static boolean reject; public boolean addService(BluetoothGattService s){list.add(s);return !reject;}
+public void cancelConnection(BluetoothDevice d){}
+public void close(){closed=true;}
+public boolean sendResponse(BluetoothDevice d,int r,int s,int o,byte[] v){return true;}
+public boolean notifyCharacteristicChanged(BluetoothDevice d,BluetoothGattCharacteristic c,boolean b){return true;}
+public List<Integer> sent=new ArrayList<>();
+public int notifyCharacteristicChanged(BluetoothDevice d,BluetoothGattCharacteristic c,boolean i,byte[] v){sent.add(v.length);return 0;}}
+@@ android/bluetooth/BluetoothGattServerCallback.java
+public class BluetoothGattServerCallback {public void onServiceAdded(int s,BluetoothGattService service){} public void onConnectionStateChange(BluetoothDevice d,int s,int n){}
+public void onMtuChanged(BluetoothDevice d,int m){}
+public void onCharacteristicReadRequest(BluetoothDevice d,int i,int o,BluetoothGattCharacteristic c){}
+public void onCharacteristicWriteRequest(BluetoothDevice d,int i,BluetoothGattCharacteristic c,boolean p,boolean r,int o,byte[] v){}
+public void onDescriptorWriteRequest(BluetoothDevice d,int i,BluetoothGattDescriptor c,boolean p,boolean r,int o,byte[] v){}
+public void onNotificationSent(BluetoothDevice d,int s){}
+public void onDescriptorReadRequest(BluetoothDevice d,int r,int o,BluetoothGattDescriptor desc){}}
+@@ android/bluetooth/BluetoothGattService.java
+public class BluetoothGattService {public static final int SERVICE_TYPE_PRIMARY=0;UUID u; public BluetoothGattService(UUID id,int type){u=id;}
+public UUID getUuid(){return u;}
+public void addCharacteristic(BluetoothGattCharacteristic c){}}
+@@ android/bluetooth/BluetoothManager.java
+public class BluetoothManager {public static BluetoothGattServerCallback cb; public static BluetoothGattServer g; public BluetoothGattServer openGattServer(Context ctx,BluetoothGattServerCallback x){cb=x;return g=new BluetoothGattServer();}}
+@@ android/bluetooth/BluetoothProfile.java
+public class BluetoothProfile {public static final int STATE_CONNECTED=2,STATE_DISCONNECTED=0;}
+@@ android/bluetooth/BluetoothServerSocket.java
+public class BluetoothServerSocket implements AutoCloseable {public BluetoothSocket accept(){return null;}
+public void close(){}}
+@@ android/bluetooth/BluetoothSocket.java
+public class BluetoothSocket {public void close(){} public BluetoothDevice getRemoteDevice(){return null;}
+public java.io.InputStream getInputStream(){return null;}
+public java.io.OutputStream getOutputStream(){return null;}
+public boolean isConnected(){return false;}}
+@@ android/bluetooth/BluetoothStatusCodes.java
+public class BluetoothStatusCodes {public static final int SUCCESS=0;}
+@@ android/bluetooth/le/AdvertiseCallback.java
+public class AdvertiseCallback {public void onStartSuccess(AdvertiseSettings s){} public void onStartFailure(int e){}}
+@@ android/bluetooth/le/AdvertiseData.java
+public class AdvertiseData {public static final int ADVERTISE_MODE_BALANCED=1,ADVERTISE_TX_POWER_HIGH=3; public static class Builder {public Builder setIncludeDeviceName(Object... args){return this;}
+public Builder addServiceData(Object... args){return this;}
+public Builder addServiceUuid(Object... args){return this;}
+public AdvertiseData build(){return new AdvertiseData();}}}
+@@ android/bluetooth/le/AdvertiseSettings.java
+public class AdvertiseSettings {public static final int ADVERTISE_MODE_BALANCED=1,ADVERTISE_TX_POWER_HIGH=3; public static class Builder {public Builder setAdvertiseMode(Object... args){return this;}
+public Builder setConnectable(Object... args){return this;}
+public Builder setTimeout(Object... args){return this;}
+public Builder setTxPowerLevel(Object... args){return this;}
+public AdvertiseSettings build(){return new AdvertiseSettings();}}}
+@@ android/bluetooth/le/BluetoothLeAdvertiser.java
+public class BluetoothLeAdvertiser {public static AdvertiseCallback cb;
+public void startAdvertising(AdvertiseSettings s,AdvertiseData d,AdvertiseData r,AdvertiseCallback c){cb=c;}
+public void stopAdvertising(AdvertiseCallback c){cb=null;}}
+@@ android/content/BroadcastReceiver.java
+public class BroadcastReceiver {public void onReceive(Context c,Intent i){}}
+@@ android/content/Context.java
+public class Context {public static final String BLUETOOTH_SERVICE="bt"; public Object getSystemService(String n){return new BluetoothManager();}
+public Object getContentResolver(){return null;}
+public static BroadcastReceiver receiver; public void registerReceiver(BroadcastReceiver b,IntentFilter f){receiver=b;}}
+@@ android/content/Intent.java
+public class Intent {public int state;
+public String getAction(){return "state";}
+public int getIntExtra(String n,int v){return state;}
+public <T>T getParcelableExtra(String n){return null;}}
+@@ android/content/IntentFilter.java
+public class IntentFilter {public void addAction(String x){}}
+@@ android/os/Binder.java
+public class Binder implements IBinder {}
+@@ android/os/Handler.java
+public class Handler {public Handler(Object o){} public List<Runnable> waiting=new ArrayList<>();
+public boolean post(Runnable r){r.run();return true;}
+public boolean postDelayed(Runnable r,long ms){waiting.add(r);return true;}
+public void removeCallbacks(Runnable r){waiting.removeIf(a->a==r);}}
+@@ android/os/HandlerThread.java
+public class HandlerThread {public HandlerThread(String n){} public void start(){} public Object getLooper(){return null;}}
+@@ android/os/IBinder.java
+public interface IBinder {}
+@@ android/os/IInterface.java
+public interface IInterface {IBinder asBinder();}
+@@ android/os/ParcelUuid.java
+public class ParcelUuid {public static ParcelUuid fromString(String s){return new ParcelUuid();}}
+@@ android/os/RemoteException.java
+public class RemoteException extends Exception {}
+@@ android/os/SystemProperties.java
+public class SystemProperties {public static Map<String,String> map=new HashMap<>(); public static String get(String k,String v){return map.getOrDefault(k,v);}
+public static void set(String k,String v){map.put(k,v);}}
+@@ android/provider/Settings.java
+public class Settings {public static Map<String,Integer> values=new HashMap<>();
+public static class Secure {public static final String DEVICE_PROVISIONED="provision"; public static boolean putInt(Object o,String s,int i){values.put(s,i);return true;}}
+public static class Global {public static final String DEVICE_PROVISIONED="provision"; public static boolean putInt(Object o,String s,int i){values.put(s,i);return true;}}}
+@@ android/util/Log.java
+public class Log {public static int i(String t,String s,Throwable... a){System.out.println(s);return 0;}
+public static int d(String t,String s,Throwable... a){System.out.println(s);return 0;}
+public static int w(String t,String s,Throwable... a){System.out.println(s);return 0;}
+public static int v(String t,String s,Throwable... a){System.out.println(s);return 0;}
+public static int e(String t,String s,Throwable... a){System.out.println(s);return 0;}}
+@@ com/miwear/server/WearNotificationHandler.java
+public class WearNotificationHandler {void handleRemoteNotification(byte[] p){}}

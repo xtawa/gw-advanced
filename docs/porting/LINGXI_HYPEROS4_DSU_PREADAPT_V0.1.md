@@ -187,3 +187,11 @@ Build from the same Lingxi CN inputs with build_dsu_bundle.sh. The generated 202
 2. On an unprovisioned device, check latest/oobe.txt for repeated wizard focus and the framework Binder interface. Confirm the first page renders and accepts input on the watch. Missing dumpsys output is inconclusive. Check for a second HAL lookup or a null service before changing policy.
 3. Check the callback registration and upstream dispatch logs independently of cpc_ready. Confirm BLE reaches ON and advertising succeeds. A QR URL alone does not prove GATT availability.
 4. Before pairing release, serialize the FDAB, DIS and BAS registrations in PairingBeaconHandler via onServiceAdded. Check adapter resets and compare the QR identity against the live adapter locally. Do not publish identifiers or pairing secrets.
+
+### v0.1.4 follow-up · pairing lifecycle
+
+The candidate now serializes service registration, closes GATT on radio shutdown, ignores obsolete callbacks, and limits recovery to four delayed retries per failure sequence. QR requests wait for successful advertising, with a provisional response after three seconds and a fresh response on readiness. An unbound synthetic MAC is replaceable when the adapter becomes available. The configured PID and real bound identities are unchanged.
+
+Run `python3 tests/test_lingxi_radio.py` with a modular Java compiler and `python3 tests/test_xiaomi_watch_6_port.py`. The host doubles exercise Java control flow. They do not validate Android SDK linkage, D8, RF traffic, or the Xiaomi protocol. Build the bridge and DSU with the normal SDK 35 toolchain. This follow-up affects system_ext as well as system. Rebuild both from the same revision. Never apply the older v0.1.3 delta to these outputs.
+
+Check for CPC upstream callback delivered, GATT ready, advertising started and the QR response in order for each relevant subsystem. A missing timeline sample can mean the log rotated. Confirm correct QR refresh with Bluetooth initially disabled, then switch Bluetooth off and on twice. Verify the companion sees the watch and the real wizard finish event occurs. A bond alone no longer sets DEVICE_PROVISIONED. Confirm type 4/5 semantics against the actual CN wizard. No new HAL implementation or service alias is provided.

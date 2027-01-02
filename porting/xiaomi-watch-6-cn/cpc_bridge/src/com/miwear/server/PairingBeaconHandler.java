@@ -112,11 +112,48 @@ public final class PairingBeaconHandler {
     private boolean mInitialized;
     private boolean mReceiverRegistered;
     private boolean mAdvertising;
-    private boolean mIsBonded;
+    private boolean mWantAdvertising;
+    private boolean mQrRequested;
+    // Keep the wizard responsive even with the adapter off. Republish once ready.
+    private final Runnable mQrFallback = () -> {
+        if (mQrRequested) {
+            Log.w(TAG, "QR requested before BLE ready; publishing provisional response");
+            MiwearCPCBridge.dispatchUpstream("/miwear/setupWizard", buildQrCodeUrlPacket(buildQrCodeUrl()));
+        }
+    };
+    private boolean mGattReady;
+    private int mRetries;
+    private volatile int mSppEpoch;
+    private BluetoothLeAdvertiser mAdvertiser;
+    private AdvertiseCallback mAdvertiseCallback;
+    private volatile BluetoothGattServerCallback mGattCallback;
+    private final java.util.ArrayDeque<BluetoothGattService> mPendingServices =
+            new java.util.ArrayDeque<>();
+    private final Runnable mRetry = () -> ensureBluetoothAdvertisingAndDiscoverable(false);
+    private final Runnable mTimeout = () -> radioFailure("registration timeout");
+    private volatile boolean mIsBonded;
     private boolean mSessionEncrypted;
 
     private int mFrameCounter = 1;
-    private int mNegotiatedMtu = 247;
+    private int mNegotiatedMtu = 23;
+    private final java.util.ArrayDeque<Chunk> mChunks = new java.util.ArrayDeque<>();
+    private final java.util.Set<BluetoothGattCharacteristic> mSubscriptions = new java.util.HashSet<>();
+    private final Runnable mTxTimeout = () -> {
+        if (!mChunks.isEmpty()) {
+            Log.w(TAG, "GATT notification timeout");
+            dropPendingTx();
+        }
+    };
+
+    private static final class Chunk {
+        final BluetoothGattCharacteristic ch;
+        final byte[] bytes;
+
+        Chunk(BluetoothGattCharacteristic ch, byte[] bytes) {
+            this.ch = ch;
+            this.bytes = bytes;
+        }
+    }
     private int mSarExpectedFrames;
     private int mSarReceivedFrames;
     private int mSppTxSeqNum;
@@ -129,7 +166,7 @@ public final class PairingBeaconHandler {
     private volatile boolean mSppServerRunning;
     private BluetoothServerSocket mSppServerSocket;
     private BluetoothSocket mSppClientSocket;
-    private OutputStream mSppClientOut;
+    private volatile OutputStream mSppClientOut;
 
     private KeyPair mWatchKeyPair;
     private byte[] mWatchPublicKey65;
@@ -146,82 +183,174 @@ public final class PairingBeaconHandler {
     private String mBoundUserId = "";
     private String mActiveWatchfaceId = "com.xiaomi.wear.dwf_120917433120:120917433120";
 
-    private final AdvertiseCallback mAdvertiseCallback = new AdvertiseCallback() {
+    // Radio lifecycle and registration transitions run only on the bridge handler.
+    private final class Advertising extends AdvertiseCallback {
         @Override
         public void onStartSuccess(AdvertiseSettings settingsInEffect) {
-            mAdvertising = true;
-            Log.i(TAG, "MiBeacon 0xFE95 BLE advertising started");
+            mHandler.post(() -> {
+                if (this != mAdvertiseCallback) return;
+                mHandler.removeCallbacks(mTimeout);
+                mAdvertising = true;
+                mRetries = 0;
+                Log.i(TAG, "MiBeacon 0xFE95 BLE advertising started");
+                publishPendingQr();
+            });
         }
 
         @Override
         public void onStartFailure(int errorCode) {
-            mAdvertising = false;
-            Log.w(TAG, "MiBeacon BLE advertising failed: errorCode=" + errorCode);
+            mHandler.post(() -> {
+                if (this == mAdvertiseCallback) radioFailure("advertising status=" + errorCode);
+            });
         }
-    };
+    }
 
-    private final BluetoothGattServerCallback mGattCallback = new BluetoothGattServerCallback() {
+    private final class GattEvents extends BluetoothGattServerCallback {
+        private void postCurrent(Runnable action) {
+            mHandler.post(() -> {
+                if (this != mGattCallback) return;
+                try {
+                    action.run();
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "GATT callback failed", e);
+                }
+            });
+        }
+
+        @Override
+        public void onServiceAdded(int status, BluetoothGattService service) {
+            postCurrent(() -> {
+                BluetoothGattService expected = mPendingServices.peek();
+                if (expected == null || service == null || !expected.getUuid().equals(service.getUuid())) return;
+                mHandler.removeCallbacks(mTimeout);
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    radioFailure("addService status=" + status);
+                    return;
+                }
+                mPendingServices.remove();
+                addNextService();
+            });
+        }
+
         @Override
         public void onConnectionStateChange(BluetoothDevice device, int status, int newState) {
-            if (newState == BluetoothProfile.STATE_CONNECTED) {
-                mConnectedBleDevice = device;
-                mSarBuffer.reset();
-                mSarExpectedFrames = 0;
-                mSarReceivedFrames = 0;
-                Log.i(TAG, "BLE client connected: " + device.getAddress());
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                if (mConnectedBleDevice != null
-                        && mConnectedBleDevice.getAddress().equals(device.getAddress())) {
-                    mConnectedBleDevice = null;
+            postCurrent(() -> {
+                if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                    if (mConnectedBleDevice != null && !device.equals(mConnectedBleDevice)) {
+                        mGattServer.cancelConnection(device);
+                        return;
+                    }
+                    resetBleClient();
+                    mConnectedBleDevice = device;
+                    Log.i(TAG, "BLE client connected");
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED && device.equals(mConnectedBleDevice)) {
+                    resetBleClient();
+                    Log.i(TAG, "BLE client disconnected");
                 }
-                mSessionEncrypted = false;
-                Log.i(TAG, "BLE client disconnected: " + device.getAddress());
-            }
+            });
         }
 
         @Override
         public void onMtuChanged(BluetoothDevice device, int mtu) {
-            mNegotiatedMtu = Math.max(23, mtu);
+            postCurrent(() -> {
+                if (device.equals(mConnectedBleDevice)) mNegotiatedMtu = Math.max(23, mtu);
+            });
         }
 
         @Override
         public void onCharacteristicReadRequest(
                 BluetoothDevice device, int requestId, int offset,
                 BluetoothGattCharacteristic characteristic) {
-            byte[] val = characteristic.getValue();
-            if (val == null) {
-                val = new byte[0];
-            }
-            byte[] slice = offset >= val.length
-                    ? new byte[0]
-                    : Arrays.copyOfRange(val, offset, val.length);
-            if (mGattServer != null) {
-                mGattServer.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice);
-            }
+            postCurrent(() -> {
+                byte[] val = characteristic.getValue();
+                if (val == null) val = new byte[0];
+                boolean valid = offset >= 0 && offset <= val.length;
+                mGattServer.sendResponse(device, requestId, valid ? BluetoothGatt.GATT_SUCCESS
+                        : BluetoothGatt.GATT_INVALID_OFFSET, offset,
+                        valid ? Arrays.copyOfRange(val, offset, val.length) : null);
+            });
         }
 
         @Override
-        public void onDescriptorWriteRequest(
-                BluetoothDevice device, int requestId, BluetoothGattDescriptor descriptor,
-                boolean preparedWrite, boolean responseNeeded, int offset, byte[] value) {
-            if (responseNeeded && mGattServer != null) {
-                mGattServer.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value);
-            }
+        public void onNotificationSent(BluetoothDevice device, int status) {
+            postCurrent(() -> {
+                if (!device.equals(mConnectedBleDevice) || mChunks.isEmpty()) return;
+                mHandler.removeCallbacks(mTxTimeout);
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    Log.w(TAG, "GATT notification failed status=" + status);
+                    dropPendingTx();
+                    return;
+                }
+                mChunks.remove();
+                sendNextChunk();
+            });
         }
 
         @Override
-        public void onCharacteristicWriteRequest(
-                BluetoothDevice device, int requestId, BluetoothGattCharacteristic characteristic,
-                boolean preparedWrite, boolean responseNeeded, int offset, byte[] value) {
-            if (responseNeeded && mGattServer != null) {
-                mGattServer.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value);
-            }
-            if (value != null && value.length > 0) {
-                final byte[] copy = Arrays.copyOf(value, value.length);
-                mHandler.post(() -> handleIncomingBleWrite(device, characteristic, copy));
-            }
+        public void onDescriptorReadRequest(BluetoothDevice device, int requestId, int offset,
+                BluetoothGattDescriptor descriptor) {
+            postCurrent(() -> {
+                byte[] value = mSubscriptions.contains(descriptor.getCharacteristic())
+                        ? BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                        : BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE;
+                boolean ok = offset >= 0 && offset <= value.length;
+                mGattServer.sendResponse(device, requestId, ok ? BluetoothGatt.GATT_SUCCESS
+                        : BluetoothGatt.GATT_INVALID_OFFSET, offset,
+                        ok ? Arrays.copyOfRange(value, offset, value.length) : null);
+            });
         }
-    };
+
+        @Override
+        public void onDescriptorWriteRequest(BluetoothDevice device, int requestId,
+                BluetoothGattDescriptor descriptor, boolean prepared, boolean respond, int offset, byte[] value) {
+            byte[] copy = value == null ? new byte[0] : value.clone();
+            postCurrent(() -> {
+                int status = writeStatus(device, prepared, offset);
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    if (Arrays.equals(copy, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                            || Arrays.equals(copy, BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE)) {
+                        if (Arrays.equals(copy, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)) {
+                            mSubscriptions.add(descriptor.getCharacteristic());
+                        } else {
+                            mSubscriptions.remove(descriptor.getCharacteristic());
+                        }
+                    } else {
+                        status = BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED;
+                    }
+                }
+                if (respond) mGattServer.sendResponse(device, requestId, status, offset, null);
+            });
+        }
+
+        @Override
+        public void onCharacteristicWriteRequest(BluetoothDevice device, int requestId,
+                BluetoothGattCharacteristic characteristic, boolean prepared, boolean respond,
+                int offset, byte[] value) {
+            byte[] copy = value == null ? new byte[0] : value.clone();
+            postCurrent(() -> {
+                int status = writeStatus(device, prepared, offset);
+                if (respond) mGattServer.sendResponse(device, requestId, status, offset, null);
+                if (status == BluetoothGatt.GATT_SUCCESS && copy.length > 0) {
+                    handleIncomingBleWrite(device, characteristic, copy);
+                }
+            });
+        }
+
+        private int writeStatus(BluetoothDevice device, boolean prepared, int offset) {
+            if (!device.equals(mConnectedBleDevice) || prepared) return BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED;
+            return offset == 0 ? BluetoothGatt.GATT_SUCCESS : BluetoothGatt.GATT_INVALID_OFFSET;
+        }
+    }
+
+    private void resetBleClient() {
+        mConnectedBleDevice = null;
+        mNegotiatedMtu = 23;
+        mSubscriptions.clear();
+        dropPendingTx();
+        mSarBuffer.reset();
+        mSarExpectedFrames = mSarReceivedFrames = 0;
+        if (mSppClientOut == null) mSessionEncrypted = false;
+    }
 
     public PairingBeaconHandler(MiwearCPCBridge bridge, Handler handler) {
         this.mBridge = bridge;
@@ -232,12 +361,11 @@ public final class PairingBeaconHandler {
         if (mInitialized) {
             return;
         }
-        mInitialized = true;
-        mSettings.seedIdentityAndProperties();
         loadPersistedBondState();
+        mSettings.seedIdentityAndProperties();
         registerBluetoothReceiver();
-        startGattServer();
-        startSppServer();
+        mInitialized = true;
+        ensureBluetoothAdvertisingAndDiscoverable(false);
         pushUpstreamSystemStatus();
     }
 
@@ -252,12 +380,12 @@ public final class PairingBeaconHandler {
     private void loadPersistedBondState() {
         String userId = McuSettingsStore.getSysProp("persist.miwear_companion_user_id", "");
         String bindHex = McuSettingsStore.getSysProp("persist.sys.miwear.bind_key", "");
-        if (!userId.isEmpty()) {
-            mBoundUserId = userId;
-            mIsBonded = true;
-        }
-        if (bindHex.length() == 32) {
+        if (bindHex.matches("[0-9A-Fa-f]{32}")) {
             mBindKey16 = hexToBytes(bindHex);
+            if (!userId.isEmpty()) {
+                mBoundUserId = userId;
+                mIsBonded = true;
+            }
         }
     }
 
@@ -333,11 +461,10 @@ public final class PairingBeaconHandler {
             Log.i(TAG, "handleSetupWizard: type=" + type + " len=" + payload.length);
             if (type == 3) {
                 // Request QR code URL for Mi Fitness scanning
-                seedIdentityAndProperties();
+                if (!mQrRequested) mHandler.postDelayed(mQrFallback, 3000L);
+                mQrRequested = true;
                 ensureBluetoothAdvertisingAndDiscoverable(true);
-                String url = buildQrCodeUrl();
-                Log.i(TAG, "handleSetupWizard QRCODE_URL -> " + url);
-                MiwearCPCBridge.dispatchUpstream("/miwear/setupWizard", buildQrCodeUrlPacket(url));
+                publishPendingQr();
             } else if (type == 1) {
                 // Bluetooth pairing confirm / status query
                 ensureBluetoothAdvertisingAndDiscoverable(true);
@@ -354,6 +481,9 @@ public final class PairingBeaconHandler {
                         "/miwear/setupWizard", MiwearCPCBridge.buildMiwearBindResultPacket(code));
             } else if (type == 4 || type == 5) {
                 // Setup wizard finished / skip
+                Log.i(TAG, "Wizard completion event type=" + type);
+                mHandler.removeCallbacks(mQrFallback);
+                mQrRequested = false;
                 mBridge.markDeviceProvisioned();
             }
         } catch (Throwable t) {
@@ -628,7 +758,7 @@ public final class PairingBeaconHandler {
             ctx.registerReceiver(new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context context, Intent intent) {
-                    handleBluetoothIntent(intent);
+                    mHandler.post(() -> handleBluetoothIntent(intent));
                 }
             }, filter);
             mReceiverRegistered = true;
@@ -645,66 +775,123 @@ public final class PairingBeaconHandler {
         if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)) {
             int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
             if (state == BluetoothAdapter.STATE_ON) {
-                startGattServer();
-                startSppServer();
-                ensureBluetoothAdvertisingAndDiscoverable(false);
+                mRetries = 0;
+                ensureBluetoothAdvertisingAndDiscoverable(true);
+            } else if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
+                stopSppServer();
+                closeGatt();
             }
         } else if (BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(action)) {
             int bond = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE);
-            if (bond == BluetoothDevice.BOND_BONDED) {
+            BluetoothDevice peer = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+            if (bond == BluetoothDevice.BOND_BONDED && peer != null && isActivePeer(peer)) {
                 MiwearCPCBridge.dispatchUpstream(
                         "/miwear/setupWizard", MiwearCPCBridge.buildBtPairResultPacket(true));
             }
         }
     }
 
-    public void ensureBluetoothAdvertisingAndDiscoverable(boolean forceRestart) {
+    private synchronized boolean isActivePeer(BluetoothDevice peer) {
+        return peer.equals(mConnectedBleDevice)
+                || (mSppClientSocket != null && peer.equals(mSppClientSocket.getRemoteDevice()));
+    }
+
+    private void publishPendingQr() {
+        if (!mQrRequested || !mAdvertising || !mGattReady) return;
+        mQrRequested = false;
+        mHandler.removeCallbacks(mQrFallback);
+        Log.i(TAG, "QR response after GATT and advertising readiness");
+        MiwearCPCBridge.dispatchUpstream("/miwear/setupWizard", buildQrCodeUrlPacket(buildQrCodeUrl()));
+    }
+
+    private void closeGatt() {
+        mHandler.removeCallbacks(mRetry);
+        mHandler.removeCallbacks(mTimeout);
+        mGattCallback = null;
+        mGattReady = mAdvertising = false;
+        mPendingServices.clear();
+        resetBleClient();
+        mProtoTxChar = mProtoRxChar = null;
+        AdvertiseCallback adv = mAdvertiseCallback;
+        mAdvertiseCallback = null;
         try {
+            if (adv != null && mAdvertiser != null) mAdvertiser.stopAdvertising(adv);
+        } catch (RuntimeException e) { Log.w(TAG, "stopAdvertising during reset", e); }
+        mAdvertiser = null;
+        BluetoothGattServer server = mGattServer;
+        mGattServer = null;
+        try {
+            if (server != null) server.close();
+        } catch (RuntimeException e) { Log.w(TAG, "GATT close during reset", e); }
+    }
+
+    private void radioFailure(String reason) {
+        Log.w(TAG, "BLE registration failed: " + reason);
+        closeGatt();
+        if (mRetries < 4) {
+            mHandler.postDelayed(mRetry, 1000L << mRetries++);
+        }
+    }
+
+    public void ensureBluetoothAdvertisingAndDiscoverable(boolean requested) {
+        mHandler.removeCallbacks(mRetry);
+        if (requested) mWantAdvertising = true;
+        try {
+            registerBluetoothReceiver();
             BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
             if (adapter == null || !adapter.isEnabled()) {
+                if (mGattServer != null) closeGatt();
+                if ((!mReceiverRegistered || mQrRequested) && mRetries < 4)
+                    mHandler.postDelayed(mRetry, 1000L << mRetries++);
                 return;
-            }
-            if (mGattServer == null) {
-                startGattServer();
             }
             if (!mSppServerRunning) {
-                startSppServer();
-            }
-            if (mAdvertising && !forceRestart) {
-                return;
-            }
-            BluetoothLeAdvertiser advertiser = adapter.getBluetoothLeAdvertiser();
-            if (advertiser == null) {
-                return;
-            }
-            if (mAdvertising) {
                 try {
-                    advertiser.stopAdvertising(mAdvertiseCallback);
-                } catch (Throwable ignored) {
-                    // Ignore stop failures during restart.
+                    startSppServer();
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "SPP unavailable; continuing BLE", e);
                 }
-                mAdvertising = false;
+            }
+            if (mGattServer == null) {
+                mSettings.refreshAdapterIdentity(mIsBonded);
+                startGattServer();
+                return;
+            }
+            if (!mGattReady || !mWantAdvertising || mAdvertiseCallback != null) return;
+            mAdvertiser = adapter.getBluetoothLeAdvertiser();
+            if (mAdvertiser == null) {
+                radioFailure("no advertiser");
+                return;
             }
             AdvertiseSettings settings = new AdvertiseSettings.Builder()
                     .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
-                    .setConnectable(true)
-                    .setTimeout(0)
-                    .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
-                    .build();
-            AdvertiseData advData = new AdvertiseData.Builder()
-                    .setIncludeDeviceName(false)
-                    .addServiceData(MIBEACON_UUID, buildMiBeaconServiceData())
-                    .build();
-            AdvertiseData scanResp = new AdvertiseData.Builder()
-                    .setIncludeDeviceName(true)
-                    .addServiceUuid(MIWEAR_SERVICE_PARCEL_UUID)
-                    .build();
-            advertiser.startAdvertising(settings, advData, scanResp, mAdvertiseCallback);
-            Log.i(TAG, "Requested MiBeacon 0xFE95 startAdvertising: name="
-                    + McuSettingsStore.getWatchBtName());
-        } catch (Throwable t) {
-            Log.w(TAG, "ensureBluetoothAdvertisingAndDiscoverable failed", t);
+                    .setConnectable(true).setTimeout(0)
+                    .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH).build();
+            AdvertiseData data = new AdvertiseData.Builder()
+                    .addServiceData(MIBEACON_UUID, buildMiBeaconServiceData()).build();
+            String name = adapter.getName();
+            // Legacy scan response: 31 bytes minus UUID16 AD (4) and name header (2).
+            AdvertiseData scan = new AdvertiseData.Builder()
+                    .setIncludeDeviceName(name != null && name.getBytes(StandardCharsets.UTF_8).length <= 25)
+                    .addServiceUuid(MIWEAR_SERVICE_PARCEL_UUID).build();
+            mAdvertiseCallback = new Advertising();
+            mHandler.postDelayed(mTimeout, 8000L);
+            mAdvertiser.startAdvertising(settings, data, scan, mAdvertiseCallback);
+        } catch (RuntimeException e) {
+            radioFailure(e.getClass().getSimpleName());
         }
+    }
+
+    private void addNextService() {
+        BluetoothGattService next = mPendingServices.peek();
+        if (next == null) {
+            mGattReady = true;
+            Log.i(TAG, "GATT ready: FDAB DIS BAS");
+            ensureBluetoothAdvertisingAndDiscoverable(false);
+            return;
+        }
+        mHandler.postDelayed(mTimeout, 8000L);
+        if (!mGattServer.addService(next)) radioFailure("addService rejected " + next.getUuid());
     }
 
     private byte[] buildMiBeaconServiceData() {
@@ -731,15 +918,19 @@ public final class PairingBeaconHandler {
         }
         Context ctx = MiwearCPCBridge.getSystemContext();
         if (ctx == null) {
+            radioFailure("no context");
             return;
         }
         try {
             BluetoothManager bm = (BluetoothManager) ctx.getSystemService(Context.BLUETOOTH_SERVICE);
             if (bm == null) {
+                radioFailure("no BluetoothManager");
                 return;
             }
+            mGattCallback = new GattEvents();
             mGattServer = bm.openGattServer(ctx, mGattCallback);
             if (mGattServer == null) {
+                radioFailure("openGattServer failed");
                 return;
             }
             BluetoothGattService miwear = new BluetoothGattService(
@@ -777,18 +968,22 @@ public final class PairingBeaconHandler {
                             | BluetoothGattCharacteristic.PROPERTY_WRITE
                             | BluetoothGattCharacteristic.PROPERTY_NOTIFY,
                     new byte[0]);
-            mGattServer.addService(miwear);
+            mPendingServices.add(miwear);
             addDisAndBasServices();
-            Log.i(TAG, "Added GATT Service 0xFDAB with 8 characteristics (FF10..FF17)");
+            addNextService();
         } catch (Throwable t) {
-            Log.w(TAG, "startGattServer failed", t);
+            radioFailure("startGattServer " + t.getClass().getSimpleName());
         }
     }
 
     private BluetoothGattCharacteristic addChar(
             BluetoothGattService svc, UUID uuid, int props, byte[] initialVal) {
-        int perms = BluetoothGattCharacteristic.PERMISSION_READ
-                | BluetoothGattCharacteristic.PERMISSION_WRITE;
+        int perms = (props & BluetoothGattCharacteristic.PROPERTY_READ) != 0
+                ? BluetoothGattCharacteristic.PERMISSION_READ : 0;
+        if ((props & (BluetoothGattCharacteristic.PROPERTY_WRITE
+                | BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) != 0) {
+            perms |= BluetoothGattCharacteristic.PERMISSION_WRITE;
+        }
         BluetoothGattCharacteristic ch = new BluetoothGattCharacteristic(uuid, props, perms);
         ch.setValue(initialVal);
         if ((props & (BluetoothGattCharacteristic.PROPERTY_NOTIFY
@@ -805,34 +1000,27 @@ public final class PairingBeaconHandler {
     }
 
     private void addDisAndBasServices() {
-        if (mGattServer == null) {
-            return;
-        }
-        try {
-            BluetoothGattService dis = new BluetoothGattService(
-                    UUID_SERVICE_DIS, BluetoothGattService.SERVICE_TYPE_PRIMARY);
-            addChar(dis, UUID_CHAR_MANUFACTURER, BluetoothGattCharacteristic.PROPERTY_READ,
-                    "Xiaomi".getBytes(StandardCharsets.UTF_8));
-            addChar(dis, UUID_CHAR_MODEL_NUM, BluetoothGattCharacteristic.PROPERTY_READ,
-                    McuSettingsStore.DEFAULT_WATCH_MODEL.getBytes(StandardCharsets.UTF_8));
-            addChar(dis, UUID_CHAR_SERIAL_NUM, BluetoothGattCharacteristic.PROPERTY_READ,
-                    McuSettingsStore.getWatchPsn().getBytes(StandardCharsets.UTF_8));
-            addChar(dis, UUID_CHAR_FW_REV, BluetoothGattCharacteristic.PROPERTY_READ,
-                    McuSettingsStore.DEFAULT_FW_VERSION.getBytes(StandardCharsets.UTF_8));
-            addChar(dis, UUID_CHAR_SW_REV, BluetoothGattCharacteristic.PROPERTY_READ,
-                    "OS4.0.53.5.VQFACNXM".getBytes(StandardCharsets.UTF_8));
-            mGattServer.addService(dis);
+        BluetoothGattService dis = new BluetoothGattService(
+                UUID_SERVICE_DIS, BluetoothGattService.SERVICE_TYPE_PRIMARY);
+        addChar(dis, UUID_CHAR_MANUFACTURER, BluetoothGattCharacteristic.PROPERTY_READ,
+                "Xiaomi".getBytes(StandardCharsets.UTF_8));
+        addChar(dis, UUID_CHAR_MODEL_NUM, BluetoothGattCharacteristic.PROPERTY_READ,
+                McuSettingsStore.DEFAULT_WATCH_MODEL.getBytes(StandardCharsets.UTF_8));
+        addChar(dis, UUID_CHAR_SERIAL_NUM, BluetoothGattCharacteristic.PROPERTY_READ,
+                McuSettingsStore.getWatchPsn().getBytes(StandardCharsets.UTF_8));
+        addChar(dis, UUID_CHAR_FW_REV, BluetoothGattCharacteristic.PROPERTY_READ,
+                McuSettingsStore.DEFAULT_FW_VERSION.getBytes(StandardCharsets.UTF_8));
+        addChar(dis, UUID_CHAR_SW_REV, BluetoothGattCharacteristic.PROPERTY_READ,
+                "OS4.0.53.5.VQFACNXM".getBytes(StandardCharsets.UTF_8));
+        mPendingServices.add(dis);
 
-            BluetoothGattService bas = new BluetoothGattService(
-                    UUID_SERVICE_BAS, BluetoothGattService.SERVICE_TYPE_PRIMARY);
-            addChar(bas, UUID_CHAR_BATTERY_LVL,
-                    BluetoothGattCharacteristic.PROPERTY_READ
-                            | BluetoothGattCharacteristic.PROPERTY_NOTIFY,
-                    new byte[] {85});
-            mGattServer.addService(bas);
-        } catch (Throwable t) {
-            Log.w(TAG, "addDisAndBasServices failed", t);
-        }
+        BluetoothGattService bas = new BluetoothGattService(
+                UUID_SERVICE_BAS, BluetoothGattService.SERVICE_TYPE_PRIMARY);
+        addChar(bas, UUID_CHAR_BATTERY_LVL,
+                BluetoothGattCharacteristic.PROPERTY_READ
+                        | BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+                new byte[] {85});
+        mPendingServices.add(bas);
     }
 
     private void handleIncomingBleWrite(
@@ -1143,18 +1331,39 @@ public final class PairingBeaconHandler {
 
     private void sendBleNotification(
             BluetoothDevice device, BluetoothGattCharacteristic ch, byte[] data) {
-        if (mGattServer == null || device == null || ch == null || data == null) {
+        if (mGattServer == null || device == null || !device.equals(mConnectedBleDevice)
+                || ch == null || data == null || !mSubscriptions.contains(ch)) return;
+        int max = Math.min(512, mNegotiatedMtu - 3);
+        if (data.length > (256 - mChunks.size()) * max) {
+            Log.w(TAG, "GATT transmission queue full");
             return;
         }
-        int chunkMax = Math.max(20, mNegotiatedMtu - 3);
+        boolean idle = mChunks.isEmpty();
+        for (int off = 0; off < data.length; off += max) {
+            mChunks.add(new Chunk(ch, Arrays.copyOfRange(data, off, Math.min(data.length, off + max))));
+        }
+        if (idle) sendNextChunk();
+    }
+
+    private void dropPendingTx() {
+        mHandler.removeCallbacks(mTxTimeout);
+        mChunks.clear();
+    }
+
+    private void sendNextChunk() {
+        while (!mChunks.isEmpty() && !mSubscriptions.contains(mChunks.peek().ch)) mChunks.remove();
+        Chunk next = mChunks.peek();
+        if (next == null) return;
         try {
-            for (int off = 0; off < data.length; off += chunkMax) {
-                int end = Math.min(data.length, off + chunkMax);
-                ch.setValue(Arrays.copyOfRange(data, off, end));
-                mGattServer.notifyCharacteristicChanged(device, ch, false);
+            mHandler.postDelayed(mTxTimeout, 8000L);
+            int result = mGattServer.notifyCharacteristicChanged(mConnectedBleDevice, next.ch, false, next.bytes);
+            if (result != android.bluetooth.BluetoothStatusCodes.SUCCESS) {
+                Log.w(TAG, "GATT notification rejected status=" + result);
+                dropPendingTx();
             }
-        } catch (Throwable t) {
-            Log.w(TAG, "sendBleNotification failed", t);
+        } catch (RuntimeException e) {
+            dropPendingTx();
+            Log.w(TAG, "GATT notify failed", e);
         }
     }
 
@@ -1171,12 +1380,14 @@ public final class PairingBeaconHandler {
             return;
         }
         mSppServerRunning = true;
-        Thread t = new Thread(this::runSppServerLoop, "MiwearSppServer");
+        int epoch = ++mSppEpoch;
+        Thread t = new Thread(() -> runSppServerLoop(epoch), "MiwearSppServer");
         t.setDaemon(true);
         t.start();
     }
 
     public synchronized void stopSppServer() {
+        ++mSppEpoch;
         mSppServerRunning = false;
         closeCurrentSppClient();
         try {
@@ -1201,27 +1412,39 @@ public final class PairingBeaconHandler {
         mSppClientOut = null;
     }
 
-    private void runSppServerLoop() {
+    private void runSppServerLoop(int epoch) {
         try {
             BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
-            if (adapter == null) {
-                mSppServerRunning = false;
-                return;
-            }
-            mSppServerSocket = adapter.listenUsingRfcommWithServiceRecord(
-                    "Xiaomi Watch 6 SPP", UUID_SPP);
-            while (mSppServerRunning) {
-                BluetoothSocket client = mSppServerSocket.accept();
-                if (client != null) {
-                    closeCurrentSppClient();
-                    mSppClientSocket = client;
+            if (adapter == null) return;
+            try (BluetoothServerSocket server = adapter.listenUsingRfcommWithServiceRecord(
+                    "Xiaomi Watch 6 SPP", UUID_SPP)) {
+                synchronized (this) {
+                    if (epoch != mSppEpoch) return;
+                    mSppServerSocket = server;
+                }
+                while (mSppServerRunning && epoch == mSppEpoch) {
+                    BluetoothSocket client = server.accept();
+                    if (client == null) break;
+                    synchronized (this) {
+                        if (epoch != mSppEpoch) {
+                            client.close();
+                            return;
+                        }
+                        mSppClientSocket = client;
+                    }
                     processSppStream(client, client.getRemoteDevice());
                 }
             }
-        } catch (Throwable t) {
-            Log.d(TAG, "SPP server loop ended: " + t.getMessage());
+        } catch (Exception e) {
+            if (epoch == mSppEpoch) Log.w(TAG, "SPP listener stopped", e);
         } finally {
-            mSppServerRunning = false;
+            synchronized (this) {
+                if (epoch == mSppEpoch) {
+                    closeCurrentSppClient();
+                    mSppServerSocket = null;
+                    mSppServerRunning = false;
+                }
+            }
         }
     }
 
@@ -1229,7 +1452,10 @@ public final class PairingBeaconHandler {
         try {
             InputStream in = socket.getInputStream();
             OutputStream out = socket.getOutputStream();
-            mSppClientOut = out;
+            synchronized (this) {
+                if (mSppClientSocket != socket) return;
+                mSppClientOut = out;
+            }
             byte[] buf = new byte[4096];
             int filled = 0;
             while (mSppServerRunning && socket.isConnected()) {
@@ -1251,7 +1477,9 @@ public final class PairingBeaconHandler {
         } catch (Throwable t) {
             Log.d(TAG, "SPP client stream closed: " + t.getMessage());
         } finally {
-            closeCurrentSppClient();
+            synchronized (this) {
+                if (mSppClientSocket == socket) closeCurrentSppClient();
+            }
         }
     }
 
@@ -1331,7 +1559,8 @@ public final class PairingBeaconHandler {
     }
 
     private synchronized void sendWearPacketOverSpp(byte[] payload, boolean encrypt) {
-        if (mSppClientOut == null || payload == null) {
+        OutputStream target = mSppClientOut;
+        if (target == null || payload == null) {
             return;
         }
         try {
@@ -1342,9 +1571,9 @@ public final class PairingBeaconHandler {
                 (byte) (data.length & 0xFF), (byte) ((data.length >>> 8) & 0xFF),
                 (byte) (crc & 0xFF), (byte) ((crc >>> 8) & 0xFF)
             };
-            mSppClientOut.write(hdr);
-            mSppClientOut.write(data);
-            mSppClientOut.flush();
+            target.write(hdr);
+            target.write(data);
+            target.flush();
         } catch (Throwable t) {
             Log.w(TAG, "sendWearPacketOverSpp failed", t);
         }
