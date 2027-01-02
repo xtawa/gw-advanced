@@ -139,6 +139,7 @@ L705F_EXTRA_PROPERTY_CONTEXTS: List[Tuple[str, str]] = [
     ("ro.product_ship", "u:object_r:product_ship_prop:s0 exact bool"),
     ("ro.boot.em.did", "u:object_r:boot_em_did_prop:s0 exact string"),
     ("ro.multisim.simslotcount", "u:object_r:multisim_prop:s0 exact string"),
+    ("ro.csc.", "u:object_r:exported_system_prop:s0"),
     ("persist.ril.", "u:object_r:exported_radio_prop:s0"),
     ("vendor.wifi.dualconcurrent.", "u:object_r:vendor_wifi_prop:s0"),
     ("vendor.bluetooth_fw_ver", "u:object_r:vendor_bluetooth_prop:s0 exact string"),

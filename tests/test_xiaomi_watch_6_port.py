@@ -159,6 +159,7 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
             "etc/init/init.qseelogd.rc",
             "etc/init/perfservice.rc",
             "app/QtiTelephonyService",
+            "app/NQNfcNci",
             "priv-app/qcrilmsgtunnel",
             "framework/oat/arm/miwear-services.odex",
             "framework/oat/arm/miwear-services.vdex",
@@ -322,7 +323,7 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
 
         # Property contexts add SM-L705F Samsung + MiWear CPC + BT/CSC props idempotently
         pc_out, pc_added = mod.patch_plat_property_contexts("debug. u:object_r:debug_prop:s0\n")
-        for req_prop in ("ro.em.version", "ro.product_ship", "vendor.bluetooth_fw_ver", "persist.miwear.", "persist.miwear_", "mcu."):
+        for req_prop in ("ro.em.version", "ro.product_ship", "ro.csc.", "vendor.bluetooth_fw_ver", "persist.miwear.", "persist.miwear_", "mcu."):
             self.assertIn(req_prop, pc_added)
         _, pc_added_2 = mod.patch_plat_property_contexts(pc_out)
         self.assertEqual(pc_added_2, [])

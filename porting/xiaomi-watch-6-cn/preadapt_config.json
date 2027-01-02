@@ -329,6 +329,7 @@
         "etc/init/perfservice.rc",
         "etc/init/init.misight.rc",
         "app/QtiTelephonyService",
+        "app/NQNfcNci",
         "priv-app/qcrilmsgtunnel",
         "framework/oat/arm/miwear-services.odex",
         "framework/oat/arm/miwear-services.vdex"
