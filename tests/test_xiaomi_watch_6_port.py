@@ -239,6 +239,7 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
             LX_DIR / "apply_patch_v011.sh",
             LX_DIR / "apply_patch_v012.sh",
             LX_DIR / "apply_patch_v013.sh",
+            LX_DIR / "apply_patch_v014.sh",
             LX_DIR / "grab_boot_logs.sh",
             LX_DIR / "skip_setup_wizard.sh",
             LX_DIR / "wipe_dsu.sh",

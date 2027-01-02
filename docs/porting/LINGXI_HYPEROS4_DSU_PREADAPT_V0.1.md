@@ -195,3 +195,19 @@ The candidate now serializes service registration, closes GATT on radio shutdown
 Run `python3 tests/test_lingxi_radio.py` with a modular Java compiler and `python3 tests/test_xiaomi_watch_6_port.py`. The host doubles exercise Java control flow. They do not validate Android SDK linkage, D8, RF traffic, or the Xiaomi protocol. Build the bridge and DSU with the normal SDK 35 toolchain. This follow-up affects system_ext as well as system. Rebuild both from the same revision. Never apply the older v0.1.3 delta to these outputs.
 
 Check for CPC upstream callback delivered, GATT ready, advertising started and the QR response in order for each relevant subsystem. A missing timeline sample can mean the log rotated. Confirm correct QR refresh with Bluetooth initially disabled, then switch Bluetooth off and on twice. Verify the companion sees the watch and the real wizard finish event occurs. A bond alone no longer sets DEVICE_PROVISIONED. Confirm type 4/5 semantics against the actual CN wizard. No new HAL implementation or service alias is provided.
+
+| Artifact | Size | SHA-256 |
+|---|---:|---|
+| `v0.1.4 system.img` (target) | `1,028,247,552 B` (980.6 MiB) | `ba717c788ee477f55362d9866295fb2d21816abb65845ed5be846690b592081a` |
+| `v0.1.4 system_ext.img` (target) | `68,235,264 B` (65.1 MiB) | `0e817a0e9d73257ef60b12c17fbfd9a807de95add69548f0c189e8f6791f9812` |
+| `system_v013_to_v014.bdp` | `8,081,680 B` (7.71 MiB) | bit-exact verified under ARM32 `qemu-arm-static` |
+| `system_ext_v013_to_v014.bdp` | `962,941 B` (0.92 MiB) | bit-exact verified under ARM32 `qemu-arm-static` |
+| **`lingxi_hyperos4_patch_v0.1.3_to_v0.1.4_sm-l705f.zip`** | **8.5 MiB** (`8,832,361 B`) | `7720c9745daef307cc0d840fbbf57b489d9a661e51d11866940c7c9023aeccc3` |
+
+- **Google Drive**: https://drive.google.com/file/d/1xzJe1lQS374e6iAu6nxlECQu4AzsyvaM/view (`gw-advanced/artifacts/flashable/lingxi_hyperos4_patch_v0.1.3_to_v0.1.4_sm-l705f.zip`)
+- **Upgrade on watch** (from stock One UI Watch after `v0.1.3`, zero-wipe):
+  ```sh
+  # Extract to /sdcard/lingxi_patch_v014/, then run:
+  su -c "sh /sdcard/lingxi_patch_v014/apply_patch.sh"
+  ```
+
