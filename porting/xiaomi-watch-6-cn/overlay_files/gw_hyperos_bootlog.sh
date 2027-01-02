@@ -123,6 +123,7 @@ fi
 ensure_virtual_bezel || true
 tune_scsc_wlan_power || true
 dmesg > "${CUR}/dmesg_early.txt" 2>&1 || true
+dmesg 2>&1 | grep -v "ACSD service is not available yet" > "${CUR}/dmesg_init.txt" 2>/dev/null || true
 
 (
     _retry=0
@@ -156,6 +157,9 @@ while true; do
     fi
 
     dmesg > "${CUR}/dmesg_latest.txt" 2>&1 || true
+    if [ "$TICK" -eq 2 ]; then
+        dmesg 2>&1 | grep -v "ACSD service is not available yet" > "${CUR}/dmesg_init.txt" 2>/dev/null || true
+    fi
     grep -E "avc:|init:|EROFS|verity|panic|watchdog|hung_task|died|killed|exited|hwservice|tzdaemon|binder|fatal|Fatal|crash|segfault|Abort|bezel" \
         "${CUR}/dmesg_latest.txt" > "${CUR}/dmesg_key.txt" 2>/dev/null || true
 
@@ -176,9 +180,13 @@ while true; do
         getprop 2>/dev/null | grep -E "^\[(init\.svc\.|sys\.boot|dev\.boot|service\.bootanim|hwservicemanager|vendor\.tzdaemon|ro\.gw_port|ro\.product\.|ro\.mi\.|ro\.miwear\.|persist\.miwear\.|persist\.sys\.miwear\.|ro\.khungtask|khungtask\.|bluetooth\.|persist\.bluetooth\.|persist\.adb|sys\.usb)" | sort || true
         ps -A -o PID,PPID,USER,S,RSS,NAME 2>&1 || ps -A 2>&1 || true
         /system/bin/service list 2>&1 | head -n 120 || true
-        /system/bin/lshal --neat 2>&1 | head -n 120 || true
     } > "${SNAP}.tmp" 2>&1
     mv -f "${SNAP}.tmp" "$SNAP" 2>/dev/null || true
+
+    # Avoid running lshal --neat every 4s (triggers thousands of permissive AVCs that wrap dmesg).
+    if [ "$TICK" -eq 3 ] || [ "$POST_BOOT_TICKS" -eq 1 ]; then
+        /system/bin/lshal --neat 2>&1 | head -n 160 > "${CUR}/lshal_latest.txt" 2>&1 || true
+    fi
 
     if [ -d /data/tombstones ]; then
         _cnt=0

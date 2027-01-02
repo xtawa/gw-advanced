@@ -63,9 +63,10 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
 
         # 3. Critical system/build.prop fixes
         sys_bp = sys_cfg["prop_patches"]["system/build.prop"]
-        self.assertIn("persist.sys.force_sw_gles", sys_bp["remove_keys"])
-        self.assertIn("logd.logpersistd", sys_bp["remove_keys"])
+        for rem in ("persist.sys.force_sw_gles", "logd.logpersistd", "rild.libpath", "qcom.hw.aac.encoder", "vendor.mm.enable.qcom_parser"):
+            self.assertIn(rem, sys_bp["remove_keys"])
         sk = sys_bp["set_keys"]
+        self.assertEqual(sk["media.settings.xml"], "/vendor/etc/media_profiles_V1_0.xml")
         self.assertEqual(sk["ro.debuggable"], "0")
         self.assertEqual(sk["ro.adb.secure"], "0")
         self.assertEqual(sk["ro.logd.kernel"], "false")
@@ -98,6 +99,8 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
             "system/etc/selinux/mapping/202504.cil",
             "system/etc/selinux/plat_sepolicy_and_mapping.sha256",
             "system/etc/selinux/plat_file_contexts",
+            "system/etc/selinux/plat_service_contexts",
+            "system/etc/selinux/plat_property_contexts",
             "system/etc/selinux/vendor_mac_permissions_l705f.xml",
             "mi_ext/etc/build.prop",
         ):
@@ -105,6 +108,14 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
         self.assertEqual(
             sys_files["system/bin/gw_hyperos_bootlog.sh"]["selinux"],
             "u:object_r:gw_hyperos_bootlog_exec:s0",
+        )
+        self.assertEqual(
+            sys_files["system/etc/selinux/plat_service_contexts"]["selinux"],
+            "u:object_r:service_contexts_file:s0",
+        )
+        self.assertEqual(
+            sys_files["system/etc/selinux/plat_property_contexts"]["selinux"],
+            "u:object_r:property_contexts_file:s0",
         )
 
         # 5. Pure-DSU mi_ext flattening: symlinks + merge_ext4
@@ -123,6 +134,7 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
             "system/etc/init/init.hyperos.ext.rc",
             "system/etc/init/miwearotad.rc",
             "system/etc/init/milogcatd.rc",
+            "system/etc/init/displaylightcalibration.rc",
         ):
             self.assertIn(dead, sys_cfg["delete_paths"])
         for dead in (
@@ -182,6 +194,13 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
         self.assertIn("bezel_enable,1", bl_txt)
         self.assertIn("lls_disabled", bl_txt)
         self.assertIn("ntp.aliyun.com", bl_txt)
+        self.assertIn("lshal_latest.txt", bl_txt)
+        self.assertIn("dmesg_init.txt", bl_txt)
+
+        # libbinder_ndk shim generator includes ARM32 EABI sched_setattr / sched_getattr
+        gen_txt = (LX_DIR / "shims" / "gen_libbinder_ndk_shim.py").read_text(encoding="utf-8")
+        self.assertIn("sched_setattr", gen_txt)
+        self.assertIn("__NR_sched_setattr 380", gen_txt)
 
         # Updater stub manifest has zero dangerous/network permissions
         upd_manifest = (LX_DIR / "updater_stub" / "AndroidManifest.xml").read_text(encoding="utf-8")
@@ -194,6 +213,7 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
         for sh_script in (
             ov / "gw_hyperos_bootlog.sh",
             LX_DIR / "install.sh",
+            LX_DIR / "apply_patch_v011.sh",
             LX_DIR / "grab_boot_logs.sh",
             LX_DIR / "skip_setup_wizard.sh",
             LX_DIR / "wipe_dsu.sh",
@@ -229,8 +249,30 @@ class TestXiaomiWatch6PreAdapt(unittest.TestCase):
         # Missing SM-L705F binding appended
         self.assertEqual(added, ["tzdaemon_prop_202504"])
         self.assertIn("(typeattributeset tzdaemon_prop_202504 (tzdaemon_prop))", out_cil)
-        # Isolated permissive bootlog domain emitted
+        # Isolated permissive bootlog domain + hal_sensors_default sysfs_ski_display rules emitted
         self.assertIn("(typepermissive gw_hyperos_bootlog)", out_cil)
+        self.assertIn("(allow hal_sensors_default sysfs_ski_display_writable (dir (search)))", out_cil)
+
+        # Service contexts insert strictly before wildcard `*`
+        sc_out, sc_added = mod.patch_plat_service_contexts(
+            "window u:object_r:window_service:s0\n* u:object_r:default_android_service:s0\n"
+        )
+        self.assertEqual(len(sc_added), 2)
+        self.assertLess(
+            sc_out.index("vendor.google_clockwork.displayoffload2.IDisplayOffload/default"),
+            sc_out.rindex("\n*"),
+        )
+        self.assertLess(
+            sc_out.index("vendor.google_clockwork.healthservices.IHealthServices/default"),
+            sc_out.rindex("\n*"),
+        )
+
+        # Property contexts add SM-L705F Samsung props idempotently
+        pc_out, pc_added = mod.patch_plat_property_contexts("debug. u:object_r:debug_prop:s0\n")
+        self.assertIn("ro.em.version", pc_added)
+        self.assertIn("ro.product_ship", pc_added)
+        _, pc_added_2 = mod.patch_plat_property_contexts(pc_out)
+        self.assertEqual(pc_added_2, [])
 
         # File contexts dedup removes /data/nfc(/.*)?
         cleaned_fc, removed = mod.deduplicate_file_contexts(

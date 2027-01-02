@@ -87,6 +87,8 @@ def generate(so_path: Path, out_c: Path, out_map: Path) -> None:
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 typedef struct AIBinder_Class AIBinder_Class;
 typedef uint32_t transaction_code_t;
@@ -147,6 +149,32 @@ void {EXTRA_NDK36_SYM}(
     (void)clazz;
     (void)map;
 }}
+
+/*
+ * --- Bionic API 36 sched_setattr / sched_getattr syscall forwarders ---
+ * SM-L705F /vendor/lib/hw/sensors.default.so (compiled against Android 16)
+ * calls sched_setattr(getpid(), &attr, 0) via an unguarded WEAK UND reference
+ * in android::HubConnection::onFirstRef() and enableSchedPriority().
+ * lingxi's Android 15 Bionic libc.so lacks sched_setattr, causing SIGSEGV at
+ * pc=0x0. Exporting these direct Linux ARM32 EABI syscalls here satisfies
+ * sensors.default.so (which directly DT_NEEDEDs libbinder_ndk.so).
+ */
+#ifndef __NR_sched_setattr
+#define __NR_sched_setattr 380
+#endif
+#ifndef __NR_sched_getattr
+#define __NR_sched_getattr 381
+#endif
+
+__attribute__((visibility("default")))
+int sched_setattr(pid_t pid, const void* attr, unsigned int flags) {{
+    return (int)syscall(__NR_sched_setattr, pid, attr, flags);
+}}
+
+__attribute__((visibility("default")))
+int sched_getattr(pid_t pid, void* attr, unsigned int size, unsigned int flags) {{
+    return (int)syscall(__NR_sched_getattr, pid, attr, size, flags);
+}}
 """
     out_c.parent.mkdir(parents=True, exist_ok=True)
     out_c.write_text(c_code, encoding="utf-8")
@@ -179,6 +207,8 @@ void {EXTRA_NDK36_SYM}(
         for s in groups[tag]:
             map_lines.append(f"    {s};\n")
         if i == 0:
+            map_lines.append("    sched_getattr;\n")
+            map_lines.append("    sched_setattr;\n")
             map_lines.append("  local:\n    *;\n")
         map_lines.append("};\n\n")
 
@@ -188,7 +218,7 @@ void {EXTRA_NDK36_SYM}(
     out_map.write_text("".join(map_lines), encoding="utf-8")
     print(
         f"[gen_libbinder_ndk_shim] Generated {len(syms)} forwarded syms + "
-        f"1 LIBBINDER_NDK36 sym -> {out_c.name}, {out_map.name}"
+        f"1 LIBBINDER_NDK36 sym + sched_setattr/sched_getattr -> {out_c.name}, {out_map.name}"
     )
 
 

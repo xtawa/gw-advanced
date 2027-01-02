@@ -100,3 +100,30 @@
 - **First-boot HyperOS 4.0 `system_server` / `MiWearHome` / `WearServices`**: Although LLNDK (61/61 `.so`), VINTF (6/6 `GOOD`), SELinux (`-c 30/-c 33`), `miwear-services.jar` (`dexdump` + `zipalign`), and EROFS (`fsck.erofs` 1.8.9 & 1.7.1) are 100% verified offline, Xiaomi HyperOS 4.0 framework services may still probe vendor HALs or sysfs paths unique to Qualcomm `monaco` at runtime — `/cache/hyperos_boot_logs/` is pre-armed from `on post-fs` to capture any first-boot issue on run #1.
 - **Mi Fitness App Pairing (`小米运动健康`)**: Default virtual PID is `0x5736` (Watch 5 CN, widely recognized by public Mi Fitness app) with Watch 6 `lingxi` runtime identity; runtime properties `persist.sys.miwear.{pid,model,bt_name,did,bt_mac}` can be tuned via ADB without rebuilding images.
 - **Xiaomi-Proprietary Health Sensors**: Standard Android sensors (accelerometer, gyro, step counter, barometer, compass, ambient light, heart rate via `SensorManager`) work through SM-L705F's Sensor HAL; Xiaomi-proprietary MCU algorithms (ECG / SpO2 / PPG raw-channel HALs) are expected to need a dedicated sensor/HAL bridge in Stage 2.
+
+---
+
+## 6. Live SM-L705F First-Boot Diagnostics (`v0.1`) & `v0.1.1` Zero-Wipe Delta Patch
+
+Real `SM-L705F` hardware testing of `v0.1` reached `up=305.94s` with **0 kernel panics**, **Enforcing SELinux (`202504`)**, **480×480@60Hz SurfaceFlinger/HWC3/Mali + HyperOS 4.0 bootanimation**, **Zinitix virtual bezel (`bezel=1`)**, **Wi-Fi LLS disabled (`lls_off=1`)**, **KeyMint v300/TEE**, **ABOX audio FW**, **modem `cbd`**, and **FBE `/data`** — and isolated 4 root causes fixed 100% inside `system.img` in **`v0.1.1`**:
+
+1. **[P0] `zygote` 62/62 `SIGABRT` (`MediaProfiles.cpp:1217 CHECK(fopen)`)**: `lingxi`'s `/system/build.prop` hardcoded `media.settings.xml=/vendor/etc/media_profiles_vendor.xml`, whereas SM-L705F only ships `/vendor/etc/media_profiles_V1_0.xml`. Fixed by setting `media.settings.xml=/vendor/etc/media_profiles_V1_0.xml` (verified live in ARM32 QEMU against `lingxi`'s `libmedia.so` -> 0 `CHECK` aborts) and stripping stale QCOM props (`rild.libpath`, `qcom.hw.aac.encoder`, `vendor.mm.enable.qcom_parser`).
+2. **[P1] `vendor.sensors-hal-multihal` `SIGSEGV pc=0x0` (16/32 tombstones)**: Exhaustive 410-ELF vendor audit confirmed `sensors.default.so` calls unversioned `WEAK UND sched_setattr` unconditionally in `HubConnection::onFirstRef()+84`. Fixed by exporting ARM32 EABI `sched_setattr(380)` / `sched_getattr(381)` from `libbinder_ndk.so` (verified live in ARM32 Bionic QEMU, `rc=0`).
+3. **[P1] `exynosdisplayoffload2` `SIGABRT` (16/32 tombstones) & latent `IHealthServices` AVC**: Added `vendor.google_clockwork.displayoffload2.IDisplayOffload/default` (`hal_displayoffload_aidl_service`) and `vendor.google_clockwork.healthservices.IHealthServices/default` (`hal_healthservices_service`) to `plat_service_contexts` strictly before `*`, added 6 SM-L705F Samsung props to `plat_property_contexts`, and granted `hal_sensors_default` read/search on `sysfs_ski_display_*` in `202504.cil` (Host + ARM32 `secilc -c 30/-c 33` PASS).
+4. **[P2] Daemon & Bootlog Hygiene**: Removed Xiaomi uORB `displaylightcalibration.rc` and stopped `gw_hyperos_bootlog.sh` from invoking `lshal --neat` every 4s (eliminating 12,183 permissive AVCs that wrapped `dmesg`), plus added `ACSD`-filtered `dmesg_init.txt`.
+
+### `v0.1 -> v0.1.1` Zero-Wipe MB-Level Patch (`system.img` only)
+
+| Artifact | Size | SHA-256 |
+|---|---:|---|
+| `v0.1.1 system.img` (target) | `1,031,430,144 B` (983.6 MiB) | `eada0af7f9baab778558d24d2b7c2d93e0fff78b026efb05436484389043c5f8` |
+| `system_v01_to_v011.bdp` | `9,985,362 B` (9.52 MiB) | bit-exact + idempotent verified under ARM32 `qemu-arm-static` |
+| **`lingxi_hyperos4_patch_v0.1_to_v0.1.1_sm-l705f.zip`** | **8.4 MiB** | `d0073856604839f29a628e392eed4ce13af9bed4b6b28a77e16ac7057891ae05` |
+
+- **Google Drive**: https://drive.google.com/file/d/15eF44E0LBTSHp1SLbPSsSZjehpH4sVm8/view (`gw-advanced/artifacts/flashable/lingxi_hyperos4_patch_v0.1_to_v0.1.1_sm-l705f.zip`)
+- **Upgrade on watch** (from stock One UI Watch, zero-wipe — preserves `userdata_gsi`, `system_ext_gsi`, `product_gsi`):
+  ```sh
+  # Extract to /sdcard/lingxi_patch_v011/, then run:
+  su -c "sh /sdcard/lingxi_patch_v011/apply_patch.sh"
+  ```
+

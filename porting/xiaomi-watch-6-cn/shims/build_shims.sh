@@ -80,4 +80,4 @@ ls -lh "${OUT_DIR}/libbinder_ndk.so" "${OUT_DIR}/libbinder_nd0.so" "${OUT_DIR}/l
 readelf -d "${OUT_DIR}/libbinder_ndk.so" | grep -E "SONAME|NEEDED"
 readelf -d "${OUT_DIR}/libvintfxml.so" | grep -E "SONAME|NEEDED"
 readelf -d "${OUT_DIR}/libvintf.so" | grep -E "SONAME|NEEDED"
-readelf -W --dyn-syms "${OUT_DIR}/libbinder_ndk.so" | grep "LIBBINDER_NDK36"
+readelf -W --dyn-syms "${OUT_DIR}/libbinder_ndk.so" | grep -E "LIBBINDER_NDK36|sched_setattr|sched_getattr"

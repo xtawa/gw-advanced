@@ -58,6 +58,8 @@ BOOTLOG_DOMAIN_CIL = """\
 (allow init vendor_file (file (getattr open read mounton)))
 (allow init system_file (file (getattr open read mounton)))
 (allow nfc vendor_nfc_vendor_data_file (dir (search)))
+(allow hal_sensors_default sysfs_ski_display_writable (dir (search)))
+(allow hal_sensors_default sysfs_ski_display_readable (file (read getattr open)))
 (allow gw_hyperos_bootlog gw_hyperos_bootlog_exec (file (read getattr map execute entrypoint open)))
 (allow gw_hyperos_bootlog shell_exec (file (read getattr map execute entrypoint open)))
 (allow gw_hyperos_bootlog toolbox_exec (file (read getattr map execute open)))
@@ -86,6 +88,31 @@ BOOTLOG_DOMAIN_CIL = """\
 """
 
 BOOTLOG_FC_LINE = "/system/bin/gw_hyperos_bootlog\\.sh\tu:object_r:gw_hyperos_bootlog_exec:s0"
+
+# SM-L705F VINTF AIDL services that live in Wear OS / Samsung plat_service_contexts
+# and are absent from lingxi (would otherwise fall back to default_android_service
+# and abort under Enforcing SELinux). Must be inserted BEFORE `*`.
+L705F_EXTRA_SERVICE_CONTEXTS: List[Tuple[str, str]] = [
+    (
+        "vendor.google_clockwork.displayoffload2.IDisplayOffload/default",
+        "u:object_r:hal_displayoffload_aidl_service:s0",
+    ),
+    (
+        "vendor.google_clockwork.healthservices.IHealthServices/default",
+        "u:object_r:hal_healthservices_service:s0",
+    ),
+]
+
+# SM-L705F Samsung vendor properties that lived in Samsung plat_property_contexts
+# (missing in lingxi -> default_prop neverallow denials on emservice/hal_hyper/rild/macloader).
+L705F_EXTRA_PROPERTY_CONTEXTS: List[Tuple[str, str]] = [
+    ("ro.em.version", "u:object_r:em_version_prop:s0 exact string"),
+    ("ro.product_ship", "u:object_r:product_ship_prop:s0 exact bool"),
+    ("ro.boot.em.did", "u:object_r:boot_em_did_prop:s0 exact string"),
+    ("ro.multisim.simslotcount", "u:object_r:multisim_prop:s0 exact string"),
+    ("persist.ril.", "u:object_r:exported_radio_prop:s0"),
+    ("vendor.wifi.dualconcurrent.", "u:object_r:vendor_wifi_prop:s0"),
+]
 
 
 def sanitize_vendor_mac_permissions(xml_txt: str) -> Tuple[str, List[str]]:
@@ -195,6 +222,63 @@ def patch_plat_file_contexts(plat_fc_txt: str) -> str:
     if plat_fc_txt and not plat_fc_txt.endswith("\n"):
         plat_fc_txt += "\n"
     return plat_fc_txt + BOOTLOG_FC_LINE + "\n"
+
+
+def patch_plat_service_contexts(plat_sc_txt: str) -> Tuple[str, List[str]]:
+    """Insert missing SM-L705F AIDL service_contexts strictly BEFORE wildcard `*`."""
+    existing_keys: Set[str] = set()
+    lines = plat_sc_txt.splitlines()
+    for line in lines:
+        s = line.strip()
+        if s and not s.startswith("#"):
+            existing_keys.add(s.split()[0])
+
+    to_add: List[str] = []
+    added_names: List[str] = []
+    for svc_name, ctx in L705F_EXTRA_SERVICE_CONTEXTS:
+        if svc_name not in existing_keys:
+            to_add.append(f"{svc_name}  {ctx}")
+            added_names.append(svc_name)
+
+    if not to_add:
+        return (plat_sc_txt if plat_sc_txt.endswith("\n") else plat_sc_txt + "\n"), added_names
+
+    wildcard_idx = None
+    for idx, line in enumerate(lines):
+        s = line.strip()
+        if s and not s.startswith("#") and s.split()[0] == "*":
+            wildcard_idx = idx
+            break
+
+    block = ["# SM-L705F Wear OS / Samsung AIDL HAL service contexts (patch_lingxi_selinux.py)"] + to_add
+    if wildcard_idx is not None:
+        new_lines = lines[:wildcard_idx] + block + lines[wildcard_idx:]
+    else:
+        new_lines = lines + block
+    return "\n".join(new_lines) + "\n", added_names
+
+
+def patch_plat_property_contexts(plat_pc_txt: str) -> Tuple[str, List[str]]:
+    """Append missing SM-L705F Samsung vendor property_contexts (avoid default_prop neverallow)."""
+    existing_keys: Set[str] = set()
+    lines = plat_pc_txt.splitlines()
+    for line in lines:
+        s = line.strip()
+        if s and not s.startswith("#"):
+            existing_keys.add(s.split()[0])
+
+    to_add: List[str] = []
+    added_keys: List[str] = []
+    for prop_key, ctx in L705F_EXTRA_PROPERTY_CONTEXTS:
+        if prop_key not in existing_keys:
+            to_add.append(f"{prop_key}  {ctx}")
+            added_keys.append(prop_key)
+
+    if not to_add:
+        return (plat_pc_txt if plat_pc_txt.endswith("\n") else plat_pc_txt + "\n"), added_keys
+
+    block = ["", "# SM-L705F Samsung vendor property contexts (patch_lingxi_selinux.py)"] + to_add
+    return "\n".join(lines + block) + "\n", added_keys
 
 
 def compute_sepolicy_and_mapping_sha256(cil_bytes: bytes, mapping_bytes: bytes) -> str:
@@ -354,6 +438,16 @@ def main() -> None:
     (out / "system_ext_file_contexts").write_text(sext_fc_txt, encoding="utf-8")
     (out / "product_file_contexts").write_text(prod_fc_txt, encoding="utf-8")
 
+    # Patch plat_service_contexts (+ displayoffload2, IHealthServices) & plat_property_contexts
+    plat_sc_txt, added_svcs = patch_plat_service_contexts(
+        (sys_sel / "plat_service_contexts").read_text(encoding="utf-8")
+    )
+    plat_pc_txt, added_props = patch_plat_property_contexts(
+        (sys_sel / "plat_property_contexts").read_text(encoding="utf-8")
+    )
+    (out / "plat_service_contexts").write_text(plat_sc_txt, encoding="utf-8")
+    (out / "plat_property_contexts").write_text(plat_pc_txt, encoding="utf-8")
+
     # Sanitize SM-L705F vendor_mac_permissions.xml
     v_mmac_cleaned, removed_pkgs = sanitize_vendor_mac_permissions(
         (vend_sel / "vendor_mac_permissions.xml").read_text(encoding="utf-8")
@@ -368,6 +462,10 @@ def main() -> None:
         f"[patch_lingxi_selinux] Deduplicated file_contexts: system_ext=-{len(sext_removed)} {sext_removed}, "
         f"product=-{len(prod_removed)} {prod_removed}"
     )
+    print(
+        f"[patch_lingxi_selinux] Patched plat_service_contexts (+{len(added_svcs)} {added_svcs}) "
+        f"& plat_property_contexts (+{len(added_props)} {added_props})"
+    )
     print(f"[patch_lingxi_selinux] Sanitized vendor_mac_permissions.xml: removed packages={removed_pkgs}")
 
     # Validate 5-partition contexts against compiled CIL types
@@ -380,9 +478,11 @@ def main() -> None:
         ("vendor_file_contexts", v_fc_txt),
         ("odm_file_contexts", o_fc_txt),
     ]
-    named_other: List[Tuple[str, str]] = []
+    named_other: List[Tuple[str, str]] = [
+        ("plat_service_contexts", plat_sc_txt),
+        ("plat_property_contexts", plat_pc_txt),
+    ]
     for lbl, p in [
-        ("plat_service_contexts", sys_sel / "plat_service_contexts"),
         ("system_ext_service_contexts", sext_sel / "system_ext_service_contexts"),
         ("product_service_contexts", prod_sel / "product_service_contexts"),
         ("vendor_service_contexts", vend_sel / "vendor_service_contexts"),
@@ -392,7 +492,6 @@ def main() -> None:
         ("product_hwservice_contexts", prod_sel / "product_hwservice_contexts"),
         ("vendor_hwservice_contexts", vend_sel / "vendor_hwservice_contexts"),
         ("odm_hwservice_contexts", odm_sel / "odm_hwservice_contexts"),
-        ("plat_property_contexts", sys_sel / "plat_property_contexts"),
         ("system_ext_property_contexts", sext_sel / "system_ext_property_contexts"),
         ("product_property_contexts", prod_sel / "product_property_contexts"),
         ("vendor_property_contexts", vend_sel / "vendor_property_contexts"),
