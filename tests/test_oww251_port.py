@@ -9333,3 +9333,941 @@ int main(void) {
     assert comp.returncode == 0, f"Compile failed:\n{comp.stderr}"
     run = subprocess.run([str(exe_file)], capture_output=True, text=True)
     assert run.returncode == 0 and "PASS_V054_RFCOMM_HANDOFF" in run.stdout, f"Run failed:\n{run.stderr}\n{run.stdout}"
+
+
+def test_x3_v055_esim_radio_bridge(tmp_path):
+    """Verify SM-L705F eSIM & Telephony Radio V2 Bridge:
+    1. X3-only VINTF manifest, RC service, preadapt config, CI workflow & build script invariants.
+    2. SELinux rild hal_radio_service + enforcing gw_radio_bridge CIL + service_contexts +
+       file_contexts + plat_sepolicy_and_mapping.sha256 + idempotence + conflict rejection.
+    3. Incremental CI staging helper (stage_radio_bridge.py) producing all 10 overlays.
+    4. Host C++17 compilation & execution of radio_wire.h against an in-memory mock AParcel
+       covering all AIDL V2 parcelables, CellIdentity union, non-null TrafficDescriptor,
+       SlotPortMapping / MEP rejection, ACK routing, and RequestTracker lifecycle."""
+    import hashlib
+    import importlib.util
+    import json
+    import os
+    import shutil
+    import subprocess
+    import xml.etree.ElementTree as ET
+
+    repo_root = PORT_DIR.parent.parent
+    x3_dir = repo_root / "porting" / "oppo-watch-x3-cn"
+    radio_dir = PORT_DIR / "hal_bridges" / "radio_bridge"
+
+    # --- 1. Static VINTF / RC / preadapt / X2-isolation / CI invariants ---
+    x3_vintf = x3_dir / "overlay_files" / "oww261_radio_bridge.xml"
+    assert x3_vintf.is_file(), "Missing X3 radio bridge VINTF manifest"
+    root_xml = ET.fromstring(x3_vintf.read_text(encoding="utf-8"))
+    assert root_xml.tag == "manifest" and root_xml.attrib.get("type") == "framework"
+    hals = {h.findtext("name"): (h.findtext("version"), h.findtext("interface/name"), h.findtext("interface/instance")) for h in root_xml.findall("hal")}
+    assert hals == {
+        "android.hardware.radio": ("1.4", "IRadio", "slot1"),
+        "android.hardware.radio.config": ("1.1", "IRadioConfig", "default"),
+    }, f"Unexpected X3 radio VINTF HALs: {hals}"
+
+    # Verify X2 manifest remains untouched (strict X3 isolation)
+    x2_vintf = (PORT_DIR / "overlay_files" / "oww251_bridges.xml").read_text(encoding="utf-8")
+    assert "android.hardware.radio" not in x2_vintf, "X2 manifest must not declare radio bridge"
+
+    x3_rc = (x3_dir / "overlay_files" / "gw_oww261_port_a318.rc").read_text(encoding="utf-8")
+    for needle in (
+        "service oww_radio_bridge /system/bin/hw/android.hardware.radio@1.4-service.bridge",
+        "class hal",
+        "user radio",
+        "group radio",
+        "seclabel u:r:gw_radio_bridge:s0",
+    ):
+        assert needle in x3_rc, f"Missing {needle!r} in gw_oww261_port_a318.rc"
+    assert "interface android.hardware.radio@1.4::IRadio" not in x3_rc, (
+        "Eagerly started class hal bridge must not declare incomplete HIDL inheritance interface lines"
+    )
+
+    unsup_inc = (radio_dir / "generated" / "radio14_unsupported.inc").read_text(encoding="utf-8")
+    for ver_cb in (
+        "getAllowedCarriersResponse_1_4",
+        "setAllowedCarriersResponse_1_4",
+        "startNetworkScanResponse_1_4",
+    ):
+        assert ver_cb in unsup_inc, f"Missing versioned HIDL 1.4 unsupported callback {ver_cb}"
+
+    preadapt = json.loads((x3_dir / "preadapt_config_a318.json").read_text(encoding="utf-8"))
+    sys_files = {e["path"]: e for e in preadapt["partitions"]["system"]["add_files"]}
+    assert sys_files["system/bin/hw/android.hardware.radio@1.4-service.bridge"]["selinux"] == "u:object_r:gw_radio_bridge_exec:s0"
+    assert sys_files["system/bin/hw/android.hardware.radio@1.4-service.bridge"]["mode"] == "0755"
+    assert sys_files["system/etc/vintf/manifest/oww261_radio_bridge.xml"]["mode"] == "0644"
+    assert sys_files["system/etc/selinux/plat_sepolicy_and_mapping.sha256"]["selinux"] == "u:object_r:sepolicy_file:s0"
+
+    tx_hdr = (radio_dir / "generated" / "radio_v2_transactions.h").read_text(encoding="utf-8")
+    for expected_hash in (
+        "bb059adfc597be7a26032661374ee203320b3494",  # radio
+        "0be135cf3de9586d6aabb58cb6af0ba425431743",  # config
+        "cb458326b02e0e87143f24118543e8cc7d6a9e8e",  # data
+        "50aefda34c9dd40090c8d5925e71d5b84530c3d0",  # messaging
+        "09927560afccc75a063944fbbab3af48099261ca",  # modem
+        "1b6608f238bd0b1c642df315621a7b605eafc883",  # network
+        "4f348cc7aca716cc41c09ea95895c4b261231035",  # sim
+        "8c5e0d53dc67b5ed221b2da0570a17684d973a20",  # voice
+    ):
+        assert expected_hash in tx_hdr, f"Missing verified SM-L705F AIDL V2 hash {expected_hash}"
+    assert len([l for l in tx_hdr.splitlines() if "kHash" in l and ' = "' in l]) == 8
+    for sym_eq in (
+        "k_getSimSlotsStatus = 4u;",
+        "k_setResponseFunctions = 7u;",
+        "k_setSimSlotsMapping = 8u;",
+        "k_getSimSlotsStatusResponse = 4u;",
+        "k_setSimSlotsMappingResponse = 7u;",
+        "k_getIccCardStatus = 9u;",
+        "k_iccCloseLogicalChannel = 13u;",
+        "k_iccIoForApp = 14u;",
+        "k_iccOpenLogicalChannel = 15u;",
+        "k_iccTransmitApduBasicChannel = 16u;",
+        "k_iccTransmitApduLogicalChannel = 17u;",
+        "k_responseAcknowledgement = 20u;",
+        "k_setResponseFunctions = 28u;",
+        "k_acknowledgeRequest = 1u;",
+        "k_getIccCardStatusResponse = 10u;",
+        "k_iccCloseLogicalChannelResponse = 14u;",
+        "k_iccOpenLogicalChannelResponse = 16u;",
+        "k_iccTransmitApduLogicalChannelResponse = 18u;",
+    ):
+        assert sym_eq in tx_hdr, f"Missing exact frozen AIDL V2 tx assignment {sym_eq!r} in radio_v2_transactions.h"
+
+    build_sh = (radio_dir / "build_radio_bridge.sh").read_text(encoding="utf-8")
+    for req in (
+        "-nostdinc++",
+        "-nostdlib++",
+        "__ndk1",
+        "libc++_shared",
+        "liblog/include_vndk",
+        "libsystem/include",
+        "android.hidl.safe_union@1.0.so",
+    ):
+        assert req in build_sh, f"Missing {req!r} in build_radio_bridge.sh"
+
+    wf_yml = (repo_root / ".github" / "workflows" / "build-x3-dsu-packages.yml").read_text(encoding="utf-8")
+    for req in (
+        "981aa5282109c68469dadb6cae80a1cf53a58fab",
+        "build_radio_bridge.sh",
+        "stage_radio_bridge.py",
+        "plat_sepolicy_and_mapping.sha256",
+        "test_x3_v055_esim_radio_bridge",
+    ):
+        assert req in wf_yml, f"Missing {req!r} in build-x3-dsu-packages.yml"
+
+    # --- 2. SELinux generator & incremental staging helper tests ---
+    sel_path = PORT_DIR / "selinux" / "generate_202504_bridge.py"
+    spec = importlib.util.spec_from_file_location("gw_sel_gen_test", sel_path)
+    sel_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sel_mod)
+
+    base_sc = (
+        "activity u:object_r:activity_service:s0\n"
+        "telephony.registry u:object_r:registry_service:s0\n"
+    )
+    sc1 = sel_mod.patch_radio_service_contexts(base_sc)
+    sc2 = sel_mod.patch_radio_service_contexts(sc1)
+    assert sc1 == sc2, "patch_radio_service_contexts must be idempotent"
+    assert len(sel_mod.RADIO_SERVICE_CONTEXT_ENTRIES) == 9
+    sc_map = sel_mod._parse_context_map(sc1)
+    radio_entries = [e for e in sel_mod.RADIO_SERVICE_CONTEXT_ENTRIES if e[0].startswith("android.hardware.radio.")]
+    assert len(radio_entries) == 8
+    for svc_name, ctx in sel_mod.RADIO_SERVICE_CONTEXT_ENTRIES:
+        assert sc_map.get(svc_name) == ctx, f"Missing or wrong context for {svc_name}: {sc_map.get(svc_name)}"
+        if svc_name.startswith("android.hardware.radio."):
+            assert ctx == "u:object_r:hal_radio_service:s0"
+    assert sc_map.get("android.system.suspend.ISystemSuspend/default") == "u:object_r:system_suspend_control_service:s0"
+
+    # Conflict rejection in plat_service_contexts, vendor_service_contexts, and vendor-must-not-hide-plat
+    conflict_sc = base_sc + "android.hardware.radio.sim.IRadioSim/slot1 u:object_r:default_android_service:s0\n"
+    try:
+        sel_mod.patch_radio_service_contexts(conflict_sc)
+        raise AssertionError("Expected ValueError on conflicting plat_service_contexts entry")
+    except ValueError:
+        pass
+    try:
+        sel_mod.patch_radio_service_contexts(
+            conflict_sc,
+            vendor_sc_text="android.hardware.radio.sim.IRadioSim/slot1 u:object_r:hal_radio_service:s0\n",
+        )
+        raise AssertionError("Valid vendor entry must NEVER hide a conflicting plat_service_contexts entry")
+    except ValueError:
+        pass
+    try:
+        sel_mod.patch_radio_service_contexts(
+            base_sc,
+            vendor_sc_text="android.hardware.radio.config.IRadioConfig/default u:object_r:other_service:s0\n",
+        )
+        raise AssertionError("Expected ValueError on conflicting vendor_service_contexts entry")
+    except ValueError:
+        pass
+    # X2 isolation: include_radio=False must NOT add any android.hardware.radio.* service entries
+    x2_sc = sel_mod.patch_radio_service_contexts(base_sc, include_radio=False)
+    assert "android.hardware.radio." not in x2_sc
+    assert "linearmotor" in x2_sc
+    # P1-16: include_suspend_service=False omits ISystemSuspend when system_suspend_control_service is absent
+    no_susp_sc = sel_mod.patch_radio_service_contexts(base_sc, include_radio=True, include_suspend_service=False)
+    assert "android.hardware.radio.sim.IRadioSim/slot1" in no_susp_sc
+    assert "android.system.suspend.ISystemSuspend/default" not in no_susp_sc
+
+    base_fc = "/system/bin/hw/android\\.hardware\\.nfc@1\\.2-service\\.bridge u:object_r:gw_oww251_bridge_exec:s0\n"
+    fc1 = sel_mod.patch_radio_file_contexts(base_fc)
+    fc2 = sel_mod.patch_radio_file_contexts(fc1)
+    assert fc1 == fc2
+    assert "android\\.hardware\\.radio@1\\.4-service\\.bridge" in fc1
+    assert "u:object_r:gw_radio_bridge_exec:s0" in fc1
+
+    synth_plat_cil = "\n".join(
+        [
+            "(typeattribute domain)",
+            "(typeattribute system_file_type)",
+            "(typeattribute exec_type)",
+            "(typeattribute file_type)",
+            "(typeattribute coredomain)",
+            "(typeattribute mlstrustedsubject)",
+            "(typeattribute binder_in_vendor_violators)",
+            "(typeattribute hal_telephony_server)",
+            "(typeattribute hal_telephony)",
+            "(typeattribute halserverdomain)",
+            "(type init)",
+            "(type rild)",
+            "(type radio)",
+            "(type servicemanager)",
+            "(type hwservicemanager)",
+            "(type hwservicemanager_prop)",
+            "(type hal_telephony_hwservice)",
+            "(type hal_radio_service)",
+            "(type system_suspend_control_service)",
+            "(type hidl_base_hwservice)",
+            "(type binder_device)",
+            "(type hwbinder_device)",
+        ]
+    )
+    parsed_types = sel_mod.extract_cil_declared_types(synth_plat_cil)
+    assert isinstance(parsed_types, set) and "rild" in parsed_types and "hal_radio_service" in parsed_types
+    # Comments mentioning required types must NEVER satisfy type discovery
+    comment_only_cil = "; (type rild) (type radio) (type hal_radio_service) (type hal_telephony_hwservice)\n"
+    assert not sel_mod.extract_cil_declared_types(comment_only_cil)
+    try:
+        sel_mod.patch_existing_radio_mapping(comment_only_cil, plat_cil=comment_only_cil, require_all=True)
+        raise AssertionError("Comment-only CIL must fail require_all=True")
+    except ValueError:
+        pass
+
+    radio_cil_lines = sel_mod.generate_radio_bridge_cil(parsed_types, require_all=True)
+    radio_cil_text = "\n".join(radio_cil_lines)
+    assert "(type gw_radio_bridge)" in radio_cil_lines
+    assert "(type gw_radio_bridge_exec)" in radio_cil_lines
+    assert "(allow rild hal_radio_service (service_manager (add find)))" in radio_cil_lines
+    assert "(allow rild system_suspend_control_service (service_manager (find)))" in radio_cil_lines
+    assert "(allow gw_radio_bridge hal_telephony_hwservice (hwservice_manager (add find)))" in radio_cil_lines
+    assert "(allow gw_radio_bridge hal_radio_service (service_manager (find)))" in radio_cil_lines
+    assert "(allow gw_radio_bridge rild (binder (call transfer)))" in radio_cil_lines
+    assert "(allow rild gw_radio_bridge (binder (call transfer)))" in radio_cil_lines
+    assert "typepermissive" not in radio_cil_text, "gw_radio_bridge and rild MUST stay enforcing"
+    assert "default_android_service" not in radio_cil_text, "Must never grant default_android_service"
+
+    base_map = "; existing 202504 mapping\n(typeattributeset init_30_0 (init))\n"
+    m1 = sel_mod.patch_existing_radio_mapping(base_map, synth_plat_cil, require_all=True)
+    m2 = sel_mod.patch_existing_radio_mapping(m1, synth_plat_cil, require_all=True)
+    assert m1 == m2, "patch_existing_radio_mapping must be strictly idempotent"
+    assert "; BEGIN GW_RADIO_BRIDGE_V1" in m1 and "; END GW_RADIO_BRIDGE_V1" in m1
+    assert "(typeattributeset init_30_0 (init))" in m1
+
+    sha_str = sel_mod.compute_plat_sepolicy_sha256(b"plat-bytes", b"map-bytes")
+    assert sha_str == hashlib.sha256(b"plat-bytesmap-bytes").hexdigest() + "\n"
+
+    # Test stage_radio_bridge.py end-to-end on synthetic mounted system image
+    stage_path = x3_dir / "stage_radio_bridge.py"
+    st_spec = importlib.util.spec_from_file_location("gw_stage_radio_test", stage_path)
+    st_mod = importlib.util.module_from_spec(st_spec)
+    st_spec.loader.exec_module(st_mod)
+
+    mnt = tmp_path / "mnt_sys"
+    (mnt / "system" / "etc" / "selinux" / "mapping").mkdir(parents=True)
+    # Mirror real SM-L705F system.img layout: `(type rild)` lives in vendor_sepolicy.cil, NOT plat_sepolicy.cil!
+    plat_only_cil = "\n".join(line for line in synth_plat_cil.splitlines() if "(type rild)" not in line)
+    (mnt / "system" / "etc" / "selinux" / "plat_sepolicy.cil").write_text(plat_only_cil, encoding="utf-8")
+    (mnt / "system" / "etc" / "selinux" / "mapping" / "202504.cil").write_text(base_map, encoding="utf-8")
+    (mnt / "system" / "etc" / "selinux" / "plat_service_contexts").write_text(base_sc, encoding="utf-8")
+    (mnt / "system" / "etc" / "selinux" / "plat_file_contexts").write_text(base_fc, encoding="utf-8")
+    fake_bt = tmp_path / "libbluetooth.so"
+    fake_bt.write_bytes(b"\x7fELFbt")
+    fake_radio = tmp_path / "android.hardware.radio@1.4-service.bridge"
+    fake_radio.write_bytes(b"\x7fELFradio")
+    stage_dir = tmp_path / "staged"
+    overlays = st_mod.stage_overlays(
+        repo_root=repo_root,
+        mnt_sys=mnt,
+        stage_dir=stage_dir,
+        libbluetooth_so=fake_bt,
+        radio_bridge_bin=fake_radio,
+    )
+    assert len(overlays) == 10
+    ov_by_path = {o["path"]: o for o in overlays}
+    assert set(ov_by_path.keys()) == {
+        "system/lib/libbluetooth.so",
+        "system/bin/gw_oww251_diag.sh",
+        "system/bin/gw_pair_log_recorder.sh",
+        "system/bin/hw/android.hardware.radio@1.4-service.bridge",
+        "system/etc/selinux/mapping/202504.cil",
+        "system/etc/selinux/plat_service_contexts",
+        "system/etc/selinux/plat_file_contexts",
+        "system/etc/selinux/plat_sepolicy_and_mapping.sha256",
+        "system/etc/vintf/manifest/oww261_radio_bridge.xml",
+        "system/etc/init/gw_oww251_port.rc",
+    }
+    want_sha = hashlib.sha256(
+        (mnt / "system" / "etc" / "selinux" / "plat_sepolicy.cil").read_bytes()
+        + (stage_dir / "202504.cil").read_bytes()
+    ).hexdigest()
+    assert (stage_dir / "plat_sepolicy_and_mapping.sha256").read_text(encoding="ascii").strip() == want_sha
+    assert b"\r\n" not in (stage_dir / "gw_oww251_port.rc").read_bytes()
+    assert b"\r\n" not in (stage_dir / "oww261_radio_bridge.xml").read_bytes()
+
+    # --- 3. Host C++17 unit test of radio_wire.h with faithful mock AParcel ---
+    cxx = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
+    if not cxx and os.name == "nt":
+        for cand in (
+            r"G:\data\WearOS_ClassingTimeTable\apple\.tools\Swift\Toolchains\6.4.2+NoAsserts\usr\bin\clang++.exe",
+        ):
+            if os.path.isfile(cand):
+                cxx = cand
+                break
+    assert cxx, "Need a C++17 compiler (clang++/g++) to test radio_wire.h"
+
+    cpp_src = r"""
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+/* Minimal faithful mock of libbinder_ndk AParcel (4-byte aligned cursor, bounds-checked) */
+using binder_status_t = int32_t;
+static constexpr binder_status_t STATUS_OK = 0;
+static constexpr binder_status_t STATUS_BAD_VALUE = -22;
+static constexpr binder_status_t STATUS_NOT_ENOUGH_DATA = -61;
+
+struct AParcel {
+    std::vector<uint8_t> buf;
+    mutable size_t pos = 0;
+};
+
+static inline size_t align4(size_t n) { return (n + 3u) & ~size_t(3u); }
+
+static inline int32_t AParcel_getDataPosition(const AParcel* p) {
+    return static_cast<int32_t>(p->pos);
+}
+
+static inline binder_status_t AParcel_setDataPosition(const AParcel* p, int32_t pos) {
+    if (pos < 0 || static_cast<size_t>(pos) > p->buf.size()) return STATUS_BAD_VALUE;
+    p->pos = static_cast<size_t>(pos);
+    return STATUS_OK;
+}
+
+static inline void mockWriteBytes(AParcel* p, const void* src, size_t n) {
+    if (p->pos + n > p->buf.size()) p->buf.resize(p->pos + n, 0);
+    if (n > 0) std::memcpy(p->buf.data() + p->pos, src, n);
+    p->pos += n;
+}
+
+static inline binder_status_t mockReadBytes(const AParcel* p, void* dst, size_t n) {
+    if (p->pos + n > p->buf.size()) return STATUS_NOT_ENOUGH_DATA;
+    if (n > 0) std::memcpy(dst, p->buf.data() + p->pos, n);
+    p->pos += n;
+    return STATUS_OK;
+}
+
+static inline binder_status_t AParcel_writeInt32(AParcel* p, int32_t v) {
+    mockWriteBytes(p, &v, 4);
+    return STATUS_OK;
+}
+static inline binder_status_t AParcel_readInt32(const AParcel* p, int32_t* v) {
+    return mockReadBytes(p, v, 4);
+}
+static inline binder_status_t AParcel_writeInt64(AParcel* p, int64_t v) {
+    mockWriteBytes(p, &v, 8);
+    return STATUS_OK;
+}
+static inline binder_status_t AParcel_readInt64(const AParcel* p, int64_t* v) {
+    return mockReadBytes(p, v, 8);
+}
+static inline binder_status_t AParcel_writeBool(AParcel* p, bool v) {
+    int32_t iv = v ? 1 : 0;
+    return AParcel_writeInt32(p, iv);
+}
+static inline binder_status_t AParcel_readBool(const AParcel* p, bool* v) {
+    int32_t iv = 0;
+    binder_status_t rc = AParcel_readInt32(p, &iv);
+    if (rc == STATUS_OK) *v = (iv != 0);
+    return rc;
+}
+static inline binder_status_t AParcel_writeByte(AParcel* p, int8_t v) {
+    int32_t iv = static_cast<int32_t>(v);
+    return AParcel_writeInt32(p, iv);
+}
+static inline binder_status_t AParcel_readByte(const AParcel* p, int8_t* v) {
+    int32_t iv = 0;
+    binder_status_t rc = AParcel_readInt32(p, &iv);
+    if (rc == STATUS_OK) *v = static_cast<int8_t>(iv);
+    return rc;
+}
+
+typedef bool (*AParcel_stringAllocator)(void* stringData, int32_t length, char** buffer);
+static inline binder_status_t AParcel_writeString(AParcel* p, const char* s, int32_t len) {
+    if (s == nullptr || len < 0) return AParcel_writeInt32(p, -1);
+    AParcel_writeInt32(p, len);
+    std::vector<uint8_t> tmp(align4(static_cast<size_t>(len) + 1u), 0);
+    if (len > 0) std::memcpy(tmp.data(), s, static_cast<size_t>(len));
+    mockWriteBytes(p, tmp.data(), tmp.size());
+    return STATUS_OK;
+}
+static inline binder_status_t AParcel_readString(const AParcel* p, void* data, AParcel_stringAllocator alloc) {
+    int32_t len = 0;
+    binder_status_t rc = AParcel_readInt32(p, &len);
+    if (rc != STATUS_OK) return rc;
+    if (len < 0) {
+        char* buf = nullptr;
+        return alloc(data, -1, &buf) ? STATUS_OK : STATUS_BAD_VALUE;
+    }
+    size_t padded = align4(static_cast<size_t>(len) + 1u);
+    if (p->pos + padded > p->buf.size()) return STATUS_NOT_ENOUGH_DATA;
+    char* buf = nullptr;
+    if (!alloc(data, len + 1, &buf)) return STATUS_BAD_VALUE;
+    std::memcpy(buf, p->buf.data() + p->pos, static_cast<size_t>(len) + 1u);
+    p->pos += padded;
+    return STATUS_OK;
+}
+
+typedef bool (*AParcel_byteArrayAllocator)(void* arrayData, int32_t length, int8_t** outBuffer);
+static inline binder_status_t AParcel_writeByteArray(AParcel* p, const int8_t* arr, int32_t len) {
+    if (len < 0) return AParcel_writeInt32(p, -1);
+    AParcel_writeInt32(p, len);
+    size_t padded = align4(static_cast<size_t>(len));
+    std::vector<uint8_t> tmp(padded, 0);
+    if (len > 0 && arr) std::memcpy(tmp.data(), arr, static_cast<size_t>(len));
+    mockWriteBytes(p, tmp.data(), tmp.size());
+    return STATUS_OK;
+}
+static inline binder_status_t AParcel_readByteArray(const AParcel* p, void* data, AParcel_byteArrayAllocator alloc) {
+    int32_t len = 0;
+    binder_status_t rc = AParcel_readInt32(p, &len);
+    if (rc != STATUS_OK) return rc;
+    if (len < 0) {
+        int8_t* buf = nullptr;
+        return alloc(data, -1, &buf) ? STATUS_OK : STATUS_BAD_VALUE;
+    }
+    size_t padded = align4(static_cast<size_t>(len));
+    if (p->pos + padded > p->buf.size()) return STATUS_NOT_ENOUGH_DATA;
+    int8_t* buf = nullptr;
+    if (!alloc(data, len, &buf)) return STATUS_BAD_VALUE;
+    if (len > 0) std::memcpy(buf, p->buf.data() + p->pos, static_cast<size_t>(len));
+    p->pos += padded;
+    return STATUS_OK;
+}
+
+#define GW_RADIO_HOST_TEST 1
+#include "radio_wire.h"
+
+using namespace gw::radio;
+
+int main() {
+    /* 1. ACK routing & response/indication normalization */
+    assert(!responseNeedsAidlAck(kRespSolicited));
+    assert(!responseNeedsAidlAck(kRespSolicitedAck));
+    assert(responseNeedsAidlAck(kRespSolicitedAckExp));
+    assert(normalizeResponseTypeForHidl(kRespSolicitedAckExp) == kRespSolicited);
+    assert(normalizeResponseTypeForHidl(kRespSolicitedAck) == kRespSolicitedAck);
+    assert(!indicationNeedsAidlAck(kIndUnsolicited));
+    assert(indicationNeedsAidlAck(kIndUnsolicitedAckExp));
+    assert(normalizeIndicationTypeForHidl(kIndUnsolicitedAckExp) == kIndUnsolicited);
+
+    /* 2. RadioResponseInfo roundtrip */
+    {
+        AParcel p;
+        WireResponseInfo in{kRespSolicitedAckExp, 42, kErrNone};
+        assert(parcel::writeResponseInfo(&p, in) == STATUS_OK);
+        p.pos = 0;
+        WireResponseInfo out{};
+        assert(parcel::readResponseInfo(&p, &out) == STATUS_OK);
+        assert(out.type == kRespSolicitedAckExp && out.serial == 42 && out.error == kErrNone);
+    }
+
+    /* 3. CardStatus with EID, USIM app, SlotPortMapping, AND trailing unknown V3 fields */
+    {
+        AParcel p;
+        parcel::ParcelableWriter cw;
+        assert(cw.begin(&p, true) == STATUS_OK);
+        AParcel_writeInt32(&p, 1); /* CARDSTATE_PRESENT */
+        AParcel_writeInt32(&p, 0); /* universalPinState */
+        AParcel_writeInt32(&p, 0); /* gsmUmtsAppIndex */
+        AParcel_writeInt32(&p, -1);
+        AParcel_writeInt32(&p, -1);
+        AParcel_writeInt32(&p, 1); /* 1 app */
+        {
+            parcel::ParcelableWriter aw;
+            assert(aw.begin(&p, true) == STATUS_OK);
+            AParcel_writeInt32(&p, 2); /* APPTYPE_USIM */
+            AParcel_writeInt32(&p, 5); /* APPSTATE_READY */
+            AParcel_writeInt32(&p, 0);
+            parcel::writeString(&p, "A0000000871002");
+            parcel::writeString(&p, "CMCC");
+            AParcel_writeBool(&p, false);
+            AParcel_writeInt32(&p, 3);
+            AParcel_writeInt32(&p, 0);
+            assert(aw.finish() == STATUS_OK);
+        }
+        parcel::writeString(&p, "3B9F9680");
+        parcel::writeString(&p, "89860012345678901234");
+        parcel::writeString(&p, "89049032005008882600012345678901");
+        assert(parcel::writeSlotPortMapping(&p, WireSlotPortMapping{0, 1}) == STATUS_OK);
+        AParcel_writeInt32(&p, 0); /* supportedMepMode = NONE */
+        AParcel_writeInt32(&p, 0x12345678); /* future trailing field must be skipped cleanly */
+        assert(cw.finish() == STATUS_OK);
+        AParcel_writeInt32(&p, 0x7777); /* sentinel after CardStatus */
+
+        p.pos = 0;
+        WireCardStatus cs{};
+        assert(parcel::readCardStatus(&p, &cs) == STATUS_OK);
+        assert(cs.cardState == 1);
+        assert(cs.applications.size() == 1);
+        assert(cs.applications[0].aidPtr == "A0000000871002");
+        assert(cs.applications[0].appLabelPtr == "CMCC");
+        assert(cs.eid == "89049032005008882600012345678901");
+        assert(cs.slotMap.physicalSlotId == 0 && cs.slotMap.portId == 1);
+        int32_t sentinel = 0;
+        assert(AParcel_readInt32(&p, &sentinel) == STATUS_OK && sentinel == 0x7777);
+    }
+
+    /* 4. CardStatus malformed/truncated and oversized apps array rejection */
+    {
+        AParcel p;
+        AParcel_writeInt32(&p, 1); /* presence */
+        AParcel_writeInt32(&p, 2); /* invalid size < 4 */
+        p.pos = 0;
+        WireCardStatus cs{};
+        assert(parcel::readCardStatus(&p, &cs) == STATUS_BAD_VALUE);
+
+        AParcel p2;
+        parcel::ParcelableWriter cw;
+        cw.begin(&p2, true);
+        AParcel_writeInt32(&p2, 1);
+        AParcel_writeInt32(&p2, 0);
+        AParcel_writeInt32(&p2, -1);
+        AParcel_writeInt32(&p2, -1);
+        AParcel_writeInt32(&p2, -1);
+        AParcel_writeInt32(&p2, kMaxParcelApps + 1);
+        cw.finish();
+        p2.pos = 0;
+        assert(parcel::readCardStatus(&p2, &cs) == STATUS_BAD_VALUE);
+    }
+
+    /* 5. SimSlotStatus flattening & buildSlotPortMappings (active port preservation + MEP rejection) */
+    {
+        WireSimSlotStatus s0{};
+        s0.cardState = 1;
+        s0.atr = "3B9F";
+        s0.eid = "89049032005008882600012345678901";
+        s0.portInfo.push_back(WireSimPortInfo{"", -1, false});
+        s0.portInfo.push_back(WireSimPortInfo{"898600", 0, true});
+        ResolvedSlotView rv = flattenSimSlotStatus(s0);
+        assert(rv.slotState == 1 && rv.activePortId == 1 && rv.iccid == "898600" && rv.eid == s0.eid);
+
+        std::vector<WireSlotPortMapping> maps;
+        assert(buildSlotPortMappings({0}, {s0}, &maps));
+        assert(maps.size() == 1 && maps[0].physicalSlotId == 0 && maps[0].portId == 1);
+
+        /* Ambiguous MEP: 2 active ports on same physical slot must be rejected */
+        WireSimSlotStatus mep = s0;
+        mep.portInfo[0].portActive = true;
+        assert(!buildSlotPortMappings({0}, {mep}, &maps));
+        /* Empty cache, out-of-range physical slot, and duplicate mappings must be rejected */
+        assert(!buildSlotPortMappings({0}, {}, &maps));
+        assert(!buildSlotPortMappings({2}, {s0}, &maps));
+        assert(!buildSlotPortMappings({0, 0}, {s0}, &maps));
+
+        /* P1-07: MEP_A1 (1) & MEP_A2 (2) shift portInfo index 0 -> HAL portId 1 (port 0 is ISD-R),
+         * whereas NONE (0) & MEP_B (3) keep portId == portIndex. */
+        WireSimSlotStatus mepA1{};
+        mepA1.cardState = 1;
+        mepA1.supportedMepMode = 1; /* MEP_A1 */
+        mepA1.portInfo.push_back(WireSimPortInfo{"8986011111", 0, true});
+        assert(portIndexToHalPortId(1, 0) == 1 && portIndexToHalPortId(2, 0) == 1);
+        assert(portIndexToHalPortId(0, 0) == 0 && portIndexToHalPortId(3, 0) == 0);
+        assert(flattenSimSlotStatus(mepA1).activePortId == 1);
+        assert(buildSlotPortMappings({0}, {mepA1}, &maps) && maps.size() == 1 && maps[0].portId == 1);
+        WireSimSlotStatus mepA2 = mepA1;
+        mepA2.supportedMepMode = 2; /* MEP_A2 */
+        assert(buildSlotPortMappings({0}, {mepA2}, &maps) && maps.size() == 1 && maps[0].portId == 1);
+        WireSimSlotStatus mepB = mepA1;
+        mepB.supportedMepMode = 3; /* MEP_B */
+        assert(buildSlotPortMappings({0}, {mepB}, &maps) && maps.size() == 1 && maps[0].portId == 0);
+    }
+
+    /* 6. SimApdu (isEs10=false) & IccIo / IccIoResult */
+    {
+        AParcel p;
+        WireSimApdu apdu{3, 0x80, 0xE2, 0x91, 0x00, 0x06, "BF3E035C015A", false};
+        assert(parcel::writeSimApdu(&p, apdu) == STATUS_OK);
+        p.pos = 0;
+        parcel::ParcelableReader r;
+        assert(r.begin(&p, true) == STATUS_OK && r.present);
+        int32_t sid, cla, ins, p1, p2, p3;
+        std::string data;
+        bool isEs10 = true;
+        assert(AParcel_readInt32(&p, &sid) == STATUS_OK && sid == 3);
+        assert(AParcel_readInt32(&p, &cla) == STATUS_OK && cla == 0x80);
+        assert(AParcel_readInt32(&p, &ins) == STATUS_OK && ins == 0xE2);
+        assert(AParcel_readInt32(&p, &p1) == STATUS_OK && p1 == 0x91);
+        assert(AParcel_readInt32(&p, &p2) == STATUS_OK && p2 == 0x00);
+        assert(AParcel_readInt32(&p, &p3) == STATUS_OK && p3 == 0x06);
+        assert(parcel::readString(&p, &data) == STATUS_OK && data == "BF3E035C015A");
+        assert(AParcel_readBool(&p, &isEs10) == STATUS_OK && isEs10 == false);
+        assert(r.finish() == STATUS_OK);
+    }
+
+    /* 7. RegStateResult + CellIdentity AIDL union (NO outer size wrapper on union!) */
+    {
+        AParcel p;
+        parcel::ParcelableWriter rw;
+        assert(rw.begin(&p, true) == STATUS_OK);
+        AParcel_writeInt32(&p, 1); /* HOME */
+        AParcel_writeInt32(&p, 14); /* LTE */
+        AParcel_writeInt32(&p, 0);
+        /* CellIdentity union: presence=1, tag=5 (LTE), NO outer size wrapper! */
+        AParcel_writeInt32(&p, 1);
+        AParcel_writeInt32(&p, 5);
+        {
+            parcel::ParcelableWriter lw;
+            assert(lw.begin(&p, true) == STATUS_OK);
+            parcel::writeString(&p, "460");
+            parcel::writeString(&p, "00");
+            AParcel_writeInt32(&p, 123456); /* ci */
+            AParcel_writeInt32(&p, 42);     /* pci */
+            AParcel_writeInt32(&p, 9876);   /* tac */
+            AParcel_writeInt32(&p, 38400);  /* earfcn */
+            {
+                parcel::ParcelableWriter ow;
+                assert(ow.begin(&p, true) == STATUS_OK);
+                parcel::writeString(&p, "China Mobile");
+                parcel::writeString(&p, "CMCC");
+                parcel::writeString(&p, "46000");
+                AParcel_writeInt32(&p, 2);
+                assert(ow.finish() == STATUS_OK);
+            }
+            AParcel_writeInt32(&p, 20000); /* bandwidth */
+            assert(lw.finish() == STATUS_OK);
+        }
+        parcel::writeString(&p, "46000");
+        /* trailing accessTechnologySpecificInfo union: tag=2 (eutranInfo: LteVopsInfo + NrIndicators) */
+        AParcel_writeInt32(&p, 1); /* union non-null */
+        AParcel_writeInt32(&p, 2); /* tag=2 eutranInfo */
+        {
+            parcel::ParcelableWriter eu;
+            assert(eu.begin(&p, true) == STATUS_OK);
+            {
+                parcel::ParcelableWriter vp;
+                assert(vp.begin(&p, true) == STATUS_OK);
+                AParcel_writeBool(&p, true);  /* isVopsSupported */
+                AParcel_writeBool(&p, false); /* isEmcBearerSupported */
+                assert(vp.finish() == STATUS_OK);
+            }
+            {
+                parcel::ParcelableWriter nr;
+                assert(nr.begin(&p, true) == STATUS_OK);
+                AParcel_writeBool(&p, true);  /* isEndcAvailable */
+                AParcel_writeBool(&p, false); /* isDcNrRestricted */
+                AParcel_writeBool(&p, true);  /* isNrAvailable */
+                assert(nr.finish() == STATUS_OK);
+            }
+            assert(eu.finish() == STATUS_OK);
+        }
+        assert(rw.finish() == STATUS_OK);
+
+        p.pos = 0;
+        WireRegStateResult reg{};
+        assert(parcel::readRegStateResult(&p, &reg) == STATUS_OK);
+        assert(reg.regState == 1 && reg.rat == 14 && reg.registeredPlmn == "46000");
+        assert(reg.cellIdentity.tag == 5);
+        assert(reg.cellIdentity.mcc == "460" && reg.cellIdentity.mnc == "00");
+        assert(reg.cellIdentity.ci == 123456 && reg.cellIdentity.pci == 42 && reg.cellIdentity.tac == 9876);
+        assert(reg.cellIdentity.opNames.alphaShort == "CMCC" && reg.cellIdentity.bandwidth == 20000);
+        assert(reg.hasEutranInfo && reg.isVopsSupported && !reg.isEmcBearerSupported);
+        assert(reg.isEndcAvailable && !reg.isDcNrRestricted && reg.isNrAvailable);
+    }
+
+    /* 8. DataProfileInfo MUST write non-null TrafficDescriptor (with @nullable dnn=null, osAppId=null) */
+    {
+        AParcel p;
+        WireDataProfileInfo dp{};
+        dp.profileId = 0;
+        dp.apn = "cmnet";
+        dp.protocol = 2;
+        dp.roamingProtocol = 2;
+        dp.enabled = true;
+        dp.mtuV4 = 1500;
+        assert(parcel::writeDataProfileInfo(&p, dp) == STATUS_OK);
+        p.pos = 0;
+        parcel::ParcelableReader r;
+        assert(r.begin(&p, true) == STATUS_OK && r.present);
+        int32_t tmp32;
+        bool tmpb;
+        std::string tmps;
+        AParcel_readInt32(&p, &tmp32); assert(tmp32 == 0);
+        parcel::readString(&p, &tmps); assert(tmps == "cmnet");
+        AParcel_readInt32(&p, &tmp32); AParcel_readInt32(&p, &tmp32); AParcel_readInt32(&p, &tmp32);
+        parcel::readString(&p, &tmps); parcel::readString(&p, &tmps);
+        AParcel_readInt32(&p, &tmp32); AParcel_readInt32(&p, &tmp32); AParcel_readInt32(&p, &tmp32); AParcel_readInt32(&p, &tmp32);
+        AParcel_readBool(&p, &tmpb); assert(tmpb == true);
+        AParcel_readInt32(&p, &tmp32); AParcel_readInt32(&p, &tmp32);
+        AParcel_readInt32(&p, &tmp32); assert(tmp32 == 1500);
+        AParcel_readInt32(&p, &tmp32);
+        AParcel_readBool(&p, &tmpb); AParcel_readBool(&p, &tmpb); AParcel_readBool(&p, &tmpb);
+        /* Verify non-null TrafficDescriptor */
+        parcel::ParcelableReader td;
+        assert(td.begin(&p, true) == STATUS_OK && td.present == true);
+        int32_t dnnLen = 0, osAppIdPres = 1;
+        assert(AParcel_readInt32(&p, &dnnLen) == STATUS_OK && dnnLen == -1);
+        assert(AParcel_readInt32(&p, &osAppIdPres) == STATUS_OK && osAppIdPres == 0);
+        assert(td.finish() == STATUS_OK);
+        assert(r.finish() == STATUS_OK);
+    }
+
+    /* 9. RequestTracker: isolation, exact-once take, vendorGen staleness, timeout, domain death */
+    {
+        RequestTracker rt;
+        int32_t s1 = 0, s2 = 0, s3 = 0;
+        assert(rt.insert(RadioDomain::Sim, 100, RequestKind::SimGetIccCardStatus, 1, 10, 1000, 5000, &s1));
+        assert(rt.insert(RadioDomain::Config, 100, RequestKind::CfgGetSimSlotsStatus, 1, 20, 1000, 2000, &s2));
+        assert(rt.insert(RadioDomain::Sim, 101, RequestKind::SimIccOpenLogicalChannel, 1, 10, 1000, 10000, &s3));
+        assert(rt.size() == 3);
+
+        PendingRequest peeked{};
+        assert(rt.peek(RadioDomain::Sim, s1, 10, &peeked) && peeked.frameworkSerial == 100);
+        assert(!rt.peek(RadioDomain::Sim, s1, 11, &peeked)); /* wrong vendorGen */
+
+        /* P1-02: Mismatched vendorGen in take() MUST NOT erase the live generation's request! */
+        PendingRequest taken{};
+        assert(!rt.take(RadioDomain::Sim, s1, 11, &taken));
+        assert(rt.take(RadioDomain::Sim, s1, 10, &taken) && taken.frameworkSerial == 100);
+        assert(!rt.take(RadioDomain::Sim, s1, 10, &taken)); /* exact-once */
+
+        /* Timeout expiry: s2 expires at 3000, s3 expires at 11000 */
+        auto expired = rt.takeExpired(3500);
+        assert(expired.size() == 1 && expired[0].domain == RadioDomain::Config && expired[0].vendorSerial == s2);
+
+        /* P1-01: Domain-generation-scoped death cleanup leaves newer generation intact */
+        int32_t s4 = 0;
+        assert(rt.insert(RadioDomain::Sim, 102, RequestKind::SimGetIccCardStatus, 1, 11, 1000, 10000, &s4));
+        auto simDead10 = rt.takeAllForDomainGen(RadioDomain::Sim, 10);
+        assert(simDead10.size() == 1 && simDead10[0].vendorSerial == s3);
+        assert(rt.size() == 1); /* gen 11 s4 survived! */
+        auto simDead11 = rt.takeAllForDomainGen(RadioDomain::Sim, 11);
+        assert(simDead11.size() == 1 && simDead11[0].vendorSerial == s4);
+        assert(rt.size() == 0);
+
+        /* P1-03: OrphanOpenTracker & P0-03 expectedResponseTx & P1-08 normalizeRadioErrorForHidl14 */
+        OrphanOpenTracker ot;
+        ot.record(10, 77, 1000);
+        assert(ot.size() == 1);
+        assert(!ot.consume(11, 77));
+        assert(ot.consume(10, 77));
+        assert(!ot.consume(10, 77));
+        ot.record(10, 78, 1000);
+        ot.record(11, 79, 1000);
+        ot.clearGeneration(10);
+        assert(ot.size() == 1 && ot.consume(11, 79));
+        assert(expectedResponseTx(RequestKind::SimIccOpenLogicalChannel) == gw::radio::v2::SimResp::k_iccOpenLogicalChannelResponse);
+        assert(expectedResponseTx(RequestKind::CfgGetSimSlotsStatus) == gw::radio::v2::ConfigResp::k_getSimSlotsStatusResponse);
+        assert(normalizeRadioErrorForHidl14(67) == kErrOpNotAllowedDuringVoiceCall);
+        assert(normalizeRadioErrorForHidl14(68) == kErrOperationNotAllowed);
+        assert(normalizeRadioErrorForHidl14(70) == kErrModemErr);
+        assert(normalizeRadioErrorForHidl14(17) == kErrNoSuchElement);
+        assert(normalizeRadioErrorForHidl14(501) == 501);
+        assert(normalizeRadioErrorForHidl14(999) == kErrGenericFailure);
+    }
+
+    /* 10. PhoneCapability (byte fields + byte[] logicalModemIds) & SetupDataCallResult (int64 + LinkAddress[]) */
+    {
+        AParcel p;
+        parcel::ParcelableWriter pw;
+        assert(pw.begin(&p, true) == STATUS_OK);
+        AParcel_writeByte(&p, 1); /* maxActiveData */
+        AParcel_writeByte(&p, 1); /* maxActiveInternetData */
+        AParcel_writeBool(&p, true);
+        int8_t modems[1] = {0};
+        AParcel_writeByteArray(&p, modems, 1);
+        assert(pw.finish() == STATUS_OK);
+        p.pos = 0;
+        WirePhoneCapability cap{};
+        assert(parcel::readPhoneCapability(&p, &cap) == STATUS_OK);
+        assert(cap.maxActiveData == 1 && cap.maxActiveInternetData == 1);
+        assert(cap.isInternetLingeringSupported && cap.logicalModemIds.size() == 1 && cap.logicalModemIds[0] == 0);
+
+        AParcel p2;
+        parcel::ParcelableWriter dw;
+        assert(dw.begin(&p2, true) == STATUS_OK);
+        AParcel_writeInt32(&p2, 0);        /* cause = NONE */
+        AParcel_writeInt64(&p2, -1);       /* suggestedRetryTime */
+        AParcel_writeInt32(&p2, 1);        /* cid */
+        AParcel_writeInt32(&p2, 2);        /* active = ACTIVE */
+        AParcel_writeInt32(&p2, 2);        /* type = IPV4V6 */
+        parcel::writeString(&p2, "rmnet0");
+        AParcel_writeInt32(&p2, 1);        /* 1 LinkAddress */
+        {
+            parcel::ParcelableWriter law;
+            assert(law.begin(&p2, true) == STATUS_OK);
+            parcel::writeString(&p2, "10.0.0.2/24");
+            AParcel_writeInt32(&p2, 0);
+            AParcel_writeInt64(&p2, -1);
+            AParcel_writeInt64(&p2, -1);
+            assert(law.finish() == STATUS_OK);
+        }
+        AParcel_writeInt32(&p2, 1); parcel::writeString(&p2, "8.8.8.8");
+        AParcel_writeInt32(&p2, 1); parcel::writeString(&p2, "10.0.0.1");
+        AParcel_writeInt32(&p2, 0);
+        AParcel_writeInt32(&p2, 1440);
+        AParcel_writeInt32(&p2, 1440);
+        assert(dw.finish() == STATUS_OK);
+        p2.pos = 0;
+        WireSetupDataCallResult dcr{};
+        assert(parcel::readSetupDataCallResult(&p2, &dcr) == STATUS_OK);
+        assert(dcr.cid == 1 && dcr.active == 2 && dcr.ifname == "rmnet0");
+        assert(dcr.addresses.size() == 1 && dcr.addresses[0] == "10.0.0.2/24");
+        assert(dcr.dnses.size() == 1 && dcr.dnses[0] == "8.8.8.8");
+        assert(dcr.mtuV4 == 1440 && dcr.mtuV6 == 1440);
+    }
+
+    /* 11. Canonical PreferredNetworkType <-> RAF roundtrip across all 23 modes (0..22) */
+    for (int32_t nw = 0; nw <= 22; ++nw) {
+        int32_t expected = (nw == 3) ? 0 : nw; /* GSM_WCDMA_AUTO aliases GSM_WCDMA in RAF bitmask */
+        assert(rafBitmapToPreferredNetworkType(preferredNetworkTypeToRafBitmap(nw)) == expected);
+    }
+
+    /* 12. P0-01 compile+runtime guarantee: EVERY tracked RequestKind maps to a non-zero AIDL V2 response tx */
+    {
+        assert(expectedResponseTx(RequestKind::GenericVoid) == 0u);
+        for (uint16_t k = static_cast<uint16_t>(RequestKind::CfgGetSimSlotsStatus);
+             k <= static_cast<uint16_t>(RequestKind::MsgDeleteSmsOnSim); ++k) {
+            assert(expectedResponseTx(static_cast<RequestKind>(k)) != 0u);
+        }
+        assert(expectedResponseTx(RequestKind::NetGetDataRegState) == gw::radio::v2::NetResp::k_getDataRegistrationStateResponse);
+        assert(expectedResponseTx(RequestKind::VoiceHangup) == gw::radio::v2::VoiceResp::k_hangupConnectionResponse);
+        assert(expectedResponseTx(RequestKind::MsgSendSms) == gw::radio::v2::MsgResp::k_sendSmsResponse);
+    }
+
+    /* 13. P1-15: Nested parcelable parentEnd overflow rejection */
+    {
+        AParcel p;
+        parcel::ParcelableWriter cw;
+        assert(cw.begin(&p, true) == STATUS_OK);
+        AParcel_writeInt32(&p, 1); /* cardState */
+        AParcel_writeInt32(&p, 0); /* universalPinState */
+        AParcel_writeInt32(&p, 0);
+        AParcel_writeInt32(&p, -1);
+        AParcel_writeInt32(&p, -1);
+        AParcel_writeInt32(&p, 1); /* 1 app */
+        /* Malicious nested AppStatus claiming size 2048 bytes (way beyond CardStatus parentEnd) */
+        AParcel_writeInt32(&p, 1);    /* presence */
+        AParcel_writeInt32(&p, 2048); /* nested size > parentEnd */
+        AParcel_writeInt32(&p, 0);
+        assert(cw.finish() == STATUS_OK);
+        /* Append padding so underlying buffer is large enough that only parentEnd catches it */
+        for (int i = 0; i < 600; ++i) AParcel_writeInt32(&p, 0);
+        p.pos = 0;
+        WireCardStatus cs{};
+        assert(parcel::readCardStatus(&p, &cs) == STATUS_BAD_VALUE);
+    }
+
+    /* 14. P2-01: RequestTracker saturation & non-colliding re-insertion */
+    {
+        RequestTracker rt;
+        std::vector<int32_t> serials;
+        for (size_t i = 0; i < RequestTracker::kMaxPending; ++i) {
+            int32_t vs = 0;
+            assert(rt.insert(RadioDomain::Sim, static_cast<int32_t>(i), RequestKind::SimGetIccCardStatus, 1, 1, 100, 5000, &vs));
+            serials.push_back(vs);
+        }
+        int32_t overflow = 0;
+        assert(!rt.insert(RadioDomain::Sim, 999, RequestKind::SimGetIccCardStatus, 1, 1, 100, 5000, &overflow));
+        PendingRequest popped{};
+        assert(rt.take(RadioDomain::Sim, serials[0], 1, &popped) && popped.frameworkSerial == 0);
+        int32_t reused = 0;
+        assert(rt.insert(RadioDomain::Sim, 1000, RequestKind::SimGetIccCardStatus, 1, 1, 100, 5000, &reused));
+        assert(rt.size() == RequestTracker::kMaxPending);
+    }
+
+    /* 15. P2-02 & P2-03: WireCall UusInfo + Dial UusInfo + CdmaSignalInfoRecord roundtrip */
+    {
+        AParcel p;
+        std::vector<WireUusInfo> dialUus = {{1, 4, "HELLO_UUS"}};
+        assert(parcel::writeDial(&p, "+8613800138000", 0, dialUus) == STATUS_OK);
+        p.pos = 0;
+        parcel::ParcelableReader dr;
+        assert(dr.begin(&p, true) == STATUS_OK && dr.present);
+        std::string addr; int32_t clir = -1, ucnt = 0;
+        assert(parcel::readString(&p, &addr) == STATUS_OK && addr == "+8613800138000");
+        assert(AParcel_readInt32(&p, &clir) == STATUS_OK && clir == 0);
+        assert(AParcel_readInt32(&p, &ucnt) == STATUS_OK && ucnt == 1);
+        WireUusInfo uout{};
+        assert(parcel::readUusInfo(&p, &uout, dr.endPos) == STATUS_OK);
+        assert(uout.uusType == 1 && uout.uusDcs == 4 && uout.uusData == "HELLO_UUS");
+        assert(dr.finish() == STATUS_OK);
+
+        AParcel pc;
+        parcel::ParcelableWriter cw;
+        assert(cw.begin(&pc, true) == STATUS_OK);
+        AParcel_writeInt32(&pc, 0); /* ACTIVE */
+        AParcel_writeInt32(&pc, 1); /* index */
+        AParcel_writeInt32(&pc, 145); /* toa */
+        AParcel_writeBool(&pc, false);
+        AParcel_writeBool(&pc, true);
+        AParcel_writeByte(&pc, 0);
+        AParcel_writeBool(&pc, true);
+        AParcel_writeBool(&pc, false);
+        parcel::writeString(&pc, "+8610086");
+        AParcel_writeInt32(&pc, 0);
+        parcel::writeString(&pc, "CMCC");
+        AParcel_writeInt32(&pc, 0);
+        AParcel_writeInt32(&pc, 1);
+        assert(parcel::writeUusInfo(&pc, WireUusInfo{2, 4, "RING_UUS"}) == STATUS_OK);
+        AParcel_writeInt32(&pc, 1); /* audioQuality */
+        assert(cw.finish() == STATUS_OK);
+        pc.pos = 0;
+        WireCall callOut{};
+        assert(parcel::readCall(&pc, &callOut) == STATUS_OK);
+        assert(callOut.number == "+8610086" && callOut.uusInfo.size() == 1 && callOut.uusInfo[0].uusData == "RING_UUS");
+
+        AParcel pr;
+        parcel::ParcelableWriter rw;
+        assert(rw.begin(&pr, true) == STATUS_OK);
+        AParcel_writeBool(&pr, true);
+        AParcel_writeByte(&pr, 2);
+        AParcel_writeByte(&pr, 1);
+        AParcel_writeByte(&pr, 3);
+        assert(rw.finish() == STATUS_OK);
+        pr.pos = 0;
+        WireCdmaSignalInfoRecord rec{};
+        assert(parcel::readCdmaSignalInfoRecord(&pr, &rec) == STATUS_OK);
+        assert(rec.isPresent && rec.signalType == 2 && rec.alertPitch == 1 && rec.signal == 3);
+    }
+
+    std::puts("PASS_V055_ESIM_RADIO_BRIDGE");
+    return 0;
+}
+"""
+    cpp_file = tmp_path / "test_v055_radio_wire.cpp"
+    exe_file = tmp_path / ("test_v055_radio_wire.exe" if os.name == "nt" else "test_v055_radio_wire")
+    cpp_file.write_text(cpp_src, encoding="utf-8")
+    comp = subprocess.run(
+        [cxx, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{radio_dir}", str(cpp_file), "-o", str(exe_file)],
+        capture_output=True,
+        text=True,
+    )
+    assert comp.returncode == 0, f"C++17 compile failed:\n{comp.stderr}"
+    run = subprocess.run([str(exe_file)], capture_output=True, text=True)
+    assert run.returncode == 0 and "PASS_V055_ESIM_RADIO_BRIDGE" in run.stdout, f"Run failed:\n{run.stderr}\n{run.stdout}"
+

@@ -5,6 +5,8 @@ Every delegation boundary has a budget. Account for delegation overhead itself, 
 **Why:** Agent turns, CI minutes, and API dollars are finite. Without explicit budgets, work expands to fill the available resources.
 
 **Pattern:**
+- **Default to direct execution; minimize subagents:** Do not spawn subagents reflexively. Avoid large fan-outs, swarms, or multi-model panels (`arena`, `interrogate`, `swarm`, `ruminate` N-way batches) unless the user explicitly asks for them. Cap concurrent subagents to 1–2 when delegation is genuinely needed.
+- **Model tiering for subagents:** Reserve `inherit` strictly for genuinely difficult problems (deep root-cause debugging, tricky architecture/protocol design, subtle cross-subsystem bugs). For routine, mechanical, or medium tasks (search, log triage, standard review/verification, straightforward edits), use `pro` or an agent-chosen lighter model (`flash` / `flash_lite`).
 - **Budget before delegating:** Estimate turns per phase: setup, read context, implement, verify + fix, commit. If total exceeds budget, scope is too large
 - **Front-load context to avoid rediscovery costs:** Every piece of analysis withheld is a turn wasted. Cost of a longer prompt is one read; cost of rediscovery is multiple turns
 - **Hard-cap scope:** Limit files per phase. One function/type + tests per unit of work. Without caps, work expands

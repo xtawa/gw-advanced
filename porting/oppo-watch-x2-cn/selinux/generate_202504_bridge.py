@@ -18,12 +18,265 @@ and `checkfc` against combined file_contexts.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import List, Set
+from typing import Dict, List, Set, Tuple
+
+RADIO_CIL_BEGIN = "; BEGIN GW_RADIO_BRIDGE_V1"
+RADIO_CIL_END = "; END GW_RADIO_BRIDGE_V1"
+
+RADIO_FILE_CONTEXT_ENTRY = (
+    "/system/bin/hw/android\\.hardware\\.radio@1\\.4-service\\.bridge"
+    "                u:object_r:gw_radio_bridge_exec:s0"
+)
+
+RADIO_SERVICE_CONTEXT_ENTRIES: Tuple[Tuple[str, str], ...] = (
+    ("android.hardware.radio.config.IRadioConfig/default", "u:object_r:hal_radio_service:s0"),
+    ("android.hardware.radio.data.IRadioData/slot1", "u:object_r:hal_radio_service:s0"),
+    ("android.hardware.radio.messaging.IRadioMessaging/slot1", "u:object_r:hal_radio_service:s0"),
+    ("android.hardware.radio.modem.IRadioModem/slot1", "u:object_r:hal_radio_service:s0"),
+    ("android.hardware.radio.network.IRadioNetwork/slot1", "u:object_r:hal_radio_service:s0"),
+    ("android.hardware.radio.sim.IRadioSim/slot1", "u:object_r:hal_radio_service:s0"),
+    ("android.hardware.radio.voice.IRadioVoice/slot1", "u:object_r:hal_radio_service:s0"),
+    ("android.hardware.radio.sap.ISap/slot1", "u:object_r:hal_radio_service:s0"),
+    ("android.system.suspend.ISystemSuspend/default", "u:object_r:system_suspend_control_service:s0"),
+)
+
+REQUIRED_RADIO_CIL_TYPES = (
+    "rild",
+    "radio",
+    "hal_radio_service",
+    "hal_telephony_hwservice",
+    "hidl_base_hwservice",
+    "servicemanager",
+    "hwservicemanager",
+)
+
+
+def compute_plat_sepolicy_sha256(plat_cil_bytes: bytes, mapping_cil_bytes: bytes) -> str:
+    """Compute Android 11 plat_sepolicy_and_mapping.sha256 over final packed bytes."""
+    return hashlib.sha256(plat_cil_bytes + mapping_cil_bytes).hexdigest() + "\n"
+
+
+def _parse_context_map(text: str, source_name: str = "service_contexts") -> Dict[str, str]:
+    mapping: Dict[str, str] = {}
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.split()
+        if len(parts) >= 2:
+            key, val = parts[0], parts[1]
+            if key in mapping and mapping[key] != val:
+                raise ValueError(
+                    f"Duplicate conflicting entry in {source_name} for {key}: {mapping[key]} != {val}"
+                )
+            mapping[key] = val
+    return mapping
+
+
+def extract_cil_declared_types(cil_text: str) -> Set[str]:
+    """Parse real CIL type/typealias/typeattribute declarations after stripping ';' comments."""
+    stripped_lines = [line.split(";", 1)[0] for line in cil_text.splitlines()]
+    clean = "\n".join(stripped_lines)
+    found: Set[str] = set()
+    found |= set(re.findall(r"\(type\s+([A-Za-z0-9_.\-]+)\)", clean))
+    found |= set(re.findall(r"\(typealias\s+([A-Za-z0-9_.\-]+)\)", clean))
+    found |= set(re.findall(r"\(typeattribute\s+([A-Za-z0-9_.\-]+)\)", clean))
+    for attr_name, body in re.findall(r"\(typeattributeset\s+([A-Za-z0-9_.\-]+)\s+\(([^()]+)\)\)", clean):
+        found.add(attr_name)
+        for tok in body.split():
+            if re.match(r"^[A-Za-z0-9_.\-]+$", tok) and tok not in ("and", "or", "xor", "not", "all"):
+                found.add(tok)
+    return found
+
+
+def patch_radio_service_contexts(
+    plat_sc_text: str,
+    vendor_sc_text: str = "",
+    include_radio: bool = True,
+    include_suspend_service: bool = True,
+) -> str:
+    """Idempotently add linearmotor and (optionally) exact-name AIDL Radio service_contexts labels.
+
+    Always validates BOTH plat_service_contexts and vendor_service_contexts independently
+    so a valid vendor entry can never hide a conflicting platform entry.
+    Only emits android.system.suspend.ISystemSuspend/default when include_suspend_service=True
+    (i.e. when system_suspend_control_service is declared in the target policy).
+    """
+    lines = plat_sc_text.splitlines()
+    existing_plat = _parse_context_map(plat_sc_text, "plat_service_contexts")
+    existing_vendor = _parse_context_map(vendor_sc_text, "vendor_service_contexts")
+
+    desired: List[Tuple[str, str]] = [
+        ("linearmotor", "u:object_r:linearmotor_service:s0"),
+    ]
+    if include_radio:
+        for svc_name, ctx in RADIO_SERVICE_CONTEXT_ENTRIES:
+            if not include_suspend_service and svc_name == "android.system.suspend.ISystemSuspend/default":
+                continue
+            desired.append((svc_name, ctx))
+
+    to_append: List[str] = []
+    for svc_name, ctx in desired:
+        if svc_name in existing_plat and existing_plat[svc_name] != ctx:
+            raise ValueError(
+                f"Conflicting plat_service_contexts entry for {svc_name}: "
+                f"{existing_plat[svc_name]} != {ctx}"
+            )
+        if svc_name in existing_vendor and existing_vendor[svc_name] != ctx:
+            raise ValueError(
+                f"Conflicting vendor_service_contexts entry for {svc_name}: "
+                f"{existing_vendor[svc_name]} != {ctx}"
+            )
+        if svc_name in existing_plat or svc_name in existing_vendor:
+            continue
+        to_append.append(f"{svc_name:<64} {ctx}")
+        existing_plat[svc_name] = ctx
+
+    if to_append:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.extend(to_append)
+    return "\n".join(lines) + "\n"
+
+
+def patch_radio_file_contexts(plat_fc_text: str) -> str:
+    """Idempotently ensure gw_radio_bridge_exec label is present in plat_file_contexts."""
+    target_rx = RADIO_FILE_CONTEXT_ENTRY.split()[0]
+    target_ctx = RADIO_FILE_CONTEXT_ENTRY.split()[1]
+    existing = _parse_context_map(plat_fc_text)
+    if target_rx in existing:
+        if existing[target_rx] != target_ctx:
+            raise ValueError(
+                f"Conflicting plat_file_contexts entry for {target_rx}: "
+                f"{existing[target_rx]} != {target_ctx}"
+            )
+        return plat_fc_text if plat_fc_text.endswith("\n") else plat_fc_text + "\n"
+    lines = plat_fc_text.splitlines()
+    lines.append(RADIO_FILE_CONTEXT_ENTRY)
+    return "\n".join(lines) + "\n"
+
+
+def generate_radio_bridge_cil(all_known_types: Set[str], require_all: bool = True) -> List[str]:
+    """Generate enforcing CIL rules for Samsung rild AIDL registration and gw_radio_bridge.
+
+    Never emits typepermissive for rild or gw_radio_bridge.
+    """
+    missing = [t for t in REQUIRED_RADIO_CIL_TYPES if t not in all_known_types]
+    if missing:
+        if require_all:
+            raise ValueError(f"Missing required radio SELinux types: {', '.join(missing)}")
+        return []
+
+    out: List[str] = [
+        RADIO_CIL_BEGIN,
+        "; Dedicated enforcing domain for android.hardware.radio@1.4-service.bridge (HIDL -> AIDL V2)",
+        "(type gw_radio_bridge)",
+        "(type gw_radio_bridge_exec)",
+        "(roletype r gw_radio_bridge)",
+        "(roletype object_r gw_radio_bridge)",
+        "(roletype object_r gw_radio_bridge_exec)",
+        "(typeattributeset domain (gw_radio_bridge))",
+        "(typeattributeset coredomain (gw_radio_bridge))",
+        "(typeattributeset mlstrustedsubject (gw_radio_bridge))",
+        "(typeattributeset binder_in_vendor_violators (gw_radio_bridge))",
+        "(typeattributeset file_type (gw_radio_bridge_exec))",
+        "(typeattributeset exec_type (gw_radio_bridge_exec))",
+        "(typeattributeset system_file_type (gw_radio_bridge_exec))",
+        "(typetransition init gw_radio_bridge_exec process gw_radio_bridge)",
+        "(allow init gw_radio_bridge_exec (file (read getattr map execute open)))",
+        "(allow init gw_radio_bridge (process (transition rlimitinh siginh noatsecure)))",
+        "(allow gw_radio_bridge gw_radio_bridge_exec (file (read getattr map execute entrypoint open)))",
+        "; Samsung rild publishes AIDL Radio V2 / SehRadio services under hal_radio_service",
+        "(allow rild hal_radio_service (service_manager (add find)))",
+        "(allow rild servicemanager (binder (call transfer)))",
+        "(allow servicemanager rild (binder (call transfer)))",
+        "(allow servicemanager rild (dir (search)))",
+        "(allow servicemanager rild (file (read open getattr)))",
+        "(allow servicemanager rild (process (getattr)))",
+        "; Framework radio bridge discovers Samsung AIDL services and publishes HIDL IRadio/IRadioConfig",
+        "(allow gw_radio_bridge hal_radio_service (service_manager (find)))",
+        "(allow gw_radio_bridge servicemanager (binder (call transfer)))",
+        "(allow servicemanager gw_radio_bridge (binder (call transfer)))",
+        "(allow servicemanager gw_radio_bridge (dir (search)))",
+        "(allow servicemanager gw_radio_bridge (file (read open getattr)))",
+        "(allow servicemanager gw_radio_bridge (process (getattr)))",
+        "(allow gw_radio_bridge hwservicemanager (binder (call transfer)))",
+        "(allow hwservicemanager gw_radio_bridge (binder (call transfer)))",
+        "(allow hwservicemanager gw_radio_bridge (dir (search)))",
+        "(allow hwservicemanager gw_radio_bridge (file (read open getattr)))",
+        "(allow hwservicemanager gw_radio_bridge (process (getattr)))",
+        "(allow gw_radio_bridge hal_telephony_hwservice (hwservice_manager (add find)))",
+        "(allow gw_radio_bridge hidl_base_hwservice (hwservice_manager (add)))",
+        "(allow radio hal_telephony_hwservice (hwservice_manager (find)))",
+        "; Bidirectional Binder IPC between radio (com.android.phone) <-> gw_radio_bridge <-> rild",
+        "(allow gw_radio_bridge rild (binder (call transfer)))",
+        "(allow rild gw_radio_bridge (binder (call transfer)))",
+        "(allow gw_radio_bridge rild (fd (use)))",
+        "(allow rild gw_radio_bridge (fd (use)))",
+        "(allow radio gw_radio_bridge (binder (call transfer)))",
+        "(allow gw_radio_bridge radio (binder (call transfer)))",
+        "(allow radio gw_radio_bridge (fd (use)))",
+        "(allow gw_radio_bridge radio (fd (use)))",
+    ]
+    if "system_suspend_control_service" in all_known_types:
+        out.append("(allow rild system_suspend_control_service (service_manager (find)))")
+    if "system_suspend" in all_known_types:
+        out.append("(allow rild system_suspend (binder (call transfer)))")
+        out.append("(allow system_suspend rild (binder (call transfer)))")
+    if "binder_device" in all_known_types:
+        out.append("(allow gw_radio_bridge binder_device (chr_file (ioctl read write map open)))")
+    if "hwbinder_device" in all_known_types:
+        out.append("(allow gw_radio_bridge hwbinder_device (chr_file (ioctl read write map open)))")
+    for prop_t in ("hwservicemanager_prop", "default_prop", "vendor_default_prop", "system_prop", "radio_prop"):
+        if prop_t in all_known_types:
+            out.append(f"(allow gw_radio_bridge {prop_t} (file (read open getattr map)))")
+    out.append(RADIO_CIL_END)
+    return out
+
+
+def patch_existing_radio_mapping(
+    existing_cil: str,
+    plat_cil: str = "",
+    vendor_cil: str = "",
+    require_all: bool = True,
+    assume_vendor_types: Set[str] | None = None,
+) -> str:
+    """Idempotently replace or append the marked GW_RADIO_BRIDGE_V1 CIL block in 202504.cil.
+
+    Note: On SM-L705F, `(type rild)` lives in `/vendor/etc/selinux/vendor_sepolicy.cil`, not
+    in `/system/etc/selinux/plat_sepolicy.cil`. When patching an existing 202504.cil without
+    a vendor CIL file (e.g. incremental system-only CI), callers may pass `assume_vendor_types={"rild"}`
+    while still strictly verifying all platform/mapping types against real CIL declarations.
+    """
+    known: Set[str] = set()
+    for txt in (existing_cil, plat_cil, vendor_cil):
+        if txt:
+            known |= extract_cil_declared_types(txt)
+    if not vendor_cil and assume_vendor_types:
+        known |= set(assume_vendor_types)
+
+    block_lines = generate_radio_bridge_cil(known, require_all=require_all)
+    block = "\n".join(block_lines)
+
+    pattern = re.compile(
+        rf"{re.escape(RADIO_CIL_BEGIN)}.*?{re.escape(RADIO_CIL_END)}",
+        re.DOTALL,
+    )
+    if pattern.search(existing_cil):
+        updated = pattern.sub(block, existing_cil, count=1)
+        return updated if updated.endswith("\n") else updated + "\n"
+
+    base = existing_cil.rstrip("\n")
+    if not block:
+        return base + "\n"
+    return f"{base}\n\n{block}\n"
+
 
 # Core domains participating in Stage-1 + Stage-2 bringup across the API 30 <-> 202504 boundary.
 STAGE1_PERMISSIVE_DOMAINS = [
@@ -169,6 +422,7 @@ def generate_bridge(
     odm_selinux_dir: Path,
     out_dir: Path,
     permissive_bringup: bool = True,
+    enable_radio: bool = False,
 ) -> tuple[Path, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -539,6 +793,8 @@ def generate_bridge(
                 lines.append(f"(allow rild {prop_t} (file (read open getattr map)))")
         if "servicemanager" in all_known_types:
             lines.append("(allow rild servicemanager (binder (call transfer)))")
+    if enable_radio:
+        lines.extend(generate_radio_bridge_cil(all_known_types, require_all=True))
     if "nfc_data_file" in all_known_types and "nfc" in all_known_types:
         lines.append("(allow nfc nfc_data_file (dir (create read write add_name remove_name search open getattr)))")
         lines.append("(allow nfc nfc_data_file (file (create read write unlink rename getattr setattr open)))")
@@ -681,8 +937,13 @@ def generate_bridge(
 
     out_plat = out_dir / "plat_sepolicy.cil"
     out_map = out_dir / "202504.cil"
+    out_sha = out_dir / "plat_sepolicy_and_mapping.sha256"
     out_plat.write_text(plat_patched, encoding="utf-8")
     out_map.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    out_sha.write_text(
+        compute_plat_sepolicy_sha256(out_plat.read_bytes(), out_map.read_bytes()),
+        encoding="ascii",
+    )
 
     print(
         f"[SELinux Bridge] Generated {out_plat.name} ({out_plat.stat().st_size} B) "
@@ -703,6 +964,7 @@ def main() -> None:
     ap.add_argument("--odm-selinux", required=True, type=Path)
     ap.add_argument("--out-dir", required=True, type=Path)
     ap.add_argument("--no-permissive", action="store_true")
+    ap.add_argument("--enable-radio", action="store_true", help="Include X3 enforcing gw_radio_bridge & rild AIDL radio rules (fails if required types missing)")
     ap.add_argument("--secilc", type=Path, help="Optional host secilc path to compile-verify")
     ap.add_argument("--checkfc", type=Path, help="Optional host checkfc path to verify file_contexts")
     ap.add_argument("--oww-plat-fc", type=Path, help="Optional OWW251 plat_file_contexts for checkfc")
@@ -719,6 +981,7 @@ def main() -> None:
         odm_selinux_dir=args.odm_selinux,
         out_dir=args.out_dir,
         permissive_bringup=not args.no_permissive,
+        enable_radio=args.enable_radio,
     )
 
     if args.oww_plat_fc:
@@ -759,6 +1022,7 @@ def main() -> None:
                 "/system/bin/hw/android\\.hardware\\.gatekeeper@1\\.0-service\\.bridge            u:object_r:gw_oww251_bridge_exec:s0",
                 "/system/bin/hw/android\\.hardware\\.nfc@1\\.2-service\\.bridge                   u:object_r:gw_oww251_bridge_exec:s0",
                 "/system/bin/hw/android\\.hardware\\.thermal@2\\.0-service\\.bridge               u:object_r:gw_oww251_bridge_exec:s0",
+                *([RADIO_FILE_CONTEXT_ENTRY] if args.enable_radio else []),
                 "/system/bin/dccservice_stub                                                      u:object_r:gw_oww251_bridge_exec:s0",
                 "/system/bin/gw_bezel_daemon                                                      u:object_r:gw_oww251_bridge_exec:s0",
                 "/system/bin/gw_oww251_diag\\.sh                                                  u:object_r:gw_oww251_bridge_exec:s0",
@@ -800,6 +1064,22 @@ def main() -> None:
 
         odm_fc = args.odm_selinux / "odm_file_contexts"
         odm_fc_txt = odm_fc.read_text(encoding="utf-8") if odm_fc.exists() else ""
+
+    out_plat_sc: Path | None = None
+    if args.oww_plat_sc and args.oww_plat_sc.exists():
+        vsc_path = args.vendor_selinux / "vendor_service_contexts"
+        vsc_txt = vsc_path.read_text(encoding="utf-8") if vsc_path.exists() else ""
+        known_sc_types = extract_cil_declared_types(
+            out_plat.read_text(encoding="utf-8") + "\n" + out_map.read_text(encoding="utf-8")
+        )
+        patched_sc = patch_radio_service_contexts(
+            args.oww_plat_sc.read_text(encoding="utf-8"),
+            vendor_sc_text=vsc_txt,
+            include_radio=args.enable_radio,
+            include_suspend_service=("system_suspend_control_service" in known_sc_types),
+        )
+        out_plat_sc = args.out_dir / "plat_service_contexts"
+        out_plat_sc.write_text(patched_sc, encoding="utf-8")
 
     if args.secilc:
         out_bin = args.out_dir / "sepolicy_verified.bin"
@@ -860,17 +1140,7 @@ def main() -> None:
                 f"({'+'.join(part_names)}: 0 invalid, 0 duplicate)"
             )
 
-            if args.oww_plat_sc and args.oww_plat_sc.exists():
-                sc_lines = args.oww_plat_sc.read_text(encoding="utf-8").splitlines()
-                has_lm = any(
-                    (ln.strip().split()[0] == "linearmotor")
-                    for ln in sc_lines
-                    if ln.strip() and not ln.strip().startswith("#")
-                )
-                if not has_lm:
-                    sc_lines.append("linearmotor                               u:object_r:linearmotor_service:s0")
-                out_plat_sc = args.out_dir / "plat_service_contexts"
-                out_plat_sc.write_text("\n".join(sc_lines) + "\n", encoding="utf-8")
+            if out_plat_sc and out_plat_sc.exists():
                 rc_psc = subprocess.run(
                     [str(args.checkfc), "-s", str(out_bin), str(out_plat_sc)],
                     capture_output=True,
@@ -879,7 +1149,7 @@ def main() -> None:
                 if rc_psc.returncode != 0:
                     sys.stderr.write(f"[FAIL] checkfc -s plat_service_contexts (rc={rc_psc.returncode}):\n{rc_psc.stderr}\n{rc_psc.stdout}\n")
                     sys.exit(rc_psc.returncode)
-                print("[PASS] checkfc -s verified patched plat_service_contexts (linearmotor -> linearmotor_service, 0 errors)")
+                print("[PASS] checkfc -s verified patched plat_service_contexts (linearmotor + AIDL radio -> hal_radio_service, 0 errors)")
 
             vsc = args.vendor_selinux / "vendor_service_contexts"
             if vsc.exists() and vsc.stat().st_size > 0:

@@ -190,6 +190,13 @@ service oww_thermal_bridge /system/bin/hw/android.hardware.thermal@2.0-service.b
     group system
     seclabel u:r:gw_oww251_bridge:s0
 
+# HIDL radio@1.4 + radio.config@1.1 -> SM-L705F AIDL Radio V2 (rild / eUICC / HeyLPA)
+service oww_radio_bridge /system/bin/hw/android.hardware.radio@1.4-service.bridge
+    class hal
+    user radio
+    group radio
+    seclabel u:r:gw_radio_bridge:s0
+
 # SM-L705F virtual bezel enhancer + ZTM730 touch tap-jitter stabilizer daemon (UDP 47321)
 service gw_bezel_daemon /system/bin/gw_bezel_daemon
     class main

@@ -223,6 +223,14 @@
           "selinux": "u:object_r:sepolicy_file:s0"
         },
         {
+          "path": "system/etc/selinux/plat_sepolicy_and_mapping.sha256",
+          "source": "@BUILD_SELINUX_DIR@/plat_sepolicy_and_mapping.sha256",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:sepolicy_file:s0"
+        },
+        {
           "path": "system/lib/libbinder_ndk.so",
           "source": "@BUILD_BRIDGES_DIR@/lib/libbinder_ndk.so",
           "mode": "0644",
@@ -407,6 +415,14 @@
           "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
         },
         {
+          "path": "system/bin/hw/android.hardware.radio@1.4-service.bridge",
+          "source": "@BUILD_BRIDGES_DIR@/bin/android.hardware.radio@1.4-service.bridge",
+          "mode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:gw_radio_bridge_exec:s0"
+        },
+        {
           "path": "system/bin/dccservice_stub",
           "source": "@BUILD_BRIDGES_DIR@/bin/dccservice_stub",
           "mode": "0755",
@@ -521,6 +537,14 @@
         {
           "path": "system/etc/vintf/manifest/oww251_bridges.xml",
           "source": "@X2_SHARED_DIR@/overlay_files/oww251_bridges.xml",
+          "mode": "0644",
+          "uid": 0,
+          "gid": 0,
+          "selinux": "u:object_r:system_file:s0"
+        },
+        {
+          "path": "system/etc/vintf/manifest/oww261_radio_bridge.xml",
+          "source": "overlay_files/oww261_radio_bridge.xml",
           "mode": "0644",
           "uid": 0,
           "gid": 0,

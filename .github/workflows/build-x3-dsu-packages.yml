@@ -30,7 +30,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Free initial disk space (keep Android NDK until libbluetooth.so builds)
+      - name: Free initial disk space (keep Android NDK until native builds finish)
         run: |
           df -h
           sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
@@ -42,25 +42,28 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends \
             autoconf automake build-essential clang curl gcc g++ git libtool \
             liblz4-dev libselinux1-dev lz4 openssl pkg-config python3 python3-pip \
-            python3-pytest android-sdk-libsparse-utils uuid-dev zip zlib1g-dev
+            python3-pytest qemu-user-static android-sdk-libsparse-utils uuid-dev zip zlib1g-dev
           python3 -m pip install --break-system-packages -q gdown
 
-      - name: Run Linux host BT/OAF/RFCOMM & recorder unit tests
+      - name: Run Linux host BT/OAF/RFCOMM, recorder & eSIM radio bridge unit tests
         run: |
           pytest tests/test_oww251_port.py \
-            -k "test_v054_rfcomm_bb15_to_aa15_handoff or test_v053_builtin_pairing_full_chain_log_recorder or test_v052_oaf_bb15_bridge_ble_reconnect_engmode_gnss or test_r3_tx_callback_settlement_late_st_and_conn_isolation or test_x3_v049_bt_ancs_dm_work_mode_and_oaf_shim" \
+            -k "test_x3_v055_esim_radio_bridge or test_v054_rfcomm_bb15_to_aa15_handoff or test_v053_builtin_pairing_full_chain_log_recorder or test_v052_oaf_bb15_bridge_ble_reconnect_engmode_gnss or test_r3_tx_callback_settlement_late_st_and_conn_isolation or test_x3_v049_bt_ancs_dm_work_mode_and_oaf_shim" \
             -v
 
       - name: Cross-compile ARM32 libbluetooth.so (Android 11 API 30 via NDK)
         run: |
           set -euo pipefail
-          NDK_CLANG="$(ls -1 /usr/local/lib/android/sdk/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi30-clang 2>/dev/null | sort -V | head -n1 || true)"
+          NDK_CLANG="$(ls -1 /usr/local/lib/android/sdk/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi30-clang 2>/dev/null | sort -V | tail -n1 || true)"
           if [ -z "$NDK_CLANG" ] || [ ! -x "$NDK_CLANG" ]; then
             echo "[ERROR] Android NDK armv7a-linux-androideabi30-clang not found on runner!" >&2
             ls -la /usr/local/lib/android/sdk/ndk 2>/dev/null || true
             exit 1
           fi
-          echo "[INFO] Using NDK compiler: $NDK_CLANG"
+          NDK_CXX="${NDK_CLANG}++"
+          NDK_VER_DIR="$(echo "$NDK_CLANG" | sed 's|/toolchains/.*||')"
+          echo "NDK_CXX=${NDK_CXX}" >> "$GITHUB_ENV"
+          echo "[INFO] Using NDK compiler: $NDK_CLANG (keeping $NDK_VER_DIR for radio bridge)"
           mkdir -p /tmp/x3_build/out_lib
           "$NDK_CLANG" \
             -march=armv7-a -mfpu=neon -mfloat-abi=softfp \
@@ -92,9 +95,20 @@ jobs:
           fi
           sha256sum /tmp/x3_build/out_lib/libbluetooth.so
 
-      - name: Free Android SDK disk space now that NDK compile is done
+      - name: Prune unused Android SDK components (keep selected NDK for radio bridge)
         run: |
-          sudo rm -rf /usr/local/lib/android
+          set -euo pipefail
+          KEEP_NDK="$(echo "$NDK_CXX" | sed 's|/toolchains/.*||')"
+          sudo rm -rf /usr/local/lib/android/sdk/platforms /usr/local/lib/android/sdk/build-tools \
+            /usr/local/lib/android/sdk/system-images /usr/local/lib/android/sdk/emulator \
+            /usr/local/lib/android/sdk/extras /usr/local/lib/android/sdk/cmake \
+            /usr/local/lib/android/sdk/cmdline-tools /usr/local/lib/android/sdk/platform-tools
+          for d in /usr/local/lib/android/sdk/ndk/*; do
+            if [ -d "$d" ] && [ "$d" != "$KEEP_NDK" ]; then
+              sudo rm -rf "$d"
+            fi
+          done
+          test -x "$NDK_CXX"
           df -h
 
       - name: Build erofs-utils v1.8.9 and fetch AOSP avbtool
@@ -146,44 +160,10 @@ jobs:
           ls -lh /tmp/x3_build/base_imgs
           df -h
 
-      - name: Losslessly overlay updated libbluetooth.so + OOBE recorder scripts & repack EROFS system.img
+      - name: Build ARM32 radio@1.4 bridge, stage SELinux/VINTF/RC overlays & repack EROFS system.img
         run: |
           set -euo pipefail
-          mkdir -p /tmp/x3_build/stage_files /tmp/x3_build/mnt_sys /tmp/x3_build/new_imgs
-
-          cp /tmp/x3_build/out_lib/libbluetooth.so /tmp/x3_build/stage_files/libbluetooth.so
-          cp porting/oppo-watch-x2-cn/overlay_files/gw_oww251_diag.sh /tmp/x3_build/stage_files/gw_oww251_diag.sh
-          cp porting/oppo-watch-x2-cn/scripts/gw_pair_log_recorder.sh /tmp/x3_build/stage_files/gw_pair_log_recorder.sh
-          sed -i 's/\r$//' /tmp/x3_build/stage_files/gw_oww251_diag.sh /tmp/x3_build/stage_files/gw_pair_log_recorder.sh
-
-          cat > /tmp/x3_build/overlays.json <<'EOF'
-          [
-            {
-              "path": "system/lib/libbluetooth.so",
-              "source": "/tmp/x3_build/stage_files/libbluetooth.so",
-              "mode": "0644",
-              "uid": 0,
-              "gid": 0,
-              "selinux": "u:object_r:system_lib_file:s0"
-            },
-            {
-              "path": "system/bin/gw_oww251_diag.sh",
-              "source": "/tmp/x3_build/stage_files/gw_oww251_diag.sh",
-              "mode": "0755",
-              "uid": 0,
-              "gid": 2000,
-              "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
-            },
-            {
-              "path": "system/bin/gw_pair_log_recorder.sh",
-              "source": "/tmp/x3_build/stage_files/gw_pair_log_recorder.sh",
-              "mode": "0755",
-              "uid": 0,
-              "gid": 2000,
-              "selinux": "u:object_r:gw_oww251_bridge_exec:s0"
-            }
-          ]
-          EOF
+          mkdir -p /tmp/x3_build/stage_files /tmp/x3_build/mnt_sys /tmp/x3_build/new_imgs /tmp/x3_build/out_bin
 
           # Ensure erofs kernel module is loaded and mount base system.img read-only
           sudo modprobe erofs || true
@@ -192,6 +172,64 @@ jobs:
 
           test -f /tmp/x3_build/mnt_sys/system/lib/libbluetooth.so
           test -f /tmp/x3_build/mnt_sys/system/bin/gw_oww251_diag.sh
+          test -f /tmp/x3_build/mnt_sys/system/etc/selinux/mapping/202504.cil
+
+          # Sparse-checkout pinned AOSP prebuilts/vndk/v30 headers (std::__1 libc++ + HIDL radio@1.0..1.4 & radio.config@1.0..1.2)
+          VNDK_SHA="981aa5282109c68469dadb6cae80a1cf53a58fab"
+          rm -rf /tmp/vndk30
+          git init /tmp/vndk30
+          git -C /tmp/vndk30 remote add origin https://android.googlesource.com/platform/prebuilts/vndk/v30
+          git -C /tmp/vndk30 config core.sparseCheckout true
+          cat > /tmp/vndk30/.git/info/sparse-checkout <<'EOF'
+          arm/include/external/libcxx/include/
+          arm/include/external/libcxxabi/include/
+          arm/include/frameworks/native/libs/binder/ndk/
+          arm/include/system/libhidl/
+          arm/include/system/libhwbinder/
+          arm/include/system/core/
+          arm/include/generated-headers/hardware/interfaces/radio/
+          arm/include/generated-headers/system/libhidl/
+          EOF
+          git -C /tmp/vndk30 fetch --depth=1 --filter=blob:none origin "$VNDK_SHA" || \
+            git -C /tmp/vndk30 fetch --depth=1 origin "$VNDK_SHA"
+          git -C /tmp/vndk30 checkout --detach FETCH_HEAD
+
+          bash porting/oppo-watch-x2-cn/hal_bridges/radio_bridge/build_radio_bridge.sh \
+            --vndk-dir /tmp/vndk30 \
+            --ndk-cxx "$NDK_CXX" \
+            --system-lib /tmp/x3_build/mnt_sys/system/lib \
+            --out /tmp/x3_build/out_bin/android.hardware.radio@1.4-service.bridge
+
+          # Execute compiled ARM32 radio bridge --self-test under qemu-arm-static against mounted Android 11 system libs
+          QROOT="/tmp/x3_build/qemu_radio_root"
+          rm -rf "$QROOT"
+          mkdir -p "$QROOT/system/bin" "$QROOT/system/lib"
+          cp -L /tmp/x3_build/mnt_sys/system/apex/com.android.runtime/bin/linker "$QROOT/system/bin/linker" 2>/dev/null || \
+            cp -L /tmp/x3_build/mnt_sys/system/bin/linker "$QROOT/system/bin/linker"
+          cp -L /tmp/x3_build/mnt_sys/system/lib/*.so "$QROOT/system/lib/" 2>/dev/null || true
+          for bdir in /tmp/x3_build/mnt_sys/system/apex/com.android.runtime/lib/bionic /tmp/x3_build/mnt_sys/system/apex/com.android.vndk.current/lib; do
+            [ -d "$bdir" ] && cp -L "$bdir"/*.so "$QROOT/system/lib/" 2>/dev/null || true
+          done
+          LD_LIBRARY_PATH=/system/lib qemu-arm-static -L "$QROOT" \
+            /tmp/x3_build/out_bin/android.hardware.radio@1.4-service.bridge --self-test
+          rm -rf "$QROOT"
+
+          # Free remaining Android NDK + temporary VNDK headers before EROFS repack
+          rm -rf /tmp/vndk30
+          sudo rm -rf /usr/local/lib/android
+          df -h
+          AVAIL_GB="$(df -BG --output=avail /tmp | tail -n1 | tr -dc '0-9')"
+          echo "[INFO] Free space on /tmp before EROFS repack: ${AVAIL_GB} GiB"
+          test "${AVAIL_GB:-0}" -ge 8
+
+          # Stage all 10 overlays (radio bridge + SELinux mapping/service/file/sha256 + VINTF + RC + libbluetooth + scripts)
+          python3 porting/oppo-watch-x3-cn/stage_radio_bridge.py \
+            --repo-root "$PWD" \
+            --mnt-sys /tmp/x3_build/mnt_sys \
+            --stage-dir /tmp/x3_build/stage_files \
+            --libbluetooth /tmp/x3_build/out_lib/libbluetooth.so \
+            --radio-bridge /tmp/x3_build/out_bin/android.hardware.radio@1.4-service.bridge \
+            --out-overlays-json /tmp/x3_build/overlays.json
 
           sudo env PATH="$PATH" python3 porting/common/repack_x3_from_base.py repack \
             --mount-dir /tmp/x3_build/mnt_sys \
@@ -205,13 +243,36 @@ jobs:
           trap - EXIT
           rm -f /tmp/x3_build/base_imgs/system.img
 
-          # Independently mount the newly packed system.img and verify exact byte match of all 3 updated files
+          # Independently mount the newly packed system.img and verify ALL 10 overlays (bytes + mode/uid/gid + SHA-256)
           sudo mount -t erofs -o ro,loop /tmp/x3_build/new_imgs/system.img /tmp/x3_build/mnt_sys
           trap 'sudo umount /tmp/x3_build/mnt_sys 2>/dev/null || true' EXIT
-          cmp /tmp/x3_build/stage_files/libbluetooth.so /tmp/x3_build/mnt_sys/system/lib/libbluetooth.so
-          cmp /tmp/x3_build/stage_files/gw_oww251_diag.sh /tmp/x3_build/mnt_sys/system/bin/gw_oww251_diag.sh
-          cmp /tmp/x3_build/stage_files/gw_pair_log_recorder.sh /tmp/x3_build/mnt_sys/system/bin/gw_pair_log_recorder.sh
-          echo "[PASS] Verified all 3 updated files inside newly packed EROFS system.img!"
+          sudo python3 - /tmp/x3_build/overlays.json /tmp/x3_build/mnt_sys <<'PY'
+          import hashlib, json, os, stat, sys
+          overlays = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+          mnt = sys.argv[2]
+          assert len(overlays) == 10, f"Expected 10 overlays, got {len(overlays)}"
+          for ov in overlays:
+              dst = os.path.join(mnt, ov["path"])
+              src = ov["source"]
+              assert os.path.isfile(dst), f"Missing packed overlay: {dst}"
+              assert open(src, "rb").read() == open(dst, "rb").read(), f"Byte mismatch: {ov['path']}"
+              st = os.stat(dst)
+              got_mode = f"{stat.S_IMODE(st.st_mode):04o}"
+              assert got_mode == ov["mode"], f"Mode mismatch on {ov['path']}: {got_mode} != {ov['mode']}"
+              assert st.st_uid == ov["uid"] and st.st_gid == ov["gid"], (
+                  f"Owner mismatch on {ov['path']}: {st.st_uid}:{st.st_gid} != {ov['uid']}:{ov['gid']}"
+              )
+              got_selinux = os.getxattr(dst, "security.selinux", follow_symlinks=False).rstrip(b"\x00").decode("utf-8")
+              assert got_selinux == ov["selinux"], (
+                  f"SELinux xattr mismatch on {ov['path']}: {got_selinux!r} != {ov['selinux']!r}"
+              )
+          plat_b = open(os.path.join(mnt, "system/etc/selinux/plat_sepolicy.cil"), "rb").read()
+          map_b = open(os.path.join(mnt, "system/etc/selinux/mapping/202504.cil"), "rb").read()
+          want_sha = hashlib.sha256(plat_b + map_b).hexdigest()
+          got_sha = open(os.path.join(mnt, "system/etc/selinux/plat_sepolicy_and_mapping.sha256"), "r", encoding="utf-8").read().strip()
+          assert got_sha == want_sha, f"plat_sepolicy_and_mapping.sha256 mismatch: {got_sha} != {want_sha}"
+          print(f"[PASS] Verified all {len(overlays)} overlays (bytes + mode/uid/gid + security.selinux xattrs + selinux sha256={got_sha[:16]}...) in packed EROFS system.img!")
+          PY
           sudo umount /tmp/x3_build/mnt_sys
           trap - EXIT
 
@@ -232,8 +293,9 @@ jobs:
           for part in system_ext product; do
             img="/tmp/x3_build/new_imgs/${part}.img"
             if avbtool info_image --image "$img" 2>/dev/null | grep -q 'Hashtree descriptor:'; then
-              echo "[INFO] Preserving existing AVB hashtree footer on unchanged ${part}.img:"
+              echo "[INFO] Preserving & verifying existing AVB hashtree footer on unchanged ${part}.img:"
               avbtool info_image --image "$img" | head -n 20
+              avbtool verify_image --image "$img"
               sz="$(stat -c%s "$img")"
               test "$sz" -gt 0 && test $((sz % 4096)) -eq 0
               fsck.erofs --extract "$img" >/dev/null
@@ -283,7 +345,7 @@ jobs:
           cat > "${ZW_DIR}/MANIFEST.env" <<EOF
           DONOR=oppo-watch-x3-cn-oww261-11-a.318
           TARGET=sm-l705f-l705fxxs3bzf4
-          VERSION=oww261-a318-stage2-v0.5.4-${SHORT_SHA}
+          VERSION=oww261-a318-stage2-v0.5.5-${SHORT_SHA}
           MODE=ZERO_WIPE_INCREMENTAL_SYSTEM_ONLY
           COMMIT=${SHORT_SHA}
           FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-rsa4096
@@ -316,7 +378,7 @@ jobs:
           cat > "${FULL_DIR}/MANIFEST.env" <<EOF
           DONOR=oppo-watch-x3-cn-oww261-11-a.318
           TARGET=sm-l705f-l705fxxs3bzf4
-          VERSION=oww261-a318-stage2-v0.5.4-${SHORT_SHA}
+          VERSION=oww261-a318-stage2-v0.5.5-${SHORT_SHA}
           MODE=FULL_DSU_ONE_TAP
           COMMIT=${SHORT_SHA}
           FORMAT=erofs-lz4hc-9+avb-hashtree-sha256-rsa4096
@@ -329,6 +391,7 @@ jobs:
           rm -rf /tmp/x3_build/stage_full /tmp/x3_build/new_imgs
 
           cp /tmp/x3_build/out_lib/libbluetooth.so "${DIST}/libbluetooth_${SHORT_SHA}.so"
+          cp /tmp/x3_build/out_bin/android.hardware.radio@1.4-service.bridge "${DIST}/android.hardware.radio@1.4-service.bridge_${SHORT_SHA}"
           (cd "$DIST" && sha256sum * > SHA256SUMS_PACKAGES.txt)
           ls -lh "$DIST"
           cat "${DIST}/SHA256SUMS_PACKAGES.txt"
@@ -369,7 +432,7 @@ jobs:
           cat > "$NOTES" <<EOF
           ## OPPO Watch X3 (OWW261_11_A.318) DSU Packages — \`${SHORT_SHA}\`
 
-          Built from commit \`${GITHUB_SHA}\` (includes Android RFCOMM \`a49ebb15 -> a49eaa15\` handoff + stale session \`ST REQ (0x03)\` / \`SC_REJECT (0x04)\` fix + zero-touch OOBE pairing log auto-recorder).
+          Built from commit \`${GITHUB_SHA}\` (includes experimental SM-L705F eSIM & core Telephony HIDL \`radio@1.4\` + \`radio.config@1.1\` -> AIDL Radio V2 bridge + \`rild\` SELinux \`hal_radio_service\` registration fix + Android RFCOMM \`a49ebb15 -> a49eaa15\` handoff + zero-touch OOBE pairing log auto-recorder; note: emergency dial / IMS SMS / carrier-lock features remain stubbed for initial eSIM bring-up).
 
           ### 1. 增量不清 data 一键刷入包 (\`oww261_a318_zerowipe_${SHORT_SHA}.zip\`)
           - 适用于**已安装任意版本 X3 A.318 DSU** 的手表，仅替换 \`system_gsi\`，**100% 保留 \`userdata_gsi\`（配对/应用/表盘/设置）**。

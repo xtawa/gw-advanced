@@ -1,0 +1,26 @@
+<!--
+    X3 A.318 HIDL Radio Bridge Manifest Fragment for OWW261 (Android 11) on SM-L705F (Android 16 vendor).
+    Installed at /system/etc/vintf/manifest/oww261_radio_bridge.xml (X3-only, keeping X2 manifest isolated).
+    Declares hwbinder transports for android.hardware.radio@1.4::IRadio/slot1 and
+    android.hardware.radio.config@1.1::IRadioConfig/default served by oww_radio_bridge.
+-->
+<manifest version="1.0" type="framework">
+    <hal format="hidl">
+        <name>android.hardware.radio</name>
+        <transport>hwbinder</transport>
+        <version>1.4</version>
+        <interface>
+            <name>IRadio</name>
+            <instance>slot1</instance>
+        </interface>
+    </hal>
+    <hal format="hidl">
+        <name>android.hardware.radio.config</name>
+        <transport>hwbinder</transport>
+        <version>1.1</version>
+        <interface>
+            <name>IRadioConfig</name>
+            <instance>default</instance>
+        </interface>
+    </hal>
+</manifest>

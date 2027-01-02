@@ -204,7 +204,7 @@ done
 echo "========================================================================"
 echo "STEP 1/6: Building OWW261 A.318 ARM32 shims + 14 HAL bridges + staging APKs"
 echo "========================================================================"
-BRIDGE_EXTRA=()
+BRIDGE_EXTRA=(--enable-radio)
 [ -n "$VENDOR_ROOT" ] && BRIDGE_EXTRA+=(--vendor-root "$VENDOR_ROOT")
 [ -n "$AOSP_BT_LIB" ] && BRIDGE_EXTRA+=(--aosp-bt-lib "$AOSP_BT_LIB")
 [ "$RUN_FULL_QEMU" -eq 0 ] && BRIDGE_EXTRA+=(--no-tests)
@@ -431,8 +431,9 @@ echo "STEP 2/6: Focused checks (xmllint + composer/sensors/dcc/bezel/light QEMU 
 echo "========================================================================"
 if command -v xmllint >/dev/null 2>&1; then
     xmllint --noout "${X2_SHARED_DIR}/overlay_files/oww251_bridges.xml"
+    xmllint --noout "${SCRIPT_DIR}/overlay_files/oww261_radio_bridge.xml"
     xmllint --noout "${X2_SHARED_DIR}/overlay_files/audio_policy_configuration_a2dp_offload_disabled.xml"
-    echo "[PASS] xmllint verified oww251_bridges.xml & audio_policy_configuration_a2dp_offload_disabled.xml"
+    echo "[PASS] xmllint verified oww251_bridges.xml, oww261_radio_bridge.xml & audio_policy_configuration_a2dp_offload_disabled.xml"
 fi
 
 if [ "$RUN_FULL_QEMU" -eq 0 ] && command -v qemu-arm-static >/dev/null 2>&1; then
@@ -540,7 +541,9 @@ EOF
         qemu-arm-static -L "$QROOT" "$BRIDGES_DIR/bin/android.hardware.health@2.1-service.bridge" --self-test
     unshare -Urpf env LD_LIBRARY_PATH=/system/lib \
         qemu-arm-static -L "$QROOT" "$BRIDGES_DIR/bin/android.hardware.thermal@2.0-service.bridge" --self-test
-    echo "[PASS] Focused ARM32 QEMU composer + sensors + dccservice_stub + gw_bezel_daemon + light/lmvibrator + health/wpc-adt + thermal --self-test OK"
+    unshare -Urpf env LD_LIBRARY_PATH=/system/lib \
+        qemu-arm-static -L "$QROOT" "$BRIDGES_DIR/bin/android.hardware.radio@1.4-service.bridge" --self-test
+    echo "[PASS] Focused ARM32 QEMU composer + sensors + dccservice_stub + gw_bezel_daemon + light/lmvibrator + health/wpc-adt + thermal + radio@1.4 --self-test OK"
 fi
 
 echo "========================================================================"
@@ -559,6 +562,7 @@ SECILC_ARGS=()
 [ -x "${AOSP_SRC}/out/host/linux-x86/bin/checkfc" ] && SECILC_ARGS+=(--checkfc "${AOSP_SRC}/out/host/linux-x86/bin/checkfc")
 
 python3 "${X2_SHARED_DIR}/selinux/generate_202504_bridge.py" \
+    --enable-radio \
     --oww-plat       "${SELINUX_SRC}/plat_sepolicy.cil" \
     --oww-sext       "${SELINUX_SRC}/system_ext_sepolicy.cil" \
     --oww-prod       "${SELINUX_SRC}/product_sepolicy.cil" \

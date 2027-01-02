@@ -19,15 +19,17 @@ OUT_DIR=""
 VENDOR_ROOT=""
 AOSP_BT_LIB="${AOSP_LIBBLUETOOTH:-}"
 RUN_QEMU_TESTS=1
+ENABLE_RADIO=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --oww-system)  OWW_SYSTEM="$2"; shift 2 ;;
-        --aosp-src)    AOSP_SRC="$2"; shift 2 ;;
-        --out-dir)     OUT_DIR="$2"; shift 2 ;;
-        --vendor-root) VENDOR_ROOT="$2"; shift 2 ;;
-        --aosp-bt-lib) AOSP_BT_LIB="$2"; shift 2 ;;
-        --no-tests)    RUN_QEMU_TESTS=0; shift ;;
+        --oww-system)   OWW_SYSTEM="$2"; shift 2 ;;
+        --aosp-src)     AOSP_SRC="$2"; shift 2 ;;
+        --out-dir)      OUT_DIR="$2"; shift 2 ;;
+        --vendor-root)  VENDOR_ROOT="$2"; shift 2 ;;
+        --aosp-bt-lib)  AOSP_BT_LIB="$2"; shift 2 ;;
+        --no-tests)     RUN_QEMU_TESTS=0; shift ;;
+        --enable-radio) ENABLE_RADIO=1; shift ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
@@ -147,6 +149,18 @@ LINK_LIBS=(
     android.hardware.thermal@1.1.so
     android.hardware.thermal@2.0.so
 )
+if [ "$ENABLE_RADIO" -eq 1 ]; then
+    LINK_LIBS+=(
+        android.hardware.radio@1.0.so
+        android.hardware.radio@1.1.so
+        android.hardware.radio@1.2.so
+        android.hardware.radio@1.3.so
+        android.hardware.radio@1.4.so
+        android.hardware.radio.config@1.0.so
+        android.hardware.radio.config@1.1.so
+        android.hardware.radio.config@1.2.so
+    )
+fi
 for lib in "${LINK_LIBS[@]}"; do
     if [ ! -s "$SYSROOT/lib/$lib" ]; then
         debugfs -R "dump /system/lib/$lib $SYSROOT/lib/$lib" "$OWW_SYSTEM" >/dev/null 2>&1 || true
@@ -216,6 +230,19 @@ for pkg in \
     android.hardware.thermal@2.0; do
     "$HIDL_GEN" -o "$GEN" -L c++-headers $RFLAGS "$pkg"
 done
+if [ "$ENABLE_RADIO" -eq 1 ]; then
+    for pkg in \
+        android.hardware.radio@1.0 \
+        android.hardware.radio@1.1 \
+        android.hardware.radio@1.2 \
+        android.hardware.radio@1.3 \
+        android.hardware.radio@1.4 \
+        android.hardware.radio.config@1.0 \
+        android.hardware.radio.config@1.1 \
+        android.hardware.radio.config@1.2; do
+        "$HIDL_GEN" -o "$GEN" -L c++-headers $RFLAGS "$pkg"
+    done
+fi
 
 # Generate C++ proxy/stub sources for HIDL audio@7.0 + audio.common@7.0 so audio60_bridge
 # compiles cleanly against OWW251's Android 11 libhidlbase.so with zero /vendor/lib deps.
@@ -548,7 +575,24 @@ link_exe "$OBJ/supplicant13_bridge.o" "$BIN_OUT/android.hardware.wifi.supplicant
 link_exe "$OBJ/gw_bezel_daemon.o" "$BIN_OUT/gw_bezel_daemon" \
     -llog
 
-echo "=== Built Artifacts (shims + 14 bridge/daemon binaries) ==="
+# 15. Optional X3-only HIDL radio@1.4 + radio.config@1.1 -> SM-L705F AIDL Radio V2 (eSIM + Telephony)
+if [ "$ENABLE_RADIO" -eq 1 ]; then
+    "$CLANGPP" "${CXX_BASE_FLAGS[@]}" -Wno-unused-parameter \
+        -I"$SCRIPT_DIR/hal_bridges/radio_bridge" \
+        -c "$SCRIPT_DIR/hal_bridges/radio_bridge/radio14_bridge_service.cpp" -o "$OBJ/radio14_bridge.o"
+    link_exe "$OBJ/radio14_bridge.o" "$BIN_OUT/android.hardware.radio@1.4-service.bridge" \
+        -l:android.hardware.radio@1.4.so \
+        -l:android.hardware.radio@1.3.so \
+        -l:android.hardware.radio@1.2.so \
+        -l:android.hardware.radio@1.1.so \
+        -l:android.hardware.radio@1.0.so \
+        -l:android.hardware.radio.config@1.2.so \
+        -l:android.hardware.radio.config@1.1.so \
+        -l:android.hardware.radio.config@1.0.so \
+        -lhidlbase -lbinder_ndk -lcutils -lutils -llog
+fi
+
+echo "=== Built Artifacts (shims + bridge/daemon binaries, enable_radio=${ENABLE_RADIO}) ==="
 ls -lh "$LIB_OUT" "$BIN_OUT"
 
 if [ "$RUN_QEMU_TESTS" -eq 1 ] && command -v qemu-arm-static >/dev/null 2>&1; then
@@ -628,21 +672,26 @@ EOF
         -L"$SYSROOT/lib" -lutils -lc++ -lc -ldl -lm "$RT_BUILTINS" "$CRT_SO_END" \
         -o "$QROOT/system/lib/libqemu_mock_dcc_ps.so"
 
-    for exe in \
-        android.hardware.graphics.allocator@4.0-service.bridge \
-        android.hardware.graphics.composer@2.1-service.bridge \
-        android.hardware.keymaster@4.0-service.soft \
-        android.hardware.health@2.1-service.bridge \
-        dccservice_stub \
-        android.hardware.light@2.0-service.bridge \
-        android.hardware.gatekeeper@1.0-service.bridge \
-        android.hardware.nfc@1.2-service.bridge \
-        android.hardware.thermal@2.0-service.bridge \
-        android.hardware.sensors@2.1-service.bridge \
-        android.hardware.audio@6.0-service.bridge \
-        android.hardware.wifi@1.4-service.bridge \
-        android.hardware.wifi.supplicant@1.3-service.bridge \
-        gw_bezel_daemon; do
+    QEMU_BINS=(
+        android.hardware.graphics.allocator@4.0-service.bridge
+        android.hardware.graphics.composer@2.1-service.bridge
+        android.hardware.keymaster@4.0-service.soft
+        android.hardware.health@2.1-service.bridge
+        dccservice_stub
+        android.hardware.light@2.0-service.bridge
+        android.hardware.gatekeeper@1.0-service.bridge
+        android.hardware.nfc@1.2-service.bridge
+        android.hardware.thermal@2.0-service.bridge
+        android.hardware.sensors@2.1-service.bridge
+        android.hardware.audio@6.0-service.bridge
+        android.hardware.wifi@1.4-service.bridge
+        android.hardware.wifi.supplicant@1.3-service.bridge
+        gw_bezel_daemon
+    )
+    if [ "$ENABLE_RADIO" -eq 1 ]; then
+        QEMU_BINS+=(android.hardware.radio@1.4-service.bridge)
+    fi
+    for exe in "${QEMU_BINS[@]}"; do
         PRELOAD_ARGS=()
         if [ "$exe" = "android.hardware.graphics.allocator@4.0-service.bridge" ] || \
            [ "$exe" = "android.hardware.sensors@2.1-service.bridge" ]; then
